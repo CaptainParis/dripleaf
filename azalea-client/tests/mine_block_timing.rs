@@ -65,23 +65,24 @@ fn test_mine_block_timing() {
     sent_packets.clear();
     simulation.tick();
     sent_packets.expect("ServerboundPlayerAction", |p| {
-        p == &ServerboundGamePacket::PlayerAction(ServerboundPlayerAction {
+        p == &ServerboundPlayerAction {
             action: s_player_action::Action::StartDestroyBlock,
             pos,
             direction: Direction::Up,
             seq: 1,
-        })
+        }
+        .into_variant()
     });
     sent_packets.expect("Swing 1", |p| {
-        p == &ServerboundGamePacket::Swing(ServerboundSwing {
+        p == &ServerboundSwing {
             hand: InteractionHand::MainHand,
-        })
+        }
         .into_variant()
     });
     sent_packets.expect("Swing 2", |p| {
-        p == &ServerboundGamePacket::Swing(ServerboundSwing {
+        p == &ServerboundSwing {
             hand: InteractionHand::MainHand,
-        })
+        }
         .into_variant()
     });
     sent_packets.expect_tick_end();
@@ -90,9 +91,9 @@ fn test_mine_block_timing() {
     for i in 3..=151 {
         simulation.tick();
         sent_packets.expect(&format!("Swing {i}"), |p| {
-            p == &ServerboundGamePacket::Swing(ServerboundSwing {
+            p == &ServerboundSwing {
                 hand: InteractionHand::MainHand,
-            })
+            }
             .into_variant()
         });
         sent_packets.maybe_expect(|p| matches!(p, ServerboundGamePacket::MovePlayerPos(_)));
@@ -112,9 +113,9 @@ fn test_mine_block_timing() {
         },
     );
     sent_packets.expect("Last swing", |p| {
-        p == &ServerboundGamePacket::Swing(ServerboundSwing {
+        p == &ServerboundSwing {
             hand: InteractionHand::MainHand,
-        })
+        }
         .into_variant()
     });
 
