@@ -1,0 +1,12 @@
+{
+ "benches": {
+  "shared/physics (200 ticks)": {
+   "mean_hi_ns": 37825697.49,
+   "mean_lo_ns": 34961769.35,
+   "mean_ns": 36383127.07,
+   "median_ns": 36386697.75
+  }
+ },
+ "build": "upstream-26.2",
+ "toolchain": "nightly-2026-11-19"
+}

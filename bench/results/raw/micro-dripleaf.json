@@ -1,0 +1,174 @@
+{
+ "benches": {
+  "&dyn BlockTrait from BlockState": {
+   "mean_hi_ns": 346.93344089988693,
+   "mean_lo_ns": 339.60592275582235,
+   "mean_ns": 343.2222272920388,
+   "median_ns": 341.90562473392936
+  },
+  "BitStorage::set (1 bit per entry)": {
+   "mean_hi_ns": 5068.784653348836,
+   "mean_lo_ns": 4812.780123869962,
+   "mean_ns": 4938.708902299931,
+   "median_ns": 4816.611690196596
+  },
+  "BitStorage::set (2 bits per entry)": {
+   "mean_hi_ns": 4463.582543890403,
+   "mean_lo_ns": 4323.443629920037,
+   "mean_ns": 4392.88963109933,
+   "median_ns": 4379.953331332534
+  },
+  "BitStorage::set (3 bits per entry)": {
+   "mean_hi_ns": 4532.006811186668,
+   "mean_lo_ns": 4340.719446184165,
+   "mean_ns": 4436.329459306329,
+   "median_ns": 4455.206466834221
+  },
+  "Box<dyn BlockTrait> from BlockState": {
+   "mean_hi_ns": 19834.6118634007,
+   "mean_lo_ns": 19656.028631530306,
+   "mean_ns": 19741.017036868554,
+   "median_ns": 19685.432138772398
+  },
+  "Chunk::set": {
+   "mean_hi_ns": 12899.491520947173,
+   "mean_lo_ns": 12724.53334720111,
+   "mean_ns": 12810.579131661485,
+   "median_ns": 12707.723914478378
+  },
+  "ChunkStorage::get_block_state": {
+   "mean_hi_ns": 71412.20575022025,
+   "mean_lo_ns": 70236.58068197632,
+   "mean_ns": 70804.13960483126,
+   "median_ns": 69514.88555364314
+  },
+  "Decrypt 64kb": {
+   "mean_hi_ns": 984484.2221825687,
+   "mean_lo_ns": 974272.5602141604,
+   "mean_ns": 979339.2558857893,
+   "median_ns": 976682.5843023255
+  },
+  "Encrypt 64kb": {
+   "mean_hi_ns": 964496.6061570081,
+   "mean_lo_ns": 956786.2644783589,
+   "mean_ns": 960564.3228476006,
+   "median_ns": 955237.4290505676
+  },
+  "Section::read (global, 15 bits)": {
+   "mean_hi_ns": 5068.149528221883,
+   "mean_lo_ns": 4990.485619918421,
+   "mean_ns": 5025.987790258875,
+   "median_ns": 4971.366289026254
+  },
+  "Section::read (hashmap, 6 bits, 40 entries)": {
+   "mean_hi_ns": 954.0545898206958,
+   "mean_lo_ns": 940.8802163111104,
+   "mean_ns": 947.3698917074909,
+   "median_ns": 945.4374866830151
+  },
+  "Section::read (linear, 4 bits, 5 entries)": {
+   "mean_hi_ns": 531.9368736672213,
+   "mean_lo_ns": 525.0302763112528,
+   "mean_ns": 528.354768550396,
+   "median_ns": 522.28494242906
+  },
+  "Section::read (single value)": {
+   "mean_hi_ns": 54.90548269622075,
+   "mean_lo_ns": 54.28642208266692,
+   "mean_ns": 54.589699965104046,
+   "median_ns": 54.20431047405121
+  },
+  "c_add_entity": {
+   "mean_hi_ns": 37.66382647901562,
+   "mean_lo_ns": 36.21193229712434,
+   "mean_ns": 36.91491670133651,
+   "median_ns": 36.10943502516855
+  },
+  "inflate_chunk_fresh": {
+   "mean_hi_ns": 4484.305996937385,
+   "mean_lo_ns": 4407.693530950824,
+   "mean_ns": 4445.233507622655,
+   "median_ns": 4398.4389039662965
+  },
+  "inflate_chunk_reused": {
+   "mean_hi_ns": 4190.850727929969,
+   "mean_lo_ns": 4086.7027170371816,
+   "mean_ns": 4135.6193343449795,
+   "median_ns": 4065.0595518573678
+  },
+  "inflate_small_fresh": {
+   "mean_hi_ns": 941.1206886723028,
+   "mean_lo_ns": 923.8367092497897,
+   "mean_ns": 932.2899713170634,
+   "median_ns": 922.156178426709
+  },
+  "inflate_small_reused": {
+   "mean_hi_ns": 636.8380789812386,
+   "mean_lo_ns": 624.3567984403034,
+   "mean_ns": 630.2033558959939,
+   "median_ns": 623.5605662893611
+  },
+  "is_collision_shape_full": {
+   "mean_hi_ns": 257.3169060225093,
+   "mean_lo_ns": 252.25112296277126,
+   "mean_ns": 254.66799495307038,
+   "median_ns": 251.0739695087521
+  },
+  "is_liquid lava": {
+   "mean_hi_ns": 1.583545130110452,
+   "mean_lo_ns": 1.5569613581831505,
+   "mean_ns": 1.5703867740067343,
+   "median_ns": 1.562936513989826
+  },
+  "is_liquid stone": {
+   "mean_hi_ns": 1.3338566850615763,
+   "mean_lo_ns": 1.31325448139802,
+   "mean_ns": 1.323537577559519,
+   "median_ns": 1.3239253817558638
+  },
+  "is_liquid water": {
+   "mean_hi_ns": 1.3148382918211887,
+   "mean_lo_ns": 1.289607366810503,
+   "mean_ns": 1.3028722072369174,
+   "median_ns": 1.3121052281382806
+  },
+  "is_liquid waterlogged slab": {
+   "mean_hi_ns": 1.3700975754976243,
+   "mean_lo_ns": 1.3300201646269587,
+   "mean_ns": 1.3508971914678969,
+   "median_ns": 1.3636152130445276
+  },
+  "physics": {
+   "mean_hi_ns": 35732194.64,
+   "mean_lo_ns": 32816256.09,
+   "mean_ns": 34256050.965,
+   "median_ns": 33001026.5
+  },
+  "slow/mining": {
+   "mean_hi_ns": 641003858.3,
+   "mean_lo_ns": 599167066.2,
+   "mean_ns": 619721246.2,
+   "median_ns": 619590631.5
+  },
+  "weighted_node_le eq": {
+   "mean_hi_ns": 1.0545345900599299,
+   "mean_lo_ns": 1.0352149641130324,
+   "mean_ns": 1.0440206690548721,
+   "median_ns": 1.0322032750502705
+  },
+  "weighted_node_le f_score": {
+   "mean_hi_ns": 0.7807471112636581,
+   "mean_lo_ns": 0.7698334918526277,
+   "mean_ns": 0.7754607206562205,
+   "median_ns": 0.7711597194730377
+  },
+  "weighted_node_le g_score": {
+   "mean_hi_ns": 1.1023813296536509,
+   "mean_lo_ns": 1.09522551283922,
+   "mean_ns": 1.0987394559917334,
+   "median_ns": 1.0924393809685904
+  }
+ },
+ "build": "dripleaf",
+ "toolchain": "nightly-2026-11-19"
+}
