@@ -7,7 +7,13 @@ license.workspace = true
 repository.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 uuid.workspace = true
+
+# the prediction budget is at most 20 µs per simulated tick
+[[bench]]
+name = "predict_step"
+harness = false
 
 [dependencies]
 azalea-block.workspace = true
