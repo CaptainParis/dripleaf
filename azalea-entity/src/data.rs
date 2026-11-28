@@ -11,8 +11,13 @@ use azalea_core::{
     direction::Direction,
     position::{BlockPos, GlobalPos, Vec3f32},
 };
-use azalea_inventory::{ItemStack, components};
-use azalea_registry::builtin::{VillagerKind, VillagerProfession};
+use azalea_inventory::{ItemStack, components::PaintingVariantData};
+use azalea_registry::{
+    Holder, HolderSet,
+    builtin::{VillagerKind, VillagerProfession},
+    data::Biome,
+    identifier::Identifier,
+};
 use derive_more::Deref;
 use enum_as_inner::EnumAsInner;
 use uuid::Uuid;
@@ -57,6 +62,7 @@ impl AzBuf for EntityMetadataItems {
 // codegen/lib/code/entity.py
 #[derive(AzBuf, Clone, Debug, EnumAsInner, PartialEq)]
 pub enum EntityDataValue {
+    // Order and set are those of 1.21.4's EntityDataSerializers (protocol 769).
     Byte(u8),
     Int(#[var] i32),
     Long(#[var] i64),
@@ -70,40 +76,29 @@ pub enum EntityDataValue {
     BlockPos(BlockPos),
     OptionalBlockPos(Option<BlockPos>),
     Direction(Direction),
-    OptionalLivingEntityReference(Option<Uuid>),
+    OptionalUuid(Option<Uuid>),
     BlockState(azalea_block::BlockState),
     /// If this is air, that means it's absent,
     OptionalBlockState(azalea_block::BlockState),
+    CompoundTag(Box<simdnbt::owned::NbtCompound>),
     Particle(Particle),
     Particles(Box<[Particle]>),
     VillagerData(VillagerData),
     // 0 for absent; 1 + actual value otherwise. Used for entity IDs.
     OptionalUnsignedInt(OptionalUnsignedInt),
     Pose(Pose),
-    CatVariant(azalea_registry::data::CatVariant),
-    CatSoundVariant(azalea_registry::data::CatSoundVariant),
-    CowVariant(azalea_registry::data::CowVariant),
-    CowSoundVariant(azalea_registry::data::CowSoundVariant),
-    WolfVariant(azalea_registry::data::WolfVariant),
-    WolfSoundVariant(azalea_registry::data::WolfSoundVariant),
-    FrogVariant(azalea_registry::data::FrogVariant),
-    PigVariant(azalea_registry::data::PigVariant),
-    PigSoundVariant(azalea_registry::data::PigSoundVariant),
-    ChickenVariant(azalea_registry::data::ChickenVariant),
-    ChickenSoundVariant(azalea_registry::data::ChickenSoundVariant),
-    ZombieNautilusVariant(azalea_registry::data::ZombieNautilusVariant),
+    CatVariant(azalea_registry::builtin::CatVariant),
+    WolfVariant(WolfVariantHolder),
+    FrogVariant(azalea_registry::builtin::FrogVariant),
     OptionalGlobalPos(Option<Box<GlobalPos>>),
-    PaintingVariant(azalea_registry::data::PaintingVariant),
+    PaintingVariant(PaintingVariantHolder),
     SnifferState(SnifferStateKind),
     ArmadilloState(ArmadilloStateKind),
-    CopperGolemState(CopperGolemStateKind),
-    WeatheringCopperState(WeatheringCopperStateKind),
     Vector3(Vec3f32),
     Quaternion(Quaternion),
-    ResolvableProfile(components::Profile),
-    HumanoidArm(HumanoidArm),
 }
 
+// network-safe: evaluated at compile time
 const _: () = assert!(size_of::<EntityDataValue>() == 24);
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -125,6 +120,27 @@ pub enum ArmadilloStateKind {
     Idle,
     Rolling,
     Scared,
+    Unrolling,
+}
+
+/// A wolf variant: a registry id, or an inline [`WolfVariantData`].
+///
+/// Vanilla encodes this with `ByteBufCodecs.holder`, so a registry id is sent
+/// as `id + 1` and 0 means an inline value follows.
+pub type WolfVariantHolder = Holder<azalea_registry::data::WolfVariant, Box<WolfVariantData>>;
+/// A painting variant: a registry id, or an inline [`PaintingVariantData`].
+///
+/// Encoded like [`WolfVariantHolder`].
+pub type PaintingVariantHolder =
+    Holder<azalea_registry::data::PaintingVariant, Box<PaintingVariantData>>;
+
+/// An inline wolf variant, used when the variant isn't a registry reference.
+#[derive(AzBuf, Clone, Debug, PartialEq)]
+pub struct WolfVariantData {
+    pub wild_texture: Identifier,
+    pub tame_texture: Identifier,
+    pub angry_texture: Identifier,
+    pub biomes: HolderSet<Biome, Identifier>,
 }
 
 impl AzBuf for OptionalUnsignedInt {

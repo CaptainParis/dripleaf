@@ -41,6 +41,7 @@ impl EntityUuidIndex {
     }
 
     pub fn remove(&mut self, uuid: &Uuid) -> Option<Entity> {
+        // network-safe: HashMap::remove by key, not an index
         self.entity_by_uuid.remove(uuid)
     }
 }
@@ -57,7 +58,13 @@ pub struct EntityIdIndex {
     /// An index of entities by their MinecraftEntityId
     entity_by_id: IntMap<MinecraftEntityId, Entity>,
     id_by_entity: HashMap<Entity, MinecraftEntityId>,
+    /// Ids the client's entity cap dropped, most recent last (at most
+    /// [`CAPPED_IDS`]): later packets about them aren't unknown entities.
+    capped: std::collections::VecDeque<MinecraftEntityId>,
 }
+
+/// How many entity-cap-dropped ids an index remembers.
+pub const CAPPED_IDS: usize = 4096;
 
 impl EntityIdIndex {
     pub fn get_by_minecraft_entity(&self, id: MinecraftEntityId) -> Option<Entity> {
@@ -74,7 +81,49 @@ impl EntityIdIndex {
         self.id_by_entity.contains_key(&id)
     }
 
+    /// How many entities the client knows (its own player included).
+    pub fn len(&self) -> usize {
+        self.entity_by_id.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entity_by_id.is_empty()
+    }
+    /// Every (id, entity) the client knows.
+    pub fn iter(&self) -> impl Iterator<Item = (MinecraftEntityId, Entity)> + '_ {
+        self.entity_by_id.iter().map(|(id, e)| (*id, *e))
+    }
+
+    /// Remember that the entity cap dropped `id` (bounded, oldest first out).
+    pub fn mark_capped(&mut self, id: MinecraftEntityId) {
+        if self.capped.len() >= CAPPED_IDS {
+            self.capped.pop_front();
+        }
+        self.capped.push_back(id);
+    }
+
+    /// Whether the entity cap dropped `id` (and it wasn't added again).
+    pub fn was_capped(&self, id: MinecraftEntityId) -> bool {
+        self.capped.contains(&id)
+    }
+
+    /// The decode error kind for a packet about `id` that isn't in the
+    /// index: `CappedEntity` if our entity cap dropped it, else
+    /// `UnknownEntity`.
+    pub fn unknown_kind(
+        &self,
+        id: MinecraftEntityId,
+    ) -> azalea_core::decode_errors::DecodeErrorKind {
+        use azalea_core::decode_errors::DecodeErrorKind;
+        if self.was_capped(id) {
+            DecodeErrorKind::CappedEntity
+        } else {
+            DecodeErrorKind::UnknownEntity
+        }
+    }
+
     pub fn insert(&mut self, id: MinecraftEntityId, entity: Entity) {
+        // added again by the server: not capped anymore
+        self.capped.retain(|c| *c != id);
         self.entity_by_id.insert(id, entity);
         self.id_by_entity.insert(entity, id);
         trace!("Inserted {id} -> {entity:?} into a client's EntityIdIndex");
@@ -100,7 +149,12 @@ impl EntityIdIndex {
             trace!(
                 "Removed {id} -> {entity:?} from a client's EntityIdIndex (using EntityIdIndex::remove_by_ecs_entity)."
             );
-            self.entity_by_id.remove(&id);
+            // only if the id still points at this entity: the server may
+            // have given it to a new entity already (one that kept its id
+            // across a dimension change, added before this one despawned)
+            if self.entity_by_id.get(&id) == Some(&entity) {
+                self.entity_by_id.remove(&id);
+            }
             Some(id)
         } else {
             // this is expected to happen when despawning entities if it was
@@ -144,9 +198,15 @@ pub fn update_entity_chunk_positions(
                 };
                 let mut world = world_lock.write();
 
-                // move the entity from the old chunk to the new one
+                // move the entity from the old chunk to the new one; a chunk
+                // with no entities left has no entry (the index stays bounded
+                // by the chunks that have entities)
                 if let Some(entities) = world.entities_by_chunk.get_mut(&old_chunk) {
                     entities.remove(&entity);
+                    if entities.is_empty() {
+                        // network-safe: HashMap::remove by key, not an index
+                        world.entities_by_chunk.remove(&old_chunk);
+                    }
                 }
                 world
                     .entities_by_chunk
@@ -204,10 +264,16 @@ pub fn remove_despawned_entities_from_indexes(
             // the world isn't even loaded by us, so we can safely delete the
             // entity
             debug!("Despawned entity {entity:?} because it's in a world that isn't loaded anymore");
+            // network-safe: HashMap::remove by key, not an index
             if entity_uuid_index.entity_by_uuid.remove(uuid).is_none() {
                 warn!(
                     "Tried to remove entity {entity:?} from the uuid index but it was not there."
                 );
+            }
+            // and from every client's EntityIdIndex (the world's own index
+            // went with it)
+            for mut entity_id_index in entity_id_index_query.iter_mut() {
+                entity_id_index.remove_by_ecs_entity(entity);
             }
             // and now remove the entity from the ecs
             commands.entity(entity).despawn();
@@ -236,9 +302,11 @@ pub fn remove_despawned_entities_from_indexes(
                     let mut found_in_other_chunks = HashSet::new();
                     for (other_chunk, entities_in_other_chunk) in &mut world.entities_by_chunk {
                         if entities_in_other_chunk.remove(&entity) {
-                            found_in_other_chunks.insert(other_chunk);
+                            found_in_other_chunks.insert(*other_chunk);
                         }
                     }
+                    // no set left empty by the search
+                    world.entities_by_chunk.retain(|_, s| !s.is_empty());
                     if found_in_other_chunks.is_empty() {
                         warn!(
                             "Tried to remove entity {entity:?} from chunk {chunk:?} but the entity was not there or in any other chunks."
@@ -254,9 +322,11 @@ pub fn remove_despawned_entities_from_indexes(
                 let mut found_in_other_chunks = HashSet::new();
                 for (other_chunk, entities_in_other_chunk) in &mut world.entities_by_chunk {
                     if entities_in_other_chunk.remove(&entity) {
-                        found_in_other_chunks.insert(other_chunk);
+                        found_in_other_chunks.insert(*other_chunk);
                     }
                 }
+                // no set left empty by the search
+                world.entities_by_chunk.retain(|_, s| !s.is_empty());
                 if found_in_other_chunks.is_empty() {
                     warn!(
                         "Tried to remove entity {entity:?} from chunk {chunk:?} but the chunk was not found and the entity wasn't in any other chunks."
@@ -269,9 +339,11 @@ pub fn remove_despawned_entities_from_indexes(
             }
         }
         // remove it from the uuid index
+        // network-safe: HashMap::remove by key, not an index
         if entity_uuid_index.entity_by_uuid.remove(uuid).is_none() {
             warn!("Tried to remove entity {entity:?} from the uuid index but it was not there.");
         }
+        // network-safe: HashMap::remove by key, not an index
         if world.entity_by_id.remove(minecraft_id).is_none() {
             debug!(
                 "Tried to remove entity {entity:?} from the per-world entity id index but it was not there. This may be expected if you're in a shared world."

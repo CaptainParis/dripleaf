@@ -12,7 +12,7 @@ use azalea_core::{
     tick::GameTick,
 };
 use azalea_registry::{builtin::BlockKind, tags};
-use azalea_world::{ChunkStorage, WorldName, Worlds};
+use azalea_world::{ChunkStorage, World, WorldName, Worlds};
 use bevy_app::{App, Plugin, PostUpdate, Update};
 use bevy_ecs::prelude::*;
 pub use components::*;
@@ -155,14 +155,18 @@ pub fn update_on_climbable(
 
         let world = world.read();
 
-        let block_pos = BlockPos::from(position);
-        let block_at_feet = world.get_block_state(block_pos).unwrap_or_default();
-        let registry_block_at_feet = block_at_feet.as_block_kind();
-
-        **on_climbable = tags::blocks::CLIMBABLE.contains(&registry_block_at_feet)
-            || (tags::blocks::TRAPDOORS.contains(&registry_block_at_feet)
-                && is_trapdoor_usable_as_ladder(block_at_feet, block_pos, &world));
+        **on_climbable = on_climbable_at(&world, BlockPos::from(position));
     }
+}
+
+/// `LivingEntity.onClimbable` for an entity whose feet are in `block_pos`.
+pub fn on_climbable_at(world: &World, block_pos: BlockPos) -> bool {
+    let block_at_feet = world.get_block_state(block_pos).unwrap_or_default();
+    let registry_block_at_feet = block_at_feet.as_block_kind();
+
+    tags::blocks::CLIMBABLE.contains(&registry_block_at_feet)
+        || (tags::blocks::TRAPDOORS.contains(&registry_block_at_feet)
+            && is_trapdoor_usable_as_ladder(block_at_feet, block_pos, world))
 }
 
 #[expect(clippy::needless_bool, reason = "Kept for future improvements")]
@@ -188,9 +192,11 @@ fn is_trapdoor_usable_as_ladder(
     // and the ladder must be facing the same direction as the trapdoor
     let ladder_facing = block_below
         .property::<properties::FacingCardinal>()
+        // network-safe: every block state of this kind has the property
         .expect("ladder block must have facing property");
     let trapdoor_facing = block_state
         .property::<properties::FacingCardinal>()
+        // network-safe: every block state of this kind has the property
         .expect("trapdoor block must have facing property");
     if ladder_facing != trapdoor_facing {
         return false;
@@ -206,9 +212,15 @@ fn is_trapdoor_usable_as_ladder(
 #[derive(Clone, Component, Deref, DerefMut)]
 pub struct LoadedBy(pub HashSet<Entity>);
 
+/// Clamp every entity's pitch to -90..=90. Writes only a direction that
+/// changes (a NaN compares unequal, so it's written as before), so
+/// `LookDirection` isn't marked changed on every entity every frame.
 pub fn clamp_look_direction(mut query: Query<&mut LookDirection>) {
     for mut look_direction in &mut query {
-        *look_direction = look_direction.clamped();
+        let clamped = look_direction.clamped();
+        if *look_direction != clamped {
+            *look_direction = clamped;
+        }
     }
 }
 
@@ -263,7 +275,13 @@ pub fn update_crouching(
 ///
 /// Internally, this is only used for player physics. Not to be confused with
 /// the somewhat similarly named [`LoadedBy`].
+///
+/// Sparse-set storage: entities gain and lose it as they cross loaded and
+/// unloaded chunks, and with table storage each toggle would move the whole
+/// entity to another table (and leave a new table behind for every
+/// combination of components).
 #[derive(Clone, Component, Copy, Debug)]
+#[component(storage = "SparseSet")]
 pub struct InLoadedChunk;
 
 /// Update the [`InLoadedChunk`] component for all entities in the world.
@@ -390,5 +408,47 @@ mod tests {
         );
 
         assert!(trapdoor_matches_ladder);
+    }
+
+    #[test]
+    fn clamp_look_direction_marks_changed_only_when_clamping() {
+        use bevy_ecs::{schedule::Schedule, world::World as Ecs};
+
+        use crate::LookDirection;
+
+        let mut ecs = Ecs::new();
+        let inside = ecs.spawn(LookDirection::new(10., 30.)).id();
+        let above = ecs.spawn(LookDirection::from((10., 120.))).id();
+        let nan = ecs.spawn(LookDirection::new(10., f32::NAN)).id();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(super::clamp_look_direction);
+        // the spawn counts as a change: start after it
+        schedule.run(&mut ecs);
+        ecs.clear_trackers();
+
+        let before = |ecs: &Ecs, e: bevy_ecs::entity::Entity| {
+            ecs.entity(e)
+                .get_change_ticks::<LookDirection>()
+                .unwrap()
+                .changed
+        };
+        let ticks = [inside, above, nan].map(|e| before(&ecs, e));
+        *ecs.get_mut::<LookDirection>(above).unwrap() = LookDirection::from((10., 120.));
+        let above_written = before(&ecs, above);
+        ecs.clear_trackers();
+        schedule.run(&mut ecs);
+
+        // in range: not written again
+        assert_eq!(before(&ecs, inside), ticks[0]);
+        assert_eq!(
+            *ecs.get::<LookDirection>(inside).unwrap(),
+            LookDirection::new(10., 30.)
+        );
+        // out of range: clamped and marked changed
+        assert_ne!(before(&ecs, above), above_written);
+        assert_eq!(ecs.get::<LookDirection>(above).unwrap().x_rot(), 90.);
+        // NaN compares unequal: written (with the same NaN), as before
+        assert_ne!(before(&ecs, nan), ticks[2]);
+        assert!(ecs.get::<LookDirection>(nan).unwrap().x_rot().is_nan());
     }
 }
