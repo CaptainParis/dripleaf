@@ -2,22 +2,27 @@ mod components;
 pub mod effect_events;
 pub mod indexing;
 
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
-use azalea_block::{BlockState, fluid_state::FluidKind, properties};
+use azalea_block::{
+    BlockState,
+    fluid_state::{FluidKind, FluidState},
+    properties,
+};
 use azalea_core::{
     entity_id::MinecraftEntityId,
     game_type::GameMode,
-    position::{BlockPos, ChunkPos},
+    position::{BlockPos, ChunkBlockPos, ChunkPos},
     tick::GameTick,
 };
 use azalea_registry::{builtin::BlockKind, tags};
-use azalea_world::{ChunkStorage, World, WorldName, Worlds};
+use azalea_world::{Chunk, ChunkStorage, World, WorldName, Worlds};
 use bevy_app::{App, Plugin, PostUpdate, Update};
 use bevy_ecs::prelude::*;
 pub use components::*;
 use derive_more::{Deref, DerefMut};
 use indexing::EntityUuidIndex;
+use parking_lot::{ArcRwLockReadGuard, RawRwLock, RwLock};
 use tracing::debug;
 
 use crate::{
@@ -111,6 +116,63 @@ pub fn add_dead(mut commands: Commands, query: Query<(Entity, &Health), Changed<
     }
 }
 
+/// Reads worlds and chunks for one run of a system.
+///
+/// It keeps the last world and chunk it looked up. Most entities are in one
+/// world and a few chunks, so this saves a lookup and a lock per entity.
+///
+/// Don't keep it across runs: a world or chunk can be replaced or unloaded
+/// between them.
+///
+/// It holds a read guard on its world. Its owner must not lock that world
+/// again on the same thread, because a waiting writer would cause a
+/// deadlock. Read the world through this type instead. No `GameTick` system
+/// takes a write lock on a world.
+#[derive(Default)]
+struct WorldReads {
+    /// The last world asked for: its name and its read guard, or `None` if
+    /// there is no such world.
+    world: Option<(WorldName, Option<ArcRwLockReadGuard<RawRwLock, World>>)>,
+    /// The last chunk asked for in that world, or `None` if it isn't loaded.
+    chunk: Option<(ChunkPos, Option<Arc<RwLock<Chunk>>>)>,
+}
+
+impl WorldReads {
+    /// Select the world `name`. Returns false if no client holds it.
+    fn select(&mut self, worlds: &Worlds, name: &WorldName) -> bool {
+        if self.world.as_ref().is_none_or(|(n, _)| n != name) {
+            // drop the old guard and chunk before taking the next guard
+            self.chunk = None;
+            self.world = None;
+            self.world = Some((name.clone(), worlds.get(name).map(|w| w.read_arc())));
+        }
+        self.world.as_ref().is_some_and(|(_, w)| w.is_some())
+    }
+
+    /// The chunk at `pos` in the selected world, if it's loaded.
+    fn chunk(&mut self, pos: ChunkPos) -> Option<&Arc<RwLock<Chunk>>> {
+        let world = self.world.as_ref()?.1.as_ref()?;
+        if self.chunk.as_ref().is_none_or(|(p, _)| *p != pos) {
+            self.chunk = Some((pos, world.chunks.get(&pos)));
+        }
+        self.chunk.as_ref()?.1.as_ref()
+    }
+
+    /// The block at `pos` in the selected world, as
+    /// `ChunkStorage::get_block_state` gives it.
+    fn block_state(&mut self, pos: BlockPos) -> Option<BlockState> {
+        let min_y = self.world.as_ref()?.1.as_ref()?.chunks.min_y();
+        let chunk = self.chunk(ChunkPos::from(pos))?;
+        chunk
+            .read()
+            .get_block_state(&ChunkBlockPos::from(pos), min_y)
+    }
+}
+
+/// Update the fluid at each living entity's eyes.
+///
+/// Only a value that changes is written, so `FluidOnEyes` isn't marked
+/// changed on every living entity every tick.
 pub fn update_fluid_on_eyes(
     mut query: Query<
         (&mut FluidOnEyes, &Position, &EntityDimensions, &WorldName),
@@ -118,26 +180,30 @@ pub fn update_fluid_on_eyes(
     >,
     worlds: Res<Worlds>,
 ) {
-    query
-        .par_iter_mut()
-        .for_each(|(mut fluid_on_eyes, position, dimensions, world_name)| {
-            let Some(world) = worlds.get(world_name) else {
+    query.par_iter_mut().for_each_init(
+        WorldReads::default,
+        |reads, (mut fluid_on_eyes, position, dimensions, world_name)| {
+            if !reads.select(&worlds, world_name) {
                 return;
-            };
+            }
 
             let adjusted_eye_y = position.y + (dimensions.eye_height as f64) - 0.1111111119389534;
             let eye_block_pos = BlockPos::from(position.with_y(adjusted_eye_y));
-            let fluid_at_eye = world
-                .read()
-                .get_fluid_state(eye_block_pos)
+            let fluid_at_eye = reads
+                .block_state(eye_block_pos)
+                .map(FluidState::from)
                 .unwrap_or_default();
             let fluid_cutoff_y = (eye_block_pos.y as f32 + fluid_at_eye.height()) as f64;
-            if fluid_cutoff_y > adjusted_eye_y {
-                **fluid_on_eyes = fluid_at_eye.kind;
+            let fluid = if fluid_cutoff_y > adjusted_eye_y {
+                fluid_at_eye.kind
             } else {
-                **fluid_on_eyes = FluidKind::Empty;
+                FluidKind::Empty
+            };
+            if **fluid_on_eyes != fluid {
+                **fluid_on_eyes = fluid;
             }
-        });
+        },
+    );
 }
 
 pub fn update_on_climbable(
@@ -292,14 +358,15 @@ pub fn update_in_loaded_chunk(
     query: Query<(Entity, &WorldName, &Position, Option<&InLoadedChunk>)>,
     worlds: Res<Worlds>,
 ) {
+    let mut reads = WorldReads::default();
     for (entity, world_name, position, last_in_loaded_chunk) in &query {
         let player_chunk_pos = ChunkPos::from(position);
-        let Some(world_lock) = worlds.get(world_name) else {
+        if !reads.select(&worlds, world_name) {
             commands.entity(entity).remove::<InLoadedChunk>();
             continue;
-        };
+        }
 
-        let in_loaded_chunk = world_lock.read().chunks.get(&player_chunk_pos).is_some();
+        let in_loaded_chunk = reads.chunk(player_chunk_pos).is_some();
         if in_loaded_chunk {
             if last_in_loaded_chunk.is_none() {
                 commands.entity(entity).insert(InLoadedChunk);
