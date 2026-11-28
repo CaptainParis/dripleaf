@@ -238,3 +238,49 @@ fn a_tap_over_its_byte_cap_counts_instead_of_keeping() {
     tap.push_for_test(ConnectionProtocol::Game, frame.clone());
     assert_eq!((tap.len(), tap.overflowed), (1, 2));
 }
+
+/// One `read_packets` run takes at most `READ_RUN_FRAMES` frames from a
+/// connection. The rest waits for the next run and keeps its order.
+#[test]
+fn a_read_run_takes_a_bounded_slice_of_the_frames_waiting() {
+    use azalea_client::connection::READ_RUN_FRAMES;
+    let _lock = init();
+    let mut simulation = Simulation::new(ConnectionProtocol::Game);
+    simulation.receive_packet(default_login_packet());
+    simulation.tick();
+    let mut server = simulation.connect_socket();
+    simulation
+        .app
+        .world_mut()
+        .entity_mut(simulation.entity)
+        .insert(InboundFrameTap::default());
+    let n = READ_RUN_FRAMES * 2 + 100;
+    let frames: Vec<Box<[u8]>> = (0..n as u64).map(|t| raw(time(t))).collect();
+    send(&mut simulation, &mut server, &frames);
+    // Give the reader time to forward them all. They are far under its
+    // inbound budget. Its task runs on the IO pool, which is ticked here.
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_millis(1500) {
+        bevy_tasks::tick_global_task_pools_on_main_thread();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    simulation.update();
+    simulation.with_component::<InboundFrameTap>(|t| {
+        assert_eq!(t.next_index(), READ_RUN_FRAMES as u64, "one run")
+    });
+    simulation.update();
+    simulation.with_component::<InboundFrameTap>(|t| {
+        assert_eq!(t.next_index(), 2 * READ_RUN_FRAMES as u64, "the next run")
+    });
+    let mut seen = Vec::new();
+    let t0 = Instant::now();
+    while seen.len() < n && t0.elapsed() < Duration::from_secs(5) {
+        simulation.update();
+        simulation.with_component_mut::<InboundFrameTap>(|t| seen.extend(t.take()));
+    }
+    assert_eq!(seen.len(), n);
+    for (i, f) in seen.iter().enumerate() {
+        assert_eq!(f.index, i as u64);
+        assert_eq!(&*f.raw, &*frames[i]);
+    }
+}
