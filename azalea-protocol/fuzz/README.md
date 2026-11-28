@@ -21,3 +21,29 @@ cargo fuzz run clientbound_game -s none -- -rss_limit_mb=4096 -malloc_limit_mb=1
 # also see https://appsec.guide/docs/fuzzing/rust/cargo-fuzz/
 ```
 
+
+## More targets
+
+Besides the ten per-state decode targets:
+
+- `roundtrip_<state>_<clientbound|serverbound>`: decode, encode, decode the
+  result and encode again. The two encodings must be the same bytes.
+- `frame`: the frame splitter, decompression and their size limits.
+- `nbt_network`, `chat_component`, `paletted_container`, `chunk_section`.
+- `handler_sequence`: the networkless `Simulation` client in play, fed a list
+  of clientbound packets (see `src/input.rs`).
+- `config_to_play`: a fuzzed configuration phase, then seed play packets.
+
+The target bodies live in `src/targets.rs` and are shared with the seed tests.
+No seed corpus is checked in. If you have one, pass it as a second corpus so
+new inputs go to the first directory:
+
+```sh
+cargo fuzz build -a   # debug assertions and overflow checks on
+cargo fuzz run frame /tmp/frame-work <seed dir>/frame -- -rss_limit_mb=2048 -timeout=5
+```
+
+The hand-written deep seeds in `src/seeds.rs` hold every recursive type at its
+deepest. `tests/deep_seeds.rs` checks that each one runs in under 1 s on a 16 MB
+thread. Write them into a corpus with
+`cargo run -p azalea-fuzz --example write_seeds -- <corpus dir>`.
