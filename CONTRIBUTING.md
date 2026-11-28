@@ -1,3 +1,6 @@
+> This is Azalea's contributing guide. For Dripleaf, open an issue in this repository. Do
+> not take Dripleaf questions to Azalea's chat or issues.
+
 Thanks for your interest in contributing to Azalea!
 
 This document is a work-in-progress.
