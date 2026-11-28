@@ -648,6 +648,7 @@ mod tests {
 
     #[test]
     fn a_full_write_queue_closes_the_connection_with_its_reason() {
+        let _lock = crate::test_utils::tracing::init_expecting_errors();
         IoTaskPool::get_or_init(|| TaskPoolBuilder::new().num_threads(1).build());
         ComputeTaskPool::get_or_init(|| TaskPoolBuilder::new().num_threads(1).build());
         AsyncComputeTaskPool::get_or_init(|| TaskPoolBuilder::new().num_threads(1).build());
