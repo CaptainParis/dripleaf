@@ -728,6 +728,7 @@ mod tests {
 
     #[test]
     fn no_cipher_within_the_cap_ends_the_reader() {
+        let _lock = crate::test_utils::tracing::init_expecting_errors();
         let mut r = harness(
             L,
             ReaderConfig {
@@ -933,6 +934,7 @@ mod tests {
 
     #[test]
     fn a_panicking_hook_stops_the_reader_with_its_reason() {
+        let _lock = crate::test_utils::tracing::init_expecting_errors();
         let mut r = harness(G, ReaderConfig::default());
         *r.handle.shared.hook.write() = Some(Arc::new(Panics));
         r.send(&wire(&[&game_keep_alive(1)], None));
@@ -960,6 +962,7 @@ mod tests {
 
     #[test]
     fn the_paused_buffer_is_capped() {
+        let _lock = crate::test_utils::tracing::init_expecting_errors();
         let mut r = harness(L, ReaderConfig::default());
         r.send(&wire(&[&hello()], None));
         assert_eq!(r.frames(1, Duration::from_secs(2)), vec![(L, hello())]);

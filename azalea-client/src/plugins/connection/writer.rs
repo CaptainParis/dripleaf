@@ -899,6 +899,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_queue_cap_stops_the_writer_inside_a_blocked_write() {
+        let _lock = crate::test_utils::tracing::init_expecting_errors();
         let rt = rt();
         let (client, _server) = rt.block_on(pair());
         let (_r, write) = client.into_split();
@@ -970,6 +971,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_panicking_stage_stops_the_writer_with_its_reason() {
+        let _lock = crate::test_utils::tracing::init_expecting_errors();
         let rt = rt();
         let (client, _server) = rt.block_on(pair());
         let (_r, write) = client.into_split();
