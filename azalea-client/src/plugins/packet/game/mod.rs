@@ -1808,9 +1808,7 @@ impl GamePacketHandler<'_> {
                 let mut partial_world = local_player.partial.write();
 
                 // the chunk's entry in the shared storage goes with it
-                partial_world
-                    .chunks
-                    .limited_set_and_prune(&p.pos, None, &mut world.chunks);
+                partial_world.chunks.forget(&p.pos, &mut world.chunks);
                 bad_packet::chunk_known(unknown, &p.pos);
             },
         );

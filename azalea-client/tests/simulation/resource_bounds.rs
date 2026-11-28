@@ -503,3 +503,142 @@ fn light_bytes_unique_counts_a_shared_chunk_once() {
         "the shared chunk once, not twice"
     );
 }
+
+/// A far teleport frees the chunks of the old view, their light and their
+/// map entries.
+///
+/// The packets come in vanilla's order: the new centre, the forgets for the
+/// old view, then the new chunks. Every forgotten chunk is out of range of
+/// the new centre.
+#[test]
+fn far_teleport_frees_the_old_view() {
+    use azalea_client::resources::{AppResources, ResourceBounds};
+    use azalea_protocol::packets::game::{
+        ClientboundChunkBatchFinished, ClientboundChunkBatchStart,
+    };
+
+    let _lock = init();
+    let mut s = Simulation::new(ConnectionProtocol::Game);
+    // no sweeps during the test, so only the forgets prune the map
+    s.with_resource_mut::<ResourceBounds>(|mut b| {
+        b.sweep_every = std::time::Duration::from_secs(1 << 30)
+    });
+    s.receive_packet(default_login_packet());
+    s.receive_packet(ClientboundSetChunkCacheCenter { x: 0, z: 0 });
+    let square =
+        |cx: i32| (-2..=2).flat_map(move |x| (-2..=2).map(move |z| ChunkPos::new(cx + x, z)));
+    for pos in square(0) {
+        let mut chunk = make_basic_empty_chunk(pos, SECTIONS);
+        if pos == ChunkPos::new(0, 0) {
+            chunk.light_data = light_packet(&[(1, 0x99)], &[]);
+        }
+        s.receive_packet(chunk);
+    }
+    s.tick();
+    assert_eq!(ring_count(&s), 25);
+    assert_eq!(weak_map_len(&s), 25);
+    let old: Vec<_> = square(0)
+        .map(|p| std::sync::Arc::downgrade(&s.chunk(p).unwrap()))
+        .collect();
+
+    // The ring has radius 11, so 23 columns. The old chunks are in columns
+    // 21, 22, 0, 1 and 2 and the new ones in columns 6 to 10, so no new
+    // chunk replaces an old one.
+    s.receive_packet(ClientboundSetChunkCacheCenter { x: 100, z: 0 });
+    for pos in square(0) {
+        s.receive_packet(ClientboundForgetLevelChunk { pos });
+    }
+    s.receive_packet(ClientboundChunkBatchStart);
+    for pos in square(100) {
+        s.receive_packet(make_basic_empty_chunk(pos, SECTIONS));
+    }
+    s.receive_packet(ClientboundChunkBatchFinished { batch_size: 25 });
+    s.tick();
+
+    assert_eq!(ring_count(&s), 25, "the old view's slots are empty");
+    assert_eq!(weak_map_len(&s), 25, "the old view's entries are pruned");
+    assert!(
+        old.iter().all(|w| w.upgrade().is_none()),
+        "the old chunks are freed"
+    );
+    assert!(square(100).all(|p| s.chunk(p).is_some()));
+    let r = AppResources::read(s.app.world_mut());
+    let c = &r.clients[0];
+    assert_eq!(c.light_max_chunk, 52, "no old light is held: {c:?}");
+    assert_eq!(c.light_bytes, 25 * 52, "{c:?}");
+}
+
+/// A forget for a chunk whose slot now holds a newer chunk leaves the newer
+/// chunk alone.
+#[test]
+fn late_forget_leaves_the_new_chunk() {
+    let _lock = init();
+    let mut s = Simulation::new(ConnectionProtocol::Game);
+    s.receive_packet(default_login_packet());
+    s.receive_packet(ClientboundSetChunkCacheCenter { x: 0, z: 0 });
+    s.receive_packet(make_basic_empty_chunk(ChunkPos::new(1, 0), SECTIONS));
+    s.tick();
+    s.receive_packet(ClientboundSetChunkCacheCenter { x: 23, z: 0 });
+    s.receive_packet(make_basic_empty_chunk(ChunkPos::new(24, 0), SECTIONS));
+    // apply the chunk first: chunks are applied in Update, but a forget runs
+    // at once
+    s.tick();
+    let mut held = Vec::new();
+    s.with_component::<WorldHolder>(|wh| {
+        held = wh.partial.read().chunks.loaded_positions().collect()
+    });
+    assert_eq!(held, vec![ChunkPos::new(24, 0)], "the slot holds (24, 0)");
+
+    s.receive_packet(ClientboundForgetLevelChunk {
+        pos: ChunkPos::new(1, 0),
+    });
+    s.tick();
+    assert!(s.chunk(ChunkPos::new(24, 0)).is_some());
+    assert_eq!(ring_count(&s), 1);
+    assert_eq!(weak_map_len(&s), 1);
+}
+
+/// In a shared world, a chunk that one client forgets after a far move stays
+/// while another client holds it. The last holder's forget prunes it.
+#[test]
+fn shared_world_forget_keeps_the_other_bots_chunk() {
+    let _lock = init();
+    let mut s = Simulation::new(ConnectionProtocol::Game);
+    s.receive_packet(default_login_packet());
+    let a = s.entity;
+    let b = s.add_client(5678, "other");
+    s.receive_packet_for(b, default_login_packet());
+    s.tick();
+    let pos = ChunkPos::new(0, 0);
+    s.receive_packet(make_basic_empty_chunk(pos, SECTIONS));
+    s.receive_packet_for(b, make_basic_empty_chunk(pos, SECTIONS));
+    s.tick();
+    let holder = |s: &Simulation, e| s.app.world().get::<WorldHolder>(e).unwrap().clone();
+    let (ha, hb) = (holder(&s, a), holder(&s, b));
+    assert!(std::sync::Arc::ptr_eq(&ha.shared, &hb.shared), "one world");
+
+    s.receive_packet_for(a, ClientboundSetChunkCacheCenter { x: 100, z: 0 });
+    s.receive_packet_for(a, ClientboundForgetLevelChunk { pos });
+    s.tick();
+    assert_eq!(ha.partial.read().chunks.loaded_count(), 0, "a dropped it");
+    {
+        let shared = ha.shared.read().chunks.get(&pos);
+        let partial_b = hb.partial.read();
+        let in_b = partial_b.chunks.limited_get(&pos);
+        assert!(shared.is_some(), "the shared map still has it");
+        assert!(
+            std::sync::Arc::ptr_eq(shared.as_ref().unwrap(), in_b.unwrap()),
+            "the shared map's chunk is b's"
+        );
+    }
+    assert_eq!(ha.shared.read().chunks.len(), 1);
+
+    s.receive_packet_for(b, ClientboundForgetLevelChunk { pos });
+    s.tick();
+    assert!(ha.shared.read().chunks.get(&pos).is_none());
+    assert_eq!(
+        ha.shared.read().chunks.len(),
+        0,
+        "the last holder's forget prunes"
+    );
+}
