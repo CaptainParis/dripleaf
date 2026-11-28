@@ -1,0 +1,1201 @@
+[2026-11-27T21:49:11.657-0800] Using G1
+[2026-11-27T21:49:11.766-0800] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 26M->13M(35M) 6.109ms
+[2026-11-27T21:49:11.777-0800] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 19M->17M(35M) 3.137ms
+[2026-11-27T21:49:11.805-0800] GC(2) Pause Young (Concurrent Start) (G1 Evacuation Pause) 21M->19M(35M) 1.623ms
+[2026-11-27T21:49:11.805-0800] GC(3) Concurrent Mark Cycle
+[2026-11-27T21:49:11.809-0800] GC(3) Pause Remark 19M->19M(32M) 0.372ms
+[2026-11-27T21:49:11.809-0800] GC(3) Pause Cleanup 19M->19M(32M) 0.017ms
+[2026-11-27T21:49:11.810-0800] GC(3) Concurrent Mark Cycle 4.913ms
+[2026-11-27T21:49:11.839-0800] GC(4) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 23M->19M(32M) 1.006ms
+[2026-11-27T21:49:11.874-0800] GC(5) Pause Young (Mixed) (G1 Evacuation Pause) 23M->20M(64M) 1.017ms
+[2026-11-27T21:49:11.960-0800] GC(6) Pause Young (Normal) (G1 Evacuation Pause) 41M->20M(64M) 1.581ms
+[2026-11-27T21:49:12.020-0800] GC(7) Pause Young (Normal) (G1 Evacuation Pause) 46M->20M(64M) 0.927ms
+[2026-11-27T21:49:12.161-0800] GC(8) Pause Young (Normal) (GCLocker Initiated GC) 50M->21M(64M) 2.645ms
+[2026-11-27T21:49:12.287-0800] GC(9) Pause Young (Normal) (G1 Evacuation Pause) 52M->23M(64M) 2.746ms
+[2026-11-27T21:49:12.325-0800] GC(10) Pause Young (Concurrent Start) (Metadata GC Threshold) 28M->23M(64M) 3.169ms
+[2026-11-27T21:49:12.325-0800] GC(11) Concurrent Mark Cycle
+[2026-11-27T21:49:12.330-0800] GC(11) Pause Remark 23M->23M(32M) 2.120ms
+[2026-11-27T21:49:12.331-0800] GC(11) Pause Cleanup 25M->25M(32M) 0.023ms
+[2026-11-27T21:49:12.331-0800] GC(11) Concurrent Mark Cycle 5.860ms
+[2026-11-27T21:49:12.369-0800] GC(12) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 31M->27M(39M) 3.883ms
+[2026-11-27T21:49:12.393-0800] GC(13) Pause Young (Mixed) (G1 Evacuation Pause) 35M->32M(47M) 7.272ms
+[2026-11-27T21:49:12.396-0800] GC(14) Pause Young (Concurrent Start) (G1 Humongous Allocation) 32M->33M(47M) 2.532ms
+[2026-11-27T21:49:12.396-0800] GC(15) Concurrent Mark Cycle
+[2026-11-27T21:49:12.403-0800] GC(15) Pause Remark 36M->36M(45M) 2.756ms
+[2026-11-27T21:49:12.406-0800] GC(15) Pause Cleanup 36M->36M(45M) 0.037ms
+[2026-11-27T21:49:12.406-0800] GC(15) Concurrent Mark Cycle 10.364ms
+[2026-11-27T21:49:12.436-0800] GC(16) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 41M->35M(45M) 1.432ms
+[2026-11-27T21:49:12.447-0800] GC(17) Pause Young (Mixed) (G1 Evacuation Pause) 39M->35M(45M) 2.282ms
+[2026-11-27T21:49:12.459-0800] GC(18) Pause Young (Concurrent Start) (G1 Evacuation Pause) 39M->35M(98M) 0.967ms
+[2026-11-27T21:49:12.459-0800] GC(19) Concurrent Mark Cycle
+[2026-11-27T21:49:12.467-0800] GC(19) Pause Remark 36M->33M(43M) 2.167ms
+[2026-11-27T21:49:12.468-0800] GC(19) Pause Cleanup 33M->33M(43M) 0.038ms
+[2026-11-27T21:49:12.468-0800] GC(19) Concurrent Mark Cycle 9.441ms
+[2026-11-27T21:49:12.498-0800] GC(20) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 41M->33M(45M) 3.204ms
+[2026-11-27T21:49:12.519-0800] GC(21) Pause Young (Mixed) (G1 Evacuation Pause) 38M->31M(45M) 2.209ms
+[2026-11-27T21:49:12.564-0800] GC(22) Pause Young (Mixed) (G1 Evacuation Pause) 38M->28M(45M) 4.658ms
+[2026-11-27T21:49:12.608-0800] GC(23) Pause Young (Mixed) (G1 Evacuation Pause) 37M->28M(45M) 2.330ms
+[2026-11-27T21:49:12.637-0800] GC(24) Pause Young (Concurrent Start) (G1 Evacuation Pause) 37M->29M(84M) 1.588ms
+[2026-11-27T21:49:12.637-0800] GC(25) Concurrent Mark Cycle
+[2026-11-27T21:49:12.643-0800] GC(25) Pause Remark 30M->30M(38M) 3.150ms
+[2026-11-27T21:49:12.645-0800] GC(25) Pause Cleanup 30M->30M(38M) 0.038ms
+[2026-11-27T21:49:12.646-0800] GC(25) Concurrent Mark Cycle 8.951ms
+[2026-11-27T21:49:12.705-0800] GC(26) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 37M->30M(40M) 1.790ms
+[2026-11-27T21:49:12.721-0800] GC(27) Pause Young (Mixed) (G1 Evacuation Pause) 36M->30M(41M) 2.751ms
+[2026-11-27T21:49:12.738-0800] GC(28) Pause Young (Concurrent Start) (G1 Evacuation Pause) 36M->31M(41M) 1.443ms
+[2026-11-27T21:49:12.738-0800] GC(29) Concurrent Mark Cycle
+[2026-11-27T21:49:12.744-0800] GC(29) Pause Remark 31M->31M(40M) 2.388ms
+[2026-11-27T21:49:12.746-0800] GC(29) Pause Cleanup 31M->31M(40M) 0.036ms
+[2026-11-27T21:49:12.746-0800] GC(29) Concurrent Mark Cycle 8.354ms
+[2026-11-27T21:49:12.757-0800] GC(30) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 37M->31M(40M) 1.207ms
+[2026-11-27T21:49:12.773-0800] GC(31) Pause Young (Mixed) (G1 Evacuation Pause) 36M->31M(40M) 1.839ms
+[2026-11-27T21:49:12.793-0800] GC(32) Pause Young (Concurrent Start) (G1 Evacuation Pause) 37M->31M(80M) 1.674ms
+[2026-11-27T21:49:12.793-0800] GC(33) Concurrent Mark Cycle
+[2026-11-27T21:49:12.802-0800] GC(33) Pause Remark 33M->33M(40M) 3.343ms
+[2026-11-27T21:49:12.804-0800] GC(33) Pause Cleanup 33M->33M(40M) 0.149ms
+[2026-11-27T21:49:12.804-0800] GC(33) Concurrent Mark Cycle 11.078ms
+[2026-11-27T21:49:12.818-0800] GC(34) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 39M->31M(41M) 0.940ms
+[2026-11-27T21:49:12.839-0800] GC(35) Pause Young (Mixed) (G1 Evacuation Pause) 37M->31M(41M) 1.427ms
+[2026-11-27T21:49:12.867-0800] GC(36) Pause Young (Concurrent Start) (G1 Evacuation Pause) 37M->31M(41M) 1.231ms
+[2026-11-27T21:49:12.867-0800] GC(37) Concurrent Mark Cycle
+[2026-11-27T21:49:12.874-0800] GC(37) Pause Remark 33M->33M(40M) 2.297ms
+[2026-11-27T21:49:12.876-0800] GC(37) Pause Cleanup 33M->33M(40M) 0.036ms
+[2026-11-27T21:49:12.876-0800] GC(37) Concurrent Mark Cycle 8.997ms
+[2026-11-27T21:49:12.882-0800] GC(38) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 37M->34M(42M) 1.188ms
+[2026-11-27T21:49:12.900-0800] GC(39) Pause Young (Mixed) (G1 Evacuation Pause) 37M->36M(83M) 1.673ms
+[2026-11-27T21:49:13.034-0800] GC(40) Pause Young (Normal) (G1 Evacuation Pause) 71M->38M(83M) 2.393ms
+[2026-11-27T21:49:13.133-0800] GC(41) Pause Young (Normal) (G1 Evacuation Pause) 72M->42M(83M) 4.991ms
+[2026-11-27T21:49:13.203-0800] GC(42) Pause Young (Concurrent Start) (G1 Evacuation Pause) 71M->47M(83M) 7.178ms
+[2026-11-27T21:49:13.203-0800] GC(43) Concurrent Mark Cycle
+[2026-11-27T21:49:13.213-0800] GC(43) Pause Remark 49M->49M(60M) 3.494ms
+[2026-11-27T21:49:13.216-0800] GC(43) Pause Cleanup 50M->50M(60M) 0.039ms
+[2026-11-27T21:49:13.216-0800] GC(43) Concurrent Mark Cycle 13.074ms
+[2026-11-27T21:49:13.240-0800] GC(44) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 59M->48M(66M) 3.661ms
+[2026-11-27T21:49:13.258-0800] GC(45) Pause Young (Mixed) (GCLocker Initiated GC) 60M->49M(66M) 3.866ms
+[2026-11-27T21:49:13.277-0800] GC(46) Pause Young (Concurrent Start) (GCLocker Initiated GC) 60M->52M(113M) 2.659ms
+[2026-11-27T21:49:13.277-0800] GC(47) Concurrent Mark Cycle
+[2026-11-27T21:49:13.295-0800] GC(47) Pause Remark 55M->55M(67M) 9.280ms
+[2026-11-27T21:49:13.302-0800] GC(47) Pause Cleanup 56M->56M(67M) 0.084ms
+[2026-11-27T21:49:13.303-0800] GC(47) Concurrent Mark Cycle 25.599ms
+[2026-11-27T21:49:13.325-0800] GC(48) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 66M->56M(74M) 4.282ms
+[2026-11-27T21:49:13.367-0800] GC(49) Pause Young (Mixed) (G1 Evacuation Pause) 65M->58M(76M) 4.760ms
+[2026-11-27T21:49:13.387-0800] GC(50) Pause Young (Concurrent Start) (G1 Evacuation Pause) 67M->60M(76M) 2.094ms
+[2026-11-27T21:49:13.387-0800] GC(51) Concurrent Mark Cycle
+[2026-11-27T21:49:13.403-0800] GC(51) Pause Remark 64M->64M(76M) 6.572ms
+[2026-11-27T21:49:13.408-0800] GC(51) Pause Cleanup 64M->64M(76M) 0.067ms
+[2026-11-27T21:49:13.409-0800] GC(51) Concurrent Mark Cycle 21.670ms
+[2026-11-27T21:49:13.421-0800] GC(52) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 69M->62M(76M) 2.117ms
+[2026-11-27T21:49:13.439-0800] GC(53) Pause Young (Mixed) (G1 Evacuation Pause) 69M->63M(76M) 2.506ms
+[2026-11-27T21:49:13.456-0800] GC(54) Pause Young (Concurrent Start) (G1 Evacuation Pause) 69M->65M(121M) 4.273ms
+[2026-11-27T21:49:13.456-0800] GC(55) Concurrent Mark Cycle
+[2026-11-27T21:49:13.474-0800] GC(55) Pause Remark 69M->69M(83M) 4.362ms
+[2026-11-27T21:49:13.479-0800] GC(55) Pause Cleanup 70M->70M(83M) 0.064ms
+[2026-11-27T21:49:13.479-0800] GC(55) Concurrent Mark Cycle 22.900ms
+[2026-11-27T21:49:13.507-0800] GC(56) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 82M->72M(91M) 4.124ms
+[2026-11-27T21:49:13.539-0800] GC(57) Pause Young (Mixed) (G1 Evacuation Pause) 81M->72M(91M) 1.748ms
+[2026-11-27T21:49:13.574-0800] GC(58) Pause Young (Concurrent Start) (G1 Evacuation Pause) 81M->73M(91M) 1.844ms
+[2026-11-27T21:49:13.574-0800] GC(59) Concurrent Mark Cycle
+[2026-11-27T21:49:13.588-0800] GC(59) Pause Remark 76M->76M(91M) 1.660ms
+[2026-11-27T21:49:13.593-0800] GC(59) Pause Cleanup 78M->78M(91M) 0.055ms
+[2026-11-27T21:49:13.593-0800] GC(59) Concurrent Mark Cycle 19.000ms
+[2026-11-27T21:49:13.611-0800] GC(60) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 82M->74M(91M) 2.780ms
+[2026-11-27T21:49:14.589-0800] GC(61) Pause Young (Mixed) (G1 Evacuation Pause) 84M->74M(91M) 1.210ms
+[2026-11-27T21:49:14.870-0800] GC(62) Pause Young (Concurrent Start) (G1 Evacuation Pause) 83M->75M(91M) 3.360ms
+[2026-11-27T21:49:14.870-0800] GC(63) Concurrent Mark Cycle
+[2026-11-27T21:49:14.885-0800] GC(63) Pause Remark 78M->78M(91M) 3.114ms
+[2026-11-27T21:49:14.893-0800] GC(63) Pause Cleanup 78M->78M(91M) 0.111ms
+[2026-11-27T21:49:14.895-0800] GC(63) Concurrent Mark Cycle 25.446ms
+[2026-11-27T21:49:16.286-0800] GC(64) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 84M->76M(91M) 1.496ms
+[2026-11-27T21:49:19.044-0800] GC(65) Pause Young (Mixed) (G1 Evacuation Pause) 84M->80M(94M) 1.424ms
+[2026-11-27T21:49:20.584-0800] GC(66) Pause Young (Concurrent Start) (G1 Evacuation Pause) 86M->85M(94M) 1.496ms
+[2026-11-27T21:49:20.584-0800] GC(67) Concurrent Mark Cycle
+[2026-11-27T21:49:20.609-0800] GC(67) Pause Remark 85M->85M(96M) 9.184ms
+[2026-11-27T21:49:20.616-0800] GC(67) Pause Cleanup 85M->85M(96M) 0.085ms
+[2026-11-27T21:49:20.617-0800] GC(67) Concurrent Mark Cycle 32.826ms
+[2026-11-27T21:49:22.984-0800] GC(68) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 88M->87M(96M) 0.570ms
+[2026-11-27T21:49:27.019-0800] GC(69) Pause Young (Mixed) (G1 Evacuation Pause) 90M->86M(96M) 1.259ms
+[2026-11-27T21:49:31.135-0800] GC(70) Pause Young (Concurrent Start) (G1 Evacuation Pause) 89M->86M(96M) 1.604ms
+[2026-11-27T21:49:31.135-0800] GC(71) Concurrent Mark Cycle
+[2026-11-27T21:49:31.149-0800] GC(71) Pause Remark 86M->86M(98M) 1.546ms
+[2026-11-27T21:49:31.153-0800] GC(71) Pause Cleanup 86M->86M(98M) 0.065ms
+[2026-11-27T21:49:31.154-0800] GC(71) Concurrent Mark Cycle 18.260ms
+[2026-11-27T21:49:35.284-0800] GC(72) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 89M->86M(98M) 0.764ms
+[2026-11-27T21:49:41.035-0800] GC(73) Pause Young (Mixed) (G1 Evacuation Pause) 90M->85M(98M) 1.221ms
+[2026-11-27T21:49:46.921-0800] GC(74) Pause Young (Concurrent Start) (G1 Evacuation Pause) 89M->85M(98M) 0.863ms
+[2026-11-27T21:49:46.921-0800] GC(75) Concurrent Mark Cycle
+[2026-11-27T21:49:46.931-0800] GC(75) Pause Remark 86M->86M(98M) 1.367ms
+[2026-11-27T21:49:46.936-0800] GC(75) Pause Cleanup 86M->86M(98M) 0.057ms
+[2026-11-27T21:49:46.936-0800] GC(75) Concurrent Mark Cycle 14.597ms
+[2026-11-27T21:49:52.786-0800] GC(76) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 89M->85M(98M) 1.636ms
+[2026-11-27T21:49:58.614-0800] GC(77) Pause Young (Mixed) (G1 Evacuation Pause) 89M->85M(98M) 1.012ms
+[2026-11-27T21:50:06.026-0800] GC(78) Pause Young (Concurrent Start) (G1 Evacuation Pause) 90M->85M(98M) 0.881ms
+[2026-11-27T21:50:06.026-0800] GC(79) Concurrent Mark Cycle
+[2026-11-27T21:50:06.037-0800] GC(79) Pause Remark 85M->85M(98M) 1.687ms
+[2026-11-27T21:50:06.041-0800] GC(79) Pause Cleanup 85M->85M(98M) 0.053ms
+[2026-11-27T21:50:06.041-0800] GC(79) Concurrent Mark Cycle 15.048ms
+[2026-11-27T21:50:13.435-0800] GC(80) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 90M->85M(98M) 1.691ms
+[2026-11-27T21:50:20.935-0800] GC(81) Pause Young (Mixed) (G1 Evacuation Pause) 90M->85M(98M) 1.137ms
+[2026-11-27T21:50:28.575-0800] GC(82) Pause Young (Concurrent Start) (G1 Evacuation Pause) 90M->85M(98M) 0.838ms
+[2026-11-27T21:50:28.575-0800] GC(83) Concurrent Mark Cycle
+[2026-11-27T21:50:28.586-0800] GC(83) Pause Remark 85M->85M(98M) 2.151ms
+[2026-11-27T21:50:28.590-0800] GC(83) Pause Cleanup 85M->85M(98M) 0.043ms
+[2026-11-27T21:50:28.590-0800] GC(83) Concurrent Mark Cycle 15.759ms
+[2026-11-27T21:50:30.230-0800] GC(84) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 90M->88M(98M) 1.630ms
+[2026-11-27T21:50:30.364-0800] GC(85) Pause Young (Mixed) (G1 Evacuation Pause) 92M->92M(99M) 1.543ms
+[2026-11-27T21:50:30.414-0800] GC(86) Pause Young (Concurrent Start) (G1 Evacuation Pause) 95M->95M(100M) 1.221ms
+[2026-11-27T21:50:30.414-0800] GC(87) Concurrent Mark Cycle
+[2026-11-27T21:50:30.429-0800] GC(87) Pause Remark 95M->93M(105M) 1.962ms
+[2026-11-27T21:50:30.433-0800] GC(87) Pause Cleanup 93M->93M(105M) 0.056ms
+[2026-11-27T21:50:30.434-0800] GC(87) Concurrent Mark Cycle 20.014ms
+[2026-11-27T21:50:32.085-0800] GC(88) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 97M->96M(105M) 0.732ms
+[2026-11-27T21:50:35.072-0800] GC(89) Pause Young (Mixed) (G1 Evacuation Pause) 100M->92M(105M) 1.606ms
+[2026-11-27T21:50:35.271-0800] GC(90) Pause Young (Concurrent Start) (G1 Evacuation Pause) 96M->96M(105M) 1.608ms
+[2026-11-27T21:50:35.271-0800] GC(91) Concurrent Mark Cycle
+[2026-11-27T21:50:35.289-0800] GC(91) Pause Remark 99M->92M(105M) 3.850ms
+[2026-11-27T21:50:35.296-0800] GC(91) Pause Cleanup 92M->92M(105M) 0.173ms
+[2026-11-27T21:50:35.297-0800] GC(91) Concurrent Mark Cycle 25.642ms
+[2026-11-27T21:50:35.320-0800] GC(92) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 93M->93M(105M) 1.167ms
+[2026-11-27T21:50:38.435-0800] GC(93) Pause Young (Mixed) (G1 Evacuation Pause) 97M->89M(105M) 0.881ms
+[2026-11-27T21:50:40.065-0800] GC(94) Pause Young (Concurrent Start) (G1 Evacuation Pause) 93M->92M(105M) 0.911ms
+[2026-11-27T21:50:40.065-0800] GC(95) Concurrent Mark Cycle
+[2026-11-27T21:50:40.077-0800] GC(95) Pause Remark 92M->87M(105M) 1.742ms
+[2026-11-27T21:50:40.082-0800] GC(95) Pause Cleanup 87M->87M(105M) 0.071ms
+[2026-11-27T21:50:40.083-0800] GC(95) Concurrent Mark Cycle 17.436ms
+[2026-11-27T21:50:40.156-0800] GC(96) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 91M->91M(105M) 1.353ms
+[2026-11-27T21:50:40.234-0800] GC(97) Pause Young (Mixed) (G1 Evacuation Pause) 95M->90M(105M) 0.876ms
+[2026-11-27T21:50:44.985-0800] GC(98) Pause Young (Concurrent Start) (G1 Evacuation Pause) 94M->89M(105M) 1.126ms
+[2026-11-27T21:50:44.985-0800] GC(99) Concurrent Mark Cycle
+[2026-11-27T21:50:44.998-0800] GC(99) Pause Remark 89M->84M(105M) 1.949ms
+[2026-11-27T21:50:45.003-0800] GC(99) Pause Cleanup 84M->84M(105M) 0.086ms
+[2026-11-27T21:50:45.003-0800] GC(99) Concurrent Mark Cycle 18.618ms
+[2026-11-27T21:50:45.097-0800] GC(100) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 88M->88M(105M) 1.149ms
+[2026-11-27T21:50:45.215-0800] GC(101) Pause Young (Mixed) (G1 Evacuation Pause) 93M->87M(105M) 0.838ms
+[2026-11-27T21:50:47.885-0800] GC(102) Pause Young (Concurrent Start) (G1 Evacuation Pause) 92M->91M(105M) 0.930ms
+[2026-11-27T21:50:47.885-0800] GC(103) Concurrent Mark Cycle
+[2026-11-27T21:50:47.897-0800] GC(103) Pause Remark 91M->91M(105M) 2.557ms
+[2026-11-27T21:50:47.901-0800] GC(103) Pause Cleanup 91M->91M(105M) 0.062ms
+[2026-11-27T21:50:47.901-0800] GC(103) Concurrent Mark Cycle 16.394ms
+[2026-11-27T21:50:50.064-0800] GC(104) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 95M->92M(105M) 0.736ms
+[2026-11-27T21:50:50.161-0800] GC(105) Pause Young (Mixed) (G1 Evacuation Pause) 96M->94M(105M) 1.029ms
+[2026-11-27T21:50:50.240-0800] GC(106) Pause Young (Concurrent Start) (G1 Evacuation Pause) 98M->98M(105M) 1.170ms
+[2026-11-27T21:50:50.240-0800] GC(107) Concurrent Mark Cycle
+[2026-11-27T21:50:50.252-0800] GC(107) Pause Remark 99M->91M(105M) 1.478ms
+[2026-11-27T21:50:50.257-0800] GC(107) Pause Cleanup 91M->91M(105M) 0.053ms
+[2026-11-27T21:50:50.257-0800] GC(107) Concurrent Mark Cycle 17.008ms
+[2026-11-27T21:50:54.979-0800] GC(108) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 94M->91M(105M) 0.530ms
+[2026-11-27T21:50:55.149-0800] GC(109) Pause Young (Mixed) (G1 Evacuation Pause) 95M->92M(105M) 0.805ms
+[2026-11-27T21:50:55.218-0800] GC(110) Pause Young (Concurrent Start) (G1 Evacuation Pause) 96M->96M(105M) 0.850ms
+[2026-11-27T21:50:55.218-0800] GC(111) Concurrent Mark Cycle
+[2026-11-27T21:50:55.229-0800] GC(111) Pause Remark 96M->91M(105M) 0.881ms
+[2026-11-27T21:50:55.233-0800] GC(111) Pause Cleanup 92M->92M(105M) 0.073ms
+[2026-11-27T21:50:55.233-0800] GC(111) Concurrent Mark Cycle 15.472ms
+[2026-11-27T21:50:59.972-0800] GC(112) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 95M->90M(105M) 1.227ms
+[2026-11-27T21:51:00.105-0800] GC(113) Pause Young (Mixed) (G1 Evacuation Pause) 94M->88M(105M) 0.886ms
+[2026-11-27T21:51:00.207-0800] GC(114) Pause Young (Concurrent Start) (G1 Evacuation Pause) 92M->92M(105M) 1.275ms
+[2026-11-27T21:51:00.207-0800] GC(115) Concurrent Mark Cycle
+[2026-11-27T21:51:00.220-0800] GC(115) Pause Remark 94M->89M(105M) 1.323ms
+[2026-11-27T21:51:00.224-0800] GC(115) Pause Cleanup 89M->89M(105M) 0.077ms
+[2026-11-27T21:51:00.225-0800] GC(115) Concurrent Mark Cycle 17.753ms
+[2026-11-27T21:51:01.734-0800] GC(116) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 91M->90M(105M) 0.636ms
+[2026-11-27T21:51:05.079-0800] GC(117) Pause Young (Mixed) (G1 Evacuation Pause) 94M->89M(105M) 1.151ms
+[2026-11-27T21:51:05.154-0800] GC(118) Pause Young (Concurrent Start) (G1 Evacuation Pause) 93M->93M(105M) 1.501ms
+[2026-11-27T21:51:05.154-0800] GC(119) Concurrent Mark Cycle
+[2026-11-27T21:51:05.166-0800] GC(119) Pause Remark 94M->88M(105M) 1.132ms
+[2026-11-27T21:51:05.172-0800] GC(119) Pause Cleanup 88M->88M(105M) 0.077ms
+[2026-11-27T21:51:05.172-0800] GC(119) Concurrent Mark Cycle 18.157ms
+[2026-11-27T21:51:05.236-0800] GC(120) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 91M->91M(105M) 0.763ms
+[2026-11-27T21:51:10.061-0800] GC(121) Pause Young (Mixed) (G1 Evacuation Pause) 95M->88M(105M) 1.086ms
+[2026-11-27T21:51:10.153-0800] GC(122) Pause Young (Concurrent Start) (G1 Evacuation Pause) 93M->92M(105M) 0.926ms
+[2026-11-27T21:51:10.153-0800] GC(123) Concurrent Mark Cycle
+[2026-11-27T21:51:10.163-0800] GC(123) Pause Remark 94M->88M(105M) 0.879ms
+[2026-11-27T21:51:10.167-0800] GC(123) Pause Cleanup 88M->88M(105M) 0.052ms
+[2026-11-27T21:51:10.167-0800] GC(123) Concurrent Mark Cycle 14.155ms
+[2026-11-27T21:51:10.200-0800] GC(124) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 90M->90M(105M) 0.614ms
+[2026-11-27T21:51:15.061-0800] GC(125) Pause Young (Mixed) (G1 Evacuation Pause) 94M->89M(105M) 0.706ms
+[2026-11-27T21:51:15.110-0800] GC(126) Pause Young (Concurrent Start) (G1 Evacuation Pause) 93M->92M(105M) 1.419ms
+[2026-11-27T21:51:15.110-0800] GC(127) Concurrent Mark Cycle
+[2026-11-27T21:51:15.122-0800] GC(127) Pause Remark 93M->86M(105M) 0.988ms
+[2026-11-27T21:51:15.127-0800] GC(127) Pause Cleanup 86M->86M(105M) 0.058ms
+[2026-11-27T21:51:15.127-0800] GC(127) Concurrent Mark Cycle 17.054ms
+[2026-11-27T21:51:15.207-0800] GC(128) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 89M->89M(105M) 0.744ms
+[2026-11-27T21:51:17.734-0800] GC(129) Pause Young (Mixed) (G1 Evacuation Pause) 93M->89M(105M) 0.648ms
+[2026-11-27T21:51:20.085-0800] GC(130) Pause Young (Concurrent Start) (G1 Evacuation Pause) 93M->91M(105M) 1.186ms
+[2026-11-27T21:51:20.085-0800] GC(131) Concurrent Mark Cycle
+[2026-11-27T21:51:20.098-0800] GC(131) Pause Remark 91M->84M(105M) 1.187ms
+[2026-11-27T21:51:20.103-0800] GC(131) Pause Cleanup 84M->84M(105M) 0.061ms
+[2026-11-27T21:51:20.103-0800] GC(131) Concurrent Mark Cycle 18.352ms
+[2026-11-27T21:51:20.152-0800] GC(132) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 88M->88M(105M) 0.906ms
+[2026-11-27T21:51:20.735-0800] GC(133) Pause Young (Mixed) (G1 Evacuation Pause) 92M->87M(105M) 1.242ms
+[2026-11-27T21:51:25.145-0800] GC(134) Pause Young (Concurrent Start) (G1 Evacuation Pause) 92M->89M(105M) 1.292ms
+[2026-11-27T21:51:25.145-0800] GC(135) Concurrent Mark Cycle
+[2026-11-27T21:51:25.158-0800] GC(135) Pause Remark 89M->83M(105M) 1.442ms
+[2026-11-27T21:51:25.163-0800] GC(135) Pause Cleanup 83M->83M(105M) 0.070ms
+[2026-11-27T21:51:25.163-0800] GC(135) Concurrent Mark Cycle 18.712ms
+[2026-11-27T21:51:25.255-0800] GC(136) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 87M->87M(105M) 1.814ms
+[2026-11-27T21:51:28.084-0800] GC(137) Pause Young (Mixed) (G1 Evacuation Pause) 92M->87M(105M) 0.659ms
+[2026-11-27T21:51:30.092-0800] GC(138) Pause Young (Concurrent Start) (G1 Evacuation Pause) 92M->90M(105M) 1.183ms
+[2026-11-27T21:51:30.092-0800] GC(139) Concurrent Mark Cycle
+[2026-11-27T21:51:30.105-0800] GC(139) Pause Remark 90M->85M(105M) 1.174ms
+[2026-11-27T21:51:30.109-0800] GC(139) Pause Cleanup 85M->85M(105M) 0.054ms
+[2026-11-27T21:51:30.109-0800] GC(139) Concurrent Mark Cycle 17.314ms
+[2026-11-27T21:51:30.210-0800] GC(140) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 89M->89M(105M) 1.471ms
+[2026-11-27T21:51:30.255-0800] GC(141) Pause Young (Mixed) (G1 Evacuation Pause) 93M->89M(105M) 0.709ms
+[2026-11-27T21:51:35.066-0800] GC(142) Pause Young (Concurrent Start) (G1 Evacuation Pause) 93M->89M(105M) 0.712ms
+[2026-11-27T21:51:35.066-0800] GC(143) Concurrent Mark Cycle
+[2026-11-27T21:51:35.077-0800] GC(143) Pause Remark 91M->85M(105M) 0.904ms
+[2026-11-27T21:51:35.082-0800] GC(143) Pause Cleanup 86M->86M(105M) 0.094ms
+[2026-11-27T21:51:35.082-0800] GC(143) Concurrent Mark Cycle 15.798ms
+[2026-11-27T21:51:35.169-0800] GC(144) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 88M->87M(105M) 1.084ms
+[2026-11-27T21:51:35.254-0800] GC(145) Pause Young (Mixed) (G1 Evacuation Pause) 92M->88M(105M) 0.836ms
+[2026-11-27T21:51:36.585-0800] GC(146) Pause Young (Concurrent Start) (G1 Evacuation Pause) 92M->92M(105M) 0.991ms
+[2026-11-27T21:51:36.585-0800] GC(147) Concurrent Mark Cycle
+[2026-11-27T21:51:36.597-0800] GC(147) Pause Remark 92M->92M(105M) 1.814ms
+[2026-11-27T21:51:36.602-0800] GC(147) Pause Cleanup 92M->92M(105M) 0.053ms
+[2026-11-27T21:51:36.602-0800] GC(147) Concurrent Mark Cycle 17.177ms
+[2026-11-27T21:51:40.076-0800] GC(148) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 96M->92M(105M) 0.557ms
+[2026-11-27T21:51:40.116-0800] GC(149) Pause Young (Mixed) (G1 Evacuation Pause) 96M->95M(105M) 1.073ms
+[2026-11-27T21:51:40.184-0800] GC(150) Pause Young (Concurrent Start) (G1 Evacuation Pause) 99M->98M(105M) 1.161ms
+[2026-11-27T21:51:40.184-0800] GC(151) Concurrent Mark Cycle
+[2026-11-27T21:51:40.196-0800] GC(151) Pause Remark 99M->90M(105M) 1.409ms
+[2026-11-27T21:51:40.201-0800] GC(151) Pause Cleanup 90M->90M(105M) 0.077ms
+[2026-11-27T21:51:40.202-0800] GC(151) Concurrent Mark Cycle 17.155ms
+[2026-11-27T21:51:40.284-0800] GC(152) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 93M->93M(105M) 0.810ms
+[2026-11-27T21:51:45.064-0800] GC(153) Pause Young (Mixed) (G1 Evacuation Pause) 97M->91M(105M) 0.929ms
+[2026-11-27T21:51:45.169-0800] GC(154) Pause Young (Concurrent Start) (G1 Evacuation Pause) 95M->94M(105M) 0.930ms
+[2026-11-27T21:51:45.169-0800] GC(155) Concurrent Mark Cycle
+[2026-11-27T21:51:45.181-0800] GC(155) Pause Remark 96M->88M(105M) 1.025ms
+[2026-11-27T21:51:45.185-0800] GC(155) Pause Cleanup 88M->88M(105M) 0.051ms
+[2026-11-27T21:51:45.185-0800] GC(155) Concurrent Mark Cycle 15.722ms
+[2026-11-27T21:51:45.222-0800] GC(156) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 90M->90M(105M) 0.802ms
+[2026-11-27T21:51:45.262-0800] GC(157) Pause Young (Mixed) (G1 Evacuation Pause) 94M->89M(105M) 0.825ms
+[2026-11-27T21:51:47.185-0800] GC(158) Pause Young (Concurrent Start) (G1 Evacuation Pause) 93M->92M(105M) 0.916ms
+[2026-11-27T21:51:47.185-0800] GC(159) Concurrent Mark Cycle
+[2026-11-27T21:51:47.194-0800] GC(159) Pause Remark 92M->92M(105M) 1.068ms
+[2026-11-27T21:51:47.199-0800] GC(159) Pause Cleanup 92M->92M(105M) 0.058ms
+[2026-11-27T21:51:47.199-0800] GC(159) Concurrent Mark Cycle 14.198ms
+[2026-11-27T21:51:50.081-0800] GC(160) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 96M->93M(105M) 0.642ms
+[2026-11-27T21:51:50.169-0800] GC(161) Pause Young (Mixed) (G1 Evacuation Pause) 97M->95M(105M) 2.211ms
+[2026-11-27T21:51:50.265-0800] GC(162) Pause Young (Concurrent Start) (G1 Evacuation Pause) 99M->99M(105M) 1.059ms
+[2026-11-27T21:51:50.265-0800] GC(163) Concurrent Mark Cycle
+[2026-11-27T21:51:50.275-0800] GC(163) Pause Remark 101M->92M(105M) 0.948ms
+[2026-11-27T21:51:50.280-0800] GC(163) Pause Cleanup 92M->92M(105M) 0.061ms
+[2026-11-27T21:51:50.280-0800] GC(163) Concurrent Mark Cycle 14.671ms
+[2026-11-27T21:51:52.184-0800] GC(164) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 94M->93M(105M) 0.734ms
+[2026-11-27T21:51:55.066-0800] GC(165) Pause Young (Mixed) (G1 Evacuation Pause) 97M->90M(105M) 0.792ms
+[2026-11-27T21:51:55.156-0800] GC(166) Pause Young (Concurrent Start) (G1 Evacuation Pause) 94M->94M(105M) 1.202ms
+[2026-11-27T21:51:55.156-0800] GC(167) Concurrent Mark Cycle
+[2026-11-27T21:51:55.168-0800] GC(167) Pause Remark 95M->88M(105M) 1.039ms
+[2026-11-27T21:51:55.173-0800] GC(167) Pause Cleanup 88M->88M(105M) 0.099ms
+[2026-11-27T21:51:55.173-0800] GC(167) Concurrent Mark Cycle 17.360ms
+[2026-11-27T21:51:55.247-0800] GC(168) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 91M->90M(105M) 1.908ms
+[2026-11-27T21:52:00.060-0800] GC(169) Pause Young (Mixed) (G1 Evacuation Pause) 94M->88M(105M) 1.544ms
+[2026-11-27T21:52:00.152-0800] GC(170) Pause Young (Concurrent Start) (G1 Evacuation Pause) 93M->93M(105M) 1.786ms
+[2026-11-27T21:52:00.152-0800] GC(171) Concurrent Mark Cycle
+[2026-11-27T21:52:00.166-0800] GC(171) Pause Remark 94M->88M(105M) 1.169ms
+[2026-11-27T21:52:00.171-0800] GC(171) Pause Cleanup 88M->88M(105M) 0.060ms
+[2026-11-27T21:52:00.171-0800] GC(171) Concurrent Mark Cycle 19.310ms
+[2026-11-27T21:52:00.235-0800] GC(172) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 91M->91M(105M) 1.460ms
+[2026-11-27T21:52:05.066-0800] GC(173) Pause Young (Mixed) (G1 Evacuation Pause) 95M->87M(105M) 3.617ms
+[2026-11-27T21:52:05.156-0800] GC(174) Pause Young (Concurrent Start) (G1 Evacuation Pause) 92M->92M(105M) 1.349ms
+[2026-11-27T21:52:05.156-0800] GC(175) Concurrent Mark Cycle
+[2026-11-27T21:52:05.168-0800] GC(175) Pause Remark 93M->87M(105M) 1.058ms
+[2026-11-27T21:52:05.173-0800] GC(175) Pause Cleanup 87M->87M(105M) 0.063ms
+[2026-11-27T21:52:05.173-0800] GC(175) Concurrent Mark Cycle 16.787ms
+[2026-11-27T21:52:05.249-0800] GC(176) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 90M->90M(105M) 0.906ms
+[2026-11-27T21:52:10.060-0800] GC(177) Pause Young (Mixed) (G1 Evacuation Pause) 94M->88M(105M) 0.845ms
+[2026-11-27T21:52:10.168-0800] GC(178) Pause Young (Concurrent Start) (G1 Evacuation Pause) 92M->92M(105M) 1.372ms
+[2026-11-27T21:52:10.168-0800] GC(179) Concurrent Mark Cycle
+[2026-11-27T21:52:10.181-0800] GC(179) Pause Remark 94M->88M(105M) 1.022ms
+[2026-11-27T21:52:10.186-0800] GC(179) Pause Cleanup 88M->88M(105M) 0.089ms
+[2026-11-27T21:52:10.186-0800] GC(179) Concurrent Mark Cycle 17.578ms
+[2026-11-27T21:52:10.218-0800] GC(180) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 90M->90M(105M) 0.785ms
+[2026-11-27T21:52:10.269-0800] GC(181) Pause Young (Mixed) (G1 Evacuation Pause) 94M->90M(105M) 0.799ms
+[2026-11-27T21:52:14.835-0800] GC(182) Pause Young (Concurrent Start) (G1 Evacuation Pause) 94M->90M(105M) 0.924ms
+[2026-11-27T21:52:14.835-0800] GC(183) Concurrent Mark Cycle
+[2026-11-27T21:52:14.847-0800] GC(183) Pause Remark 90M->90M(105M) 1.243ms
+[2026-11-27T21:52:14.851-0800] GC(183) Pause Cleanup 90M->90M(105M) 0.066ms
+[2026-11-27T21:52:14.851-0800] GC(183) Concurrent Mark Cycle 16.541ms
+[2026-11-27T21:52:15.171-0800] GC(184) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 94M->94M(105M) 0.903ms
+[2026-11-27T21:52:15.217-0800] GC(185) Pause Young (Mixed) (G1 Evacuation Pause) 98M->96M(105M) 1.358ms
+[2026-11-27T21:52:15.269-0800] GC(186) Pause Young (Concurrent Start) (G1 Evacuation Pause) 100M->100M(106M) 1.042ms
+[2026-11-27T21:52:15.269-0800] GC(187) Concurrent Mark Cycle
+[2026-11-27T21:52:15.282-0800] GC(187) Pause Remark 100M->93M(106M) 0.994ms
+[2026-11-27T21:52:15.286-0800] GC(187) Pause Cleanup 93M->93M(106M) 0.061ms
+[2026-11-27T21:52:15.286-0800] GC(187) Concurrent Mark Cycle 17.519ms
+[2026-11-27T21:52:17.484-0800] GC(188) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 97M->96M(106M) 0.600ms
+[2026-11-27T21:52:20.091-0800] GC(189) Pause Young (Mixed) (G1 Evacuation Pause) 100M->94M(106M) 0.856ms
+[2026-11-27T21:52:20.211-0800] GC(190) Pause Young (Concurrent Start) (G1 Evacuation Pause) 98M->98M(106M) 1.033ms
+[2026-11-27T21:52:20.211-0800] GC(191) Concurrent Mark Cycle
+[2026-11-27T21:52:20.223-0800] GC(191) Pause Remark 100M->89M(106M) 1.136ms
+[2026-11-27T21:52:20.228-0800] GC(191) Pause Cleanup 89M->89M(106M) 0.072ms
+[2026-11-27T21:52:20.228-0800] GC(191) Concurrent Mark Cycle 17.562ms
+[2026-11-27T21:52:20.266-0800] GC(192) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 91M->91M(106M) 0.798ms
+[2026-11-27T21:52:23.371-0800] GC(193) Pause Young (Mixed) (G1 Evacuation Pause) 95M->90M(106M) 0.681ms
+[2026-11-27T21:52:25.166-0800] GC(194) Pause Young (Concurrent Start) (G1 Evacuation Pause) 94M->92M(106M) 1.067ms
+[2026-11-27T21:52:25.166-0800] GC(195) Concurrent Mark Cycle
+[2026-11-27T21:52:25.178-0800] GC(195) Pause Remark 94M->89M(106M) 1.085ms
+[2026-11-27T21:52:25.182-0800] GC(195) Pause Cleanup 89M->89M(106M) 0.082ms
+[2026-11-27T21:52:25.182-0800] GC(195) Concurrent Mark Cycle 15.912ms
+[2026-11-27T21:52:25.212-0800] GC(196) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 91M->91M(106M) 0.940ms
+[2026-11-27T21:52:25.294-0800] GC(197) Pause Young (Mixed) (G1 Evacuation Pause) 95M->89M(106M) 0.728ms
+[2026-11-27T21:52:29.154-0800] GC(198) Pause Young (Concurrent Start) (G1 Evacuation Pause) 93M->91M(106M) 1.399ms
+[2026-11-27T21:52:29.154-0800] GC(199) Concurrent Mark Cycle
+[2026-11-27T21:52:29.165-0800] GC(199) Pause Remark 91M->91M(106M) 1.127ms
+[2026-11-27T21:52:29.170-0800] GC(199) Pause Cleanup 91M->91M(106M) 0.070ms
+[2026-11-27T21:52:29.170-0800] GC(199) Concurrent Mark Cycle 15.990ms
+[2026-11-27T21:52:34.034-0800] GC(200) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 95M->91M(106M) 0.448ms
+[2026-11-27T21:52:39.134-0800] GC(201) Pause Young (Mixed) (G1 Evacuation Pause) 95M->89M(106M) 0.682ms
+[2026-11-27T21:52:45.534-0800] GC(202) Pause Young (Concurrent Start) (G1 Evacuation Pause) 94M->89M(106M) 0.865ms
+[2026-11-27T21:52:45.535-0800] GC(203) Concurrent Mark Cycle
+[2026-11-27T21:52:45.549-0800] GC(203) Pause Remark 89M->89M(106M) 4.381ms
+[2026-11-27T21:52:45.554-0800] GC(203) Pause Cleanup 89M->89M(106M) 0.059ms
+[2026-11-27T21:52:45.554-0800] GC(203) Concurrent Mark Cycle 19.537ms
+[2026-11-27T21:52:53.253-0800] GC(204) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 95M->89M(106M) 0.855ms
+[2026-11-27T21:53:03.008-0800] GC(205) Pause Young (Mixed) (G1 Evacuation Pause) 96M->88M(106M) 1.601ms
+[2026-11-27T21:53:03.261-0800] GC(206) Pause Young (Concurrent Start) (G1 Evacuation Pause) 97M->96M(107M) 1.647ms
+[2026-11-27T21:53:03.261-0800] GC(207) Concurrent Mark Cycle
+[2026-11-27T21:53:03.271-0800] GC(207) Pause Remark 98M->91M(107M) 1.172ms
+[2026-11-27T21:53:03.276-0800] GC(207) Pause Cleanup 91M->91M(107M) 0.078ms
+[2026-11-27T21:53:03.276-0800] GC(207) Concurrent Mark Cycle 15.376ms
+[2026-11-27T21:53:03.293-0800] GC(208) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 92M->92M(107M) 0.925ms
+[2026-11-27T21:53:07.641-0800] GC(209) Pause Young (Mixed) (G1 Evacuation Pause) 96M->89M(107M) 0.866ms
+[2026-11-27T21:53:07.762-0800] GC(210) Pause Young (Concurrent Start) (G1 Evacuation Pause) 95M->95M(107M) 1.059ms
+[2026-11-27T21:53:07.762-0800] GC(211) Concurrent Mark Cycle
+[2026-11-27T21:53:07.773-0800] GC(211) Pause Remark 95M->88M(107M) 0.882ms
+[2026-11-27T21:53:07.777-0800] GC(211) Pause Cleanup 88M->88M(107M) 0.059ms
+[2026-11-27T21:53:07.777-0800] GC(211) Concurrent Mark Cycle 15.085ms
+[2026-11-27T21:53:07.861-0800] GC(212) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 92M->92M(107M) 0.761ms
+[2026-11-27T21:53:12.176-0800] GC(213) Pause Young (Mixed) (G1 Evacuation Pause) 96M->88M(107M) 0.718ms
+[2026-11-27T21:53:12.361-0800] GC(214) Pause Young (Concurrent Start) (G1 Evacuation Pause) 94M->92M(107M) 1.028ms
+[2026-11-27T21:53:12.361-0800] GC(215) Concurrent Mark Cycle
+[2026-11-27T21:53:12.373-0800] GC(215) Pause Remark 94M->87M(107M) 0.745ms
+[2026-11-27T21:53:12.377-0800] GC(215) Pause Cleanup 87M->87M(107M) 0.067ms
+[2026-11-27T21:53:12.377-0800] GC(215) Concurrent Mark Cycle 16.268ms
+[2026-11-27T21:53:12.411-0800] GC(216) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 89M->89M(107M) 1.214ms
+[2026-11-27T21:53:14.044-0800] GC(217) Pause Young (Mixed) (G1 Evacuation Pause) 94M->90M(107M) 0.851ms
+[2026-11-27T21:53:17.165-0800] GC(218) Pause Young (Concurrent Start) (G1 Evacuation Pause) 95M->92M(107M) 1.115ms
+[2026-11-27T21:53:17.165-0800] GC(219) Concurrent Mark Cycle
+[2026-11-27T21:53:17.177-0800] GC(219) Pause Remark 93M->86M(107M) 0.967ms
+[2026-11-27T21:53:17.181-0800] GC(219) Pause Cleanup 86M->86M(107M) 0.049ms
+[2026-11-27T21:53:17.181-0800] GC(219) Concurrent Mark Cycle 16.259ms
+[2026-11-27T21:53:17.260-0800] GC(220) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 89M->89M(107M) 1.117ms
+[2026-11-27T21:53:17.313-0800] GC(221) Pause Young (Mixed) (G1 Evacuation Pause) 94M->90M(107M) 0.840ms
+[2026-11-27T21:53:21.864-0800] GC(222) Pause Young (Concurrent Start) (G1 Evacuation Pause) 94M->91M(107M) 1.356ms
+[2026-11-27T21:53:21.864-0800] GC(223) Concurrent Mark Cycle
+[2026-11-27T21:53:21.879-0800] GC(223) Pause Remark 93M->85M(105M) 2.000ms
+[2026-11-27T21:53:21.884-0800] GC(223) Pause Cleanup 85M->85M(105M) 0.061ms
+[2026-11-27T21:53:21.884-0800] GC(223) Concurrent Mark Cycle 19.511ms
+[2026-11-27T21:53:21.917-0800] GC(224) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 88M->88M(105M) 1.853ms
+[2026-11-27T21:53:22.012-0800] GC(225) Pause Young (Mixed) (G1 Evacuation Pause) 92M->87M(105M) 1.886ms
+[2026-11-27T21:53:23.750-0800] GC(226) Pause Young (Concurrent Start) (G1 Evacuation Pause) 91M->90M(105M) 1.165ms
+[2026-11-27T21:53:23.750-0800] GC(227) Concurrent Mark Cycle
+[2026-11-27T21:53:23.761-0800] GC(227) Pause Remark 90M->90M(105M) 1.039ms
+[2026-11-27T21:53:23.765-0800] GC(227) Pause Cleanup 90M->90M(105M) 0.052ms
+[2026-11-27T21:53:23.765-0800] GC(227) Concurrent Mark Cycle 15.091ms
+[2026-11-27T21:53:25.968-0800] GC(228) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 94M->92M(105M) 1.380ms
+[2026-11-27T21:53:26.020-0800] GC(229) Pause Young (Mixed) (G1 Evacuation Pause) 96M->94M(105M) 1.419ms
+[2026-11-27T21:53:26.113-0800] GC(230) Pause Young (Concurrent Start) (G1 Evacuation Pause) 98M->98M(105M) 1.183ms
+[2026-11-27T21:53:26.113-0800] GC(231) Concurrent Mark Cycle
+[2026-11-27T21:53:26.126-0800] GC(231) Pause Remark 100M->93M(105M) 1.783ms
+[2026-11-27T21:53:26.131-0800] GC(231) Pause Cleanup 93M->93M(105M) 0.091ms
+[2026-11-27T21:53:26.131-0800] GC(231) Concurrent Mark Cycle 17.865ms
+[2026-11-27T21:53:30.426-0800] GC(232) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 95M->91M(105M) 0.805ms
+[2026-11-27T21:53:30.567-0800] GC(233) Pause Young (Mixed) (G1 Evacuation Pause) 95M->90M(105M) 1.669ms
+[2026-11-27T21:53:30.663-0800] GC(234) Pause Young (Concurrent Start) (G1 Evacuation Pause) 94M->94M(105M) 2.598ms
+[2026-11-27T21:53:30.663-0800] GC(235) Concurrent Mark Cycle
+[2026-11-27T21:53:30.680-0800] GC(235) Pause Remark 96M->89M(105M) 3.981ms
+[2026-11-27T21:53:30.685-0800] GC(235) Pause Cleanup 89M->89M(105M) 0.118ms
+[2026-11-27T21:53:30.685-0800] GC(235) Concurrent Mark Cycle 22.513ms
+[2026-11-27T21:53:30.718-0800] GC(236) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 91M->91M(105M) 3.554ms
+[2026-11-27T21:53:35.478-0800] GC(237) Pause Young (Mixed) (G1 Evacuation Pause) 95M->88M(105M) 0.832ms
+[2026-11-27T21:53:35.618-0800] GC(238) Pause Young (Concurrent Start) (G1 Evacuation Pause) 92M->91M(105M) 1.777ms
+[2026-11-27T21:53:35.618-0800] GC(239) Concurrent Mark Cycle
+[2026-11-27T21:53:35.632-0800] GC(239) Pause Remark 91M->86M(105M) 1.141ms
+[2026-11-27T21:53:35.637-0800] GC(239) Pause Cleanup 86M->86M(105M) 0.076ms
+[2026-11-27T21:53:35.637-0800] GC(239) Concurrent Mark Cycle 18.960ms
+[2026-11-27T21:53:35.718-0800] GC(240) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 90M->90M(105M) 1.147ms
+[2026-11-27T21:53:35.762-0800] GC(241) Pause Young (Mixed) (G1 Evacuation Pause) 94M->89M(105M) 1.056ms
+[2026-11-27T21:53:39.779-0800] GC(242) Pause Young (Concurrent Start) (G1 Evacuation Pause) 93M->88M(105M) 1.073ms
+[2026-11-27T21:53:39.779-0800] GC(243) Concurrent Mark Cycle
+[2026-11-27T21:53:39.791-0800] GC(243) Pause Remark 89M->85M(105M) 1.055ms
+[2026-11-27T21:53:39.795-0800] GC(243) Pause Cleanup 85M->85M(105M) 0.088ms
+[2026-11-27T21:53:39.795-0800] GC(243) Concurrent Mark Cycle 15.800ms
+[2026-11-27T21:53:39.963-0800] GC(244) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 89M->89M(105M) 1.193ms
+[2026-11-27T21:53:40.010-0800] GC(245) Pause Young (Mixed) (G1 Evacuation Pause) 93M->87M(105M) 0.933ms
+[2026-11-27T21:53:41.561-0800] GC(246) Pause Young (Concurrent Start) (G1 Evacuation Pause) 92M->91M(105M) 1.329ms
+[2026-11-27T21:53:41.561-0800] GC(247) Concurrent Mark Cycle
+[2026-11-27T21:53:41.571-0800] GC(247) Pause Remark 91M->91M(105M) 0.834ms
+[2026-11-27T21:53:41.575-0800] GC(247) Pause Cleanup 91M->91M(105M) 0.071ms
+[2026-11-27T21:53:41.575-0800] GC(247) Concurrent Mark Cycle 14.159ms
+[2026-11-27T21:53:44.715-0800] GC(248) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 95M->92M(105M) 0.914ms
+[2026-11-27T21:53:44.764-0800] GC(249) Pause Young (Mixed) (G1 Evacuation Pause) 96M->95M(105M) 1.276ms
+[2026-11-27T21:53:44.864-0800] GC(250) Pause Young (Concurrent Start) (G1 Evacuation Pause) 99M->99M(105M) 1.283ms
+[2026-11-27T21:53:44.864-0800] GC(251) Concurrent Mark Cycle
+[2026-11-27T21:53:44.876-0800] GC(251) Pause Remark 101M->92M(105M) 0.935ms
+[2026-11-27T21:53:44.881-0800] GC(251) Pause Cleanup 92M->92M(105M) 0.088ms
+[2026-11-27T21:53:44.881-0800] GC(251) Concurrent Mark Cycle 17.167ms
+[2026-11-27T21:53:48.826-0800] GC(252) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 94M->89M(105M) 1.035ms
+[2026-11-27T21:53:48.965-0800] GC(253) Pause Young (Mixed) (G1 Evacuation Pause) 93M->90M(105M) 1.292ms
+[2026-11-27T21:53:49.060-0800] GC(254) Pause Young (Concurrent Start) (G1 Evacuation Pause) 94M->94M(105M) 1.803ms
+[2026-11-27T21:53:49.060-0800] GC(255) Concurrent Mark Cycle
+[2026-11-27T21:53:49.073-0800] GC(255) Pause Remark 96M->91M(105M) 0.987ms
+[2026-11-27T21:53:49.079-0800] GC(255) Pause Cleanup 91M->91M(105M) 0.120ms
+[2026-11-27T21:53:49.079-0800] GC(255) Concurrent Mark Cycle 18.721ms
+[2026-11-27T21:53:49.112-0800] GC(256) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 93M->93M(105M) 0.770ms
+[2026-11-27T21:53:53.678-0800] GC(257) Pause Young (Mixed) (G1 Evacuation Pause) 97M->88M(105M) 1.452ms
+[2026-11-27T21:53:53.819-0800] GC(258) Pause Young (Concurrent Start) (G1 Evacuation Pause) 92M->91M(105M) 2.598ms
+[2026-11-27T21:53:53.819-0800] GC(259) Concurrent Mark Cycle
+[2026-11-27T21:53:53.834-0800] GC(259) Pause Remark 92M->86M(105M) 1.833ms
+[2026-11-27T21:53:53.839-0800] GC(259) Pause Cleanup 86M->86M(105M) 0.083ms
+[2026-11-27T21:53:53.839-0800] GC(259) Concurrent Mark Cycle 20.656ms
+[2026-11-27T21:53:53.915-0800] GC(260) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 89M->89M(105M) 2.358ms
+[2026-11-27T21:53:53.964-0800] GC(261) Pause Young (Mixed) (G1 Evacuation Pause) 93M->90M(105M) 2.457ms
+[2026-11-27T21:53:57.728-0800] GC(262) Pause Young (Concurrent Start) (G1 Evacuation Pause) 94M->89M(105M) 1.239ms
+[2026-11-27T21:53:57.728-0800] GC(263) Concurrent Mark Cycle
+[2026-11-27T21:53:57.739-0800] GC(263) Pause Remark 89M->83M(105M) 0.933ms
+[2026-11-27T21:53:57.744-0800] GC(263) Pause Cleanup 83M->83M(105M) 0.068ms
+[2026-11-27T21:53:57.744-0800] GC(263) Concurrent Mark Cycle 15.780ms
+[2026-11-27T21:53:57.911-0800] GC(264) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 87M->86M(105M) 1.076ms
+[2026-11-27T21:53:57.961-0800] GC(265) Pause Young (Mixed) (G1 Evacuation Pause) 91M->87M(105M) 1.158ms
+[2026-11-27T21:53:58.572-0800] GC(266) Pause Young (Concurrent Start) (G1 Evacuation Pause) 91M->91M(105M) 1.088ms
+[2026-11-27T21:53:58.572-0800] GC(267) Concurrent Mark Cycle
+[2026-11-27T21:53:58.585-0800] GC(267) Pause Remark 91M->91M(105M) 1.566ms
+[2026-11-27T21:53:58.589-0800] GC(267) Pause Cleanup 91M->91M(105M) 0.056ms
+[2026-11-27T21:53:58.589-0800] GC(267) Concurrent Mark Cycle 16.642ms
+[2026-11-27T21:54:02.011-0800] GC(268) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 95M->92M(105M) 0.770ms
+[2026-11-27T21:54:02.064-0800] GC(269) Pause Young (Mixed) (G1 Evacuation Pause) 96M->94M(105M) 2.782ms
+[2026-11-27T21:54:02.161-0800] GC(270) Pause Young (Concurrent Start) (G1 Evacuation Pause) 98M->98M(105M) 1.392ms
+[2026-11-27T21:54:02.161-0800] GC(271) Concurrent Mark Cycle
+[2026-11-27T21:54:02.173-0800] GC(271) Pause Remark 101M->93M(105M) 0.919ms
+[2026-11-27T21:54:02.178-0800] GC(271) Pause Cleanup 93M->93M(105M) 0.307ms
+[2026-11-27T21:54:02.178-0800] GC(271) Concurrent Mark Cycle 17.330ms
+[2026-11-27T21:54:03.375-0800] GC(272) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 94M->93M(105M) 0.886ms
+[2026-11-27T21:54:06.613-0800] GC(273) Pause Young (Mixed) (G1 Evacuation Pause) 97M->92M(105M) 1.095ms
+[2026-11-27T21:54:06.661-0800] GC(274) Pause Young (Concurrent Start) (G1 Evacuation Pause) 96M->95M(105M) 1.086ms
+[2026-11-27T21:54:06.661-0800] GC(275) Concurrent Mark Cycle
+[2026-11-27T21:54:06.673-0800] GC(275) Pause Remark 96M->89M(105M) 1.233ms
+[2026-11-27T21:54:06.678-0800] GC(275) Pause Cleanup 89M->89M(105M) 0.080ms
+[2026-11-27T21:54:06.678-0800] GC(275) Concurrent Mark Cycle 16.907ms
+[2026-11-27T21:54:06.759-0800] GC(276) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 92M->92M(105M) 1.069ms
+[2026-11-27T21:54:10.539-0800] GC(277) Pause Young (Mixed) (G1 Evacuation Pause) 96M->88M(105M) 0.673ms
+[2026-11-27T21:54:10.713-0800] GC(278) Pause Young (Concurrent Start) (G1 Evacuation Pause) 92M->91M(105M) 1.280ms
+[2026-11-27T21:54:10.713-0800] GC(279) Concurrent Mark Cycle
+[2026-11-27T21:54:10.725-0800] GC(279) Pause Remark 92M->87M(105M) 2.125ms
+[2026-11-27T21:54:10.730-0800] GC(279) Pause Cleanup 87M->87M(105M) 0.069ms
+[2026-11-27T21:54:10.731-0800] GC(279) Concurrent Mark Cycle 17.584ms
+[2026-11-27T21:54:10.808-0800] GC(280) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 90M->89M(105M) 0.834ms
+[2026-11-27T21:54:10.862-0800] GC(281) Pause Young (Mixed) (G1 Evacuation Pause) 93M->89M(105M) 1.783ms
+[2026-11-27T21:54:15.226-0800] GC(282) Pause Young (Concurrent Start) (G1 Evacuation Pause) 93M->88M(105M) 0.891ms
+[2026-11-27T21:54:15.226-0800] GC(283) Concurrent Mark Cycle
+[2026-11-27T21:54:15.235-0800] GC(283) Pause Remark 89M->84M(105M) 0.809ms
+[2026-11-27T21:54:15.238-0800] GC(283) Pause Cleanup 84M->84M(105M) 0.046ms
+[2026-11-27T21:54:15.239-0800] GC(283) Concurrent Mark Cycle 12.634ms
+[2026-11-27T21:54:15.410-0800] GC(284) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 88M->87M(105M) 0.941ms
+[2026-11-27T21:54:15.462-0800] GC(285) Pause Young (Mixed) (G1 Evacuation Pause) 92M->88M(105M) 1.152ms
+[2026-11-27T21:54:19.370-0800] GC(286) Pause Young (Concurrent Start) (G1 Evacuation Pause) 93M->87M(105M) 0.831ms
+[2026-11-27T21:54:19.370-0800] GC(287) Concurrent Mark Cycle
+[2026-11-27T21:54:19.382-0800] GC(287) Pause Remark 88M->84M(105M) 0.881ms
+[2026-11-27T21:54:19.386-0800] GC(287) Pause Cleanup 84M->84M(105M) 0.059ms
+[2026-11-27T21:54:19.387-0800] GC(287) Concurrent Mark Cycle 16.062ms
+[2026-11-27T21:54:19.564-0800] GC(288) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 89M->87M(105M) 1.756ms
+[2026-11-27T21:54:19.663-0800] GC(289) Pause Young (Mixed) (G1 Evacuation Pause) 93M->89M(105M) 1.448ms
+[2026-11-27T21:54:23.977-0800] GC(290) Pause Young (Concurrent Start) (G1 Evacuation Pause) 93M->89M(105M) 1.167ms
+[2026-11-27T21:54:23.977-0800] GC(291) Concurrent Mark Cycle
+[2026-11-27T21:54:23.988-0800] GC(291) Pause Remark 89M->85M(105M) 1.069ms
+[2026-11-27T21:54:23.992-0800] GC(291) Pause Cleanup 85M->85M(105M) 0.069ms
+[2026-11-27T21:54:23.993-0800] GC(291) Concurrent Mark Cycle 15.724ms
+[2026-11-27T21:54:24.164-0800] GC(292) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 90M->88M(105M) 1.208ms
+[2026-11-27T21:54:24.213-0800] GC(293) Pause Young (Mixed) (G1 Evacuation Pause) 93M->89M(105M) 0.871ms
+[2026-11-27T21:54:25.187-0800] GC(294) Pause Young (Concurrent Start) (G1 Evacuation Pause) 93M->92M(105M) 1.597ms
+[2026-11-27T21:54:25.187-0800] GC(295) Concurrent Mark Cycle
+[2026-11-27T21:54:25.197-0800] GC(295) Pause Remark 92M->92M(105M) 0.804ms
+[2026-11-27T21:54:25.201-0800] GC(295) Pause Cleanup 92M->92M(105M) 0.076ms
+[2026-11-27T21:54:25.201-0800] GC(295) Concurrent Mark Cycle 13.942ms
+[2026-11-27T21:54:28.366-0800] GC(296) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 96M->93M(105M) 1.119ms
+[2026-11-27T21:54:28.412-0800] GC(297) Pause Young (Mixed) (G1 Evacuation Pause) 97M->95M(105M) 1.303ms
+[2026-11-27T21:54:28.509-0800] GC(298) Pause Young (Concurrent Start) (G1 Evacuation Pause) 99M->99M(105M) 1.244ms
+[2026-11-27T21:54:28.509-0800] GC(299) Concurrent Mark Cycle
+[2026-11-27T21:54:28.519-0800] GC(299) Pause Remark 101M->97M(107M) 0.959ms
+[2026-11-27T21:54:28.524-0800] GC(299) Pause Cleanup 97M->97M(107M) 0.092ms
+[2026-11-27T21:54:28.525-0800] GC(299) Concurrent Mark Cycle 15.415ms
+[2026-11-27T21:54:30.089-0800] GC(300) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 99M->97M(107M) 0.870ms
+[2026-11-27T21:54:33.216-0800] GC(301) Pause Young (Mixed) (G1 Evacuation Pause) 101M->93M(107M) 1.140ms
+[2026-11-27T21:54:33.264-0800] GC(302) Pause Young (Concurrent Start) (G1 Evacuation Pause) 97M->97M(107M) 1.350ms
+[2026-11-27T21:54:33.264-0800] GC(303) Concurrent Mark Cycle
+[2026-11-27T21:54:33.277-0800] GC(303) Pause Remark 97M->92M(107M) 1.474ms
+[2026-11-27T21:54:33.283-0800] GC(303) Pause Cleanup 92M->92M(107M) 0.090ms
+[2026-11-27T21:54:33.283-0800] GC(303) Concurrent Mark Cycle 19.562ms
+[2026-11-27T21:54:33.359-0800] GC(304) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 96M->96M(107M) 0.819ms
+[2026-11-27T21:54:37.326-0800] GC(305) Pause Young (Mixed) (G1 Evacuation Pause) 100M->88M(107M) 0.801ms
+[2026-11-27T21:54:37.511-0800] GC(306) Pause Young (Concurrent Start) (G1 Evacuation Pause) 93M->92M(107M) 1.448ms
+[2026-11-27T21:54:37.511-0800] GC(307) Concurrent Mark Cycle
+[2026-11-27T21:54:37.522-0800] GC(307) Pause Remark 95M->90M(107M) 1.079ms
+[2026-11-27T21:54:37.527-0800] GC(307) Pause Cleanup 90M->90M(107M) 0.054ms
+[2026-11-27T21:54:37.527-0800] GC(307) Concurrent Mark Cycle 15.696ms
+[2026-11-27T21:54:37.561-0800] GC(308) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 91M->91M(107M) 0.973ms
+[2026-11-27T21:54:37.612-0800] GC(309) Pause Young (Mixed) (G1 Evacuation Pause) 95M->91M(107M) 1.834ms
+[2026-11-27T21:54:42.232-0800] GC(310) Pause Young (Concurrent Start) (G1 Evacuation Pause) 95M->91M(107M) 1.506ms
+[2026-11-27T21:54:42.232-0800] GC(311) Concurrent Mark Cycle
+[2026-11-27T21:54:42.245-0800] GC(311) Pause Remark 91M->86M(107M) 1.529ms
+[2026-11-27T21:54:42.249-0800] GC(311) Pause Cleanup 86M->86M(107M) 0.107ms
+[2026-11-27T21:54:42.249-0800] GC(311) Concurrent Mark Cycle 17.155ms
+[2026-11-27T21:54:42.363-0800] GC(312) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 91M->90M(107M) 2.099ms
+[2026-11-27T21:54:42.460-0800] GC(313) Pause Young (Mixed) (G1 Evacuation Pause) 95M->90M(107M) 1.339ms
+[2026-11-27T21:54:47.076-0800] GC(314) Pause Young (Concurrent Start) (G1 Evacuation Pause) 94M->90M(107M) 1.369ms
+[2026-11-27T21:54:47.076-0800] GC(315) Concurrent Mark Cycle
+[2026-11-27T21:54:47.088-0800] GC(315) Pause Remark 91M->86M(107M) 0.906ms
+[2026-11-27T21:54:47.092-0800] GC(315) Pause Cleanup 86M->86M(107M) 0.069ms
+[2026-11-27T21:54:47.092-0800] GC(315) Concurrent Mark Cycle 15.987ms
+[2026-11-27T21:54:47.262-0800] GC(316) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 90M->88M(107M) 0.977ms
+[2026-11-27T21:54:47.367-0800] GC(317) Pause Young (Mixed) (G1 Evacuation Pause) 94M->90M(107M) 1.022ms
+[2026-11-27T21:54:51.280-0800] GC(318) Pause Young (Concurrent Start) (G1 Evacuation Pause) 95M->90M(107M) 1.146ms
+[2026-11-27T21:54:51.280-0800] GC(319) Concurrent Mark Cycle
+[2026-11-27T21:54:51.290-0800] GC(319) Pause Remark 90M->85M(107M) 0.871ms
+[2026-11-27T21:54:51.294-0800] GC(319) Pause Cleanup 85M->85M(107M) 0.093ms
+[2026-11-27T21:54:51.294-0800] GC(319) Concurrent Mark Cycle 14.578ms
+[2026-11-27T21:54:51.461-0800] GC(320) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 90M->89M(107M) 1.162ms
+[2026-11-27T21:54:51.560-0800] GC(321) Pause Young (Mixed) (G1 Evacuation Pause) 95M->90M(107M) 1.477ms
+[2026-11-27T21:54:56.182-0800] GC(322) Pause Young (Concurrent Start) (G1 Evacuation Pause) 95M->90M(107M) 1.608ms
+[2026-11-27T21:54:56.183-0800] GC(323) Concurrent Mark Cycle
+[2026-11-27T21:54:56.196-0800] GC(323) Pause Remark 90M->87M(107M) 1.337ms
+[2026-11-27T21:54:56.200-0800] GC(323) Pause Cleanup 87M->87M(107M) 0.072ms
+[2026-11-27T21:54:56.201-0800] GC(323) Concurrent Mark Cycle 18.174ms
+[2026-11-27T21:54:56.314-0800] GC(324) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 93M->92M(107M) 0.979ms
+[2026-11-27T21:54:56.411-0800] GC(325) Pause Young (Mixed) (G1 Evacuation Pause) 96M->91M(107M) 0.860ms
+[2026-11-27T21:55:01.076-0800] GC(326) Pause Young (Concurrent Start) (G1 Evacuation Pause) 95M->90M(107M) 1.276ms
+[2026-11-27T21:55:01.076-0800] GC(327) Concurrent Mark Cycle
+[2026-11-27T21:55:01.089-0800] GC(327) Pause Remark 91M->88M(107M) 1.374ms
+[2026-11-27T21:55:01.093-0800] GC(327) Pause Cleanup 88M->88M(107M) 0.073ms
+[2026-11-27T21:55:01.094-0800] GC(327) Concurrent Mark Cycle 18.013ms
+[2026-11-27T21:55:01.261-0800] GC(328) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 92M->91M(107M) 0.989ms
+[2026-11-27T21:55:01.310-0800] GC(329) Pause Young (Mixed) (G1 Evacuation Pause) 96M->89M(107M) 0.855ms
+[2026-11-27T21:55:05.828-0800] GC(330) Pause Young (Concurrent Start) (G1 Evacuation Pause) 95M->88M(107M) 1.116ms
+[2026-11-27T21:55:05.828-0800] GC(331) Concurrent Mark Cycle
+[2026-11-27T21:55:05.838-0800] GC(331) Pause Remark 89M->86M(107M) 0.907ms
+[2026-11-27T21:55:05.843-0800] GC(331) Pause Cleanup 86M->86M(107M) 0.099ms
+[2026-11-27T21:55:05.843-0800] GC(331) Concurrent Mark Cycle 15.347ms
+[2026-11-27T21:55:06.015-0800] GC(332) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 92M->91M(107M) 2.612ms
+[2026-11-27T21:55:06.112-0800] GC(333) Pause Young (Mixed) (G1 Evacuation Pause) 96M->92M(107M) 1.011ms
+[2026-11-27T21:55:10.427-0800] GC(334) Pause Young (Concurrent Start) (G1 Evacuation Pause) 96M->91M(107M) 0.895ms
+[2026-11-27T21:55:10.427-0800] GC(335) Concurrent Mark Cycle
+[2026-11-27T21:55:10.437-0800] GC(335) Pause Remark 91M->84M(107M) 0.826ms
+[2026-11-27T21:55:10.441-0800] GC(335) Pause Cleanup 84M->84M(107M) 0.079ms
+[2026-11-27T21:55:10.442-0800] GC(335) Concurrent Mark Cycle 14.221ms
+[2026-11-27T21:55:10.613-0800] GC(336) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 89M->89M(107M) 0.979ms
+[2026-11-27T21:55:10.710-0800] GC(337) Pause Young (Mixed) (G1 Evacuation Pause) 94M->90M(107M) 1.563ms
+[2026-11-27T21:55:15.028-0800] GC(338) Pause Young (Concurrent Start) (G1 Evacuation Pause) 95M->89M(107M) 1.267ms
+[2026-11-27T21:55:15.028-0800] GC(339) Concurrent Mark Cycle
+[2026-11-27T21:55:15.040-0800] GC(339) Pause Remark 90M->86M(107M) 0.910ms
+[2026-11-27T21:55:15.044-0800] GC(339) Pause Cleanup 86M->86M(107M) 0.070ms
+[2026-11-27T21:55:15.044-0800] GC(339) Concurrent Mark Cycle 16.733ms
+[2026-11-27T21:55:15.211-0800] GC(340) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 91M->90M(107M) 0.948ms
+[2026-11-27T21:55:15.310-0800] GC(341) Pause Young (Mixed) (G1 Evacuation Pause) 95M->91M(107M) 0.961ms
+[2026-11-27T21:55:19.376-0800] GC(342) Pause Young (Concurrent Start) (G1 Evacuation Pause) 95M->90M(107M) 1.436ms
+[2026-11-27T21:55:19.377-0800] GC(343) Concurrent Mark Cycle
+[2026-11-27T21:55:19.388-0800] GC(343) Pause Remark 91M->86M(107M) 1.338ms
+[2026-11-27T21:55:19.393-0800] GC(343) Pause Cleanup 86M->86M(107M) 0.096ms
+[2026-11-27T21:55:19.393-0800] GC(343) Concurrent Mark Cycle 16.949ms
+[2026-11-27T21:55:19.560-0800] GC(344) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 90M->89M(107M) 1.106ms
+[2026-11-27T21:55:19.660-0800] GC(345) Pause Young (Mixed) (G1 Evacuation Pause) 95M->90M(107M) 0.944ms
+[2026-11-27T21:55:21.317-0800] GC(346) Pause Young (Concurrent Start) (G1 Evacuation Pause) 94M->93M(107M) 0.983ms
+[2026-11-27T21:55:21.317-0800] GC(347) Concurrent Mark Cycle
+[2026-11-27T21:55:21.327-0800] GC(347) Pause Remark 93M->93M(107M) 0.977ms
+[2026-11-27T21:55:21.332-0800] GC(347) Pause Cleanup 93M->93M(107M) 0.083ms
+[2026-11-27T21:55:21.332-0800] GC(347) Concurrent Mark Cycle 15.125ms
+[2026-11-27T21:55:23.718-0800] GC(348) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 97M->95M(107M) 2.255ms
+[2026-11-27T21:55:23.766-0800] GC(349) Pause Young (Mixed) (G1 Evacuation Pause) 99M->97M(107M) 1.733ms
+[2026-11-27T21:55:23.861-0800] GC(350) Pause Young (Concurrent Start) (G1 Evacuation Pause) 101M->101M(107M) 1.119ms
+[2026-11-27T21:55:23.861-0800] GC(351) Concurrent Mark Cycle
+[2026-11-27T21:55:23.875-0800] GC(351) Pause Remark 103M->96M(107M) 3.079ms
+[2026-11-27T21:55:23.880-0800] GC(351) Pause Cleanup 96M->96M(107M) 0.090ms
+[2026-11-27T21:55:23.881-0800] GC(351) Concurrent Mark Cycle 19.123ms
+[2026-11-27T21:55:27.676-0800] GC(352) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 98M->93M(107M) 0.909ms
+[2026-11-27T21:55:27.817-0800] GC(353) Pause Young (Mixed) (G1 Evacuation Pause) 97M->93M(107M) 0.954ms
+[2026-11-27T21:55:27.910-0800] GC(354) Pause Young (Concurrent Start) (G1 Evacuation Pause) 97M->97M(107M) 1.010ms
+[2026-11-27T21:55:27.910-0800] GC(355) Concurrent Mark Cycle
+[2026-11-27T21:55:27.920-0800] GC(355) Pause Remark 99M->95M(107M) 1.282ms
+[2026-11-27T21:55:27.925-0800] GC(355) Pause Cleanup 95M->95M(107M) 0.132ms
+[2026-11-27T21:55:27.925-0800] GC(355) Concurrent Mark Cycle 14.678ms
+[2026-11-27T21:55:27.959-0800] GC(356) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 97M->97M(107M) 0.878ms
+[2026-11-27T21:55:32.427-0800] GC(357) Pause Young (Mixed) (G1 Evacuation Pause) 101M->91M(107M) 0.912ms
+[2026-11-27T21:55:32.610-0800] GC(358) Pause Young (Concurrent Start) (G1 Evacuation Pause) 95M->94M(107M) 1.171ms
+[2026-11-27T21:55:32.610-0800] GC(359) Concurrent Mark Cycle
+[2026-11-27T21:55:32.621-0800] GC(359) Pause Remark 97M->91M(107M) 1.379ms
+[2026-11-27T21:55:32.626-0800] GC(359) Pause Cleanup 91M->91M(107M) 0.083ms
+[2026-11-27T21:55:32.626-0800] GC(359) Concurrent Mark Cycle 15.537ms
+[2026-11-27T21:55:32.660-0800] GC(360) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 92M->92M(107M) 0.784ms
+[2026-11-27T21:55:32.712-0800] GC(361) Pause Young (Mixed) (G1 Evacuation Pause) 96M->92M(107M) 0.952ms
+[2026-11-27T21:55:37.532-0800] GC(362) Pause Young (Concurrent Start) (G1 Evacuation Pause) 96M->92M(107M) 1.206ms
+[2026-11-27T21:55:37.532-0800] GC(363) Concurrent Mark Cycle
+[2026-11-27T21:55:37.544-0800] GC(363) Pause Remark 92M->89M(107M) 1.116ms
+[2026-11-27T21:55:37.548-0800] GC(363) Pause Cleanup 89M->89M(107M) 0.068ms
+[2026-11-27T21:55:37.548-0800] GC(363) Concurrent Mark Cycle 16.345ms
+[2026-11-27T21:55:37.662-0800] GC(364) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 93M->92M(107M) 0.874ms
+[2026-11-27T21:55:37.711-0800] GC(365) Pause Young (Mixed) (G1 Evacuation Pause) 96M->89M(107M) 0.983ms
+[2026-11-27T21:55:37.761-0800] GC(366) Pause Young (Concurrent Start) (G1 Evacuation Pause) 93M->94M(107M) 1.322ms
+[2026-11-27T21:55:37.761-0800] GC(367) Concurrent Mark Cycle
+[2026-11-27T21:55:37.773-0800] GC(367) Pause Remark 94M->94M(107M) 1.195ms
+[2026-11-27T21:55:37.778-0800] GC(367) Pause Cleanup 94M->94M(107M) 0.065ms
+[2026-11-27T21:55:37.778-0800] GC(367) Concurrent Mark Cycle 16.988ms
+[2026-11-27T21:55:42.363-0800] GC(368) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 98M->94M(107M) 0.968ms
+[2026-11-27T21:55:42.412-0800] GC(369) Pause Young (Mixed) (G1 Evacuation Pause) 98M->96M(107M) 1.216ms
+[2026-11-27T21:55:42.462-0800] GC(370) Pause Young (Concurrent Start) (G1 Evacuation Pause) 100M->100M(107M) 1.376ms
+[2026-11-27T21:55:42.462-0800] GC(371) Concurrent Mark Cycle
+[2026-11-27T21:55:42.475-0800] GC(371) Pause Remark 101M->97M(108M) 1.729ms
+[2026-11-27T21:55:42.480-0800] GC(371) Pause Cleanup 97M->97M(108M) 0.076ms
+[2026-11-27T21:55:42.480-0800] GC(371) Concurrent Mark Cycle 18.506ms
+[2026-11-27T21:55:42.930-0800] GC(372) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 100M->99M(108M) 0.733ms
+[2026-11-27T21:55:46.612-0800] GC(373) Pause Young (Mixed) (G1 Evacuation Pause) 103M->94M(108M) 0.817ms
+[2026-11-27T21:55:46.661-0800] GC(374) Pause Young (Concurrent Start) (G1 Evacuation Pause) 98M->98M(108M) 1.064ms
+[2026-11-27T21:55:46.661-0800] GC(375) Concurrent Mark Cycle
+[2026-11-27T21:55:46.675-0800] GC(375) Pause Remark 99M->92M(108M) 1.898ms
+[2026-11-27T21:55:46.680-0800] GC(375) Pause Cleanup 92M->92M(108M) 0.083ms
+[2026-11-27T21:55:46.680-0800] GC(375) Concurrent Mark Cycle 18.849ms
+[2026-11-27T21:55:46.759-0800] GC(376) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 95M->95M(108M) 0.892ms
+[2026-11-27T21:55:47.982-0800] GC(377) Pause Young (Mixed) (G1 Evacuation Pause) 99M->93M(108M) 0.802ms
+[2026-11-27T21:55:51.165-0800] GC(378) Pause Young (Concurrent Start) (G1 Evacuation Pause) 97M->94M(108M) 1.596ms
+[2026-11-27T21:55:51.165-0800] GC(379) Concurrent Mark Cycle
+[2026-11-27T21:55:51.176-0800] GC(379) Pause Remark 96M->88M(108M) 0.934ms
+[2026-11-27T21:55:51.180-0800] GC(379) Pause Cleanup 88M->88M(108M) 0.082ms
+[2026-11-27T21:55:51.180-0800] GC(379) Concurrent Mark Cycle 15.347ms
+[2026-11-27T21:55:51.213-0800] GC(380) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 90M->90M(108M) 0.742ms
+[2026-11-27T21:55:51.310-0800] GC(381) Pause Young (Mixed) (G1 Evacuation Pause) 95M->92M(108M) 1.439ms
+[2026-11-27T21:55:55.278-0800] GC(382) Pause Young (Concurrent Start) (G1 Evacuation Pause) 96M->91M(108M) 1.100ms
+[2026-11-27T21:55:55.278-0800] GC(383) Concurrent Mark Cycle
+[2026-11-27T21:55:55.289-0800] GC(383) Pause Remark 91M->89M(108M) 1.801ms
+[2026-11-27T21:55:55.294-0800] GC(383) Pause Cleanup 89M->89M(108M) 0.123ms
+[2026-11-27T21:55:55.294-0800] GC(383) Concurrent Mark Cycle 16.161ms
+[2026-11-27T21:55:55.462-0800] GC(384) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 94M->93M(108M) 1.162ms
+[2026-11-27T21:55:55.512-0800] GC(385) Pause Young (Mixed) (G1 Evacuation Pause) 97M->90M(108M) 0.894ms
+[2026-11-27T21:55:57.136-0800] GC(386) Pause Young (Concurrent Start) (G1 Evacuation Pause) 95M->93M(108M) 0.960ms
+[2026-11-27T21:55:57.136-0800] GC(387) Concurrent Mark Cycle
+[2026-11-27T21:55:57.146-0800] GC(387) Pause Remark 93M->93M(108M) 0.926ms
+[2026-11-27T21:55:57.150-0800] GC(387) Pause Cleanup 93M->93M(108M) 0.071ms
+[2026-11-27T21:55:57.150-0800] GC(387) Concurrent Mark Cycle 13.497ms
+[2026-11-27T21:55:59.961-0800] GC(388) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 97M->95M(108M) 0.767ms
+[2026-11-27T21:56:00.012-0800] GC(389) Pause Young (Mixed) (G1 Evacuation Pause) 99M->97M(108M) 1.146ms
+[2026-11-27T21:56:00.109-0800] GC(390) Pause Young (Concurrent Start) (G1 Evacuation Pause) 101M->101M(108M) 1.382ms
+[2026-11-27T21:56:00.109-0800] GC(391) Concurrent Mark Cycle
+[2026-11-27T21:56:00.122-0800] GC(391) Pause Remark 103M->97M(108M) 0.945ms
+[2026-11-27T21:56:00.127-0800] GC(391) Pause Cleanup 97M->97M(108M) 0.070ms
+[2026-11-27T21:56:00.127-0800] GC(391) Concurrent Mark Cycle 17.895ms
+[2026-11-27T21:56:04.425-0800] GC(392) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 99M->94M(108M) 0.889ms
+[2026-11-27T21:56:04.566-0800] GC(393) Pause Young (Mixed) (G1 Evacuation Pause) 98M->94M(108M) 1.473ms
+[2026-11-27T21:56:04.659-0800] GC(394) Pause Young (Concurrent Start) (G1 Evacuation Pause) 98M->97M(108M) 1.009ms
+[2026-11-27T21:56:04.659-0800] GC(395) Concurrent Mark Cycle
+[2026-11-27T21:56:04.669-0800] GC(395) Pause Remark 100M->95M(108M) 0.873ms
+[2026-11-27T21:56:04.674-0800] GC(395) Pause Cleanup 95M->95M(108M) 0.065ms
+[2026-11-27T21:56:04.674-0800] GC(395) Concurrent Mark Cycle 14.511ms
+[2026-11-27T21:56:04.711-0800] GC(396) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 96M->96M(108M) 1.088ms
+[2026-11-27T21:56:09.328-0800] GC(397) Pause Young (Mixed) (G1 Evacuation Pause) 100M->92M(108M) 1.438ms
+[2026-11-27T21:56:09.464-0800] GC(398) Pause Young (Concurrent Start) (G1 Evacuation Pause) 96M->95M(108M) 1.364ms
+[2026-11-27T21:56:09.464-0800] GC(399) Concurrent Mark Cycle
+[2026-11-27T21:56:09.475-0800] GC(399) Pause Remark 95M->88M(108M) 1.256ms
+[2026-11-27T21:56:09.480-0800] GC(399) Pause Cleanup 88M->88M(108M) 0.072ms
+[2026-11-27T21:56:09.480-0800] GC(399) Concurrent Mark Cycle 15.611ms
+[2026-11-27T21:56:09.558-0800] GC(400) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 92M->91M(108M) 0.835ms
+[2026-11-27T21:56:09.608-0800] GC(401) Pause Young (Mixed) (G1 Evacuation Pause) 95M->92M(108M) 0.796ms
+[2026-11-27T21:56:13.527-0800] GC(402) Pause Young (Concurrent Start) (G1 Evacuation Pause) 96M->92M(108M) 1.106ms
+[2026-11-27T21:56:13.527-0800] GC(403) Concurrent Mark Cycle
+[2026-11-27T21:56:13.537-0800] GC(403) Pause Remark 92M->89M(108M) 0.916ms
+[2026-11-27T21:56:13.542-0800] GC(403) Pause Cleanup 89M->89M(108M) 0.093ms
+[2026-11-27T21:56:13.542-0800] GC(403) Concurrent Mark Cycle 14.931ms
+[2026-11-27T21:56:13.709-0800] GC(404) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 94M->93M(108M) 0.984ms
+[2026-11-27T21:56:13.759-0800] GC(405) Pause Young (Mixed) (G1 Evacuation Pause) 97M->91M(108M) 1.128ms
+[2026-11-27T21:56:15.346-0800] GC(406) Pause Young (Concurrent Start) (G1 Evacuation Pause) 96M->94M(108M) 1.023ms
+[2026-11-27T21:56:15.346-0800] GC(407) Concurrent Mark Cycle
+[2026-11-27T21:56:15.355-0800] GC(407) Pause Remark 94M->94M(108M) 0.834ms
+[2026-11-27T21:56:15.360-0800] GC(407) Pause Cleanup 94M->94M(108M) 0.067ms
+[2026-11-27T21:56:15.360-0800] GC(407) Concurrent Mark Cycle 13.858ms
+[2026-11-27T21:56:18.714-0800] GC(408) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 98M->96M(108M) 1.986ms
+[2026-11-27T21:56:18.763-0800] GC(409) Pause Young (Mixed) (G1 Evacuation Pause) 100M->98M(108M) 0.992ms
+[2026-11-27T21:56:18.867-0800] GC(410) Pause Young (Concurrent Start) (G1 Evacuation Pause) 102M->102M(108M) 1.895ms
+[2026-11-27T21:56:18.867-0800] GC(411) Concurrent Mark Cycle
+[2026-11-27T21:56:18.883-0800] GC(411) Pause Remark 104M->97M(108M) 4.834ms
+[2026-11-27T21:56:18.888-0800] GC(411) Pause Cleanup 97M->97M(108M) 0.101ms
+[2026-11-27T21:56:18.889-0800] GC(411) Concurrent Mark Cycle 21.487ms
+[2026-11-27T21:56:23.626-0800] GC(412) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 99M->94M(108M) 0.788ms
+[2026-11-27T21:56:23.764-0800] GC(413) Pause Young (Mixed) (G1 Evacuation Pause) 98M->93M(108M) 0.927ms
+[2026-11-27T21:56:23.860-0800] GC(414) Pause Young (Concurrent Start) (G1 Evacuation Pause) 97M->97M(108M) 1.056ms
+[2026-11-27T21:56:23.860-0800] GC(415) Concurrent Mark Cycle
+[2026-11-27T21:56:23.870-0800] GC(415) Pause Remark 99M->95M(108M) 1.042ms
+[2026-11-27T21:56:23.874-0800] GC(415) Pause Cleanup 95M->95M(108M) 0.116ms
+[2026-11-27T21:56:23.874-0800] GC(415) Concurrent Mark Cycle 14.523ms
+[2026-11-27T21:56:23.910-0800] GC(416) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 97M->97M(108M) 0.743ms
+[2026-11-27T21:56:28.177-0800] GC(417) Pause Young (Mixed) (G1 Evacuation Pause) 101M->91M(108M) 0.824ms
+[2026-11-27T21:56:28.315-0800] GC(418) Pause Young (Concurrent Start) (G1 Evacuation Pause) 95M->95M(108M) 1.112ms
+[2026-11-27T21:56:28.315-0800] GC(419) Concurrent Mark Cycle
+[2026-11-27T21:56:28.324-0800] GC(419) Pause Remark 95M->90M(108M) 0.931ms
+[2026-11-27T21:56:28.328-0800] GC(419) Pause Cleanup 90M->90M(108M) 0.099ms
+[2026-11-27T21:56:28.328-0800] GC(419) Concurrent Mark Cycle 13.067ms
+[2026-11-27T21:56:28.407-0800] GC(420) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 94M->93M(108M) 0.728ms
+[2026-11-27T21:56:28.459-0800] GC(421) Pause Young (Mixed) (G1 Evacuation Pause) 97M->93M(108M) 0.855ms
+[2026-11-27T21:56:33.279-0800] GC(422) Pause Young (Concurrent Start) (G1 Evacuation Pause) 97M->92M(108M) 1.321ms
+[2026-11-27T21:56:33.279-0800] GC(423) Concurrent Mark Cycle
+[2026-11-27T21:56:33.292-0800] GC(423) Pause Remark 92M->87M(108M) 1.293ms
+[2026-11-27T21:56:33.297-0800] GC(423) Pause Cleanup 87M->87M(108M) 0.086ms
+[2026-11-27T21:56:33.297-0800] GC(423) Concurrent Mark Cycle 18.343ms
+[2026-11-27T21:56:33.459-0800] GC(424) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 91M->90M(108M) 1.004ms
+[2026-11-27T21:56:33.509-0800] GC(425) Pause Young (Mixed) (G1 Evacuation Pause) 95M->91M(108M) 0.883ms
+[2026-11-27T21:56:34.259-0800] GC(426) Pause Young (Concurrent Start) (G1 Evacuation Pause) 95M->94M(108M) 1.060ms
+[2026-11-27T21:56:34.259-0800] GC(427) Concurrent Mark Cycle
+[2026-11-27T21:56:34.268-0800] GC(427) Pause Remark 94M->94M(108M) 1.122ms
+[2026-11-27T21:56:34.272-0800] GC(427) Pause Cleanup 94M->94M(108M) 0.067ms
+[2026-11-27T21:56:34.272-0800] GC(427) Concurrent Mark Cycle 13.550ms
+[2026-11-27T21:56:38.361-0800] GC(428) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 98M->95M(108M) 0.728ms
+[2026-11-27T21:56:38.410-0800] GC(429) Pause Young (Mixed) (G1 Evacuation Pause) 99M->98M(108M) 0.936ms
+[2026-11-27T21:56:38.509-0800] GC(430) Pause Young (Concurrent Start) (G1 Evacuation Pause) 102M->102M(108M) 1.052ms
+[2026-11-27T21:56:38.509-0800] GC(431) Concurrent Mark Cycle
+[2026-11-27T21:56:38.519-0800] GC(431) Pause Remark 105M->98M(108M) 0.876ms
+[2026-11-27T21:56:38.523-0800] GC(431) Pause Cleanup 98M->98M(108M) 0.071ms
+[2026-11-27T21:56:38.523-0800] GC(431) Concurrent Mark Cycle 14.771ms
+[2026-11-27T21:56:39.975-0800] GC(432) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 99M->98M(108M) 0.694ms
+[2026-11-27T21:56:43.215-0800] GC(433) Pause Young (Mixed) (G1 Evacuation Pause) 102M->96M(108M) 0.994ms
+[2026-11-27T21:56:43.264-0800] GC(434) Pause Young (Concurrent Start) (G1 Evacuation Pause) 100M->100M(108M) 1.756ms
+[2026-11-27T21:56:43.264-0800] GC(435) Concurrent Mark Cycle
+[2026-11-27T21:56:43.279-0800] GC(435) Pause Remark 100M->94M(108M) 1.311ms
+[2026-11-27T21:56:43.284-0800] GC(435) Pause Cleanup 94M->94M(108M) 0.079ms
+[2026-11-27T21:56:43.284-0800] GC(435) Concurrent Mark Cycle 19.983ms
+[2026-11-27T21:56:43.361-0800] GC(436) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 98M->97M(108M) 1.098ms
+[2026-11-27T21:56:47.125-0800] GC(437) Pause Young (Mixed) (G1 Evacuation Pause) 101M->92M(108M) 0.828ms
+[2026-11-27T21:56:47.263-0800] GC(438) Pause Young (Concurrent Start) (G1 Evacuation Pause) 96M->95M(108M) 1.134ms
+[2026-11-27T21:56:47.263-0800] GC(439) Concurrent Mark Cycle
+[2026-11-27T21:56:47.275-0800] GC(439) Pause Remark 96M->90M(108M) 1.929ms
+[2026-11-27T21:56:47.279-0800] GC(439) Pause Cleanup 90M->90M(108M) 0.063ms
+[2026-11-27T21:56:47.279-0800] GC(439) Concurrent Mark Cycle 16.519ms
+[2026-11-27T21:56:47.359-0800] GC(440) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 93M->93M(108M) 0.839ms
+[2026-11-27T21:56:47.410-0800] GC(441) Pause Young (Mixed) (G1 Evacuation Pause) 97M->93M(108M) 0.975ms
+[2026-11-27T21:56:51.927-0800] GC(442) Pause Young (Concurrent Start) (G1 Evacuation Pause) 97M->92M(108M) 1.005ms
+[2026-11-27T21:56:51.927-0800] GC(443) Concurrent Mark Cycle
+[2026-11-27T21:56:51.940-0800] GC(443) Pause Remark 92M->88M(108M) 1.228ms
+[2026-11-27T21:56:51.946-0800] GC(443) Pause Cleanup 88M->88M(108M) 0.114ms
+[2026-11-27T21:56:51.946-0800] GC(443) Concurrent Mark Cycle 18.808ms
+[2026-11-27T21:56:52.066-0800] GC(444) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 92M->91M(108M) 1.211ms
+[2026-11-27T21:56:52.162-0800] GC(445) Pause Young (Mixed) (G1 Evacuation Pause) 96M->90M(108M) 1.065ms
+[2026-11-27T21:56:53.470-0800] GC(446) Pause Young (Concurrent Start) (G1 Evacuation Pause) 95M->94M(108M) 1.673ms
+[2026-11-27T21:56:53.470-0800] GC(447) Concurrent Mark Cycle
+[2026-11-27T21:56:53.485-0800] GC(447) Pause Remark 94M->94M(108M) 2.227ms
+[2026-11-27T21:56:53.490-0800] GC(447) Pause Cleanup 94M->94M(108M) 0.103ms
+[2026-11-27T21:56:53.490-0800] GC(447) Concurrent Mark Cycle 20.102ms
+[2026-11-27T21:56:56.613-0800] GC(448) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 98M->96M(108M) 0.973ms
+[2026-11-27T21:56:56.662-0800] GC(449) Pause Young (Mixed) (G1 Evacuation Pause) 100M->99M(108M) 1.401ms
+[2026-11-27T21:56:56.760-0800] GC(450) Pause Young (Concurrent Start) (G1 Evacuation Pause) 103M->102M(109M) 1.059ms
+[2026-11-27T21:56:56.760-0800] GC(451) Concurrent Mark Cycle
+[2026-11-27T21:56:56.772-0800] GC(451) Pause Remark 105M->99M(109M) 1.041ms
+[2026-11-27T21:56:56.777-0800] GC(451) Pause Cleanup 99M->99M(109M) 0.082ms
+[2026-11-27T21:56:56.777-0800] GC(451) Concurrent Mark Cycle 16.708ms
+[2026-11-27T21:57:01.502-0800] GC(452) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 100M->96M(109M) 0.792ms
+[2026-11-27T21:57:01.663-0800] GC(453) Pause Young (Mixed) (G1 Evacuation Pause) 100M->94M(109M) 1.537ms
+[2026-11-27T21:57:01.761-0800] GC(454) Pause Young (Concurrent Start) (G1 Evacuation Pause) 98M->98M(109M) 1.586ms
+[2026-11-27T21:57:01.761-0800] GC(455) Concurrent Mark Cycle
+[2026-11-27T21:57:01.773-0800] GC(455) Pause Remark 100M->97M(109M) 1.123ms
+[2026-11-27T21:57:01.778-0800] GC(455) Pause Cleanup 97M->97M(109M) 0.126ms
+[2026-11-27T21:57:01.779-0800] GC(455) Concurrent Mark Cycle 17.057ms
+[2026-11-27T21:57:01.812-0800] GC(456) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 99M->99M(109M) 0.767ms
+[2026-11-27T21:57:06.178-0800] GC(457) Pause Young (Mixed) (G1 Evacuation Pause) 103M->93M(109M) 2.373ms
+[2026-11-27T21:57:06.313-0800] GC(458) Pause Young (Concurrent Start) (G1 Evacuation Pause) 97M->96M(109M) 1.429ms
+[2026-11-27T21:57:06.313-0800] GC(459) Concurrent Mark Cycle
+[2026-11-27T21:57:06.325-0800] GC(459) Pause Remark 96M->91M(109M) 1.527ms
+[2026-11-27T21:57:06.329-0800] GC(459) Pause Cleanup 91M->91M(109M) 0.099ms
+[2026-11-27T21:57:06.329-0800] GC(459) Concurrent Mark Cycle 16.031ms
+[2026-11-27T21:57:06.409-0800] GC(460) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 95M->94M(109M) 0.860ms
+[2026-11-27T21:57:06.462-0800] GC(461) Pause Young (Mixed) (G1 Evacuation Pause) 98M->94M(109M) 0.948ms
+[2026-11-27T21:57:11.077-0800] GC(462) Pause Young (Concurrent Start) (G1 Evacuation Pause) 98M->93M(109M) 1.210ms
+[2026-11-27T21:57:11.077-0800] GC(463) Concurrent Mark Cycle
+[2026-11-27T21:57:11.090-0800] GC(463) Pause Remark 93M->89M(109M) 1.288ms
+[2026-11-27T21:57:11.095-0800] GC(463) Pause Cleanup 89M->89M(109M) 0.107ms
+[2026-11-27T21:57:11.096-0800] GC(463) Concurrent Mark Cycle 18.404ms
+[2026-11-27T21:57:11.265-0800] GC(464) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 93M->92M(109M) 1.141ms
+[2026-11-27T21:57:11.316-0800] GC(465) Pause Young (Mixed) (G1 Evacuation Pause) 97M->91M(109M) 1.248ms
+[2026-11-27T21:57:12.932-0800] GC(466) Pause Young (Concurrent Start) (G1 Evacuation Pause) 96M->95M(109M) 1.044ms
+[2026-11-27T21:57:12.932-0800] GC(467) Concurrent Mark Cycle
+[2026-11-27T21:57:12.943-0800] GC(467) Pause Remark 95M->95M(109M) 1.221ms
+[2026-11-27T21:57:12.949-0800] GC(467) Pause Cleanup 95M->95M(109M) 0.079ms
+[2026-11-27T21:57:12.949-0800] GC(467) Concurrent Mark Cycle 16.777ms
+[2026-11-27T21:57:15.966-0800] GC(468) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 99M->96M(109M) 1.002ms
+[2026-11-27T21:57:16.015-0800] GC(469) Pause Young (Mixed) (G1 Evacuation Pause) 100M->99M(109M) 1.055ms
+[2026-11-27T21:57:16.111-0800] GC(470) Pause Young (Concurrent Start) (G1 Evacuation Pause) 103M->103M(109M) 1.113ms
+[2026-11-27T21:57:16.111-0800] GC(471) Concurrent Mark Cycle
+[2026-11-27T21:57:16.120-0800] GC(471) Pause Remark 105M->99M(109M) 0.911ms
+[2026-11-27T21:57:16.125-0800] GC(471) Pause Cleanup 99M->99M(109M) 0.065ms
+[2026-11-27T21:57:16.125-0800] GC(471) Concurrent Mark Cycle 14.231ms
+[2026-11-27T21:57:20.277-0800] GC(472) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 101M->96M(109M) 1.103ms
+[2026-11-27T21:57:20.414-0800] GC(473) Pause Young (Mixed) (G1 Evacuation Pause) 100M->95M(109M) 1.231ms
+[2026-11-27T21:57:20.509-0800] GC(474) Pause Young (Concurrent Start) (G1 Evacuation Pause) 99M->99M(109M) 1.526ms
+[2026-11-27T21:57:20.509-0800] GC(475) Concurrent Mark Cycle
+[2026-11-27T21:57:20.520-0800] GC(475) Pause Remark 101M->97M(109M) 0.905ms
+[2026-11-27T21:57:20.525-0800] GC(475) Pause Cleanup 97M->97M(109M) 0.070ms
+[2026-11-27T21:57:20.525-0800] GC(475) Concurrent Mark Cycle 15.966ms
+[2026-11-27T21:57:20.560-0800] GC(476) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 99M->98M(109M) 1.192ms
+[2026-11-27T21:57:24.728-0800] GC(477) Pause Young (Mixed) (G1 Evacuation Pause) 102M->93M(109M) 1.320ms
+[2026-11-27T21:57:24.868-0800] GC(478) Pause Young (Concurrent Start) (G1 Evacuation Pause) 97M->96M(109M) 2.296ms
+[2026-11-27T21:57:24.868-0800] GC(479) Concurrent Mark Cycle
+[2026-11-27T21:57:24.882-0800] GC(479) Pause Remark 96M->90M(109M) 1.171ms
+[2026-11-27T21:57:24.889-0800] GC(479) Pause Cleanup 90M->90M(109M) 0.107ms
+[2026-11-27T21:57:24.889-0800] GC(479) Concurrent Mark Cycle 20.463ms
+[2026-11-27T21:57:24.959-0800] GC(480) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 94M->94M(109M) 1.139ms
+[2026-11-27T21:57:25.011-0800] GC(481) Pause Young (Mixed) (G1 Evacuation Pause) 98M->94M(109M) 1.494ms
+[2026-11-27T21:57:29.227-0800] GC(482) Pause Young (Concurrent Start) (G1 Evacuation Pause) 98M->94M(109M) 1.083ms
+[2026-11-27T21:57:29.227-0800] GC(483) Concurrent Mark Cycle
+[2026-11-27T21:57:29.240-0800] GC(483) Pause Remark 94M->90M(109M) 1.368ms
+[2026-11-27T21:57:29.245-0800] GC(483) Pause Cleanup 90M->90M(109M) 0.109ms
+[2026-11-27T21:57:29.245-0800] GC(483) Concurrent Mark Cycle 17.825ms
+[2026-11-27T21:57:29.425-0800] GC(484) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 94M->93M(109M) 1.662ms
+[2026-11-27T21:57:29.461-0800] GC(485) Pause Young (Mixed) (G1 Evacuation Pause) 97M->91M(109M) 1.241ms
+[2026-11-27T21:57:30.092-0800] GC(486) Pause Young (Concurrent Start) (G1 Evacuation Pause) 96M->96M(109M) 1.106ms
+[2026-11-27T21:57:30.092-0800] GC(487) Concurrent Mark Cycle
+[2026-11-27T21:57:30.103-0800] GC(487) Pause Remark 96M->96M(109M) 1.007ms
+[2026-11-27T21:57:30.108-0800] GC(487) Pause Cleanup 96M->96M(109M) 0.067ms
+[2026-11-27T21:57:30.108-0800] GC(487) Concurrent Mark Cycle 15.454ms
+[2026-11-27T21:57:34.463-0800] GC(488) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 100M->97M(109M) 0.862ms
+[2026-11-27T21:57:34.517-0800] GC(489) Pause Young (Mixed) (G1 Evacuation Pause) 101M->99M(109M) 1.585ms
+[2026-11-27T21:57:34.614-0800] GC(490) Pause Young (Concurrent Start) (G1 Evacuation Pause) 103M->103M(109M) 1.281ms
+[2026-11-27T21:57:34.614-0800] GC(491) Concurrent Mark Cycle
+[2026-11-27T21:57:34.627-0800] GC(491) Pause Remark 106M->100M(109M) 1.359ms
+[2026-11-27T21:57:34.633-0800] GC(491) Pause Cleanup 100M->100M(109M) 0.086ms
+[2026-11-27T21:57:34.633-0800] GC(491) Concurrent Mark Cycle 18.754ms
+[2026-11-27T21:57:35.895-0800] GC(492) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 101M->100M(109M) 0.887ms
+[2026-11-27T21:57:39.113-0800] GC(493) Pause Young (Mixed) (G1 Evacuation Pause) 104M->97M(109M) 1.711ms
+[2026-11-27T21:57:39.164-0800] GC(494) Pause Young (Concurrent Start) (G1 Evacuation Pause) 101M->100M(109M) 1.171ms
+[2026-11-27T21:57:39.164-0800] GC(495) Concurrent Mark Cycle
+[2026-11-27T21:57:39.177-0800] GC(495) Pause Remark 101M->95M(109M) 2.422ms
+[2026-11-27T21:57:39.184-0800] GC(495) Pause Cleanup 95M->95M(109M) 1.230ms
+[2026-11-27T21:57:39.184-0800] GC(495) Concurrent Mark Cycle 20.220ms
+[2026-11-27T21:57:39.260-0800] GC(496) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 98M->98M(109M) 0.943ms
+[2026-11-27T21:57:43.395-0800] GC(497) Pause Young (Mixed) (G1 Evacuation Pause) 102M->92M(109M) 1.269ms
+[2026-11-27T21:57:43.563-0800] GC(498) Pause Young (Concurrent Start) (G1 Evacuation Pause) 96M->95M(109M) 1.424ms
+[2026-11-27T21:57:43.563-0800] GC(499) Concurrent Mark Cycle
+[2026-11-27T21:57:43.574-0800] GC(499) Pause Remark 96M->91M(109M) 1.073ms
+[2026-11-27T21:57:43.579-0800] GC(499) Pause Cleanup 91M->91M(109M) 0.097ms
+[2026-11-27T21:57:43.579-0800] GC(499) Concurrent Mark Cycle 15.742ms
+[2026-11-27T21:57:43.658-0800] GC(500) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 94M->94M(109M) 1.017ms
+[2026-11-27T21:57:43.712-0800] GC(501) Pause Young (Mixed) (G1 Evacuation Pause) 98M->94M(109M) 0.825ms
+[2026-11-27T21:57:47.776-0800] GC(502) Pause Young (Concurrent Start) (G1 Evacuation Pause) 98M->93M(109M) 1.013ms
+[2026-11-27T21:57:47.776-0800] GC(503) Concurrent Mark Cycle
+[2026-11-27T21:57:47.789-0800] GC(503) Pause Remark 94M->90M(109M) 1.235ms
+[2026-11-27T21:57:47.794-0800] GC(503) Pause Cleanup 90M->90M(109M) 0.090ms
+[2026-11-27T21:57:47.794-0800] GC(503) Concurrent Mark Cycle 18.325ms
+[2026-11-27T21:57:47.916-0800] GC(504) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 93M->92M(109M) 1.012ms
+[2026-11-27T21:57:48.010-0800] GC(505) Pause Young (Mixed) (G1 Evacuation Pause) 97M->92M(109M) 0.973ms
+[2026-11-27T21:57:49.054-0800] GC(506) Pause Young (Concurrent Start) (G1 Evacuation Pause) 97M->96M(109M) 1.667ms
+[2026-11-27T21:57:49.054-0800] GC(507) Concurrent Mark Cycle
+[2026-11-27T21:57:49.066-0800] GC(507) Pause Remark 96M->96M(109M) 0.967ms
+[2026-11-27T21:57:49.071-0800] GC(507) Pause Cleanup 96M->96M(109M) 0.088ms
+[2026-11-27T21:57:49.071-0800] GC(507) Concurrent Mark Cycle 16.542ms
+[2026-11-27T21:57:52.114-0800] GC(508) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 100M->97M(109M) 0.703ms
+[2026-11-27T21:57:52.161-0800] GC(509) Pause Young (Mixed) (G1 Evacuation Pause) 101M->100M(109M) 1.922ms
+[2026-11-27T21:57:52.258-0800] GC(510) Pause Young (Concurrent Start) (G1 Evacuation Pause) 104M->104M(110M) 1.312ms
+[2026-11-27T21:57:52.258-0800] GC(511) Concurrent Mark Cycle
+[2026-11-27T21:57:52.269-0800] GC(511) Pause Remark 106M->100M(110M) 0.887ms
+[2026-11-27T21:57:52.274-0800] GC(511) Pause Cleanup 100M->100M(110M) 0.096ms
+[2026-11-27T21:57:52.274-0800] GC(511) Concurrent Mark Cycle 15.692ms
+[2026-11-27T21:57:54.071-0800] GC(512) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 102M->97M(110M) 0.592ms
+[2026-11-27T21:57:56.561-0800] GC(513) Pause Young (Mixed) (G1 Evacuation Pause) 101M->96M(110M) 1.197ms
+[2026-11-27T21:57:56.658-0800] GC(514) Pause Young (Concurrent Start) (G1 Evacuation Pause) 100M->99M(110M) 1.314ms
+[2026-11-27T21:57:56.658-0800] GC(515) Concurrent Mark Cycle
+[2026-11-27T21:57:56.670-0800] GC(515) Pause Remark 102M->94M(110M) 1.259ms
+[2026-11-27T21:57:56.676-0800] GC(515) Pause Cleanup 94M->94M(110M) 0.093ms
+[2026-11-27T21:57:56.676-0800] GC(515) Concurrent Mark Cycle 17.740ms
+[2026-11-27T21:57:56.712-0800] GC(516) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 95M->95M(110M) 0.752ms
+[2026-11-27T21:58:00.977-0800] GC(517) Pause Young (Mixed) (G1 Evacuation Pause) 99M->93M(110M) 0.958ms
+[2026-11-27T21:58:01.161-0800] GC(518) Pause Young (Concurrent Start) (G1 Evacuation Pause) 98M->97M(110M) 1.286ms
+[2026-11-27T21:58:01.161-0800] GC(519) Concurrent Mark Cycle
+[2026-11-27T21:58:01.173-0800] GC(519) Pause Remark 99M->93M(110M) 1.010ms
+[2026-11-27T21:58:01.178-0800] GC(519) Pause Cleanup 93M->93M(110M) 0.097ms
+[2026-11-27T21:58:01.179-0800] GC(519) Concurrent Mark Cycle 17.352ms
+[2026-11-27T21:58:01.216-0800] GC(520) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 95M->95M(110M) 1.775ms
+[2026-11-27T21:58:01.610-0800] GC(521) Pause Young (Mixed) (G1 Evacuation Pause) 99M->95M(110M) 0.817ms
+[2026-11-27T21:58:05.514-0800] GC(522) Pause Young (Concurrent Start) (G1 Evacuation Pause) 99M->96M(110M) 0.778ms
+[2026-11-27T21:58:05.514-0800] GC(523) Concurrent Mark Cycle
+[2026-11-27T21:58:05.524-0800] GC(523) Pause Remark 98M->91M(110M) 0.939ms
+[2026-11-27T21:58:05.528-0800] GC(523) Pause Cleanup 91M->91M(110M) 0.069ms
+[2026-11-27T21:58:05.528-0800] GC(523) Concurrent Mark Cycle 14.157ms
+[2026-11-27T21:58:05.561-0800] GC(524) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 93M->93M(110M) 0.743ms
+[2026-11-27T21:58:05.657-0800] GC(525) Pause Young (Mixed) (G1 Evacuation Pause) 97M->93M(110M) 0.897ms
+[2026-11-27T21:58:07.013-0800] GC(526) Pause Young (Concurrent Start) (G1 Evacuation Pause) 97M->96M(110M) 0.913ms
+[2026-11-27T21:58:07.013-0800] GC(527) Concurrent Mark Cycle
+[2026-11-27T21:58:07.023-0800] GC(527) Pause Remark 96M->96M(110M) 0.967ms
+[2026-11-27T21:58:07.028-0800] GC(527) Pause Cleanup 96M->96M(110M) 0.063ms
+[2026-11-27T21:58:07.028-0800] GC(527) Concurrent Mark Cycle 15.264ms
+[2026-11-27T21:58:09.816-0800] GC(528) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 100M->98M(110M) 1.022ms
+[2026-11-27T21:58:09.865-0800] GC(529) Pause Young (Mixed) (G1 Evacuation Pause) 102M->100M(110M) 0.888ms
+[2026-11-27T21:58:09.958-0800] GC(530) Pause Young (Concurrent Start) (G1 Evacuation Pause) 104M->104M(110M) 1.022ms
+[2026-11-27T21:58:09.958-0800] GC(531) Concurrent Mark Cycle
+[2026-11-27T21:58:09.968-0800] GC(531) Pause Remark 106M->99M(110M) 0.992ms
+[2026-11-27T21:58:09.973-0800] GC(531) Pause Cleanup 99M->99M(110M) 0.074ms
+[2026-11-27T21:58:09.973-0800] GC(531) Concurrent Mark Cycle 14.655ms
+[2026-11-27T21:58:13.926-0800] GC(532) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 101M->96M(110M) 0.639ms
+[2026-11-27T21:58:14.066-0800] GC(533) Pause Young (Mixed) (G1 Evacuation Pause) 100M->96M(110M) 1.611ms
+[2026-11-27T21:58:14.159-0800] GC(534) Pause Young (Concurrent Start) (G1 Evacuation Pause) 100M->100M(110M) 1.332ms
+[2026-11-27T21:58:14.159-0800] GC(535) Concurrent Mark Cycle
+[2026-11-27T21:58:14.171-0800] GC(535) Pause Remark 102M->97M(110M) 1.707ms
+[2026-11-27T21:58:14.176-0800] GC(535) Pause Cleanup 97M->97M(110M) 0.079ms
+[2026-11-27T21:58:14.176-0800] GC(535) Concurrent Mark Cycle 17.512ms
+[2026-11-27T21:58:14.211-0800] GC(536) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 99M->99M(110M) 0.980ms
+[2026-11-27T21:58:18.734-0800] GC(537) Pause Young (Mixed) (G1 Evacuation Pause) 103M->94M(110M) 0.777ms
+[2026-11-27T21:58:18.913-0800] GC(538) Pause Young (Concurrent Start) (G1 Evacuation Pause) 98M->98M(110M) 1.088ms
+[2026-11-27T21:58:18.913-0800] GC(539) Concurrent Mark Cycle
+[2026-11-27T21:58:18.926-0800] GC(539) Pause Remark 100M->93M(110M) 2.047ms
+[2026-11-27T21:58:18.931-0800] GC(539) Pause Cleanup 93M->93M(110M) 0.090ms
+[2026-11-27T21:58:18.932-0800] GC(539) Concurrent Mark Cycle 18.107ms
+[2026-11-27T21:58:18.963-0800] GC(540) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 95M->94M(110M) 1.533ms
+[2026-11-27T21:58:19.016-0800] GC(541) Pause Young (Mixed) (G1 Evacuation Pause) 98M->96M(110M) 0.908ms
+[2026-11-27T21:58:23.311-0800] GC(542) Pause Young (Concurrent Start) (G1 Evacuation Pause) 100M->96M(110M) 1.236ms
+[2026-11-27T21:58:23.311-0800] GC(543) Concurrent Mark Cycle
+[2026-11-27T21:58:23.322-0800] GC(543) Pause Remark 98M->91M(110M) 0.933ms
+[2026-11-27T21:58:23.327-0800] GC(543) Pause Cleanup 92M->92M(110M) 0.090ms
+[2026-11-27T21:58:23.327-0800] GC(543) Concurrent Mark Cycle 16.351ms
+[2026-11-27T21:58:23.361-0800] GC(544) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 93M->92M(110M) 0.969ms
+[2026-11-27T21:58:23.410-0800] GC(545) Pause Young (Mixed) (G1 Evacuation Pause) 96M->93M(110M) 1.029ms
+[2026-11-27T21:58:24.072-0800] GC(546) Pause Young (Concurrent Start) (G1 Evacuation Pause) 97M->96M(110M) 1.239ms
+[2026-11-27T21:58:24.072-0800] GC(547) Concurrent Mark Cycle
+[2026-11-27T21:58:24.086-0800] GC(547) Pause Remark 96M->96M(110M) 1.622ms
+[2026-11-27T21:58:24.091-0800] GC(547) Pause Cleanup 96M->96M(110M) 0.066ms
+[2026-11-27T21:58:24.091-0800] GC(547) Concurrent Mark Cycle 18.911ms
+[2026-11-27T21:58:27.819-0800] GC(548) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 100M->97M(110M) 0.897ms
+[2026-11-27T21:58:27.862-0800] GC(549) Pause Young (Mixed) (G1 Evacuation Pause) 101M->100M(110M) 1.112ms
+[2026-11-27T21:58:27.958-0800] GC(550) Pause Young (Concurrent Start) (G1 Evacuation Pause) 104M->104M(110M) 1.047ms
+[2026-11-27T21:58:27.958-0800] GC(551) Concurrent Mark Cycle
+[2026-11-27T21:58:27.971-0800] GC(551) Pause Remark 106M->98M(110M) 1.126ms
+[2026-11-27T21:58:27.977-0800] GC(551) Pause Cleanup 98M->98M(110M) 0.090ms
+[2026-11-27T21:58:27.977-0800] GC(551) Concurrent Mark Cycle 19.297ms
+[2026-11-27T21:58:29.675-0800] GC(552) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 100M->98M(110M) 1.577ms
+[2026-11-27T21:58:32.516-0800] GC(553) Pause Young (Mixed) (G1 Evacuation Pause) 102M->97M(110M) 1.305ms
+[2026-11-27T21:58:32.612-0800] GC(554) Pause Young (Concurrent Start) (G1 Evacuation Pause) 101M->101M(110M) 1.048ms
+[2026-11-27T21:58:32.612-0800] GC(555) Concurrent Mark Cycle
+[2026-11-27T21:58:32.622-0800] GC(555) Pause Remark 104M->100M(110M) 0.891ms
+[2026-11-27T21:58:32.627-0800] GC(555) Pause Cleanup 100M->100M(110M) 0.080ms
+[2026-11-27T21:58:32.627-0800] GC(555) Concurrent Mark Cycle 14.921ms
+[2026-11-27T21:58:32.662-0800] GC(556) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 101M->101M(110M) 1.031ms
+[2026-11-27T21:58:37.326-0800] GC(557) Pause Young (Mixed) (G1 Evacuation Pause) 105M->93M(110M) 0.752ms
+[2026-11-27T21:58:37.513-0800] GC(558) Pause Young (Concurrent Start) (G1 Evacuation Pause) 97M->97M(110M) 1.261ms
+[2026-11-27T21:58:37.513-0800] GC(559) Concurrent Mark Cycle
+[2026-11-27T21:58:37.525-0800] GC(559) Pause Remark 100M->92M(110M) 1.981ms
+[2026-11-27T21:58:37.530-0800] GC(559) Pause Cleanup 92M->92M(110M) 0.059ms
+[2026-11-27T21:58:37.530-0800] GC(559) Concurrent Mark Cycle 16.718ms
+[2026-11-27T21:58:37.560-0800] GC(560) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 93M->93M(110M) 1.618ms
+[2026-11-27T21:58:37.613-0800] GC(561) Pause Young (Mixed) (G1 Evacuation Pause) 97M->94M(110M) 1.133ms
+[2026-11-27T21:58:42.082-0800] GC(562) Pause Young (Concurrent Start) (G1 Evacuation Pause) 98M->94M(110M) 1.163ms
+[2026-11-27T21:58:42.082-0800] GC(563) Concurrent Mark Cycle
+[2026-11-27T21:58:42.097-0800] GC(563) Pause Remark 94M->88M(110M) 2.707ms
+[2026-11-27T21:58:42.102-0800] GC(563) Pause Cleanup 88M->88M(110M) 0.091ms
+[2026-11-27T21:58:42.102-0800] GC(563) Concurrent Mark Cycle 20.200ms
+[2026-11-27T21:58:42.211-0800] GC(564) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 92M->92M(110M) 0.892ms
+[2026-11-27T21:58:42.311-0800] GC(565) Pause Young (Mixed) (G1 Evacuation Pause) 97M->93M(110M) 0.911ms
+[2026-11-27T21:58:43.583-0800] GC(566) Pause Young (Concurrent Start) (G1 Evacuation Pause) 97M->96M(110M) 1.149ms
+[2026-11-27T21:58:43.583-0800] GC(567) Concurrent Mark Cycle
+[2026-11-27T21:58:43.594-0800] GC(567) Pause Remark 96M->96M(110M) 1.257ms
+[2026-11-27T21:58:43.599-0800] GC(567) Pause Cleanup 96M->96M(110M) 0.137ms
+[2026-11-27T21:58:43.600-0800] GC(567) Concurrent Mark Cycle 17.007ms
+[2026-11-27T21:58:47.162-0800] GC(568) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 100M->98M(110M) 0.761ms
+[2026-11-27T21:58:47.214-0800] GC(569) Pause Young (Mixed) (G1 Evacuation Pause) 102M->100M(110M) 1.521ms
+[2026-11-27T21:58:47.311-0800] GC(570) Pause Young (Concurrent Start) (G1 Evacuation Pause) 104M->104M(110M) 0.988ms
+[2026-11-27T21:58:47.311-0800] GC(571) Concurrent Mark Cycle
+[2026-11-27T21:58:47.322-0800] GC(571) Pause Remark 106M->99M(110M) 1.180ms
+[2026-11-27T21:58:47.328-0800] GC(571) Pause Cleanup 99M->99M(110M) 0.075ms
+[2026-11-27T21:58:47.328-0800] GC(571) Concurrent Mark Cycle 16.751ms
+[2026-11-27T21:58:51.825-0800] GC(572) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 101M->96M(110M) 0.540ms
+[2026-11-27T21:58:51.964-0800] GC(573) Pause Young (Mixed) (G1 Evacuation Pause) 100M->96M(110M) 1.081ms
+[2026-11-27T21:58:52.060-0800] GC(574) Pause Young (Concurrent Start) (G1 Evacuation Pause) 100M->100M(110M) 1.205ms
+[2026-11-27T21:58:52.060-0800] GC(575) Concurrent Mark Cycle
+[2026-11-27T21:58:52.073-0800] GC(575) Pause Remark 102M->96M(110M) 1.195ms
+[2026-11-27T21:58:52.079-0800] GC(575) Pause Cleanup 96M->96M(110M) 0.117ms
+[2026-11-27T21:58:52.079-0800] GC(575) Concurrent Mark Cycle 18.599ms
+[2026-11-27T21:58:52.113-0800] GC(576) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 98M->98M(110M) 0.825ms
+[2026-11-27T21:58:56.477-0800] GC(577) Pause Young (Mixed) (G1 Evacuation Pause) 102M->94M(110M) 0.747ms
+[2026-11-27T21:58:56.659-0800] GC(578) Pause Young (Concurrent Start) (G1 Evacuation Pause) 98M->97M(110M) 1.073ms
+[2026-11-27T21:58:56.659-0800] GC(579) Concurrent Mark Cycle
+[2026-11-27T21:58:56.671-0800] GC(579) Pause Remark 100M->92M(110M) 0.969ms
+[2026-11-27T21:58:56.675-0800] GC(579) Pause Cleanup 92M->92M(110M) 0.076ms
+[2026-11-27T21:58:56.676-0800] GC(579) Concurrent Mark Cycle 16.530ms
+[2026-11-27T21:58:56.711-0800] GC(580) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 93M->93M(110M) 1.192ms
+[2026-11-27T21:58:56.759-0800] GC(581) Pause Young (Mixed) (G1 Evacuation Pause) 97M->95M(110M) 0.903ms
+[2026-11-27T21:59:01.213-0800] GC(582) Pause Young (Concurrent Start) (G1 Evacuation Pause) 99M->95M(110M) 1.034ms
+[2026-11-27T21:59:01.213-0800] GC(583) Concurrent Mark Cycle
+[2026-11-27T21:59:01.225-0800] GC(583) Pause Remark 98M->92M(110M) 1.034ms
+[2026-11-27T21:59:01.230-0800] GC(583) Pause Cleanup 92M->92M(110M) 0.089ms
+[2026-11-27T21:59:01.230-0800] GC(583) Concurrent Mark Cycle 17.126ms
+[2026-11-27T21:59:01.259-0800] GC(584) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 93M->92M(110M) 0.968ms
+[2026-11-27T21:59:01.309-0800] GC(585) Pause Young (Mixed) (G1 Evacuation Pause) 96M->92M(110M) 0.981ms
+[2026-11-27T21:59:01.744-0800] GC(586) Pause Young (Concurrent Start) (G1 Evacuation Pause) 96M->96M(110M) 1.112ms
+[2026-11-27T21:59:01.744-0800] GC(587) Concurrent Mark Cycle
+[2026-11-27T21:59:01.754-0800] GC(587) Pause Remark 96M->96M(110M) 0.944ms
+[2026-11-27T21:59:01.760-0800] GC(587) Pause Cleanup 96M->96M(110M) 0.077ms
+[2026-11-27T21:59:01.760-0800] GC(587) Concurrent Mark Cycle 16.003ms
+[2026-11-27T21:59:05.963-0800] GC(588) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 100M->97M(110M) 0.757ms
+[2026-11-27T21:59:06.013-0800] GC(589) Pause Young (Mixed) (G1 Evacuation Pause) 101M->100M(110M) 1.106ms
+[2026-11-27T21:59:06.109-0800] GC(590) Pause Young (Concurrent Start) (G1 Evacuation Pause) 104M->104M(110M) 1.488ms
+[2026-11-27T21:59:06.109-0800] GC(591) Concurrent Mark Cycle
+[2026-11-27T21:59:06.120-0800] GC(591) Pause Remark 106M->98M(110M) 0.986ms
+[2026-11-27T21:59:06.126-0800] GC(591) Pause Cleanup 98M->98M(110M) 0.077ms
+[2026-11-27T21:59:06.126-0800] GC(591) Concurrent Mark Cycle 16.580ms
+[2026-11-27T21:59:07.596-0800] GC(592) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 100M->98M(110M) 0.739ms
+[2026-11-27T21:59:10.114-0800] GC(593) Pause Young (Mixed) (G1 Evacuation Pause) 102M->98M(110M) 1.254ms
+[2026-11-27T21:59:10.212-0800] GC(594) Pause Young (Concurrent Start) (G1 Evacuation Pause) 102M->101M(110M) 1.645ms
+[2026-11-27T21:59:10.212-0800] GC(595) Concurrent Mark Cycle
+[2026-11-27T21:59:10.226-0800] GC(595) Pause Remark 104M->97M(110M) 1.107ms
+[2026-11-27T21:59:10.231-0800] GC(595) Pause Cleanup 97M->97M(110M) 0.104ms
+[2026-11-27T21:59:10.231-0800] GC(595) Concurrent Mark Cycle 19.398ms
+[2026-11-27T21:59:10.261-0800] GC(596) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 98M->98M(110M) 1.158ms
+[2026-11-27T21:59:14.477-0800] GC(597) Pause Young (Mixed) (G1 Evacuation Pause) 102M->93M(110M) 0.959ms
+[2026-11-27T21:59:14.615-0800] GC(598) Pause Young (Concurrent Start) (G1 Evacuation Pause) 97M->97M(110M) 1.199ms
+[2026-11-27T21:59:14.615-0800] GC(599) Concurrent Mark Cycle
+[2026-11-27T21:59:14.626-0800] GC(599) Pause Remark 97M->92M(110M) 0.913ms
+[2026-11-27T21:59:14.631-0800] GC(599) Pause Cleanup 92M->92M(110M) 0.071ms
+[2026-11-27T21:59:14.631-0800] GC(599) Concurrent Mark Cycle 15.996ms
+[2026-11-27T21:59:14.709-0800] GC(600) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 96M->95M(110M) 1.238ms
+[2026-11-27T21:59:14.759-0800] GC(601) Pause Young (Mixed) (G1 Evacuation Pause) 99M->94M(110M) 0.847ms
+[2026-11-27T21:59:19.331-0800] GC(602) Pause Young (Concurrent Start) (G1 Evacuation Pause) 98M->94M(110M) 0.946ms
+[2026-11-27T21:59:19.331-0800] GC(603) Concurrent Mark Cycle
+[2026-11-27T21:59:19.341-0800] GC(603) Pause Remark 94M->87M(110M) 0.953ms
+[2026-11-27T21:59:19.345-0800] GC(603) Pause Cleanup 87M->87M(110M) 0.103ms
+[2026-11-27T21:59:19.345-0800] GC(603) Concurrent Mark Cycle 14.764ms
+[2026-11-27T21:59:19.465-0800] GC(604) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 91M->90M(110M) 0.996ms
+[2026-11-27T21:59:19.509-0800] GC(605) Pause Young (Mixed) (G1 Evacuation Pause) 95M->92M(110M) 0.910ms
+[2026-11-27T21:59:20.703-0800] GC(606) Pause Young (Concurrent Start) (G1 Evacuation Pause) 96M->95M(110M) 0.964ms
+[2026-11-27T21:59:20.703-0800] GC(607) Concurrent Mark Cycle
+[2026-11-27T21:59:20.712-0800] GC(607) Pause Remark 95M->95M(110M) 0.974ms
+[2026-11-27T21:59:20.717-0800] GC(607) Pause Cleanup 95M->95M(110M) 0.052ms
+[2026-11-27T21:59:20.717-0800] GC(607) Concurrent Mark Cycle 14.182ms
+[2026-11-27T21:59:23.616-0800] GC(608) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 99M->97M(110M) 0.910ms
+[2026-11-27T21:59:23.661-0800] GC(609) Pause Young (Mixed) (G1 Evacuation Pause) 101M->99M(110M) 1.082ms
+[2026-11-27T21:59:23.758-0800] GC(610) Pause Young (Concurrent Start) (G1 Evacuation Pause) 103M->103M(110M) 0.910ms
+[2026-11-27T21:59:23.758-0800] GC(611) Concurrent Mark Cycle
+[2026-11-27T21:59:23.768-0800] GC(611) Pause Remark 105M->98M(110M) 0.934ms
+[2026-11-27T21:59:23.772-0800] GC(611) Pause Cleanup 98M->98M(110M) 0.053ms
+[2026-11-27T21:59:23.772-0800] GC(611) Concurrent Mark Cycle 13.890ms
+[2026-11-27T21:59:27.975-0800] GC(612) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 100M->95M(110M) 0.736ms
+[2026-11-27T21:59:28.113-0800] GC(613) Pause Young (Mixed) (G1 Evacuation Pause) 99M->95M(110M) 0.956ms
+[2026-11-27T21:59:28.209-0800] GC(614) Pause Young (Concurrent Start) (G1 Evacuation Pause) 99M->99M(110M) 1.254ms
+[2026-11-27T21:59:28.209-0800] GC(615) Concurrent Mark Cycle
+[2026-11-27T21:59:28.218-0800] GC(615) Pause Remark 101M->96M(110M) 0.846ms
+[2026-11-27T21:59:28.222-0800] GC(615) Pause Cleanup 96M->96M(110M) 0.081ms
+[2026-11-27T21:59:28.222-0800] GC(615) Concurrent Mark Cycle 13.716ms
+[2026-11-27T21:59:28.259-0800] GC(616) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 98M->98M(110M) 0.805ms
+[2026-11-27T21:59:32.828-0800] GC(617) Pause Young (Mixed) (G1 Evacuation Pause) 102M->94M(110M) 0.797ms
+[2026-11-27T21:59:33.011-0800] GC(618) Pause Young (Concurrent Start) (G1 Evacuation Pause) 98M->97M(110M) 1.073ms
+[2026-11-27T21:59:33.011-0800] GC(619) Concurrent Mark Cycle
+[2026-11-27T21:59:33.023-0800] GC(619) Pause Remark 100M->95M(110M) 1.529ms
+[2026-11-27T21:59:33.029-0800] GC(619) Pause Cleanup 95M->95M(110M) 0.104ms
+[2026-11-27T21:59:33.029-0800] GC(619) Concurrent Mark Cycle 18.136ms
+[2026-11-27T21:59:33.062-0800] GC(620) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 96M->96M(110M) 0.862ms
+[2026-11-27T21:59:33.111-0800] GC(621) Pause Young (Mixed) (G1 Evacuation Pause) 100M->95M(110M) 0.830ms
+[2026-11-27T21:59:37.510-0800] GC(622) Pause Young (Concurrent Start) (G1 Evacuation Pause) 99M->95M(110M) 0.911ms
+[2026-11-27T21:59:37.510-0800] GC(623) Concurrent Mark Cycle
+[2026-11-27T21:59:37.520-0800] GC(623) Pause Remark 98M->92M(110M) 0.932ms
+[2026-11-27T21:59:37.525-0800] GC(623) Pause Cleanup 92M->92M(110M) 0.108ms
+[2026-11-27T21:59:37.525-0800] GC(623) Concurrent Mark Cycle 14.705ms
+[2026-11-27T21:59:37.562-0800] GC(624) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 93M->92M(110M) 1.068ms
+[2026-11-27T21:59:37.610-0800] GC(625) Pause Young (Mixed) (G1 Evacuation Pause) 96M->92M(110M) 0.880ms
+[2026-11-27T21:59:38.163-0800] GC(626) Pause Young (Concurrent Start) (G1 Evacuation Pause) 96M->96M(110M) 1.111ms
+[2026-11-27T21:59:38.163-0800] GC(627) Concurrent Mark Cycle
+[2026-11-27T21:59:38.177-0800] GC(627) Pause Remark 96M->96M(110M) 2.316ms
+[2026-11-27T21:59:38.182-0800] GC(627) Pause Cleanup 96M->96M(110M) 0.094ms
+[2026-11-27T21:59:38.182-0800] GC(627) Concurrent Mark Cycle 19.673ms
+[2026-11-27T21:59:41.814-0800] GC(628) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 100M->97M(110M) 0.767ms
+[2026-11-27T21:59:41.860-0800] GC(629) Pause Young (Mixed) (G1 Evacuation Pause) 101M->100M(110M) 1.251ms
+[2026-11-27T21:59:41.958-0800] GC(630) Pause Young (Concurrent Start) (G1 Evacuation Pause) 104M->104M(110M) 0.993ms
+[2026-11-27T21:59:41.958-0800] GC(631) Concurrent Mark Cycle
+[2026-11-27T21:59:41.969-0800] GC(631) Pause Remark 106M->97M(110M) 1.088ms
+[2026-11-27T21:59:41.974-0800] GC(631) Pause Cleanup 97M->97M(110M) 0.080ms
+[2026-11-27T21:59:41.974-0800] GC(631) Concurrent Mark Cycle 15.303ms
+[2026-11-27T21:59:43.614-0800] GC(632) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 99M->97M(110M) 0.739ms
+[2026-11-27T21:59:46.761-0800] GC(633) Pause Young (Mixed) (G1 Evacuation Pause) 101M->97M(110M) 0.964ms
+[2026-11-27T21:59:46.859-0800] GC(634) Pause Young (Concurrent Start) (G1 Evacuation Pause) 101M->100M(110M) 1.094ms
+[2026-11-27T21:59:46.859-0800] GC(635) Concurrent Mark Cycle
+[2026-11-27T21:59:46.868-0800] GC(635) Pause Remark 103M->96M(110M) 1.609ms
+[2026-11-27T21:59:46.873-0800] GC(635) Pause Cleanup 96M->96M(110M) 0.067ms
+[2026-11-27T21:59:46.874-0800] GC(635) Concurrent Mark Cycle 14.833ms
+[2026-11-27T21:59:46.911-0800] GC(636) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 97M->97M(110M) 0.798ms
+[2026-11-27T21:59:49.727-0800] GC(637) Pause Young (Mixed) (G1 Evacuation Pause) 101M->93M(110M) 1.113ms
+[2026-11-27T21:59:49.869-0800] GC(638) Pause Young (Concurrent Start) (G1 Evacuation Pause) 97M->97M(110M) 1.711ms
+[2026-11-27T21:59:49.869-0800] GC(639) Concurrent Mark Cycle
+[2026-11-27T21:59:49.883-0800] GC(639) Pause Remark 97M->90M(110M) 1.687ms
+[2026-11-27T21:59:49.889-0800] GC(639) Pause Cleanup 90M->90M(110M) 1.295ms
+[2026-11-27T21:59:49.889-0800] GC(639) Concurrent Mark Cycle 19.533ms
+[2026-11-27T21:59:49.968-0800] GC(640) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 94M->93M(110M) 1.256ms
+[2026-11-27T21:59:50.013-0800] GC(641) Pause Young (Mixed) (G1 Evacuation Pause) 97M->95M(110M) 1.274ms
+[2026-11-27T21:59:54.381-0800] GC(642) Pause Young (Concurrent Start) (G1 Evacuation Pause) 99M->94M(110M) 1.102ms
+[2026-11-27T21:59:54.381-0800] GC(643) Concurrent Mark Cycle
+[2026-11-27T21:59:54.391-0800] GC(643) Pause Remark 94M->88M(110M) 0.893ms
+[2026-11-27T21:59:54.396-0800] GC(643) Pause Cleanup 88M->88M(110M) 0.067ms
+[2026-11-27T21:59:54.396-0800] GC(643) Concurrent Mark Cycle 14.378ms
+[2026-11-27T21:59:54.509-0800] GC(644) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 92M->92M(110M) 0.847ms
+[2026-11-27T21:59:54.608-0800] GC(645) Pause Young (Mixed) (G1 Evacuation Pause) 97M->92M(110M) 0.907ms
+[2026-11-27T21:59:55.870-0800] GC(646) Pause Young (Concurrent Start) (G1 Evacuation Pause) 96M->95M(110M) 1.344ms
+[2026-11-27T21:59:55.870-0800] GC(647) Concurrent Mark Cycle
+[2026-11-27T21:59:55.882-0800] GC(647) Pause Remark 95M->95M(110M) 0.975ms
+[2026-11-27T21:59:55.886-0800] GC(647) Pause Cleanup 95M->95M(110M) 0.051ms
+[2026-11-27T21:59:55.886-0800] GC(647) Concurrent Mark Cycle 15.489ms
+[2026-11-27T21:59:58.962-0800] GC(648) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 99M->97M(110M) 0.625ms
+[2026-11-27T21:59:59.010-0800] GC(649) Pause Young (Mixed) (G1 Evacuation Pause) 101M->100M(110M) 0.933ms
+[2026-11-27T21:59:59.109-0800] GC(650) Pause Young (Concurrent Start) (G1 Evacuation Pause) 104M->103M(110M) 1.130ms
+[2026-11-27T21:59:59.109-0800] GC(651) Concurrent Mark Cycle
+[2026-11-27T21:59:59.118-0800] GC(651) Pause Remark 105M->97M(110M) 0.832ms
+[2026-11-27T21:59:59.122-0800] GC(651) Pause Cleanup 97M->97M(110M) 0.063ms
+[2026-11-27T21:59:59.122-0800] GC(651) Concurrent Mark Cycle 13.794ms
+[2026-11-27T22:00:03.675-0800] GC(652) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 99M->95M(110M) 0.517ms
+[2026-11-27T22:00:03.811-0800] GC(653) Pause Young (Mixed) (G1 Evacuation Pause) 99M->95M(110M) 0.747ms
+[2026-11-27T22:00:03.909-0800] GC(654) Pause Young (Concurrent Start) (G1 Evacuation Pause) 99M->99M(110M) 1.253ms
+[2026-11-27T22:00:03.909-0800] GC(655) Concurrent Mark Cycle
+[2026-11-27T22:00:03.919-0800] GC(655) Pause Remark 101M->95M(110M) 0.936ms
+[2026-11-27T22:00:03.923-0800] GC(655) Pause Cleanup 95M->95M(110M) 0.068ms
+[2026-11-27T22:00:03.923-0800] GC(655) Concurrent Mark Cycle 14.357ms
+[2026-11-27T22:00:03.960-0800] GC(656) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 97M->97M(110M) 0.759ms
+[2026-11-27T22:00:08.483-0800] GC(657) Pause Young (Mixed) (G1 Evacuation Pause) 101M->94M(110M) 0.640ms
+[2026-11-27T22:00:08.662-0800] GC(658) Pause Young (Concurrent Start) (G1 Evacuation Pause) 98M->97M(110M) 1.143ms
+[2026-11-27T22:00:08.662-0800] GC(659) Concurrent Mark Cycle
+[2026-11-27T22:00:08.673-0800] GC(659) Pause Remark 100M->92M(110M) 0.877ms
+[2026-11-27T22:00:08.677-0800] GC(659) Pause Cleanup 92M->92M(110M) 0.080ms
+[2026-11-27T22:00:08.677-0800] GC(659) Concurrent Mark Cycle 15.389ms
+[2026-11-27T22:00:08.710-0800] GC(660) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 93M->93M(110M) 0.893ms
+[2026-11-27T22:00:08.760-0800] GC(661) Pause Young (Mixed) (G1 Evacuation Pause) 97M->95M(110M) 0.885ms
+[2026-11-27T22:00:13.163-0800] GC(662) Pause Young (Concurrent Start) (G1 Evacuation Pause) 99M->95M(110M) 1.008ms
+[2026-11-27T22:00:13.163-0800] GC(663) Concurrent Mark Cycle
+[2026-11-27T22:00:13.175-0800] GC(663) Pause Remark 98M->93M(110M) 1.797ms
+[2026-11-27T22:00:13.181-0800] GC(663) Pause Cleanup 93M->93M(110M) 0.089ms
+[2026-11-27T22:00:13.181-0800] GC(663) Concurrent Mark Cycle 17.496ms
+[2026-11-27T22:00:13.214-0800] GC(664) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 94M->93M(110M) 0.993ms
+[2026-11-27T22:00:13.262-0800] GC(665) Pause Young (Mixed) (G1 Evacuation Pause) 97M->93M(110M) 1.134ms
+[2026-11-27T22:00:13.930-0800] GC(666) Pause Young (Concurrent Start) (G1 Evacuation Pause) 97M->96M(110M) 1.373ms
+[2026-11-27T22:00:13.930-0800] GC(667) Concurrent Mark Cycle
+[2026-11-27T22:00:13.942-0800] GC(667) Pause Remark 96M->96M(110M) 1.183ms
+[2026-11-27T22:00:13.947-0800] GC(667) Pause Cleanup 96M->96M(110M) 0.080ms
+[2026-11-27T22:00:13.947-0800] GC(667) Concurrent Mark Cycle 16.673ms
+[2026-11-27T22:00:18.019-0800] GC(668) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 100M->97M(110M) 0.911ms
+[2026-11-27T22:00:18.078-0800] GC(669) Pause Young (Mixed) (G1 Evacuation Pause) 101M->99M(110M) 5.288ms
+[2026-11-27T22:00:18.162-0800] GC(670) Pause Young (Concurrent Start) (G1 Evacuation Pause) 103M->103M(110M) 3.253ms
+[2026-11-27T22:00:18.162-0800] GC(671) Concurrent Mark Cycle
+[2026-11-27T22:00:18.180-0800] GC(671) Pause Remark 106M->102M(113M) 1.583ms
+[2026-11-27T22:00:18.186-0800] GC(671) Pause Cleanup 102M->102M(113M) 0.121ms
+[2026-11-27T22:00:18.186-0800] GC(671) Concurrent Mark Cycle 23.459ms
+[2026-11-27T22:00:19.776-0800] GC(672) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 103M->102M(113M) 1.996ms
+[2026-11-27T22:00:22.120-0800] GC(673) Pause Young (Mixed) (G1 Evacuation Pause) 106M->98M(113M) 1.324ms
+[2026-11-27T22:00:22.213-0800] GC(674) Pause Young (Concurrent Start) (G1 Evacuation Pause) 102M->101M(113M) 1.486ms
+[2026-11-27T22:00:22.214-0800] GC(675) Concurrent Mark Cycle
+[2026-11-27T22:00:22.231-0800] GC(675) Pause Remark 104M->97M(113M) 3.245ms
+[2026-11-27T22:00:22.237-0800] GC(675) Pause Cleanup 97M->97M(113M) 0.088ms
+[2026-11-27T22:00:22.237-0800] GC(675) Concurrent Mark Cycle 23.878ms
+[2026-11-27T22:00:22.270-0800] GC(676) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 98M->98M(113M) 3.612ms
+[2026-11-27T22:00:26.377-0800] GC(677) Pause Young (Mixed) (G1 Evacuation Pause) 102M->94M(113M) 0.690ms
+[2026-11-27T22:00:26.568-0800] GC(678) Pause Young (Concurrent Start) (G1 Evacuation Pause) 99M->98M(113M) 1.056ms
+[2026-11-27T22:00:26.568-0800] GC(679) Concurrent Mark Cycle
+[2026-11-27T22:00:26.579-0800] GC(679) Pause Remark 100M->92M(113M) 0.905ms
+[2026-11-27T22:00:26.584-0800] GC(679) Pause Cleanup 92M->92M(113M) 0.070ms
+[2026-11-27T22:00:26.584-0800] GC(679) Concurrent Mark Cycle 15.511ms
+[2026-11-27T22:00:26.611-0800] GC(680) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 94M->94M(113M) 1.012ms
+[2026-11-27T22:00:28.037-0800] GC(681) Pause Young (Mixed) (G1 Evacuation Pause) 99M->95M(113M) 1.044ms
+[2026-11-27T22:00:31.115-0800] GC(682) Pause Young (Concurrent Start) (G1 Evacuation Pause) 100M->98M(113M) 1.558ms
+[2026-11-27T22:00:31.115-0800] GC(683) Concurrent Mark Cycle
+[2026-11-27T22:00:31.129-0800] GC(683) Pause Remark 98M->91M(113M) 1.062ms
+[2026-11-27T22:00:31.134-0800] GC(683) Pause Cleanup 91M->91M(113M) 0.111ms
+[2026-11-27T22:00:31.134-0800] GC(683) Concurrent Mark Cycle 18.882ms
+[2026-11-27T22:00:31.211-0800] GC(684) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 95M->95M(113M) 2.457ms
+[2026-11-27T22:00:31.391-0800] GC(685) Pause Young (Mixed) (G1 Evacuation Pause) 100M->97M(113M) 2.410ms
+[2026-11-27T22:00:35.311-0800] GC(686) Pause Young (Concurrent Start) (G1 Evacuation Pause) 101M->98M(113M) 1.186ms
+[2026-11-27T22:00:35.311-0800] GC(687) Concurrent Mark Cycle
+[2026-11-27T22:00:35.323-0800] GC(687) Pause Remark 100M->91M(113M) 1.060ms
+[2026-11-27T22:00:35.328-0800] GC(687) Pause Cleanup 91M->91M(113M) 0.097ms
+[2026-11-27T22:00:35.328-0800] GC(687) Concurrent Mark Cycle 16.883ms
+[2026-11-27T22:00:35.363-0800] GC(688) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 93M->92M(113M) 0.826ms
+[2026-11-27T22:00:35.461-0800] GC(689) Pause Young (Mixed) (G1 Evacuation Pause) 98M->95M(113M) 1.724ms

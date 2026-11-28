@@ -1,0 +1,2534 @@
+{
+  "api": "azalea 0.16",
+  "attach_listener": false,
+  "base": {
+    "live": 754,
+    "rss": 10371072
+  },
+  "build": "dripleaf",
+  "complete": true,
+  "config": {
+    "after_move": 30,
+    "idle": 60,
+    "join_delay_ms": 200,
+    "move_every": 5,
+    "move_steps": 24,
+    "reconnect_delay_ms": 1000,
+    "reconnects": 30,
+    "settle": 15,
+    "spot_spacing": 512,
+    "spot_x0": 2048,
+    "spots": 40,
+    "tp_y": 180
+  },
+  "failures": [],
+  "join_seconds": 1.03103522,
+  "library_notes": [],
+  "mc": "1.21.4",
+  "n": 5,
+  "phases": {
+    "after_move": {
+      "chunk_packets": 0,
+      "cpu_cores": 0.11999938323916987,
+      "cpu_ms_per_bot_per_s": 23.999876647833975,
+      "cpu_seconds": 3.599999999999998,
+      "live_end": 66899499,
+      "live_max": 66899499.0,
+      "live_mean": 66878534.13333333,
+      "online_min": 5,
+      "phase": "after_move",
+      "rss_end": 213262336,
+      "rss_max": 213450752.0,
+      "rss_mean": 213340433.06666666,
+      "seconds": 30.000154191000007,
+      "threads": 67,
+      "world_chunks": {
+        "alive": 1559,
+        "map_entries": 1559
+      }
+    },
+    "idle": {
+      "chunk_packets": 0,
+      "cpu_cores": 0.05166660689701357,
+      "cpu_ms_per_bot_per_s": 10.333321379402713,
+      "cpu_seconds": 3.0999999999999996,
+      "live_end": 17561781,
+      "live_max": 17580266.0,
+      "live_mean": 17544339.366666667,
+      "online_min": 5,
+      "phase": "idle",
+      "rss_end": 48287744,
+      "rss_max": 48287744.0,
+      "rss_mean": 48201250.13333333,
+      "seconds": 60.00006941000001,
+      "threads": 67,
+      "world_chunks": {
+        "alive": 296,
+        "map_entries": 296
+      }
+    },
+    "move": {
+      "chunk_packets": 31976,
+      "cpu_cores": 0.0978242023555235,
+      "cpu_ms_per_bot_per_s": 19.564840471104702,
+      "cpu_seconds": 11.760000000000002,
+      "live_end": 66774774,
+      "live_max": 72771706.0,
+      "live_mean": 66225672.80833333,
+      "live_peak_exact": 81891347,
+      "online_min": 5,
+      "phase": "move",
+      "rss_end": 213450752,
+      "rss_max": 213450752.0,
+      "rss_mean": 160532753.06666666,
+      "seconds": 120.21564926500001,
+      "threads": 67,
+      "tp_errors": 0,
+      "world_chunks": {
+        "alive": 1559,
+        "map_entries": 1559
+      }
+    },
+    "reconnect": {
+      "chunk_packets": 34555,
+      "cpu_cores": 0.133438349173315,
+      "cpu_ms_per_bot_per_s": 26.687669834663,
+      "cpu_seconds": 13.140000000000004,
+      "cycle_live": [
+        43043619.0,
+        46923873.0,
+        44563958.0,
+        58310714.0,
+        58311140.0,
+        58360498.0,
+        58352012.0,
+        58379554.0,
+        58369508.0,
+        58375258.0,
+        58401590.0,
+        58390376.0,
+        58418906.0,
+        58411072.0,
+        58437712.0,
+        58419306.0,
+        58426858.0,
+        51619098.0,
+        40059208.0,
+        42037887.0,
+        43979469.0,
+        48912721.0,
+        45535290.0,
+        55685516.0,
+        40245574.0,
+        50534254.0,
+        44734906.0,
+        44586573.0,
+        47987541.0,
+        53286900.0
+      ],
+      "cycle_rss": [
+        212545536.0,
+        214777856.0,
+        215166976.0,
+        224321536.0,
+        229347328.0,
+        231387136.0,
+        232964096.0,
+        238637056.0,
+        244240384.0,
+        242696192.0,
+        249917440.0,
+        237752320.0,
+        240861184.0,
+        236732416.0,
+        241336320.0,
+        242327552.0,
+        244477952.0,
+        237252608.0,
+        236744704.0,
+        237469696.0,
+        237203456.0,
+        239833088.0,
+        241070080.0,
+        245633024.0,
+        242540544.0,
+        238866432.0,
+        238501888.0,
+        237531136.0,
+        239050752.0,
+        238387200.0
+      ],
+      "cycles_done": 30,
+      "disconnect_events": 150,
+      "kicks": 150,
+      "live_end": 53286900,
+      "live_max": 58437712.0,
+      "live_mean": 52036696.36666667,
+      "live_slope_per_bot_reconnect": -139986.52586466167,
+      "live_slope_per_cycle": -294160.1955506118,
+      "live_slope_per_cycle_after_10": -699932.6293233084,
+      "login_events": 150,
+      "online_min": 5,
+      "phase": "reconnect",
+      "rejoin_seconds": [
+        1.5982796289999999,
+        1.328975064,
+        1.390986588,
+        1.199778521,
+        1.220153734,
+        1.216296981,
+        1.155915064,
+        1.225330614,
+        1.163452482,
+        1.206041206,
+        1.143939544,
+        1.140749144,
+        1.22092884,
+        1.238713923,
+        1.2052586889999999,
+        1.191686714,
+        1.220014996,
+        1.126333597,
+        1.439979808,
+        1.246282665,
+        1.401261697,
+        1.350046731,
+        1.324414812,
+        1.3032792610000001,
+        1.479259044,
+        1.302341139,
+        1.421795907,
+        1.455056596,
+        1.2934599580000001,
+        1.2524549139999999
+      ],
+      "rss_end": 238387200,
+      "rss_max": 249917440.0,
+      "rss_mean": 236319129.6,
+      "rss_slope_per_cycle": 605806.1454949945,
+      "seconds": 98.47244125400002,
+      "seconds_per_cycle": 3.2824147084666673,
+      "threads": 67,
+      "world_chunks": {
+        "alive": 1155,
+        "map_entries": 1155
+      }
+    }
+  },
+  "rep": 1,
+  "samples": [
+    {
+      "chunk_packets": 0,
+      "cpu": 0.0,
+      "live": 754,
+      "online": 0,
+      "phase": "base",
+      "rss": 10371072,
+      "t": 2.1e-7
+    },
+    {
+      "chunk_packets": 175,
+      "cpu": 0.21,
+      "live": 7996236,
+      "online": 5,
+      "phase": "settle",
+      "rss": 35647488,
+      "t": 2.031160276
+    },
+    {
+      "chunk_packets": 395,
+      "cpu": 0.31,
+      "live": 10533159,
+      "online": 5,
+      "phase": "settle",
+      "rss": 39006208,
+      "t": 3.031161942
+    },
+    {
+      "chunk_packets": 655,
+      "cpu": 0.4,
+      "live": 12481636,
+      "online": 5,
+      "phase": "settle",
+      "rss": 41635840,
+      "t": 4.031162084
+    },
+    {
+      "chunk_packets": 924,
+      "cpu": 0.49,
+      "live": 13436692,
+      "online": 5,
+      "phase": "settle",
+      "rss": 43794432,
+      "t": 5.031164913
+    },
+    {
+      "chunk_packets": 1188,
+      "cpu": 0.6,
+      "live": 15598447,
+      "online": 5,
+      "phase": "settle",
+      "rss": 45551616,
+      "t": 6.031162471
+    },
+    {
+      "chunk_packets": 1320,
+      "cpu": 0.68,
+      "live": 17456833,
+      "online": 5,
+      "phase": "settle",
+      "rss": 47890432,
+      "t": 7.031160261
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 0.74,
+      "live": 17555853,
+      "online": 5,
+      "phase": "settle",
+      "rss": 48037888,
+      "t": 8.031160887
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 0.8,
+      "live": 17517612,
+      "online": 5,
+      "phase": "settle",
+      "rss": 48046080,
+      "t": 9.031162725
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 0.86,
+      "live": 17522929,
+      "online": 5,
+      "phase": "settle",
+      "rss": 48058368,
+      "t": 10.031160105
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 0.92,
+      "live": 17555944,
+      "online": 5,
+      "phase": "settle",
+      "rss": 48062464,
+      "t": 11.031159139
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 0.97,
+      "live": 17485115,
+      "online": 5,
+      "phase": "settle",
+      "rss": 48062464,
+      "t": 12.031137464
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 1.01,
+      "live": 17486110,
+      "online": 5,
+      "phase": "settle",
+      "rss": 48070656,
+      "t": 13.031165384
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 1.07,
+      "live": 17527387,
+      "online": 5,
+      "phase": "settle",
+      "rss": 48074752,
+      "t": 14.031161153
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 1.13,
+      "live": 17509214,
+      "online": 5,
+      "phase": "settle",
+      "rss": 48074752,
+      "t": 15.031162152
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 1.17,
+      "live": 17510940,
+      "online": 5,
+      "phase": "settle",
+      "rss": 48078848,
+      "t": 16.031161449
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 1.23,
+      "live": 17536817,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48082944,
+      "t": 17.031286382
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 1.28,
+      "live": 17548391,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48082944,
+      "t": 18.031286031
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 1.34,
+      "live": 17508154,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48087040,
+      "t": 19.031286481
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 1.39,
+      "live": 17552643,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48087040,
+      "t": 20.031285158
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 1.44,
+      "live": 17533290,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48087040,
+      "t": 21.031288515
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 1.5,
+      "live": 17511047,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48091136,
+      "t": 22.03128556
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 1.55,
+      "live": 17538478,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48095232,
+      "t": 23.031286623
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 1.61,
+      "live": 17531455,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48095232,
+      "t": 24.031291434
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 1.67,
+      "live": 17513780,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48095232,
+      "t": 25.03129346
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 1.72,
+      "live": 17540935,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48095232,
+      "t": 26.03128673
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 1.76,
+      "live": 17516346,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48099328,
+      "t": 27.03128538
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 1.81,
+      "live": 17516177,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48099328,
+      "t": 28.031289
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 1.86,
+      "live": 17551400,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48099328,
+      "t": 29.031284847
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 1.91,
+      "live": 17517283,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48099328,
+      "t": 30.031285532
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 1.96,
+      "live": 17525574,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48103424,
+      "t": 31.031285186
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 2.01,
+      "live": 17535425,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48103424,
+      "t": 32.031286133
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 2.05,
+      "live": 17548756,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48103424,
+      "t": 33.031284867
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 2.1,
+      "live": 17525119,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48107520,
+      "t": 34.031286055
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 2.14,
+      "live": 17530830,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48107520,
+      "t": 35.031285991
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 2.18,
+      "live": 17544161,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48107520,
+      "t": 36.031288864
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 2.23,
+      "live": 17522880,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48107520,
+      "t": 37.031287208
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 2.27,
+      "live": 17541191,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48111616,
+      "t": 38.031285513
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 2.32,
+      "live": 17525301,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48238592,
+      "t": 39.031287074
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 2.37,
+      "live": 17534372,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48238592,
+      "t": 40.031286893
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 2.42,
+      "live": 17551063,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48238592,
+      "t": 41.031286221
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 2.47,
+      "live": 17527415,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48238592,
+      "t": 42.031285108
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 2.52,
+      "live": 17531381,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48242688,
+      "t": 43.031286711
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 2.56,
+      "live": 17545492,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48242688,
+      "t": 44.031286191
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 2.61,
+      "live": 17525163,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48242688,
+      "t": 45.031286122
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 2.66,
+      "live": 17550254,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48242688,
+      "t": 46.031285933
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 2.71,
+      "live": 17555905,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48246784,
+      "t": 47.031285073
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 2.76,
+      "live": 17535636,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48246784,
+      "t": 48.031286548
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 2.81,
+      "live": 17531207,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48246784,
+      "t": 49.031285469
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 2.86,
+      "live": 17570904,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48250880,
+      "t": 50.031289169
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 2.91,
+      "live": 17536208,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48250880,
+      "t": 51.031287078
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 2.96,
+      "live": 17540236,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48250880,
+      "t": 52.031287784
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 3.01,
+      "live": 17563267,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48254976,
+      "t": 53.031293328
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 3.07,
+      "live": 17541127,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48254976,
+      "t": 54.031286681
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 3.13,
+      "live": 17540114,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48259072,
+      "t": 55.031289762
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 3.18,
+      "live": 17558425,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48259072,
+      "t": 56.031288305
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 3.23,
+      "live": 17538096,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48259072,
+      "t": 57.031289654
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 3.29,
+      "live": 17546327,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48259072,
+      "t": 58.031288227
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 3.35,
+      "live": 17568838,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48263168,
+      "t": 59.031289888
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 3.39,
+      "live": 17553466,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48263168,
+      "t": 60.031288212
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 3.44,
+      "live": 17544807,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48263168,
+      "t": 61.031291826
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 3.51,
+      "live": 17565638,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48263168,
+      "t": 62.031287657
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 3.56,
+      "live": 17543509,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48267264,
+      "t": 63.031286493
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 3.61,
+      "live": 17564281,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48271360,
+      "t": 64.031286873
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 3.66,
+      "live": 17565792,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48271360,
+      "t": 65.031285911
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 3.72,
+      "live": 17551711,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48275456,
+      "t": 66.03128566
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 3.77,
+      "live": 17560002,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48275456,
+      "t": 67.03129088
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 3.83,
+      "live": 17578313,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48279552,
+      "t": 68.031288296
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 3.89,
+      "live": 17570524,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48279552,
+      "t": 69.031286404
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 3.95,
+      "live": 17561955,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48279552,
+      "t": 70.031290824
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 4.01,
+      "live": 17580266,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48283648,
+      "t": 71.031286828
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 4.06,
+      "live": 17555737,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48283648,
+      "t": 72.031288333
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 4.11,
+      "live": 17559768,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48283648,
+      "t": 73.031286643
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 4.16,
+      "live": 17578199,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48283648,
+      "t": 74.031286516
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 4.21,
+      "live": 17557750,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48287744,
+      "t": 75.031289835
+    },
+    {
+      "chunk_packets": 1325,
+      "cpu": 4.27,
+      "live": 17561781,
+      "online": 5,
+      "phase": "idle",
+      "rss": 48287744,
+      "t": 76.031288126
+    },
+    {
+      "chunk_packets": 2042,
+      "cpu": 4.46,
+      "live": 44951696,
+      "online": 5,
+      "phase": "move",
+      "rss": 77000704,
+      "t": 77.037365992
+    },
+    {
+      "chunk_packets": 2650,
+      "cpu": 4.6,
+      "live": 67276128,
+      "online": 5,
+      "phase": "move",
+      "rss": 98713600,
+      "t": 78.03735191
+    },
+    {
+      "chunk_packets": 2650,
+      "cpu": 4.68,
+      "live": 67300727,
+      "online": 5,
+      "phase": "move",
+      "rss": 98754560,
+      "t": 79.037346686
+    },
+    {
+      "chunk_packets": 2650,
+      "cpu": 4.74,
+      "live": 67322312,
+      "online": 5,
+      "phase": "move",
+      "rss": 98824192,
+      "t": 80.037349937
+    },
+    {
+      "chunk_packets": 2650,
+      "cpu": 4.81,
+      "live": 67300954,
+      "online": 5,
+      "phase": "move",
+      "rss": 98824192,
+      "t": 81.037345355
+    },
+    {
+      "chunk_packets": 3975,
+      "cpu": 4.96,
+      "live": 64647735,
+      "online": 5,
+      "phase": "move",
+      "rss": 114102272,
+      "t": 82.041036033
+    },
+    {
+      "chunk_packets": 3975,
+      "cpu": 5.03,
+      "live": 64677953,
+      "online": 5,
+      "phase": "move",
+      "rss": 114102272,
+      "t": 83.041040838
+    },
+    {
+      "chunk_packets": 3975,
+      "cpu": 5.08,
+      "live": 64646618,
+      "online": 5,
+      "phase": "move",
+      "rss": 114102272,
+      "t": 84.041029414
+    },
+    {
+      "chunk_packets": 3975,
+      "cpu": 5.15,
+      "live": 64655369,
+      "online": 5,
+      "phase": "move",
+      "rss": 114102272,
+      "t": 85.041037708
+    },
+    {
+      "chunk_packets": 3975,
+      "cpu": 5.21,
+      "live": 64670256,
+      "online": 5,
+      "phase": "move",
+      "rss": 114102272,
+      "t": 86.041048095
+    },
+    {
+      "chunk_packets": 5300,
+      "cpu": 5.38,
+      "live": 63208020,
+      "online": 5,
+      "phase": "move",
+      "rss": 125403136,
+      "t": 87.043404997
+    },
+    {
+      "chunk_packets": 5300,
+      "cpu": 5.44,
+      "live": 63206488,
+      "online": 5,
+      "phase": "move",
+      "rss": 125403136,
+      "t": 88.043403082
+    },
+    {
+      "chunk_packets": 5300,
+      "cpu": 5.5,
+      "live": 63211399,
+      "online": 5,
+      "phase": "move",
+      "rss": 125403136,
+      "t": 89.043404273
+    },
+    {
+      "chunk_packets": 5300,
+      "cpu": 5.55,
+      "live": 63196862,
+      "online": 5,
+      "phase": "move",
+      "rss": 125403136,
+      "t": 90.043403782
+    },
+    {
+      "chunk_packets": 5300,
+      "cpu": 5.61,
+      "live": 63204093,
+      "online": 5,
+      "phase": "move",
+      "rss": 125403136,
+      "t": 91.043404834
+    },
+    {
+      "chunk_packets": 6625,
+      "cpu": 5.75,
+      "live": 61999090,
+      "online": 5,
+      "phase": "move",
+      "rss": 133480448,
+      "t": 92.046795311
+    },
+    {
+      "chunk_packets": 6625,
+      "cpu": 5.8,
+      "live": 61980135,
+      "online": 5,
+      "phase": "move",
+      "rss": 133492736,
+      "t": 93.0467943
+    },
+    {
+      "chunk_packets": 6625,
+      "cpu": 5.85,
+      "live": 61987956,
+      "online": 5,
+      "phase": "move",
+      "rss": 133492736,
+      "t": 94.046792257
+    },
+    {
+      "chunk_packets": 6625,
+      "cpu": 5.91,
+      "live": 61988239,
+      "online": 5,
+      "phase": "move",
+      "rss": 133492736,
+      "t": 95.046794874
+    },
+    {
+      "chunk_packets": 6625,
+      "cpu": 5.97,
+      "live": 61985844,
+      "online": 5,
+      "phase": "move",
+      "rss": 133492736,
+      "t": 96.046799134
+    },
+    {
+      "chunk_packets": 7950,
+      "cpu": 6.13,
+      "live": 60947846,
+      "online": 5,
+      "phase": "move",
+      "rss": 133545984,
+      "t": 97.049976583
+    },
+    {
+      "chunk_packets": 7950,
+      "cpu": 6.19,
+      "live": 60934617,
+      "online": 5,
+      "phase": "move",
+      "rss": 133545984,
+      "t": 98.04997865
+    },
+    {
+      "chunk_packets": 7950,
+      "cpu": 6.25,
+      "live": 60938364,
+      "online": 5,
+      "phase": "move",
+      "rss": 133545984,
+      "t": 99.049978492
+    },
+    {
+      "chunk_packets": 7950,
+      "cpu": 6.3,
+      "live": 60947585,
+      "online": 5,
+      "phase": "move",
+      "rss": 133545984,
+      "t": 100.049976823
+    },
+    {
+      "chunk_packets": 7950,
+      "cpu": 6.35,
+      "live": 60938646,
+      "online": 5,
+      "phase": "move",
+      "rss": 133545984,
+      "t": 101.049976967
+    },
+    {
+      "chunk_packets": 9275,
+      "cpu": 6.48,
+      "live": 60681186,
+      "online": 5,
+      "phase": "move",
+      "rss": 136200192,
+      "t": 102.052618289
+    },
+    {
+      "chunk_packets": 9275,
+      "cpu": 6.54,
+      "live": 60694457,
+      "online": 5,
+      "phase": "move",
+      "rss": 136200192,
+      "t": 103.05261651
+    },
+    {
+      "chunk_packets": 9275,
+      "cpu": 6.61,
+      "live": 60682078,
+      "online": 5,
+      "phase": "move",
+      "rss": 136200192,
+      "t": 104.052619501
+    },
+    {
+      "chunk_packets": 9275,
+      "cpu": 6.66,
+      "live": 60700587,
+      "online": 5,
+      "phase": "move",
+      "rss": 136212480,
+      "t": 105.052616822
+    },
+    {
+      "chunk_packets": 9275,
+      "cpu": 6.71,
+      "live": 60706248,
+      "online": 5,
+      "phase": "move",
+      "rss": 136212480,
+      "t": 106.052615095
+    },
+    {
+      "chunk_packets": 10600,
+      "cpu": 6.84,
+      "live": 60856673,
+      "online": 5,
+      "phase": "move",
+      "rss": 143515648,
+      "t": 107.05455024
+    },
+    {
+      "chunk_packets": 10600,
+      "cpu": 6.89,
+      "live": 60866012,
+      "online": 5,
+      "phase": "move",
+      "rss": 143523840,
+      "t": 108.054550808
+    },
+    {
+      "chunk_packets": 10600,
+      "cpu": 6.94,
+      "live": 60878861,
+      "online": 5,
+      "phase": "move",
+      "rss": 143523840,
+      "t": 109.054552198
+    },
+    {
+      "chunk_packets": 10600,
+      "cpu": 6.99,
+      "live": 60859578,
+      "online": 5,
+      "phase": "move",
+      "rss": 143523840,
+      "t": 110.054525996
+    },
+    {
+      "chunk_packets": 10600,
+      "cpu": 7.05,
+      "live": 60876205,
+      "online": 5,
+      "phase": "move",
+      "rss": 143523840,
+      "t": 111.054553656
+    },
+    {
+      "chunk_packets": 11925,
+      "cpu": 7.18,
+      "live": 60649532,
+      "online": 5,
+      "phase": "move",
+      "rss": 145575936,
+      "t": 112.057409165
+    },
+    {
+      "chunk_packets": 11925,
+      "cpu": 7.24,
+      "live": 60643867,
+      "online": 5,
+      "phase": "move",
+      "rss": 145575936,
+      "t": 113.057408001
+    },
+    {
+      "chunk_packets": 11925,
+      "cpu": 7.28,
+      "live": 60656058,
+      "online": 5,
+      "phase": "move",
+      "rss": 145575936,
+      "t": 114.057412218
+    },
+    {
+      "chunk_packets": 11925,
+      "cpu": 7.32,
+      "live": 60649557,
+      "online": 5,
+      "phase": "move",
+      "rss": 145580032,
+      "t": 115.05741373
+    },
+    {
+      "chunk_packets": 11925,
+      "cpu": 7.37,
+      "live": 60651308,
+      "online": 5,
+      "phase": "move",
+      "rss": 145580032,
+      "t": 116.057410304
+    },
+    {
+      "chunk_packets": 13250,
+      "cpu": 7.51,
+      "live": 61758516,
+      "online": 5,
+      "phase": "move",
+      "rss": 148312064,
+      "t": 117.060757269
+    },
+    {
+      "chunk_packets": 13250,
+      "cpu": 7.56,
+      "live": 61772239,
+      "online": 5,
+      "phase": "move",
+      "rss": 148312064,
+      "t": 118.060754895
+    },
+    {
+      "chunk_packets": 13250,
+      "cpu": 7.61,
+      "live": 61782386,
+      "online": 5,
+      "phase": "move",
+      "rss": 148312064,
+      "t": 119.060757019
+    },
+    {
+      "chunk_packets": 13250,
+      "cpu": 7.66,
+      "live": 61779738,
+      "online": 5,
+      "phase": "move",
+      "rss": 148312064,
+      "t": 120.060754877
+    },
+    {
+      "chunk_packets": 13250,
+      "cpu": 7.71,
+      "live": 61796081,
+      "online": 5,
+      "phase": "move",
+      "rss": 148312064,
+      "t": 121.06075559
+    },
+    {
+      "chunk_packets": 14575,
+      "cpu": 7.86,
+      "live": 64772985,
+      "online": 5,
+      "phase": "move",
+      "rss": 157577216,
+      "t": 122.077325216
+    },
+    {
+      "chunk_packets": 14575,
+      "cpu": 7.91,
+      "live": 64776435,
+      "online": 5,
+      "phase": "move",
+      "rss": 157589504,
+      "t": 123.077325178
+    },
+    {
+      "chunk_packets": 14575,
+      "cpu": 7.96,
+      "live": 64783321,
+      "online": 5,
+      "phase": "move",
+      "rss": 157589504,
+      "t": 124.077324289
+    },
+    {
+      "chunk_packets": 14575,
+      "cpu": 8.02,
+      "live": 64783396,
+      "online": 5,
+      "phase": "move",
+      "rss": 157589504,
+      "t": 125.077326026
+    },
+    {
+      "chunk_packets": 14575,
+      "cpu": 8.08,
+      "live": 64785999,
+      "online": 5,
+      "phase": "move",
+      "rss": 157589504,
+      "t": 126.077324546
+    },
+    {
+      "chunk_packets": 15900,
+      "cpu": 8.24,
+      "live": 67052576,
+      "online": 5,
+      "phase": "move",
+      "rss": 156270592,
+      "t": 127.085456655
+    },
+    {
+      "chunk_packets": 15900,
+      "cpu": 8.3,
+      "live": 67046618,
+      "online": 5,
+      "phase": "move",
+      "rss": 156270592,
+      "t": 128.085455016
+    },
+    {
+      "chunk_packets": 15900,
+      "cpu": 8.36,
+      "live": 67034078,
+      "online": 5,
+      "phase": "move",
+      "rss": 156270592,
+      "t": 129.085456894
+    },
+    {
+      "chunk_packets": 15900,
+      "cpu": 8.41,
+      "live": 67039371,
+      "online": 5,
+      "phase": "move",
+      "rss": 156270592,
+      "t": 130.085453934
+    },
+    {
+      "chunk_packets": 15900,
+      "cpu": 8.46,
+      "live": 67038166,
+      "online": 5,
+      "phase": "move",
+      "rss": 156274688,
+      "t": 131.085456965
+    },
+    {
+      "chunk_packets": 17225,
+      "cpu": 8.63,
+      "live": 70815793,
+      "online": 5,
+      "phase": "move",
+      "rss": 161374208,
+      "t": 132.088217542
+    },
+    {
+      "chunk_packets": 17225,
+      "cpu": 8.68,
+      "live": 70862501,
+      "online": 5,
+      "phase": "move",
+      "rss": 161374208,
+      "t": 133.08821816
+    },
+    {
+      "chunk_packets": 17225,
+      "cpu": 8.74,
+      "live": 70870150,
+      "online": 5,
+      "phase": "move",
+      "rss": 161374208,
+      "t": 134.088218467
+    },
+    {
+      "chunk_packets": 17225,
+      "cpu": 8.8,
+      "live": 70853936,
+      "online": 5,
+      "phase": "move",
+      "rss": 161374208,
+      "t": 135.088219265
+    },
+    {
+      "chunk_packets": 17225,
+      "cpu": 8.86,
+      "live": 70894949,
+      "online": 5,
+      "phase": "move",
+      "rss": 161374208,
+      "t": 136.088219603
+    },
+    {
+      "chunk_packets": 18550,
+      "cpu": 9.02,
+      "live": 72766014,
+      "online": 5,
+      "phase": "move",
+      "rss": 165097472,
+      "t": 137.089869524
+    },
+    {
+      "chunk_packets": 18550,
+      "cpu": 9.07,
+      "live": 72747171,
+      "online": 5,
+      "phase": "move",
+      "rss": 165105664,
+      "t": 138.089872908
+    },
+    {
+      "chunk_packets": 18550,
+      "cpu": 9.13,
+      "live": 72762994,
+      "online": 5,
+      "phase": "move",
+      "rss": 165105664,
+      "t": 139.089870992
+    },
+    {
+      "chunk_packets": 18550,
+      "cpu": 9.18,
+      "live": 72771706,
+      "online": 5,
+      "phase": "move",
+      "rss": 165105664,
+      "t": 140.089874137
+    },
+    {
+      "chunk_packets": 18550,
+      "cpu": 9.23,
+      "live": 72761248,
+      "online": 5,
+      "phase": "move",
+      "rss": 165105664,
+      "t": 141.08987628
+    },
+    {
+      "chunk_packets": 19875,
+      "cpu": 9.4,
+      "live": 72386091,
+      "online": 5,
+      "phase": "move",
+      "rss": 163631104,
+      "t": 142.091896008
+    },
+    {
+      "chunk_packets": 19875,
+      "cpu": 9.46,
+      "live": 72413937,
+      "online": 5,
+      "phase": "move",
+      "rss": 163631104,
+      "t": 143.091896348
+    },
+    {
+      "chunk_packets": 19875,
+      "cpu": 9.51,
+      "live": 72388266,
+      "online": 5,
+      "phase": "move",
+      "rss": 163631104,
+      "t": 144.091901538
+    },
+    {
+      "chunk_packets": 19875,
+      "cpu": 9.58,
+      "live": 72406863,
+      "online": 5,
+      "phase": "move",
+      "rss": 163696640,
+      "t": 145.091905736
+    },
+    {
+      "chunk_packets": 19875,
+      "cpu": 9.63,
+      "live": 72421212,
+      "online": 5,
+      "phase": "move",
+      "rss": 163696640,
+      "t": 146.091897702
+    },
+    {
+      "chunk_packets": 21200,
+      "cpu": 9.77,
+      "live": 69891336,
+      "online": 5,
+      "phase": "move",
+      "rss": 165679104,
+      "t": 147.095187951
+    },
+    {
+      "chunk_packets": 21200,
+      "cpu": 9.82,
+      "live": 69913417,
+      "online": 5,
+      "phase": "move",
+      "rss": 165679104,
+      "t": 148.095185067
+    },
+    {
+      "chunk_packets": 21200,
+      "cpu": 9.88,
+      "live": 69909806,
+      "online": 5,
+      "phase": "move",
+      "rss": 165679104,
+      "t": 149.095186151
+    },
+    {
+      "chunk_packets": 21200,
+      "cpu": 9.93,
+      "live": 69885923,
+      "online": 5,
+      "phase": "move",
+      "rss": 165679104,
+      "t": 150.095184531
+    },
+    {
+      "chunk_packets": 21200,
+      "cpu": 9.99,
+      "live": 69920468,
+      "online": 5,
+      "phase": "move",
+      "rss": 165679104,
+      "t": 151.095184523
+    },
+    {
+      "chunk_packets": 22589,
+      "cpu": 10.15,
+      "live": 67926549,
+      "online": 5,
+      "phase": "move",
+      "rss": 170889216,
+      "t": 152.097558621
+    },
+    {
+      "chunk_packets": 22589,
+      "cpu": 10.2,
+      "live": 67928234,
+      "online": 5,
+      "phase": "move",
+      "rss": 170889216,
+      "t": 153.097559386
+    },
+    {
+      "chunk_packets": 22589,
+      "cpu": 10.26,
+      "live": 67936695,
+      "online": 5,
+      "phase": "move",
+      "rss": 170889216,
+      "t": 154.097557416
+    },
+    {
+      "chunk_packets": 22589,
+      "cpu": 10.33,
+      "live": 67938786,
+      "online": 5,
+      "phase": "move",
+      "rss": 170893312,
+      "t": 155.097560285
+    },
+    {
+      "chunk_packets": 22589,
+      "cpu": 10.37,
+      "live": 67939481,
+      "online": 5,
+      "phase": "move",
+      "rss": 170893312,
+      "t": 156.097558706
+    },
+    {
+      "chunk_packets": 23914,
+      "cpu": 10.53,
+      "live": 66532695,
+      "online": 5,
+      "phase": "move",
+      "rss": 172195840,
+      "t": 157.099617784
+    },
+    {
+      "chunk_packets": 23914,
+      "cpu": 10.58,
+      "live": 66553204,
+      "online": 5,
+      "phase": "move",
+      "rss": 172195840,
+      "t": 158.09961841
+    },
+    {
+      "chunk_packets": 23914,
+      "cpu": 10.64,
+      "live": 66536417,
+      "online": 5,
+      "phase": "move",
+      "rss": 172195840,
+      "t": 159.099616291
+    },
+    {
+      "chunk_packets": 23914,
+      "cpu": 10.69,
+      "live": 66546162,
+      "online": 5,
+      "phase": "move",
+      "rss": 172195840,
+      "t": 160.099627378
+    },
+    {
+      "chunk_packets": 23914,
+      "cpu": 10.74,
+      "live": 66570615,
+      "online": 5,
+      "phase": "move",
+      "rss": 172195840,
+      "t": 161.099616263
+    },
+    {
+      "chunk_packets": 25239,
+      "cpu": 10.89,
+      "live": 67606134,
+      "online": 5,
+      "phase": "move",
+      "rss": 173953024,
+      "t": 162.101971719
+    },
+    {
+      "chunk_packets": 25239,
+      "cpu": 10.94,
+      "live": 67619207,
+      "online": 5,
+      "phase": "move",
+      "rss": 173961216,
+      "t": 163.101976094
+    },
+    {
+      "chunk_packets": 25239,
+      "cpu": 11.0,
+      "live": 67623058,
+      "online": 5,
+      "phase": "move",
+      "rss": 173961216,
+      "t": 164.101973937
+    },
+    {
+      "chunk_packets": 25239,
+      "cpu": 11.06,
+      "live": 67617807,
+      "online": 5,
+      "phase": "move",
+      "rss": 173961216,
+      "t": 165.101973294
+    },
+    {
+      "chunk_packets": 25239,
+      "cpu": 11.19,
+      "live": 67622198,
+      "online": 5,
+      "phase": "move",
+      "rss": 174026752,
+      "t": 166.10198338
+    },
+    {
+      "chunk_packets": 26541,
+      "cpu": 11.45,
+      "live": 67114681,
+      "online": 5,
+      "phase": "move",
+      "rss": 181235712,
+      "t": 167.106582048
+    },
+    {
+      "chunk_packets": 26564,
+      "cpu": 11.59,
+      "live": 67788450,
+      "online": 5,
+      "phase": "move",
+      "rss": 182239232,
+      "t": 168.106587617
+    },
+    {
+      "chunk_packets": 26564,
+      "cpu": 11.73,
+      "live": 67787281,
+      "online": 5,
+      "phase": "move",
+      "rss": 182280192,
+      "t": 169.106585431
+    },
+    {
+      "chunk_packets": 26564,
+      "cpu": 11.87,
+      "live": 67788248,
+      "online": 5,
+      "phase": "move",
+      "rss": 182480896,
+      "t": 170.106594247
+    },
+    {
+      "chunk_packets": 26564,
+      "cpu": 12.0,
+      "live": 67869640,
+      "online": 5,
+      "phase": "move",
+      "rss": 182542336,
+      "t": 171.107049813
+    },
+    {
+      "chunk_packets": 27699,
+      "cpu": 12.26,
+      "live": 62614291,
+      "online": 5,
+      "phase": "move",
+      "rss": 189730816,
+      "t": 172.190668915
+    },
+    {
+      "chunk_packets": 27889,
+      "cpu": 12.43,
+      "live": 69492713,
+      "online": 5,
+      "phase": "move",
+      "rss": 190545920,
+      "t": 173.190671249
+    },
+    {
+      "chunk_packets": 27889,
+      "cpu": 12.57,
+      "live": 69534641,
+      "online": 5,
+      "phase": "move",
+      "rss": 190554112,
+      "t": 174.190673885
+    },
+    {
+      "chunk_packets": 27889,
+      "cpu": 12.7,
+      "live": 69505798,
+      "online": 5,
+      "phase": "move",
+      "rss": 190570496,
+      "t": 175.190673074
+    },
+    {
+      "chunk_packets": 27889,
+      "cpu": 12.84,
+      "live": 69511203,
+      "online": 5,
+      "phase": "move",
+      "rss": 190586880,
+      "t": 176.190672835
+    },
+    {
+      "chunk_packets": 29118,
+      "cpu": 13.09,
+      "live": 67743447,
+      "online": 5,
+      "phase": "move",
+      "rss": 193650688,
+      "t": 177.220198148
+    },
+    {
+      "chunk_packets": 29214,
+      "cpu": 13.23,
+      "live": 71784132,
+      "online": 5,
+      "phase": "move",
+      "rss": 194633728,
+      "t": 178.220197057
+    },
+    {
+      "chunk_packets": 29214,
+      "cpu": 13.37,
+      "live": 71747114,
+      "online": 5,
+      "phase": "move",
+      "rss": 194658304,
+      "t": 179.220198773
+    },
+    {
+      "chunk_packets": 29214,
+      "cpu": 13.5,
+      "live": 71785785,
+      "online": 5,
+      "phase": "move",
+      "rss": 194658304,
+      "t": 180.220196411
+    },
+    {
+      "chunk_packets": 29214,
+      "cpu": 13.64,
+      "live": 71794876,
+      "online": 5,
+      "phase": "move",
+      "rss": 194691072,
+      "t": 181.220194711
+    },
+    {
+      "chunk_packets": 30434,
+      "cpu": 13.9,
+      "live": 68115885,
+      "online": 5,
+      "phase": "move",
+      "rss": 201650176,
+      "t": 182.236739942
+    },
+    {
+      "chunk_packets": 30539,
+      "cpu": 14.05,
+      "live": 71479983,
+      "online": 5,
+      "phase": "move",
+      "rss": 204259328,
+      "t": 183.236742791
+    },
+    {
+      "chunk_packets": 30539,
+      "cpu": 14.2,
+      "live": 71471002,
+      "online": 5,
+      "phase": "move",
+      "rss": 204263424,
+      "t": 184.236747724
+    },
+    {
+      "chunk_packets": 30539,
+      "cpu": 14.33,
+      "live": 71456941,
+      "online": 5,
+      "phase": "move",
+      "rss": 204275712,
+      "t": 185.236746346
+    },
+    {
+      "chunk_packets": 30539,
+      "cpu": 14.48,
+      "live": 71478318,
+      "online": 5,
+      "phase": "move",
+      "rss": 204279808,
+      "t": 186.236748915
+    },
+    {
+      "chunk_packets": 31752,
+      "cpu": 14.71,
+      "live": 65262732,
+      "online": 5,
+      "phase": "move",
+      "rss": 206204928,
+      "t": 187.240825297
+    },
+    {
+      "chunk_packets": 31864,
+      "cpu": 14.85,
+      "live": 68889801,
+      "online": 5,
+      "phase": "move",
+      "rss": 207650816,
+      "t": 188.240827236
+    },
+    {
+      "chunk_packets": 31864,
+      "cpu": 14.99,
+      "live": 68919671,
+      "online": 5,
+      "phase": "move",
+      "rss": 207650816,
+      "t": 189.240823294
+    },
+    {
+      "chunk_packets": 31864,
+      "cpu": 15.12,
+      "live": 68926208,
+      "online": 5,
+      "phase": "move",
+      "rss": 207654912,
+      "t": 190.240832096
+    },
+    {
+      "chunk_packets": 31864,
+      "cpu": 15.25,
+      "live": 68893340,
+      "online": 5,
+      "phase": "move",
+      "rss": 207654912,
+      "t": 191.240823717
+    },
+    {
+      "chunk_packets": 33129,
+      "cpu": 15.5,
+      "live": 63922367,
+      "online": 5,
+      "phase": "move",
+      "rss": 212963328,
+      "t": 192.24744669
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 15.64,
+      "live": 66763785,
+      "online": 5,
+      "phase": "move",
+      "rss": 213438464,
+      "t": 193.24744306
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 15.77,
+      "live": 66762620,
+      "online": 5,
+      "phase": "move",
+      "rss": 213450752,
+      "t": 194.247445772
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 15.9,
+      "live": 66780943,
+      "online": 5,
+      "phase": "move",
+      "rss": 213450752,
+      "t": 195.247442373
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 16.03,
+      "live": 66774774,
+      "online": 5,
+      "phase": "move",
+      "rss": 213450752,
+      "t": 196.247444024
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 16.16,
+      "live": 66853084,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213450752,
+      "t": 197.249470113
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 16.3,
+      "live": 66865679,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213450752,
+      "t": 198.249472115
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 16.42,
+      "live": 66864812,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213450752,
+      "t": 199.24947004
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 16.55,
+      "live": 66861967,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213450752,
+      "t": 200.249467815
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 16.67,
+      "live": 66874166,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213450752,
+      "t": 201.251495828
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 16.79,
+      "live": 66866315,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213450752,
+      "t": 202.249472793
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 16.92,
+      "live": 66861952,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213450752,
+      "t": 203.249467363
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 17.04,
+      "live": 66878505,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213450752,
+      "t": 204.249475609
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 17.16,
+      "live": 66873290,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213450752,
+      "t": 205.249470981
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 17.26,
+      "live": 66866054,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213450752,
+      "t": 206.249469068
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 17.33,
+      "live": 66879332,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213450752,
+      "t": 207.249464531
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 17.4,
+      "live": 66872213,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213450752,
+      "t": 208.249465825
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 17.48,
+      "live": 66871210,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213344256,
+      "t": 209.249469674
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 17.56,
+      "live": 66883467,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213262336,
+      "t": 210.249466881
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 17.7,
+      "live": 66875851,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213262336,
+      "t": 211.249468136
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 17.83,
+      "live": 66874008,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213262336,
+      "t": 212.249470102
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 17.95,
+      "live": 66883217,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213262336,
+      "t": 213.24989771
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 18.11,
+      "live": 66876054,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213262336,
+      "t": 214.249471973
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 18.23,
+      "live": 66881787,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213262336,
+      "t": 215.249473199
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 18.36,
+      "live": 66891740,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213262336,
+      "t": 216.249470989
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 18.49,
+      "live": 66878981,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213262336,
+      "t": 217.249464391
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 18.62,
+      "live": 66881830,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213262336,
+      "t": 218.249468113
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 18.75,
+      "live": 66894987,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213262336,
+      "t": 219.249430437
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 18.86,
+      "live": 66889648,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213262336,
+      "t": 220.249470317
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 19.0,
+      "live": 66883290,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213262336,
+      "t": 221.249466365
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 19.11,
+      "live": 66895431,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213262336,
+      "t": 222.249470078
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 19.25,
+      "live": 66894144,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213262336,
+      "t": 223.25015901
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 19.38,
+      "live": 66886421,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213262336,
+      "t": 224.249473237
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 19.51,
+      "live": 66897090,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213262336,
+      "t": 225.24946612
+    },
+    {
+      "chunk_packets": 33301,
+      "cpu": 19.63,
+      "live": 66899499,
+      "online": 5,
+      "phase": "after_move",
+      "rss": 213262336,
+      "t": 226.249470436
+    },
+    {
+      "chunk_packets": 34209,
+      "cpu": 20.22,
+      "live": 43043619,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 212545536,
+      "t": 229.849875037
+    },
+    {
+      "chunk_packets": 35215,
+      "cpu": 20.77,
+      "live": 46923873,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 214777856,
+      "t": 233.179033976
+    },
+    {
+      "chunk_packets": 36166,
+      "cpu": 21.31,
+      "live": 44563958,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 215166976,
+      "t": 236.570227765
+    },
+    {
+      "chunk_packets": 37504,
+      "cpu": 21.7,
+      "live": 58310714,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 224321536,
+      "t": 239.770221552
+    },
+    {
+      "chunk_packets": 38829,
+      "cpu": 22.03,
+      "live": 58311140,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 229347328,
+      "t": 242.990553014
+    },
+    {
+      "chunk_packets": 40154,
+      "cpu": 22.37,
+      "live": 58360498,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 231387136,
+      "t": 246.207011885
+    },
+    {
+      "chunk_packets": 41479,
+      "cpu": 22.69,
+      "live": 58352012,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 232964096,
+      "t": 249.363026935
+    },
+    {
+      "chunk_packets": 42804,
+      "cpu": 23.02,
+      "live": 58379554,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 238637056,
+      "t": 252.588505948
+    },
+    {
+      "chunk_packets": 44129,
+      "cpu": 23.32,
+      "live": 58369508,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 244240384,
+      "t": 255.7521168
+    },
+    {
+      "chunk_packets": 45454,
+      "cpu": 23.65,
+      "live": 58375258,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 242696192,
+      "t": 258.95835497
+    },
+    {
+      "chunk_packets": 46779,
+      "cpu": 23.97,
+      "live": 58401590,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 249917440,
+      "t": 262.103221993
+    },
+    {
+      "chunk_packets": 48104,
+      "cpu": 24.26,
+      "live": 58390376,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 237752320,
+      "t": 265.244112971
+    },
+    {
+      "chunk_packets": 49429,
+      "cpu": 24.56,
+      "live": 58418906,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 240861184,
+      "t": 268.465175482
+    },
+    {
+      "chunk_packets": 50754,
+      "cpu": 24.88,
+      "live": 58411072,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 236732416,
+      "t": 271.704022475
+    },
+    {
+      "chunk_packets": 52079,
+      "cpu": 25.21,
+      "live": 58437712,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 241336320,
+      "t": 274.909463871
+    },
+    {
+      "chunk_packets": 53404,
+      "cpu": 25.53,
+      "live": 58419306,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 242327552,
+      "t": 278.101312403
+    },
+    {
+      "chunk_packets": 54729,
+      "cpu": 25.84,
+      "live": 58426858,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 244477952,
+      "t": 281.321475804
+    },
+    {
+      "chunk_packets": 55860,
+      "cpu": 26.24,
+      "live": 51619098,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 237252608,
+      "t": 284.447972035
+    },
+    {
+      "chunk_packets": 56689,
+      "cpu": 26.76,
+      "live": 40059208,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 236744704,
+      "t": 287.888201642
+    },
+    {
+      "chunk_packets": 57577,
+      "cpu": 27.27,
+      "live": 42037887,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 237469696,
+      "t": 291.134669226
+    },
+    {
+      "chunk_packets": 58507,
+      "cpu": 27.82,
+      "live": 43979469,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 237203456,
+      "t": 294.537686118
+    },
+    {
+      "chunk_packets": 59525,
+      "cpu": 28.37,
+      "live": 48912721,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 239833088,
+      "t": 297.887905138
+    },
+    {
+      "chunk_packets": 60485,
+      "cpu": 28.92,
+      "live": 45535290,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 241070080,
+      "t": 301.212525624
+    },
+    {
+      "chunk_packets": 61734,
+      "cpu": 29.49,
+      "live": 55685516,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 245633024,
+      "t": 304.515998638
+    },
+    {
+      "chunk_packets": 62553,
+      "cpu": 30.05,
+      "live": 40245574,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 242540544,
+      "t": 307.997785677
+    },
+    {
+      "chunk_packets": 63698,
+      "cpu": 30.6,
+      "live": 50534254,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 238866432,
+      "t": 311.300336963
+    },
+    {
+      "chunk_packets": 64685,
+      "cpu": 31.15,
+      "live": 44734906,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 238501888,
+      "t": 314.722318963
+    },
+    {
+      "chunk_packets": 65652,
+      "cpu": 31.69,
+      "live": 44586573,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 237531136,
+      "t": 318.177572085
+    },
+    {
+      "chunk_packets": 66677,
+      "cpu": 32.23,
+      "live": 47987541,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 239050752,
+      "t": 321.47122354
+    },
+    {
+      "chunk_packets": 67856,
+      "cpu": 32.77,
+      "live": 53286900,
+      "online": 5,
+      "phase": "reconnect",
+      "rss": 238387200,
+      "t": 324.723869733
+    }
+  ],
+  "started_unix": 1795840695,
+  "totals": {
+    "allocations": 19774957,
+    "chunk_packets": 67856,
+    "disconnects": 150,
+    "logins": 155,
+    "rss_peak": 244563968,
+    "wall_seconds": 324.728222911
+  }
+}

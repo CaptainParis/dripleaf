@@ -1,0 +1,40 @@
+# The server bench against the "dripleaf" tree with Dripleaf's passthrough
+# proxy (`dripleaf-proxy`) on every bot: an attach listener per bot, nobody
+# attached unless a client connects. Same scenario code as builds/dripleaf.
+[package]
+name = "dripleaf-bench"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "dripleaf-bench"
+path = "../../src/main.rs"
+
+[features]
+default = ["api-0-16", "proxy"]
+api-0-11 = []
+api-0-16 = []
+mc-26-2 = []
+proxy = []
+
+[dependencies]
+azalea = { path = "../../trees/dripleaf/azalea" }
+dripleaf-proxy = { path = "../../trees/dripleaf/dripleaf-proxy" }
+tokio = { version = "1", features = ["full"] }
+serde_json = "1"
+libc = "0.2"
+eyre = "0.6"
+
+# same profile as the other builds
+[profile.release]
+opt-level = 3
+debug = 1
+lto = false
+codegen-units = 16
+
+[workspace]
+
+[patch.crates-io]
+simdnbt = { path = "../../trees/dripleaf/vendor/simdnbt" }

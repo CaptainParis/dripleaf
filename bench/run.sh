@@ -4,7 +4,7 @@
 # and write results/RESULTS.md.
 #
 #   ./run.sh            everything
-#   ./run.sh STEP...    only some steps: trees jars build micro worlds server summary
+#   ./run.sh STEP...    only some steps: trees jars build micro worlds server zenith summary
 #
 # Settings (environment variables, defaults in brackets):
 #   WORK        where trees, jars, build output, servers and results go [./work]
@@ -18,6 +18,12 @@
 #   JAVA_1214   java for the 1.21.4 server [java 21 if found, else java]
 #   JAVA_262    java for the 26.2 server (needs 25 or newer) [java]
 #   RESUME      1 to keep server runs that already finished [0]
+#   ZENITH_N    accounts per run in the ZenithProxy comparison [1 5]
+#   ZENITH_ROWS rows of it [plain proxy zenith-java zenith-native]
+#   ZENITH_RECONNECTS_1, ZENITH_RECONNECTS_N  kick cycles with 1 / more accounts [100, 30]
+#   ATTACH_ROWS, ATTACH_CYCLES  the attach bench [direct proxy zenith-java zenith-native, 10]
+#   JAVA_ZENITH java for ZenithProxy's JVM build (21 or newer) [JAVA_1214]
+#   PROXY_BIN   the bench binary with the passthrough proxy, if built elsewhere
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -222,6 +228,244 @@ step_server() {
   done
 }
 
+# ---- the ZenithProxy comparison (step zenith) ----
+#
+# Per account: the same scenario for a plain Dripleaf bot, a Dripleaf bot with
+# its passthrough proxy listening (nobody attached), and ZenithProxy (JVM and
+# native builds), with ZENITH_N accounts each (Dripleaf: one process for all;
+# Zenith: one process per account). Then the attach bench: a scripted client
+# joins each proxy ATTACH_CYCLES times. Every run is in a network namespace
+# with nothing but loopback (unshare -rn), checked before the run.
+ZENITH_VERSION=3.8.2
+ZENITH_JAR_URL=https://github.com/rfresh2/ZenithProxy/releases/download/3.8.2%2Bjava.1.21.4/ZenithProxy.jar
+ZENITH_JAR_SHA256=e1c6590d6b307d0144928f1d6d10e31606659450c5186829694f44bc444d1fd5
+ZENITH_ZIP_URL=https://github.com/rfresh2/ZenithProxy/releases/download/3.8.2%2Blinux.1.21.4/ZenithProxy.zip
+ZENITH_ZIP_SHA256=6aa92f57074018b3afbf67ca9ed966be6b3cee5ddf85a2a842160990486c2dbb
+ZENITH_N=${ZENITH_N:-1 5}
+ZENITH_ROWS=${ZENITH_ROWS:-plain proxy zenith-java zenith-native}
+ZENITH_RECONNECTS_1=${ZENITH_RECONNECTS_1:-100}
+ZENITH_RECONNECTS_N=${ZENITH_RECONNECTS_N:-30}
+ATTACH_ROWS=${ATTACH_ROWS:-direct proxy zenith-java zenith-native}
+ATTACH_CYCLES=${ATTACH_CYCLES:-10}
+JAVA_ZENITH=${JAVA_ZENITH:-$JAVA_1214}
+# the flags ZenithProxy's own launcher starts the JVM build with
+ZENITH_JAVA_OPTS=${ZENITH_JAVA_OPTS:--XX:+IgnoreUnrecognizedVMOptions -XX:+UnlockExperimentalVMOptions -XX:+UseG1GC -Xms32m -XX:MinHeapFreeRatio=10 -XX:MaxHeapFreeRatio=20 -XX:G1PeriodicGCInterval=30000 -XX:TrimNativeHeapInterval=30000 -XX:+PerfDisableSharedMem -Xmx300M}
+ZENITH_NATIVE_OPTS=${ZENITH_NATIVE_OPTS:--Xmx225M}
+# extra scenario options for both drivers, for quick checks only
+# (e.g. "--idle 5 --move-steps 2 --after-move 5")
+ZENITH_SCENARIO_ARGS=${ZENITH_SCENARIO_ARGS:-}
+EXT=$HERE/scripts/external.py
+CLIENT_BIN=$WORK/target/attach-client/release/attach-client
+PLAIN_BIN=$WORK/target/bench-dripleaf/release/dripleaf-bench
+# the bench binary with the passthrough proxy; built from the dripleaf tree's
+# dripleaf-proxy crate unless PROXY_BIN names one built elsewhere
+PROXY_BIN=${PROXY_BIN:-$WORK/target/bench-dripleaf-proxy/release/dripleaf-bench}
+
+sha256_ok() { [ -f "$1" ] && [ "$(sha256sum "$1" | cut -d' ' -f1)" = "$2" ]; }
+
+zenith_get() {
+  mkdir -p "$WORK/zenith/java" "$WORK/zenith/linux"
+  local jar=$WORK/zenith/java/ZenithProxy.jar zip=$WORK/zenith/ZenithProxy-linux.zip
+  if ! sha256_ok "$jar" "$ZENITH_JAR_SHA256"; then
+    log "downloading ZenithProxy $ZENITH_VERSION (JVM build)"
+    curl -fsSL -o "$jar.part" "$ZENITH_JAR_URL"
+    sha256_ok "$jar.part" "$ZENITH_JAR_SHA256" || { echo "sha256 mismatch for $jar"; exit 1; }
+    mv "$jar.part" "$jar"
+  fi
+  if ! sha256_ok "$zip" "$ZENITH_ZIP_SHA256"; then
+    log "downloading ZenithProxy $ZENITH_VERSION (native build)"
+    curl -fsSL -o "$zip.part" "$ZENITH_ZIP_URL"
+    sha256_ok "$zip.part" "$ZENITH_ZIP_SHA256" || { echo "sha256 mismatch for $zip"; exit 1; }
+    mv "$zip.part" "$zip"
+  fi
+  [ -x "$WORK/zenith/linux/ZenithProxy" ] || python3 -I -m zipfile -e "$zip" "$WORK/zenith/linux/"
+  chmod +x "$WORK/zenith/linux/ZenithProxy"
+}
+
+zenith_build() {
+  ln -sfn "$WORK/trees" "$HERE/trees"
+  local b
+  for b in dripleaf attach-client dripleaf-proxy; do
+    if [ "$b" = dripleaf-proxy ]; then
+      # a PROXY_BIN given from outside is used as it is
+      [ "$PROXY_BIN" = "$WORK/target/bench-dripleaf-proxy/release/dripleaf-bench" ] || continue
+      if [ ! -d "$WORK/trees/dripleaf/dripleaf-proxy" ]; then
+        log "no dripleaf-proxy crate in the dripleaf tree: skipping the proxy rows"
+        continue
+      fi
+    fi
+    [ -f "$HERE/builds/$b/Cargo.lock" ] || cp "$WORK/trees/dripleaf/Cargo.lock" "$HERE/builds/$b/Cargo.lock"
+    log "building $b"
+    local t=bench-$b
+    [ "$b" = attach-client ] && t=attach-client
+    (cd "$HERE/builds/$b" && cargo_ build --release -j "$JOBS" --target-dir "$WORK/target/$t")
+  done
+}
+
+# start N ZenithProxy instances of build $2 (zenith-java or zenith-native)
+# for the server at $GAME, in run dir $1; sets ZPIDS ZBINDS ZGCLOGS
+start_zeniths() {
+  local dir=$1 row=$2 n=$3 i zd name bind channel
+  ZPIDS=() ZBINDS=() ZGCLOGS=()
+  channel=$([ "$row" = zenith-java ] && echo java.1.21.4 || echo linux.1.21.4)
+  for i in $(seq 0 $((n - 1))); do
+    name=$(printf 'bench%02d' "$i") zd=$dir/zen$i bind=$(python3 -I "$MC" freeport)
+    python3 -I "$EXT" zenith-config "$zd" "$channel" "$ZENITH_VERSION+$channel" "$name" "$GAME" "$bind"
+    if [ "$row" = zenith-java ]; then
+      # shellcheck disable=SC2086
+      (cd "$zd" && exec "$JAVA_ZENITH" $ZENITH_JAVA_OPTS -Xlog:gc:file="$zd/gc.log":time \
+        -jar "$WORK/zenith/java/ZenithProxy.jar" < /dev/null > "$zd/console.log" 2>&1) &
+      ZGCLOGS+=("$zd/gc.log")
+    else
+      # shellcheck disable=SC2086
+      (cd "$zd" && exec "$WORK/zenith/linux/ZenithProxy" $ZENITH_NATIVE_OPTS < /dev/null > "$zd/console.log" 2>&1) &
+    fi
+    ZPIDS+=($!) ZBINDS+=("$bind")
+    # the same spacing as the bench binary's joins
+    sleep 0.2
+  done
+}
+
+stop_pids() {
+  local p
+  for p in "$@"; do kill "$p" 2>/dev/null || true; done
+  for _ in $(seq 60); do
+    local alive=0
+    for p in "$@"; do kill -0 "$p" 2>/dev/null && alive=1; done
+    [ $alive = 0 ] && return 0
+    sleep 0.5
+  done
+  for p in "$@"; do kill -9 "$p" 2>/dev/null || true; done
+}
+
+# a fresh run dir with the world, the namespace check, and the server
+zenith_prepare() {
+  local name=$1 dir=$WORK/servers/$1
+  rm -rf "$dir"; mkdir -p "$dir" "$RESULTS/raw"
+  cp -a "$WORK/worlds/1.21.4/world" "$dir/world"
+  if ! python3 -I "$EXT" netcheck > "$RESULTS/raw/$name.netcheck" 2>&1; then
+    cat "$RESULTS/raw/$name.netcheck"
+    echo "outbound traffic is not blocked in the namespace; not running $name"
+    exit 1
+  fi
+  start_server "$dir" 1.21.4
+}
+
+zenith_finish() {
+  local name=$1 rc=$2 dir=$WORK/servers/$1 i
+  stop_server
+  echo "$rc" > "$RESULTS/raw/$name.exit"
+  cp "$dir/console.log" "$RESULTS/raw/$name.console.log"
+  for i in "$dir"/zen*; do
+    [ -d "$i" ] || continue
+    cp "$i/gc.log" "$RESULTS/raw/$name.$(basename "$i").gc.log" 2>/dev/null || true
+  done
+  log "run $name exit $rc"
+  rm -rf "$dir/world"
+}
+
+# one steady-state run (inside the namespace): row $1, $2 accounts, repeat $3
+zenith_one() {
+  local row=$1 n=$2 rep=$3 name=steady-$1-n$2-r$3 dir=$WORK/servers/steady-$1-n$2-r$3 rc=0 reconnects
+  reconnects=$([ "$n" = 1 ] && echo "$ZENITH_RECONNECTS_1" || echo "$ZENITH_RECONNECTS_N")
+  log "steady-state run $name"
+  zenith_prepare "$name"
+  case $row in
+    plain|proxy)
+      local bin=$PLAIN_BIN build=dripleaf extra=()
+      if [ "$row" = proxy ]; then
+        # an empty allow file: the listeners are up, nobody may attach
+        : > "$dir/allow.txt"
+        bin=$PROXY_BIN build=dripleaf-proxy
+        extra=(--attach-allow "$dir/allow.txt" --attach-port "$(python3 -I "$MC" freeport)")
+      fi
+      # shellcheck disable=SC2086
+      timeout 3600 "$bin" --build "$build" --mc 1.21.4 --n "$n" --rep "$rep" \
+        --server "127.0.0.1:$GAME" --rcon "127.0.0.1:$RCON" --rcon-password bench \
+        --reconnects "$reconnects" --spots "$SPOTS" --spot-x0 "$SPOT_X0" --spot-spacing "$SPOT_SPACING" \
+        "${extra[@]}" $ZENITH_SCENARIO_ARGS --out "$RESULTS/raw/$name.json" \
+        > "$dir/bench.stdout" 2> "$RESULTS/raw/$name.log" || rc=$?
+      ;;
+    zenith-java|zenith-native)
+      start_zeniths "$dir" "$row" "$n"
+      local names
+      names=$(for i in $(seq 0 $((n - 1))); do printf 'bench%02d\n' "$i"; done | paste -sd,)
+      # shellcheck disable=SC2086
+      timeout 3600 python3 -I "$EXT" scenario --pids "$(IFS=,; echo "${ZPIDS[*]}")" --names "$names" \
+        --rcon "$RCON" --out "$RESULTS/raw/$name.json" --build "$row" --rep "$rep" \
+        --reconnects "$reconnects" --spots "$SPOTS" --spot-x0 "$SPOT_X0" --spot-spacing "$SPOT_SPACING" \
+        --gclogs "$(IFS=,; echo "${ZGCLOGS[*]}")" $ZENITH_SCENARIO_ARGS 2> "$RESULTS/raw/$name.log" || rc=$?
+      stop_pids "${ZPIDS[@]}"
+      ;;
+  esac
+  zenith_finish "$name" "$rc"
+}
+
+# one attach run (inside the namespace): row $1, repeat $2
+attach_one() {
+  local row=$1 rep=$2 name=attach-$1-r$2 dir=$WORK/servers/attach-$1-r$2 rc=0 target account=bench00 pids=""
+  log "attach run $name"
+  zenith_prepare "$name"
+  local bot=""
+  case $row in
+    direct)
+      # the reference: the client joins the server itself
+      target=127.0.0.1:$GAME account=""
+      ;;
+    proxy)
+      local port
+      port=$(python3 -I "$MC" freeport)
+      python3 -I "$EXT" offline-uuid attach00 > "$dir/allow.txt"
+      "$PROXY_BIN" --build dripleaf-proxy --mc 1.21.4 --n 1 --rep "$rep" \
+        --server "127.0.0.1:$GAME" --rcon "127.0.0.1:$RCON" --rcon-password bench \
+        --settle 5 --idle 0 --move-steps 0 --after-move 0 --reconnects 0 --hold 7200 \
+        --attach-allow "$dir/allow.txt" --attach-port "$port" --out "$RESULTS/raw/$name.bot.json" \
+        > "$dir/bench.stdout" 2> "$dir/bot.log" &
+      bot=$! target=127.0.0.1:$port pids=$bot
+      ;;
+    zenith-java|zenith-native)
+      start_zeniths "$dir" "$row" 1
+      target=127.0.0.1:${ZBINDS[0]} pids=${ZPIDS[0]}
+      ;;
+  esac
+  timeout 1800 "$CLIENT_BIN" --target "$target" --rcon "127.0.0.1:$RCON" --rcon-password bench \
+    --account "$account" --name attach00 --label "$row" --rep "$rep" --cycles "$ATTACH_CYCLES" \
+    --pids "$pids" --view "$VIEW" --out "$RESULTS/raw/$name.json" 2> "$RESULTS/raw/$name.log" || rc=$?
+  [ -n "$bot" ] && stop_pids "$bot"
+  [ "$row" = zenith-java ] || [ "$row" = zenith-native ] && stop_pids "${ZPIDS[@]}"
+  zenith_finish "$name" "$rc"
+}
+
+# run "$@" in a new network namespace that has only loopback
+in_netns() {
+  ${SERVER_LOCK:+flock "$SERVER_LOCK"} unshare -rn "$0" _netns "$@"
+}
+
+zenith_done() { [ "${RESUME:-0}" = 1 ] && [ "$(cat "$RESULTS/raw/$1.exit" 2>/dev/null)" = 0 ]; }
+
+step_zenith() {
+  zenith_get
+  zenith_build
+  local rep n row have_proxy=1
+  [ -x "$PROXY_BIN" ] || { have_proxy=0; log "no proxy bench binary at $PROXY_BIN: proxy rows skipped"; }
+  for rep in $(seq "$REPS"); do
+    for n in $ZENITH_N; do
+      for row in $ZENITH_ROWS; do
+        [ "$row" = proxy ] && [ $have_proxy = 0 ] && continue
+        zenith_done "steady-$row-n$n-r$rep" && { log "keeping steady-$row-n$n-r$rep"; continue; }
+        in_netns zenith_one "$row" "$n" "$rep"
+      done
+    done
+  done
+  for rep in $(seq "$REPS"); do
+    for row in $ATTACH_ROWS; do
+      [ "$row" = proxy ] && [ $have_proxy = 0 ] && continue
+      zenith_done "attach-$row-r$rep" && { log "keeping attach-$row-r$rep"; continue; }
+      in_netns attach_one "$row" "$rep"
+    done
+  done
+}
+
 step_machine() {
   mkdir -p "$RESULTS"
   {
@@ -234,6 +478,8 @@ step_machine() {
     for b in "${BUILDS[@]}"; do echo "rustc_$b=$(rustc "+$(tc_of "$b")" -V)"; done
     echo "java_1.21.4=$("$JAVA_1214" -version 2>&1 | head -1)"
     echo "java_26.2=$("$JAVA_262" -version 2>&1 | head -1)"
+    echo "java_zenith=$("$JAVA_ZENITH" -version 2>&1 | head -1)"
+    echo "zenith=$ZENITH_VERSION (java.1.21.4 and linux.1.21.4 builds)"
     for b in "${BUILDS[@]}"; do echo "rev_$b=$(git -C "$WORK/trees/$b" rev-parse --short HEAD 2>/dev/null)"; done
   } > "$RESULTS/machine.txt"
 }
@@ -246,10 +492,11 @@ step_summary() {
 case "${1:-}" in
   _one) run_one "$2" "$3" "$4"; exit ;;
   _world) world_one "$2"; exit ;;
+  _netns) shift; ip link set lo up; "$@"; exit ;;
 esac
 
 steps=("$@")
-[ ${#steps[@]} -gt 0 ] || steps=(trees jars build micro worlds server summary)
+[ ${#steps[@]} -gt 0 ] || steps=(trees jars build micro worlds server zenith summary)
 t0=$(date +%s)
 for s in "${steps[@]}"; do
   log "step $s"

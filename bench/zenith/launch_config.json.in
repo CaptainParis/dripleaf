@@ -1,0 +1,9 @@
+{
+  "auto_update": false,
+  "auto_update_launcher": false,
+  "release_channel": "@CHANNEL@",
+  "version": "@VERSION@",
+  "local_version": "@VERSION@",
+  "repo_owner": "rfresh2",
+  "repo_name": "ZenithProxy"
+}

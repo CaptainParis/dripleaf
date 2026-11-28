@@ -48,6 +48,61 @@ land), peaceful, spawn protection off, no mob spawning, no day and weather
 cycle. The chunks around every spot are generated before any run, so the
 server only loads them from disk during the bench.
 
+### ZenithProxy comparison
+
+`./run.sh zenith` compares a Dripleaf account with a
+[ZenithProxy](https://github.com/rfresh2/ZenithProxy) account (release 3.8.2
+for 1.21.4, AGPL-3.0, downloaded from its GitHub releases and checked by
+SHA-256). Zenith runs one account per process, so one account is the unit.
+There are two parts.
+
+**Steady state.** The server-run scenario above (idle, moving, after moving,
+kicks), with 1 account and with 5 (`ZENITH_N`), for four rows:
+
+- `plain`: the bench binary (dripleaf build), all accounts in one process;
+- `proxy`: the same binary with Dripleaf's passthrough proxy
+  (`dripleaf-proxy`) on every bot: an attach listener per account, nobody
+  attached. The proxy keeps one plugin per app, so each bot runs in an app of
+  its own here (the plain row has one app for all bots);
+- `zenith-java`: ZenithProxy's JVM build, one process per account, started
+  with the JVM flags of Zenith's own launcher (`-Xmx300M`, G1);
+- `zenith-native`: ZenithProxy's GraalVM native build, one process per
+  account, with `-Xmx225M` as its launcher does.
+
+The Dripleaf rows measure themselves as in the server run. The Zenith rows
+are driven by `scripts/external.py`, which runs the same phases and RCON
+commands and reads RSS and CPU time of the Zenith processes from `/proc`
+(summed over the processes). For the JVM build it also reads the heap from a
+GC log. Zenith reconnects by itself after a kick (`autoReconnect`, 1 s
+delay); a cycle ends when RCON `list` shows every account again, as above.
+With 1 account the loop runs 100 kicks (`ZENITH_RECONNECTS_1`), with more
+accounts 30 (`ZENITH_RECONNECTS_N`).
+
+**Passthrough handover.** A scripted client (`src/attach_client.rs`, a plain
+1.21.4 protocol client on the dripleaf tree's protocol crate) joins the proxy
+while its account stands in the world, 10 times (`ATTACH_CYCLES`). Each time
+it measures the time from the TCP connect to the game login packet, its own
+position, the first chunk and the last chunk; the bytes it receives; whether
+what it gets matches (chunks against the square of the view, its position
+against the server's, two inventory slots filled by RCON); and the proxy
+process's RSS and CPU time during the attach and in the 10 s after it leaves.
+After it leaves it checks that the account is still on the server. The same
+client also joins the server directly, as a reference for what vanilla sends
+(`direct`). The rows are `direct`, `proxy` (the bench binary with the proxy,
+1 account), `zenith-java` and `zenith-native`.
+
+Zenith's configuration is in `zenith/` (an offline account, the local
+server, no Discord, no database, no plugins, no auto-update, no update or
+queue checks, offline clients allowed, whitelist and spectators off, the
+modules that act on their own turned off, skylight sent as the server sent
+it). None of Zenith's features for one particular public server are used.
+
+**Network.** Every run of this step (the server, Zenith, the bots and the
+client) runs in a new network namespace that has only loopback
+(`unshare -rn`). Before each run, `scripts/external.py netcheck` tries
+outbound connections from inside and the run stops unless they all fail; its
+output is kept next to the results (`*.netcheck`).
+
 ### Micro benches
 
 Two kinds:
@@ -78,7 +133,15 @@ the micro benches, generates the worlds, runs the server bench, and writes
 `work/results/RESULTS.md` with the raw JSON next to it in `work/results/raw`.
 
 You can run single steps: `./run.sh build server summary`. Steps are
-`trees jars build micro worlds server summary`.
+`trees jars build micro worlds server zenith summary`.
+
+The `zenith` step also needs `unshare` (from util-linux) with unprivileged
+user namespaces enabled, `ip` (iproute2), and Java 21 or newer for Zenith's
+JVM build (`JAVA_ZENITH`, the 1.21.4 server's Java by default). It builds
+`builds/attach-client` and `builds/dripleaf-proxy`; the latter needs the
+`dripleaf-proxy` crate in the dripleaf tree. With a tree that doesn't have it
+the `proxy` rows are skipped; `PROXY_BIN` can name a proxy bench binary built
+elsewhere. Everyone can rerun every row.
 
 Settings are environment variables; see the top of `run.sh`. The common ones:
 `WORK` (where everything goes), `REPO` (a clone that has all three revisions;
@@ -106,9 +169,12 @@ Measured on a 32-thread desktop that was also doing other work:
   A 20-bot run takes about 10 minutes (the 0.11 one about 24 minutes, because
   its bots get disconnected and rejoin several times per cycle, see the
   results), a 1-bot run about 4 minutes.
+- the `zenith` step: about 2 hours 40 minutes of server runs (16 steady-state
+  runs of 5 to 12 minutes and 8 attach runs of about 3 minutes), plus any
+  time spent waiting for the server lock
 
-`RESUME=1 ./run.sh server` keeps server runs that already finished, so an
-interrupted run can go on where it stopped.
+`RESUME=1 ./run.sh server` (or `zenith`) keeps server runs that already
+finished, so an interrupted run can go on where it stopped.
 
 ## Notes on reading the numbers
 
@@ -130,12 +196,19 @@ interrupted run can go on where it stopped.
 
 - `src/main.rs`: the scenario, sampling and JSON output (same for all builds)
 - `src/adapter_0_11.rs`, `src/adapter_0_16.rs`: the per-API code
+- `src/proxy.rs`: the passthrough proxy on the bench's bots (`proxy` feature)
+- `src/attach_client.rs`: the scripted player of the attach bench
 - `benches/shared.rs`: the micro benches that are the same in every build
 - `builds/<build>/Cargo.toml`: one manifest per build; each points at
   `trees/<build>` and turns on the right adapter
 - `scripts/mc.py`: RCON, server start checks, world generation
 - `scripts/micro.sh`: runs a tree's Criterion benches
+- `scripts/external.py`: the scenario for bots in other processes (Zenith),
+  Zenith's config files, the network check
 - `scripts/summarize.py`: writes `RESULTS.md`
+- `zenith/`: templates of Zenith's `config.json` and `launch_config.json`
+- `builds/dripleaf-proxy`, `builds/attach-client`: the proxy bench binary
+  and the attach client
 - `patches/upstream-1.21.4-manifest.patch`: the v0.11.0 tag asks for version
   0.10.0 of a few of its own crates and doesn't build as tagged; this only
   fixes those version strings
