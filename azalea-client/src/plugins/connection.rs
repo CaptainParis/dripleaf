@@ -296,14 +296,20 @@ fn read_one_packet(
     }
 }
 
-fn poll_all_writer_tasks(mut conn_query: Query<&mut RawConnection>) {
-    for mut conn in conn_query.iter_mut() {
+fn poll_all_writer_tasks(mut conn_query: Query<(&mut RawConnection, Option<&ConnectionSocket>)>) {
+    for (mut conn, socket) in conn_query.iter_mut() {
         if let Some(net_conn) = &mut conn.network {
             // this needs to be done at some point every update to make sure
             // packets are actually sent to the network
 
             if net_conn.poll_writer().is_some() {
-                // means the writer task ended
+                // means the writer task ended, and dropping its write half
+                // sent a FIN. Shut down both halves, as `close_for_fault`
+                // does. Otherwise the read half stays open while the program
+                // holds a duplicate of the socket.
+                if let Some(s) = socket {
+                    let _ = s.0.shutdown(std::net::Shutdown::Both);
+                }
                 let reason = net_conn.writer.abort_reason();
                 conn.network = None;
                 conn.is_alive = false;

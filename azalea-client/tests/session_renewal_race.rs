@@ -831,3 +831,51 @@ fn a_whisper_behind_held_human_chat_goes_at_once() {
         );
     }
 }
+
+/// A bot command that reaches the chat handler while the gameplay gate is on
+/// is dropped before it is signed. It uses no chain index or last-seen
+/// update, so the server accepts the human's next signed message.
+#[test]
+fn a_gated_bot_whisper_spends_nothing_of_the_chain() {
+    use azalea_client::attach_hooks::GameplayGate;
+    let _lock = init();
+    let mut harness = Harness::new();
+    let me = harness.sim.entity;
+    let sent = |h: &Harness| {
+        h.sim
+            .app
+            .world()
+            .get::<ChatSigningSession>(me)
+            .unwrap()
+            .messages_sent
+    };
+    let before = sent(&harness);
+    // the gate goes on between the bot's GameTick, which wrote the event, and
+    // the next Update
+    harness.say(ChatKind::Command, "msg Bot2 hello 01J0000000", Origin::Bot);
+    harness
+        .sim
+        .app
+        .world_mut()
+        .entity_mut(me)
+        .insert(GameplayGate::default());
+    harness.frames(Duration::from_millis(100));
+    let gate = harness.sim.app.world().get::<GameplayGate>(me).unwrap();
+    assert_eq!(
+        gate.dropped.values().sum::<u64>(),
+        1,
+        "the gate counts the dropped command"
+    );
+    assert_eq!(sent(&harness), before, "no chain index spent");
+    harness.until(SESSION_SETTLE * 2 + Duration::from_millis(500));
+    harness.say(ChatKind::Message, "hello from the human", Origin::Proxy);
+    harness.frames(Duration::from_millis(200));
+    let wire = harness.sent();
+    assert!(
+        !wire
+            .iter()
+            .any(|s| matches!(s.packet, ServerboundGamePacket::ChatCommandSigned(_)))
+    );
+    let r = refused(&paper(&wire, harness.epoch, PAPER_LAG, true));
+    assert!(r.is_empty(), "Paper refuses: {r:#?}");
+}

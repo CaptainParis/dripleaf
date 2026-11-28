@@ -68,8 +68,13 @@ fn uncached_packed_signature_closes_like_vanilla() {
     // an id the cache doesn't have: closed
     simulation.receive_packet(chat(3, vec![PackedMessageSignature::Id(100)]));
     simulation.tick();
-    simulation.tick();
+    // the close removes the chat state in the next frame
     assert_eq!(tracked(&simulation), 2, "not tracked");
+    simulation.tick();
+    assert!(
+        !simulation.has_component::<SecureChatState>(),
+        "the chat state outlived the connection"
+    );
     let d = disconnects.lock().clone();
     assert_eq!(d.len(), 1, "{d:?}");
     assert!(

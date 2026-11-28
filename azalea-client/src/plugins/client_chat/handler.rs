@@ -78,8 +78,13 @@ pub enum SessionView {
 /// What the hold needs to know about one client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClientView {
-    /// The entity still exists.
+    /// The entity and its connection still exist. Held chat of a closed
+    /// connection is dropped, because the next connection would send it
+    /// unsigned and without the gameplay gate.
     pub exists: bool,
+    /// The gameplay gate is on. Bot chat is then dropped instead of sent, so
+    /// it raises no command fence.
+    pub gated: bool,
     /// In game (has its secure chat state; not in configuration).
     pub in_game: bool,
     pub session: SessionView,
@@ -172,7 +177,8 @@ impl ChatHold {
                     break;
                 };
                 if v.in_game {
-                    if k == ChatKind::Command && v.session != SessionView::None {
+                    let gated_bot = o == Origin::Bot && v.gated;
+                    if k == ChatKind::Command && v.session != SessionView::None && !gated_bot {
                         self.fence.insert(*e, now + COMMAND_SETTLE);
                     }
                     out.push((*e, c, k, o));
@@ -200,6 +206,12 @@ impl ChatHold {
         v: ClientView,
         now: std::time::Instant,
     ) -> Option<OutgoingChat> {
+        // A bot message under the gate is returned at once and then dropped.
+        // It raises no fence, because the server never gets the command.
+        if origin == Origin::Bot && v.gated {
+            return Some((e, content, kind, origin));
+        }
+
         // Order is kept per client, except that a bot command never queues
         // behind another origin's held chat. After a detach with a human's
         // chat still held, bot commands are not delayed, and that chat waits
@@ -283,6 +295,8 @@ pub fn handle_send_chat_kind_event(
         Option<&CommandTree>,
     )>,
     #[cfg(feature = "online-mode")] mut held: Local<ChatHold>,
+    mut gates: Query<&mut crate::attach_hooks::GameplayGate>,
+    #[cfg(feature = "online-mode")] conns: Query<(), With<crate::connection::RawConnection>>,
 ) {
     // Signed chat right after a chat session update waits until the server
     // has surely applied it (`SESSION_SETTLE`). Order is kept per client
@@ -293,7 +307,8 @@ pub fn handle_send_chat_kind_event(
     {
         let now = std::time::Instant::now();
         let view = |e: Entity| ClientView {
-            exists: chat.get(e).is_ok(),
+            exists: chat.get(e).is_ok() && conns.contains(e),
+            gated: gates.contains(e),
             in_game: chat.get(e).is_ok_and(|(s, _)| s.is_some()),
             session: match signing.get(e) {
                 Err(_) => SessionView::None,
@@ -341,6 +356,21 @@ pub fn handle_send_chat_kind_event(
     );
 
     for (entity, raw, kind, origin) in todo {
+        // The gameplay gate drops every bot chat packet. Drop the message
+        // here instead, before it is signed. A signed message would use a
+        // chain index and a last-seen update that the server never gets, and
+        // the server would refuse the next signed message. It is counted the
+        // way the gate counts it.
+        if origin == Origin::Bot
+            && let Ok(mut gate) = gates.get_mut(entity)
+        {
+            let name = match kind {
+                ChatKind::Message => "chat",
+                ChatKind::Command => "chat_command",
+            };
+            *gate.dropped.entry(name).or_default() += 1;
+            continue;
+        }
         let event = SendChatKindEvent {
             entity,
             content: raw,
@@ -493,6 +523,7 @@ mod tests {
     }
     const UNSETTLED: ClientView = ClientView {
         exists: true,
+        gated: false,
         in_game: true,
         session: SessionView::Unsettled,
     };
@@ -504,6 +535,85 @@ mod tests {
         session: SessionView::None,
         ..UNSETTLED
     };
+
+    /// Bot chat under the gameplay gate is dropped, so it raises no command
+    /// fence, whether it is sent at once or released from the queue. A
+    /// human's signed chat right after it isn't held.
+    #[test]
+    fn a_gated_bot_command_raises_no_fence() {
+        let gated = ClientView {
+            gated: true,
+            ..SETTLED
+        };
+        let t = std::time::Instant::now();
+        let mut h = ChatHold::default();
+        assert!(
+            h.offer(
+                e(1),
+                "msg P x".into(),
+                ChatKind::Command,
+                Origin::Bot,
+                true,
+                gated,
+                t
+            )
+            .is_some()
+        );
+        assert!(
+            h.offer(
+                e(1),
+                "hi".into(),
+                ChatKind::Message,
+                Origin::Proxy,
+                true,
+                gated,
+                t
+            )
+            .is_some(),
+            "the human's chat is not fenced"
+        );
+        // held before the gate came on, then released under it
+        let mut h = ChatHold::default();
+        assert!(
+            h.offer(
+                e(1),
+                "a".into(),
+                ChatKind::Message,
+                Origin::Bot,
+                true,
+                UNSETTLED,
+                t
+            )
+            .is_none()
+        );
+        assert!(
+            h.offer(
+                e(1),
+                "msg P x".into(),
+                ChatKind::Command,
+                Origin::Bot,
+                true,
+                UNSETTLED,
+                t
+            )
+            .is_none()
+        );
+        let (out, dropped) = h.release(t, &|_| gated);
+        assert_eq!((out.len(), dropped), (2, 0));
+        assert!(
+            h.offer(
+                e(1),
+                "hi".into(),
+                ChatKind::Message,
+                Origin::Proxy,
+                true,
+                gated,
+                t
+            )
+            .is_some(),
+            "no fence from the released gated command"
+        );
+    }
 
     fn names(v: &[OutgoingChat]) -> Vec<&str> {
         v.iter().map(|(_, c, _, _)| c.as_str()).collect()
@@ -717,6 +827,7 @@ mod tests {
         );
         let gone = ClientView {
             exists: false,
+            gated: false,
             in_game: false,
             session: SessionView::None,
         };
