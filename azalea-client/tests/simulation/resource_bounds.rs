@@ -460,7 +460,46 @@ fn resource_snapshot_reads_the_maps() {
     assert_eq!(c.light_max_chunk, 52 + 16 + 2048, "{c:?}");
     // the second chunk has no light: its 52 kinds only
     assert_eq!(c.light_bytes, 2 * 52 + 16 + 2048, "{c:?}");
+    assert_eq!(r.light_bytes_unique, c.light_bytes);
     assert_eq!(r.worlds, 1);
     assert_eq!(r.worlds_live, 1);
     assert!(r.ecs_entities >= 2);
+}
+
+/// Two clients of one app hold the same chunk of a shared world. It counts in
+/// each client's light numbers, but only once in the app's unique total.
+#[test]
+fn light_bytes_unique_counts_a_shared_chunk_once() {
+    use azalea_client::resources::AppResources;
+
+    let _lock = init();
+    let mut s = Simulation::new(ConnectionProtocol::Game);
+    s.receive_packet(default_login_packet());
+    let b = s.add_client(5678, "other");
+    s.receive_packet_for(b, default_login_packet());
+    s.tick();
+    let pos = ChunkPos::new(0, 0);
+    let mut chunk = make_basic_empty_chunk(pos, SECTIONS);
+    chunk.light_data = light_packet(&[(1, 0x99), (2, 0x12)], &[]);
+    s.receive_packet(chunk.clone());
+    s.receive_packet_for(b, chunk);
+    s.tick();
+    let one = s.chunk(pos).unwrap().read().light.heap_bytes();
+    let packed = azalea_world::chunk::light::ChunkLight::stored_len(
+        light_array(0x12)[..].try_into().unwrap(),
+    );
+    assert_eq!(one, 52 + 2 * 16 + 2048 + packed);
+    let r = AppResources::read(s.app.world_mut());
+    assert_eq!(r.clients.len(), 2);
+    for c in &r.clients {
+        assert_eq!(
+            (c.ring_loaded, c.light_bytes, c.light_max_chunk),
+            (1, one, one),
+            "{c:?}"
+        );
+    }
+    assert_eq!(
+        r.light_bytes_unique, one,
+        "the shared chunk once, not twice"
+    );
 }

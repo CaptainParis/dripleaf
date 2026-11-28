@@ -18,7 +18,11 @@
 //!
 //! [`WeakChunkStorage`]: azalea_world::chunk::storage::WeakChunkStorage
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use azalea_core::{
     decode_errors::{DecodeErrorKind, record_decode_error},
@@ -193,6 +197,9 @@ pub struct ClientResources {
     /// Entries in the shared weak chunk map of the client's world.
     pub weak_map_len: usize,
     /// Heap bytes of the light kept in the ring's chunks.
+    ///
+    /// A chunk that several clients of a shared world hold counts for each of
+    /// them. [`AppResources::light_bytes_unique`] counts it once.
     pub light_bytes: usize,
     /// The most light bytes one of those chunks holds.
     pub light_max_chunk: usize,
@@ -219,6 +226,9 @@ pub struct AppResources {
     pub worlds_live: usize,
     /// ECS entities spawned in the app.
     pub ecs_entities: usize,
+    /// Heap bytes of the light in the chunks of every client's ring. A chunk
+    /// that several clients hold counts once.
+    pub light_bytes_unique: usize,
 }
 
 impl AppResources {
@@ -231,15 +241,25 @@ impl AppResources {
         let ecs_entities = ecs.entities().count_spawned() as usize;
         let mut q = ecs
             .query_filtered::<(Entity, &WorldHolder, Option<&EntityIdIndex>), With<LocalEntity>>();
+        let mut seen = HashSet::new();
+        let mut light_bytes_unique = 0;
         let clients = q
             .iter(ecs)
-            .map(|(player, holder, index)| client_resources(player, holder, index))
+            .map(|(player, holder, index)| {
+                for chunk in holder.partial.read().chunks.chunks().flatten() {
+                    if seen.insert(Arc::as_ptr(chunk)) {
+                        light_bytes_unique += chunk.read().light.heap_bytes();
+                    }
+                }
+                client_resources(player, holder, index)
+            })
             .collect();
         Self {
             clients,
             worlds,
             worlds_live,
             ecs_entities,
+            light_bytes_unique,
         }
     }
 }
