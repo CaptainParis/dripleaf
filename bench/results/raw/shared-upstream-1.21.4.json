@@ -1,0 +1,36 @@
+{
+ "benches": {
+  "shared/physics (200 ticks)": {
+   "mean_hi_ns": 1052158.197785245,
+   "mean_lo_ns": 1037466.0849034633,
+   "mean_ns": 1044579.714903093,
+   "median_ns": 1041647.1655844155
+  },
+  "shared/section_read/global, 15 bits": {
+   "mean_hi_ns": 4200.2882456829675,
+   "mean_lo_ns": 4130.643159444245,
+   "mean_ns": 4164.669436539514,
+   "median_ns": 4122.940173517105
+  },
+  "shared/section_read/hashmap, 6 bits, 40 entries": {
+   "mean_hi_ns": 3599.8801323691887,
+   "mean_lo_ns": 3529.066946679256,
+   "mean_ns": 3563.483691114109,
+   "median_ns": 3536.770127857237
+  },
+  "shared/section_read/linear, 4 bits, 5 entries": {
+   "mean_hi_ns": 3843.0014176559694,
+   "mean_lo_ns": 3662.8010011348097,
+   "mean_ns": 3749.9526634872786,
+   "median_ns": 3621.609933333333
+  },
+  "shared/section_read/single value": {
+   "mean_hi_ns": 168.73638350028403,
+   "mean_lo_ns": 166.7194827880452,
+   "mean_ns": 167.68976138500926,
+   "median_ns": 166.98725590294885
+  }
+ },
+ "build": "upstream-1.21.4",
+ "toolchain": "nightly-2024-12-20"
+}

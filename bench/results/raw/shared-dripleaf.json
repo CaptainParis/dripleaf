@@ -1,0 +1,36 @@
+{
+ "benches": {
+  "shared/physics (200 ticks)": {
+   "mean_hi_ns": 28054659.79,
+   "mean_lo_ns": 26610982.172875002,
+   "mean_ns": 27310425.47,
+   "median_ns": 26982393.25
+  },
+  "shared/section_read/global, 15 bits": {
+   "mean_hi_ns": 4486.960597330395,
+   "mean_lo_ns": 4404.623362015792,
+   "mean_ns": 4443.455086029936,
+   "median_ns": 4392.34056106473
+  },
+  "shared/section_read/hashmap, 6 bits, 40 entries": {
+   "mean_hi_ns": 945.6923720409769,
+   "mean_lo_ns": 930.8273769804985,
+   "mean_ns": 937.7891432169189,
+   "median_ns": 932.2248113234618
+  },
+  "shared/section_read/linear, 4 bits, 5 entries": {
+   "mean_hi_ns": 535.9525450175571,
+   "mean_lo_ns": 527.5577440833441,
+   "mean_ns": 531.7259648323952,
+   "median_ns": 528.0543823964497
+  },
+  "shared/section_read/single value": {
+   "mean_hi_ns": 56.813014286506075,
+   "mean_lo_ns": 56.082876223541035,
+   "mean_ns": 56.44654101360357,
+   "median_ns": 56.66793146239023
+  }
+ },
+ "build": "dripleaf",
+ "toolchain": "nightly-2026-11-19"
+}

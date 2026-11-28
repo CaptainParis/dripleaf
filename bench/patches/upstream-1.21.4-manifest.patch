@@ -1,0 +1,75 @@
+diff --git i/azalea-chat/Cargo.toml w/azalea-chat/Cargo.toml
+index e35bfd04..726e2b19 100644
+--- i/azalea-chat/Cargo.toml
++++ w/azalea-chat/Cargo.toml
+@@ -13,7 +13,7 @@ azalea-buf = ["dep:azalea-buf", "simdnbt"]
+ numbers = ["dep:azalea-registry", "dep:simdnbt"]
+ 
+ [dependencies]
+-azalea-buf = { path = "../azalea-buf", version = "0.10.0", optional = true, features = [
++azalea-buf = { path = "../azalea-buf", version = "0.11.0", optional = true, features = [
+     "serde_json",
+ ] }
+ azalea-language = { path = "../azalea-language", version = "0.11.0+mc1.21.4" }
+diff --git i/azalea-entity/Cargo.toml w/azalea-entity/Cargo.toml
+index 0259b01d..75a2f390 100644
+--- i/azalea-entity/Cargo.toml
++++ w/azalea-entity/Cargo.toml
+@@ -9,7 +9,7 @@ repository = { workspace = true }
+ [dependencies]
+ azalea-block = { path = "../azalea-block", version = "0.11.0+mc1.21.4" }
+ azalea-buf = { path = "../azalea-buf", version = "0.11.0+mc1.21.4" }
+-azalea-chat = { path = "../azalea-chat", version = "0.10.0", features = [
++azalea-chat = { path = "../azalea-chat", version = "0.11.0", features = [
+     "azalea-buf",
+ ] }
+ azalea-core = { path = "../azalea-core", version = "0.11.0+mc1.21.4" }
+diff --git i/azalea-inventory/Cargo.toml w/azalea-inventory/Cargo.toml
+index 6e5a38c6..0a9fd7c5 100644
+--- i/azalea-inventory/Cargo.toml
++++ w/azalea-inventory/Cargo.toml
+@@ -8,7 +8,7 @@ repository = { workspace = true }
+ 
+ [dependencies]
+ azalea-buf = { path = "../azalea-buf", version = "0.11.0+mc1.21.4" }
+-azalea-chat = { path = "../azalea-chat", version = "0.10.0", features = [
++azalea-chat = { path = "../azalea-chat", version = "0.11.0", features = [
+     "azalea-buf",
+ ] }
+ azalea-core = { path = "../azalea-core", version = "0.11.0+mc1.21.4" }
+diff --git i/azalea-protocol/Cargo.toml w/azalea-protocol/Cargo.toml
+index 52c2b696..18767558 100644
+--- i/azalea-protocol/Cargo.toml
++++ w/azalea-protocol/Cargo.toml
+@@ -15,15 +15,15 @@ tracing-subscriber = { workspace = true }
+ async-recursion = { workspace = true }
+ azalea-auth = { path = "../azalea-auth", version = "0.11.0+mc1.21.4" }
+ azalea-block = { path = "../azalea-block", version = "0.11.0+mc1.21.4", default-features = false }
+-azalea-brigadier = { path = "../azalea-brigadier", version = "0.10.0", features = [
++azalea-brigadier = { path = "../azalea-brigadier", version = "0.11.0", features = [
+     "azalea-buf",
+ ] }
+ azalea-buf = { path = "../azalea-buf", version = "0.11.0+mc1.21.4" }
+-azalea-chat = { path = "../azalea-chat", version = "0.10.0", features = [
++azalea-chat = { path = "../azalea-chat", version = "0.11.0", features = [
+     "numbers",
+     "azalea-buf",
+ ] }
+-azalea-core = { path = "../azalea-core", version = "0.10.0", optional = true, features = [
++azalea-core = { path = "../azalea-core", version = "0.11.0", optional = true, features = [
+     "serde",
+ ] }
+ azalea-crypto = { path = "../azalea-crypto", version = "0.11.0+mc1.21.4" }
+diff --git i/azalea-world/Cargo.toml w/azalea-world/Cargo.toml
+index 2cf64682..d6ac3a0b 100644
+--- i/azalea-world/Cargo.toml
++++ w/azalea-world/Cargo.toml
+@@ -13,7 +13,7 @@ criterion = "0.5.1"
+ [dependencies]
+ azalea-block = { path = "../azalea-block", default-features = false, version = "0.11.0+mc1.21.4" }
+ azalea-buf = { path = "../azalea-buf", version = "0.11.0+mc1.21.4" }
+-azalea-core = { path = "../azalea-core", version = "0.10.0", features = [
++azalea-core = { path = "../azalea-core", version = "0.11.0", features = [
+     "bevy_ecs",
+ ] }
+ azalea-registry = { path = "../azalea-registry", version = "0.11.0+mc1.21.4" }

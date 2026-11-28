@@ -1,0 +1,51 @@
+# Build of the server bench against the "dripleaf" tree.
+# The tree is found at ../../trees/dripleaf (run.sh makes that link).
+[package]
+name = "dripleaf-bench"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "dripleaf-bench"
+path = "../../src/main.rs"
+
+[features]
+default = ["api-0-16"]
+api-0-11 = []
+api-0-16 = []
+mc-26-2 = []
+
+[dependencies]
+azalea = { path = "../../trees/dripleaf/azalea" }
+tokio = { version = "1", features = ["full"] }
+serde_json = "1"
+libc = "0.2"
+eyre = "0.6"
+
+[dev-dependencies]
+azalea-core = { path = "../../trees/dripleaf/azalea-core" }
+azalea-world = { path = "../../trees/dripleaf/azalea-world" }
+azalea-registry = { path = "../../trees/dripleaf/azalea-registry" }
+azalea-buf = { path = "../../trees/dripleaf/azalea-buf" }
+criterion = "0.8"
+
+[[bench]]
+name = "shared"
+path = "../../benches/shared.rs"
+harness = false
+
+# same profile for every build
+[profile.release]
+opt-level = 3
+debug = 1
+lto = false
+codegen-units = 16
+
+[workspace]
+
+# the tree's own [patch] (its vendored simdnbt), which a workspace outside
+# the tree doesn't inherit
+[patch.crates-io]
+simdnbt = { path = "../../trees/dripleaf/vendor/simdnbt" }
