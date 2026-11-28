@@ -215,7 +215,9 @@ pub struct LoadedBy(pub HashSet<Entity>);
 /// Clamp every entity's pitch to -90..=90. Writes only a direction that
 /// changes (a NaN compares unequal, so it's written as before), so
 /// `LookDirection` isn't marked changed on every entity every frame.
-pub fn clamp_look_direction(mut query: Query<&mut LookDirection>) {
+/// It only looks at directions written since its last run, including those
+/// of new entities.
+pub fn clamp_look_direction(mut query: Query<&mut LookDirection, Changed<LookDirection>>) {
     for mut look_direction in &mut query {
         let clamped = look_direction.clamped();
         if *look_direction != clamped {
@@ -447,8 +449,26 @@ mod tests {
         // out of range: clamped and marked changed
         assert_ne!(before(&ecs, above), above_written);
         assert_eq!(ecs.get::<LookDirection>(above).unwrap().x_rot(), 90.);
-        // NaN compares unequal: written (with the same NaN), as before
-        assert_ne!(before(&ecs, nan), ticks[2]);
+        // a NaN that wasn't written since the last run isn't looked at, so
+        // it isn't marked changed again
+        assert_eq!(before(&ecs, nan), ticks[2]);
         assert!(ecs.get::<LookDirection>(nan).unwrap().x_rot().is_nan());
+
+        // a written NaN compares unequal to its clamp, so it's written again
+        // (with the same NaN), but only on the next run
+        *ecs.get_mut::<LookDirection>(nan).unwrap() = LookDirection::new(10., f32::NAN);
+        let nan_written = before(&ecs, nan);
+        ecs.clear_trackers();
+        schedule.run(&mut ecs);
+        assert_ne!(before(&ecs, nan), nan_written);
+        assert!(ecs.get::<LookDirection>(nan).unwrap().x_rot().is_nan());
+        let nan_clamped = before(&ecs, nan);
+        ecs.clear_trackers();
+        schedule.run(&mut ecs);
+        assert_eq!(
+            before(&ecs, nan),
+            nan_clamped,
+            "a NaN look rewritten every run"
+        );
     }
 }

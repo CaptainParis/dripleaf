@@ -447,9 +447,16 @@ pub fn jump_from_ground(
     physics.has_impulse = true;
 }
 
+/// Store each entity's position as its old position.
+///
+/// An old position that didn't change isn't written. A write would mark
+/// `Physics` as changed, and `update_last_bounding_box` runs for every
+/// entity with a changed `Physics`, so it would run for still entities too.
 pub fn update_old_position(mut query: Query<(&mut Physics, &Position)>) {
     for (mut physics, position) in &mut query {
-        physics.set_old_pos(*position);
+        if physics.old_position != **position {
+            physics.set_old_pos(*position);
+        }
     }
 }
 
