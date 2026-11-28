@@ -309,6 +309,33 @@ fn entity_cap_drops_farthest_non_players() {
     assert_eq!(decode_errors().capped_entity - capped0, 2);
 }
 
+/// A light array filled with `fill`.
+///
+/// Two values are special. 0x12 starts with a 0x34 byte, and packs to a few
+/// bytes. 0x99 gives seeded noise, which doesn't compress and is kept raw.
+fn light_array(fill: u8) -> Box<[u8]> {
+    match fill {
+        0x99 => {
+            let mut x = 0x9e37_79b9_7f4a_7c15u64;
+            (0..2048)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect()
+        }
+        _ => {
+            let mut a = vec![fill; 2048];
+            if fill == 0x12 {
+                a[0] = 0x34;
+            }
+            a.into()
+        }
+    }
+}
+
 fn light_packet(
     sky: &[(usize, u8)],
     empty_sky: &[usize],
@@ -321,11 +348,7 @@ fn light_packet(
     let mut arrays = Vec::new();
     for &(k, fill) in sky {
         mask.set(k);
-        let mut a = vec![fill; 2048];
-        if fill == 0x12 {
-            a[0] = 0x34;
-        }
-        arrays.push(a.into_boxed_slice());
+        arrays.push(light_array(fill));
     }
     for &k in empty_sky {
         empty.set(k);
@@ -345,7 +368,7 @@ fn light_packet(
 fn light_kept_per_chunk_and_dropped_with_it() {
     use azalea_core::decode_errors::decode_errors;
     use azalea_protocol::packets::game::ClientboundLightUpdate;
-    use azalea_world::chunk::light::LightSection;
+    use azalea_world::chunk::light::{ChunkLight, LightLayer::Sky, LightSection};
 
     let _lock = init();
     let mut s = Simulation::new(ConnectionProtocol::Game);
@@ -357,13 +380,16 @@ fn light_kept_per_chunk_and_dropped_with_it() {
     s.receive_packet(chunk);
     s.tick();
     let light = s.chunk(pos).unwrap().read().light.clone();
-    assert_eq!(light.sky.len(), 26);
-    assert_eq!(light.sky[0], LightSection::Zero);
-    assert!(matches!(light.sky[1], LightSection::Data(_)));
-    assert_eq!(light.sky[1].bytes().unwrap()[0], 0x34);
-    assert_eq!(light.sky[2], LightSection::Empty);
-    assert_eq!(light.sky[25], LightSection::Full);
+    assert_eq!(light.sections(), 26);
+    assert_eq!(light.kind(Sky, 0), LightSection::Zero);
+    assert_eq!(light.kind(Sky, 1), LightSection::Data);
+    assert_eq!(light.bytes(Sky, 1).unwrap()[0], 0x34);
+    assert_eq!(light.kind(Sky, 2), LightSection::Empty);
+    assert_eq!(light.kind(Sky, 25), LightSection::Full);
     assert_eq!(light.data_sections(), 1);
+    let packed = ChunkLight::stored_len(light_array(0x12)[..].try_into().unwrap());
+    assert!(packed < 2048, "{packed}");
+    assert_eq!(light.heap_bytes(), 52 + 16 + packed);
 
     s.receive_packet(ClientboundLightUpdate {
         x: pos.x,
@@ -372,9 +398,9 @@ fn light_kept_per_chunk_and_dropped_with_it() {
     });
     s.tick();
     let light = s.chunk(pos).unwrap().read().light.clone();
-    assert_eq!(light.sky[1], LightSection::Full);
+    assert_eq!(light.kind(Sky, 1), LightSection::Full);
     assert_eq!(
-        light.sky[2],
+        light.kind(Sky, 2),
         LightSection::Empty,
         "unnamed sections unchanged"
     );
@@ -410,7 +436,8 @@ fn resource_snapshot_reads_the_maps() {
     s.with_component_mut::<azalea_client::ClientInformation>(|ci| ci.view_distance = 7);
     s.receive_packet(default_login_packet());
     let mut chunk = make_basic_empty_chunk(ChunkPos::new(0, 0), SECTIONS);
-    chunk.light_data = light_packet(&[(1, 0x12)], &[]);
+    // incompressible, so the chunk holds 2048 bytes of light
+    chunk.light_data = light_packet(&[(1, 0x99)], &[]);
     s.receive_packet(chunk);
     s.receive_packet(make_basic_empty_chunk(ChunkPos::new(1, 0), SECTIONS));
     s.tick();
@@ -430,6 +457,9 @@ fn resource_snapshot_reads_the_maps() {
     assert_eq!(c.entities_by_chunk_empty, 0);
     assert_eq!(c.updates_received_unknown, 0);
     assert!(c.light_bytes >= 2048 && c.light_max_chunk >= 2048, "{c:?}");
+    assert_eq!(c.light_max_chunk, 52 + 16 + 2048, "{c:?}");
+    // the second chunk has no light: its 52 kinds only
+    assert_eq!(c.light_bytes, 2 * 52 + 16 + 2048, "{c:?}");
     assert_eq!(r.worlds, 1);
     assert_eq!(r.worlds_live, 1);
     assert!(r.ecs_entities >= 2);

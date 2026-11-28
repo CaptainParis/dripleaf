@@ -7,9 +7,7 @@ use std::io::Cursor;
 
 use azalea::{
     buf::AzBuf,
-    core::{
-        bitset::BitSet, delta::QuantizedVelocity, entity_id::MinecraftEntityId, position::ChunkPos,
-    },
+    core::{delta::QuantizedVelocity, entity_id::MinecraftEntityId, position::ChunkPos},
     entity::{EntityDataItem, EntityMetadataItems},
     protocol::packets::game::{
         ClientboundAddEntity, ClientboundBundleDelimiter, ClientboundGamePacket,
@@ -23,7 +21,7 @@ use azalea::{
     },
     world::{
         Chunk,
-        chunk::light::{ChunkLight, LightSection},
+        chunk::light::{ChunkLight, LightLayer},
     },
 };
 
@@ -33,35 +31,13 @@ pub fn pack_degrees(d: f32) -> i8 {
     ((d * 256. / 360.).floor() as i32) as i8
 }
 
-fn light_layer(sections: &[LightSection]) -> (BitSet, BitSet, Vec<Box<[u8]>>) {
-    // sized to the highest set bit, as vanilla's `BitSet.toLongArray` (no
-    // trailing zero words)
-    let bits =
-        |want: &dyn Fn(&LightSection) -> bool| sections.iter().rposition(want).map_or(0, |i| i + 1);
-    let mut mask = BitSet::new(bits(&|s| {
-        !matches!(s, LightSection::Missing | LightSection::Empty) && s.bytes().is_some()
-    }));
-    let mut empty = BitSet::new(bits(&|s| matches!(s, LightSection::Empty)));
-    let mut arrays = Vec::new();
-    for (i, s) in sections.iter().enumerate() {
-        match s {
-            LightSection::Missing => {}
-            LightSection::Empty => empty.set(i),
-            _ => {
-                if let Some(b) = s.bytes() {
-                    mask.set(i);
-                    arrays.push(b.to_vec().into_boxed_slice());
-                }
-            }
-        }
-    }
-    (mask, empty, arrays)
-}
-
 /// The light part of a chunk packet, as received.
+///
+/// Each mask is as wide as its highest set bit, as in vanilla
+/// ([`ChunkLight::packet_layer`]).
 pub fn light_data(light: &ChunkLight) -> ClientboundLightUpdatePacketData {
-    let (sky_y_mask, empty_sky_y_mask, sky) = light_layer(&light.sky);
-    let (block_y_mask, empty_block_y_mask, block) = light_layer(&light.block);
+    let (sky_y_mask, empty_sky_y_mask, sky) = light.packet_layer(LightLayer::Sky);
+    let (block_y_mask, empty_block_y_mask, block) = light.packet_layer(LightLayer::Block);
     ClientboundLightUpdatePacketData {
         sky_y_mask,
         block_y_mask,
@@ -279,23 +255,28 @@ mod tests {
     /// `[]` where the replay's was `[0]`).
     #[test]
     fn light_masks_have_no_trailing_zero_words() {
-        use super::{AzBuf, BitSet, LightSection};
+        use super::{AzBuf, ChunkLight, LightLayer};
         let enc = |b: &BitSet| {
             let mut v = Vec::new();
             b.azalea_write(&mut v).unwrap();
             v
         };
-        let none = vec![LightSection::Missing; 26];
-        let (mask, empty, arrays) = super::light_layer(&none);
+        let none = ChunkLight::new(24);
+        let l = super::light_data(&none);
+        let (mask, empty, arrays) = (l.sky_y_mask, l.empty_sky_y_mask, l.sky_updates);
         assert_eq!(
             (enc(&mask), enc(&empty), arrays.len()),
             (vec![0], vec![0], 0)
         );
-        let mut some = vec![LightSection::Missing; 26];
-        some[0] = LightSection::Empty;
-        some[1] = LightSection::Empty;
-        some[2] = LightSection::Empty;
-        let (mask, empty, _) = super::light_layer(&some);
+        let mut some = ChunkLight::new(24);
+        let mut first_three = BitSet::new(26);
+        for k in 0..3 {
+            first_three.set(k);
+        }
+        some.apply(LightLayer::Sky, &BitSet::new(0), &first_three, &[])
+            .unwrap();
+        let l = super::light_data(&some);
+        let (mask, empty) = (l.sky_y_mask, l.empty_sky_y_mask);
         assert_eq!(enc(&mask), vec![0], "no array: an empty long array");
         assert_eq!(enc(&empty), {
             let mut v = vec![1];
@@ -305,8 +286,10 @@ mod tests {
     }
 
     use azalea::{
-        core::position::ChunkBlockPos, protocol::packets::game::ClientboundGamePacket,
-        registry::builtin::BlockEntityKind, world::chunk::light::LightLayer,
+        core::{bitset::BitSet, position::ChunkBlockPos},
+        protocol::packets::game::ClientboundGamePacket,
+        registry::builtin::BlockEntityKind,
+        world::chunk::light::LightLayer,
     };
 
     use super::*;
@@ -508,7 +491,7 @@ mod tests {
                 &l.sky_updates,
             )
             .unwrap();
-        assert_eq!(light.sky, chunk.light.sky);
+        assert_eq!(light, chunk.light);
         assert_eq!(back.chunk_data.block_entities.len(), 1);
         let be = &back.chunk_data.block_entities[0];
         assert_eq!(
