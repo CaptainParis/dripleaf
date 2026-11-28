@@ -1,0 +1,242 @@
+//! A copy of the blocks near a point, as a [`World`] of its own. Physics
+//! prediction steps on it without holding the live world's lock.
+//!
+//! [`World::snapshot`] copies whole chunk columns (every section) in a square
+//! around a block. A read of a column outside the square returns nothing (air
+//! to collisions, like an unloaded chunk) and is recorded
+//! ([`Snapshot::read_outside`]). A reader that read nothing outside saw
+//! exactly the blocks of the source world, whatever it read and why.
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+use azalea_core::position::{BlockPos, ChunkPos};
+use nohash_hasher::IntMap;
+use parking_lot::RwLock;
+
+use crate::{
+    Chunk, ChunkStorage, World,
+    chunk::{WorldBlockWrites, storage::ChunkStorageTrait, unowned_block_writes},
+};
+
+/// The chunk storage of a [`World::snapshot`]. It owns its chunks through
+/// strong references, unlike
+/// [`WeakChunkStorage`](crate::chunk::storage::WeakChunkStorage), and shares
+/// none with the live world. It records a read of a column outside its square.
+///
+/// It is not `Clone`. Cloning a [`ChunkStorage`] that holds it makes a deep
+/// copy of the chunks that shares the record, so a read outside on a clone
+/// sets the flag of the [`Snapshot`] it came from.
+#[derive(Debug)]
+pub struct SnapshotChunkStorage {
+    min_y: i32,
+    height: u32,
+    map: IntMap<ChunkPos, Arc<RwLock<Chunk>>>,
+    writes: WorldBlockWrites,
+    /// The copied square of columns (both corners included).
+    square: (ChunkPos, ChunkPos),
+    read_outside: Arc<AtomicBool>,
+}
+
+impl SnapshotChunkStorage {
+    /// An empty storage of the given dimensions for the columns from `min`
+    /// to `max` (both included).
+    pub fn new(height: u32, min_y: i32, min: ChunkPos, max: ChunkPos) -> Self {
+        Self {
+            min_y,
+            height,
+            map: IntMap::default(),
+            writes: WorldBlockWrites::new(),
+            square: (min, max),
+            read_outside: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn in_square(&self, pos: &ChunkPos) -> bool {
+        let (min, max) = self.square;
+        (min.x..=max.x).contains(&pos.x) && (min.z..=max.z).contains(&pos.z)
+    }
+}
+
+impl ChunkStorageTrait for SnapshotChunkStorage {
+    fn min_y(&self) -> i32 {
+        self.min_y
+    }
+    fn height(&self) -> u32 {
+        self.height
+    }
+    fn get(&self, pos: &ChunkPos) -> Option<Arc<RwLock<Chunk>>> {
+        if !self.in_square(pos) {
+            self.read_outside.store(true, Ordering::Relaxed);
+            return None;
+        }
+        self.map.get(pos).cloned()
+    }
+    fn upsert(&mut self, pos: ChunkPos, mut chunk: Chunk) -> Arc<RwLock<Chunk>> {
+        chunk.count_block_writes_in(self.writes.clone());
+        let arc = Arc::new(RwLock::new(chunk));
+        self.map.insert(pos, arc.clone());
+        arc
+    }
+    fn chunks(&self) -> Box<[&ChunkPos]> {
+        self.map.keys().collect::<Vec<_>>().into_boxed_slice()
+    }
+    fn clone_box(&self) -> Box<dyn ChunkStorageTrait> {
+        // a deep copy of the chunks; the record of reads outside is shared
+        let mut copy = Self::new(self.height, self.min_y, self.square.0, self.square.1);
+        copy.read_outside = self.read_outside.clone();
+        for (pos, chunk) in &self.map {
+            let chunk = chunk.read();
+            let _ = copy.upsert(*pos, copy_sections(&chunk));
+        }
+        Box::new(copy)
+    }
+    fn block_writes(&self) -> u64 {
+        self.writes.get().wrapping_add(unowned_block_writes())
+    }
+}
+
+/// A chunk holding copies of `chunk`'s sections and nothing else (no
+/// heightmaps, light or block entities: physics reads none of them).
+fn copy_sections(chunk: &Chunk) -> Chunk {
+    Chunk::from_sections(chunk.sections.clone())
+}
+
+/// A [`World::snapshot`]: the copy, and whether a reader of it read a
+/// column outside the copied square.
+#[derive(Debug)]
+pub struct Snapshot {
+    pub world: World,
+    read_outside: Arc<AtomicBool>,
+}
+
+impl Snapshot {
+    /// Whether anything read a column outside the copied square since the
+    /// snapshot was taken (or since the last [`Self::take_read_outside`]).
+    /// If not, every block read was the source world's.
+    pub fn read_outside(&self) -> bool {
+        self.read_outside.load(Ordering::Relaxed)
+    }
+    /// [`Self::read_outside`], and start over.
+    pub fn take_read_outside(&self) -> bool {
+        self.read_outside.swap(false, Ordering::Relaxed)
+    }
+}
+
+impl World {
+    /// Copy the chunk columns at most `chunk_radius` chunks from `center`'s
+    /// column, every section (columns not loaded here are not loaded in the
+    /// copy). Entities and registries are not copied. The copy reads as
+    /// `self` in its square; a read of a column outside it reads as unloaded
+    /// and sets [`Snapshot::read_outside`].
+    pub fn snapshot(&self, center: BlockPos, chunk_radius: u32) -> Snapshot {
+        let c = ChunkPos::from(center);
+        let r = chunk_radius as i32;
+        let min = ChunkPos::new(c.x.saturating_sub(r), c.z.saturating_sub(r));
+        let max = ChunkPos::new(c.x.saturating_add(r), c.z.saturating_add(r));
+        let mut storage =
+            SnapshotChunkStorage::new(self.chunks.height(), self.chunks.min_y(), min, max);
+        for x in min.x..=max.x {
+            for z in min.z..=max.z {
+                let pos = ChunkPos::new(x, z);
+                let Some(chunk) = self.chunks.get(&pos) else {
+                    continue;
+                };
+                let _ = storage.upsert(pos, copy_sections(&chunk.read()));
+            }
+        }
+        let read_outside = storage.read_outside.clone();
+        Snapshot {
+            world: World::from(ChunkStorage::new_with(Box::new(storage))),
+            read_outside,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use azalea_block::BlockState;
+    use azalea_registry::builtin::BlockKind;
+
+    use super::*;
+    use crate::PartialChunkStorage;
+
+    fn live() -> (World, PartialChunkStorage) {
+        let mut world = World::default();
+        let mut partial = PartialChunkStorage::new(8);
+        for x in -2..=2 {
+            for z in -2..=2 {
+                partial.set(
+                    &ChunkPos::new(x, z),
+                    Some(Chunk::default()),
+                    &mut world.chunks,
+                );
+            }
+        }
+        (world, partial)
+    }
+
+    fn stone() -> BlockState {
+        BlockKind::Stone.into()
+    }
+
+    #[test]
+    fn reads_as_live_in_its_square_and_records_reads_outside() {
+        let (world, _partial) = live();
+        let center = BlockPos::new(3, 70, -5);
+        for (pos, inside) in [
+            (BlockPos::new(3, 70, -5), true),
+            (BlockPos::new(-16, -64, -32), true),
+            (BlockPos::new(31, 319, 15), true),
+            (BlockPos::new(32, 70, -5), false),
+            (BlockPos::new(3, 70, 16), false),
+        ] {
+            world.set_block_state(pos, stone());
+            let snap = world.snapshot(center, 1);
+            assert!(!snap.read_outside());
+            let want = if inside { Some(stone()) } else { None };
+            assert_eq!(snap.world.get_block_state(pos), want, "{pos:?}");
+            assert_eq!(snap.read_outside(), !inside, "{pos:?}");
+            assert_eq!(snap.take_read_outside(), !inside);
+            assert!(!snap.read_outside());
+            assert_eq!(world.get_block_state(pos), Some(stone()));
+        }
+    }
+
+    #[test]
+    fn an_unloaded_column_in_the_square_is_not_a_read_outside() {
+        let (world, _partial) = live();
+        // the square around chunk (2, 0) reaches x 3, which isn't loaded
+        let edge = world.snapshot(BlockPos::new(2 * 16, 64, 0), 1);
+        assert_eq!(edge.world.chunks.chunks().len(), 6);
+        assert_eq!(
+            edge.world.get_block_state(BlockPos::new(3 * 16, 64, 0)),
+            None
+        );
+        assert!(!edge.read_outside());
+    }
+
+    #[test]
+    fn a_copy_not_a_view() {
+        let (world, _partial) = live();
+        let pos = BlockPos::new(1, 64, 1);
+        world.set_block_state(pos, stone());
+        let snap = world.snapshot(pos, 1);
+        let live_writes = world.chunks.block_writes();
+        world.set_block_state(pos, BlockState::AIR);
+        assert_eq!(snap.world.get_block_state(pos), Some(stone()));
+        // a write to the copy is counted in the copy only
+        let live_writes = world.chunks.block_writes().max(live_writes);
+        snap.world.set_block_state(pos, BlockState::AIR);
+        assert_eq!(world.chunks.block_writes(), live_writes);
+        let cloned = snap.world.chunks.clone();
+        snap.world.set_block_state(pos, stone());
+        assert_eq!(cloned.get_block_state(pos), Some(BlockState::AIR));
+        // ... that records a read outside where the snapshot sees it
+        assert!(!snap.read_outside());
+        assert_eq!(cloned.get_block_state(BlockPos::new(64, 64, 0)), None);
+        assert!(snap.take_read_outside());
+    }
+}
