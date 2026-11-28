@@ -3,6 +3,7 @@ mod events;
 use std::{collections::HashSet, sync::Arc};
 
 use azalea_core::{
+    decode_errors::{DecodeErrorKind, record_decode_error},
     delta::PositionDelta8,
     entity_id::MinecraftEntityId,
     game_type::GameMode,
@@ -31,6 +32,11 @@ use tracing::{debug, error, warn};
 
 use crate::{
     ClientInformation,
+    attach_hooks::{
+        AutoReplies, KeepOwnState, PASSENGERS_CAP, ReplayEntityState, ReplayStorage,
+        ReplayTabExtras, count_replay_capped, reply_allowed_for, store_entity,
+    },
+    bad_packet,
     block_update::QueuedServerBlockUpdates,
     chunks,
     client_chat::{ChatPacket, ChatReceivedEvent},
@@ -49,7 +55,64 @@ use crate::{
     tick_counter::TicksConnected,
 };
 
+/// A function called with every clientbound game packet a client processes,
+/// at the start of [`process_packet`], before Azalea's own handler.
+pub type GamePacketHook = Arc<dyn Fn(&GamePacketHookContext, &ClientboundGamePacket) + Send + Sync>;
+
+/// What a [`GamePacketHook`] is told besides the packet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GamePacketHookContext {
+    /// The client that processes the packet.
+    pub entity: Entity,
+    /// `true` if the server didn't send this packet as it is: the bad packet
+    /// policy built it from the readable fields of a packet that couldn't be
+    /// decoded whole (`keep_alive`, `ping`, `chunk_batch_finished`,
+    /// `block_changed_ack` with bytes left over or cut after those fields)
+    /// and handles it as the server's. The server's bytes for it are in the
+    /// [`BadPacketEvent`](crate::bad_packet::BadPacketEvent) sent for it.
+    /// A hook that records what the server sent (a corpus, a byte count)
+    /// should skip these.
+    pub synthesised: bool,
+}
+
+/// The [`GamePacketHook`]s of an app, called in order. Insert the resource
+/// (or push to it) to observe packets on the thread that processes them, in
+/// arrival order, before any handler has changed the world.
+#[derive(Clone, Default, Resource)]
+pub struct GamePacketHooks(pub Vec<GamePacketHook>);
+
+/// Handle a game packet the server sent.
 pub fn process_packet(ecs: &mut World, player: Entity, packet: &ClientboundGamePacket) {
+    process_packet_from(ecs, player, packet, false)
+}
+
+/// Handle a game packet the bad packet policy built from a bad one's
+/// readable fields: hooks see it with
+/// [`GamePacketHookContext::synthesised`] set.
+pub(crate) fn process_synthesised_packet(
+    ecs: &mut World,
+    player: Entity,
+    packet: &ClientboundGamePacket,
+) {
+    process_packet_from(ecs, player, packet, true)
+}
+
+fn process_packet_from(
+    ecs: &mut World,
+    player: Entity,
+    packet: &ClientboundGamePacket,
+    synthesised: bool,
+) {
+    if let Some(hooks) = ecs.get_resource::<GamePacketHooks>() {
+        let context = GamePacketHookContext {
+            entity: player,
+            synthesised,
+        };
+        for hook in &hooks.0 {
+            hook(&context, packet);
+        }
+    }
+
     let mut handler = GamePacketHandler { player, ecs };
 
     // the order of these doesn't matter, that's decided by the protocol library
@@ -109,6 +172,7 @@ pub fn process_packet(ecs: &mut World, player: Entity, packet: &ClientboundGameP
             server_data,
             set_equipment,
             update_mob_effect,
+            add_experience_orb,
             award_stats,
             block_changed_ack,
             block_destruction,
@@ -125,7 +189,7 @@ pub fn process_packet(ecs: &mut World, player: Entity, packet: &ClientboundGameP
             delete_chat,
             explode,
             forget_level_chunk,
-            mount_screen_open,
+            horse_screen_open,
             map_item_data,
             merchant_offers,
             move_vehicle,
@@ -188,17 +252,6 @@ pub fn process_packet(ecs: &mut World, player: Entity, packet: &ClientboundGameP
             recipe_book_add,
             recipe_book_remove,
             recipe_book_settings,
-            test_instance_block_status,
-            waypoint,
-            clear_dialog,
-            show_dialog,
-            debug_block_value,
-            debug_chunk_value,
-            debug_entity_value,
-            debug_event,
-            game_test_highlight_pos,
-            low_disk_space_warning,
-            game_rule_values,
         ]
     );
 }
@@ -207,7 +260,25 @@ pub struct GamePacketHandler<'a> {
     pub ecs: &'a mut World,
     pub player: Entity,
 }
+
+/// The close reason when a player chat or a chat delete names a signature
+/// that isn't in the cache: vanilla 1.21.4 disconnects with
+/// `multiplayer.disconnect.invalid_packet` (`handlePlayerChat`,
+/// `handleDeleteChat`).
+pub const UNCACHED_SIGNATURE_CLOSE: &str =
+    "multiplayer.disconnect.invalid_packet: a chat packet names a signature that isn't cached";
+
 impl GamePacketHandler<'_> {
+    /// Whether the client keeps replay data (attach hook).
+    fn stores_replay(&self) -> bool {
+        self.ecs.get::<ReplayStorage>(self.player).is_some()
+    }
+
+    /// See [`crate::attach_hooks::store_for_entity`].
+    fn store_for_entity(&mut self, id: MinecraftEntityId, f: impl FnOnce(&mut ReplayEntityState)) {
+        crate::attach_hooks::store_for_entity(self.ecs, self.player, id, f);
+    }
+
     pub fn login(&mut self, p: &ClientboundLogin) {
         debug!("Got login packet");
 
@@ -221,6 +292,7 @@ impl GamePacketHandler<'_> {
                     Option<&mut LoadedBy>,
                     &mut EntityIdIndex,
                     &mut WorldHolder,
+                    Option<&mut QueuedServerBlockUpdates>,
                 ),
                 With<LocalEntity>,
             >,
@@ -238,16 +310,42 @@ impl GamePacketHandler<'_> {
                 mut entity_uuid_index,
                 mut loaded_by_query,
             )| {
-                let (
+                let Ok((
                     game_profile,
                     client_information,
                     world_name,
                     loaded_by,
                     mut entity_id_index,
                     mut world_holder,
-                ) = query.get_mut(self.player).unwrap();
+                    queued,
+                )) = query.get_mut(self.player)
+                else {
+                    warn!("Got login packet but our player is missing components");
+                    // decode error hook: our own player's components are
+                    // missing
+                    record_decode_error(DecodeErrorKind::HandlerState);
+                    return;
+                };
 
                 let new_world_name = WorldName(p.common.dimension.clone());
+
+                // a new session (or a new server behind a proxy) sends its
+                // whole tab list again
+                commands
+                    .entity(self.player)
+                    .remove::<bad_packet::TabListStale>();
+
+                // vanilla handleLogin: a fresh last-seen window and signature
+                // cache, and a new chat session (sent again with the same
+                // key once the client is in game)
+                commands
+                    .entity(self.player)
+                    .insert(crate::secure_chat::SecureChatState::default());
+                #[cfg(feature = "online-mode")]
+                commands.entity(self.player).remove::<(
+                    crate::chat_signing::ChatSigningSession,
+                    crate::chat_signing::BrokenChatKey,
+                )>();
 
                 if let Some(mut world_name) = world_name {
                     *world_name = new_world_name.clone();
@@ -262,8 +360,25 @@ impl GamePacketHandler<'_> {
                     let Some((_dimension_type, dimension_data)) =
                         p.common.dimension_type(client_registries)
                     else {
+                        warn!(
+                            "Got login packet with a dimension type that isn't in our registries: {:?}",
+                            p.common.dimension_type
+                        );
+                        // decode error hook: unknown registry id, the packet
+                        // is dropped
+                        record_decode_error(DecodeErrorKind::PacketHandler);
                         return;
                     };
+
+                    // vanilla handleLogin always builds a new ClientLevel, so
+                    // what was queued before the Login goes, even when the
+                    // dimension's name is the same (a proxy's server switch,
+                    // configuration re-entry): `worlds` gives back the same
+                    // shared world for it, and the old server's updates would
+                    // land on chunks other clients still hold
+                    if let Some(mut queued) = queued {
+                        queued.clear();
+                    }
 
                     // add this world to the `worlds` (or don't, if it's already
                     // there)
@@ -287,8 +402,8 @@ impl GamePacketHandler<'_> {
                     azalea_world::chunk::calculate_chunk_storage_range(
                         client_information.view_distance.into(),
                     ),
-                    // this argument makes it so other clients don't update this player entity in a
-                    // shared world
+                    // this argument makes it so other clients don't update this
+                    // player entity in a shared world
                     Some(self.player),
                 );
                 {
@@ -339,6 +454,9 @@ impl GamePacketHandler<'_> {
                 }
             },
         );
+        // attach hook: the counts follow the client into the Login's world
+        // before the next packet of this read batch is decoded
+        crate::attach_hooks::reconcile_one(self.ecs, self.player);
     }
 
     pub fn set_chunk_cache_radius(&mut self, p: &ClientboundSetChunkCacheRadius) {
@@ -376,15 +494,25 @@ impl GamePacketHandler<'_> {
         debug!("Got difficulty packet {p:?}");
     }
 
-    pub fn commands(&mut self, _p: &ClientboundCommands) {
-        debug!("Got declare commands packet");
+    pub fn commands(&mut self, p: &ClientboundCommands) {
+        debug!("Got commands packet");
+        // kept for signing commands (which arguments need a signature)
+        let tree = crate::secure_chat::CommandTree(Arc::new(p.clone()));
+        as_system::<Commands>(self.ecs, |mut commands| {
+            commands.entity(self.player).insert(tree);
+        });
     }
 
     pub fn player_abilities(&mut self, p: &ClientboundPlayerAbilities) {
         debug!("Got player abilities packet {p:?}");
 
         as_system::<Query<&mut PlayerAbilities>>(self.ecs, |mut query| {
-            let mut player_abilities = query.get_mut(self.player).unwrap();
+            let Ok(mut player_abilities) = query.get_mut(self.player) else {
+                warn!("Got player_abilities packet but our player is missing components");
+                // decode error hook: our own player's components are missing
+                record_decode_error(DecodeErrorKind::HandlerState);
+                return;
+            };
 
             *player_abilities = PlayerAbilities::from(p);
         });
@@ -392,6 +520,18 @@ impl GamePacketHandler<'_> {
 
     pub fn set_cursor_item(&mut self, p: &ClientboundSetCursorItem) {
         debug!("Got set cursor item packet {p:?}");
+
+        // 1.21.4 handleSetCursorItem:
+        // `player.containerMenu.setCarried(contents)` (unless the creative
+        // inventory screen is open, which we never have)
+        as_system::<Query<&mut Inventory>>(self.ecs, |mut query| {
+            let Ok(mut inventory) = query.get_mut(self.player) else {
+                warn!("Got set cursor item packet but our player doesn't have an Inventory");
+                record_decode_error(DecodeErrorKind::HandlerState);
+                return;
+            };
+            inventory.carried = p.contents.clone();
+        });
     }
 
     pub fn update_tags(&mut self, _p: &ClientboundUpdateTags) {
@@ -422,9 +562,23 @@ impl GamePacketHandler<'_> {
 
         as_system::<(
             Query<(&mut Physics, &mut LookDirection, &mut Position)>,
+            Query<&mut AutoReplies>,
             Commands,
-        )>(self.ecs, |(mut query, mut commands)| {
+        )>(self.ecs, |(mut query, mut replies, mut commands)| {
+            // attach hook: an attached client in control answers it itself
+            let reply = reply_allowed_for(&mut replies, self.player, |r| &mut r.teleport_accept);
             let Ok((mut physics, mut direction, mut position)) = query.get_mut(self.player) else {
+                warn!("Got player position packet but our player doesn't have Physics/Position");
+                // decode error hook: the position change is dropped. Vanilla's
+                // handleMovePlayer always accepts the teleport, so we still do,
+                // or the server would wait for it and ignore our movement.
+                record_decode_error(DecodeErrorKind::HandlerState);
+                if reply {
+                    commands.trigger(SendGamePacketEvent::new(
+                        self.player,
+                        ServerboundAcceptTeleportation { id: p.id },
+                    ));
+                }
                 return;
             };
 
@@ -433,6 +587,9 @@ impl GamePacketHandler<'_> {
             // old_pos is set to the current position when we're teleported
             physics.set_old_pos(*position);
 
+            if !reply {
+                return;
+            }
             // send the relevant packets
             commands.trigger(SendGamePacketEvent::new(
                 self.player,
@@ -453,19 +610,31 @@ impl GamePacketHandler<'_> {
         debug!("Got player info packet {p:?}");
 
         as_system::<(
+            Commands,
             Query<&mut TabList>,
             MessageWriter<AddPlayerEvent>,
             MessageWriter<UpdatePlayerEvent>,
             ResMut<TabListResource>,
+            Res<EntityUuidIndex>,
+            Query<(), With<bad_packet::MissingProfile>>,
         )>(
             self.ecs,
             |(
+                mut commands,
                 mut query,
                 mut add_player_events,
                 mut update_player_events,
                 mut tab_list_resource,
+                entity_uuid_index,
+                missing_profile,
             )| {
-                let mut tab_list = query.get_mut(self.player).unwrap();
+                let Ok(mut tab_list) = query.get_mut(self.player) else {
+                    warn!("Got player_info_update packet but our player is missing components");
+                    // decode error hook: our own player's components are
+                    // missing
+                    record_decode_error(DecodeErrorKind::HandlerState);
+                    return;
+                };
 
                 for updated_info in &p.entries {
                     // add the new player maybe
@@ -478,6 +647,16 @@ impl GamePacketHandler<'_> {
                             display_name: updated_info.display_name.clone(),
                         };
                         tab_list.insert(updated_info.profile.uuid, info.clone());
+                        // a player entity that was spawned before its tab
+                        // list entry gets its profile now
+                        if let Some(e) = entity_uuid_index.get(&updated_info.profile.uuid)
+                            && missing_profile.contains(e)
+                        {
+                            commands
+                                .entity(e)
+                                .insert(GameProfileComponent(updated_info.profile.clone()))
+                                .remove::<bad_packet::MissingProfile>();
+                        }
                         add_player_events.write(AddPlayerEvent {
                             entity: self.player,
                             info,
@@ -507,10 +686,17 @@ impl GamePacketHandler<'_> {
                 *tab_list_resource = tab_list.clone().into();
             },
         );
+        crate::attach_hooks::store_tab_extras(self.ecs, self.player, p);
     }
 
     pub fn player_info_remove(&mut self, p: &ClientboundPlayerInfoRemove) {
         debug!("Got chunk cache center packet {p:?}");
+        if let Some(mut extras) = self.ecs.get_mut::<ReplayTabExtras>(self.player) {
+            for uuid in &p.profile_ids {
+                // network-safe: a map remove by uuid, not an index
+                extras.0.remove(uuid);
+            }
+        }
 
         as_system::<(
             Query<&mut TabList>,
@@ -519,15 +705,25 @@ impl GamePacketHandler<'_> {
         )>(
             self.ecs,
             |(mut query, mut remove_player_events, mut tab_list_resource)| {
-                let mut tab_list = query.get_mut(self.player).unwrap();
+                let Ok(mut tab_list) = query.get_mut(self.player) else {
+                    warn!("Got player_info_remove packet but our player is missing components");
+                    // decode error hook: our own player's components are
+                    // missing
+                    record_decode_error(DecodeErrorKind::HandlerState);
+                    return;
+                };
 
                 for uuid in &p.profile_ids {
+                    // network-safe: TabList (a map) remove by uuid, not an
+                    // index
                     if let Some(info) = tab_list.remove(uuid) {
                         remove_player_events.write(RemovePlayerEvent {
                             entity: self.player,
                             info,
                         });
                     }
+                    // network-safe: TabListResource (a map) remove by uuid, not
+                    // an index
                     tab_list_resource.remove(uuid);
                 }
             },
@@ -538,7 +734,12 @@ impl GamePacketHandler<'_> {
         debug!("Got chunk cache center packet {p:?}");
 
         as_system::<Query<&WorldHolder>>(self.ecs, |mut query| {
-            let world_holder = query.get_mut(self.player).unwrap();
+            let Ok(world_holder) = query.get_mut(self.player) else {
+                warn!("Got set_chunk_cache_center packet but our player is missing components");
+                // decode error hook: our own player's components are missing
+                record_decode_error(DecodeErrorKind::HandlerState);
+                return;
+            };
             let mut partial_world = world_holder.partial.write();
 
             partial_world
@@ -547,33 +748,74 @@ impl GamePacketHandler<'_> {
         });
     }
 
-    pub fn chunks_biomes(&mut self, _p: &ClientboundChunksBiomes) {}
+    /// Attach hook: applied to the chunks' biomes only while the client keeps
+    /// replay data. Upstream drops the packet.
+    pub fn chunks_biomes(&mut self, p: &ClientboundChunksBiomes) {
+        crate::attach_hooks::store_biomes(self.ecs, self.player, p);
+    }
 
-    pub fn light_update(&mut self, _p: &ClientboundLightUpdate) {
-        // debug!("Got light update packet {p:?}");
+    pub fn light_update(&mut self, p: &ClientboundLightUpdate) {
+        // kept in the chunk as received; a chunk we don't have gets none
+        // (no side map), counted
+        as_system::<Query<&WorldHolder>>(self.ecs, |query| {
+            let Ok(world_holder) = query.get(self.player) else {
+                warn!("Got light_update packet but our player is missing components");
+                // decode error hook: our own player's components are missing
+                record_decode_error(DecodeErrorKind::HandlerState);
+                return;
+            };
+            let pos = ChunkPos::new(p.x, p.z);
+            let partial_world = world_holder.partial.read();
+            let Some(chunk) = partial_world.chunks.limited_get(&pos) else {
+                debug!("light update for {pos:?}, which isn't loaded: dropped");
+                // decode error hook: light for a chunk we don't have
+                record_decode_error(DecodeErrorKind::LightUnloaded);
+                return;
+            };
+            chunks::apply_light(&mut chunk.write(), &p.light_data);
+        });
     }
 
     pub fn level_chunk_with_light(&mut self, p: &ClientboundLevelChunkWithLight) {
         debug!("Got chunk with light packet {} {}", p.x, p.z);
+        // what was queued for its chunk before it would land on the new chunk
+        crate::block_update::drop_queued_for_chunk(
+            self.ecs,
+            self.player,
+            azalea_core::position::ChunkPos::new(p.x, p.z),
+        );
 
-        as_system::<MessageWriter<_>>(self.ecs, |mut events| {
+        as_system::<(MessageWriter<_>, Query<&WorldHolder>)>(self.ecs, |(mut events, query)| {
+            // its world: a Respawn later in this frame replaces it
+            let world = query
+                .get(self.player)
+                .map(|h| Arc::downgrade(&h.shared))
+                .unwrap_or_default();
             events.write(chunks::ReceiveChunkEvent {
                 entity: self.player,
                 packet: p.clone(),
+                world,
             });
         });
     }
 
     pub fn add_entity(&mut self, p: &ClientboundAddEntity) {
         debug!("Got add entity packet {p:?}");
+        let stores = self.stores_replay();
 
         as_system::<(
             Commands,
-            Query<(&mut EntityIdIndex, Option<&WorldName>, Option<&TabList>)>,
+            Query<(
+                &mut EntityIdIndex,
+                Option<&WorldName>,
+                Option<&TabList>,
+                Has<bad_packet::TabListStale>,
+            )>,
             Query<&mut LoadedBy>,
             Query<Entity>,
             Res<Worlds>,
             ResMut<EntityUuidIndex>,
+            Query<(), With<LocalEntity>>,
         )>(
             self.ecs,
             |(
@@ -583,9 +825,17 @@ impl GamePacketHandler<'_> {
                 entity_query,
                 worlds,
                 mut entity_uuid_index,
+                local_query,
             )| {
-                let (mut entity_id_index, world_name, tab_list) =
-                    query.get_mut(self.player).unwrap();
+                let Ok((mut entity_id_index, world_name, tab_list, tab_list_stale)) =
+                    query.get_mut(self.player)
+                else {
+                    warn!("Got add_entity packet but our player is missing components");
+                    // decode error hook: our own player's components are
+                    // missing
+                    record_decode_error(DecodeErrorKind::HandlerState);
+                    return;
+                };
 
                 let entity_id = p.id;
 
@@ -596,7 +846,19 @@ impl GamePacketHandler<'_> {
 
                 // check if the entity already exists, and if it does then only
                 // add to LoadedBy
-                let world = worlds.get(world_name).unwrap();
+                let Some(world) = worlds.get(world_name) else {
+                    warn!("Got add entity packet but our world {world_name} isn't loaded");
+                    // decode error hook: our own world is missing
+                    record_decode_error(DecodeErrorKind::HandlerState);
+                    return;
+                };
+                // attach hook: the epoch that replay state is stored under.
+                // Read only when the client stores it.
+                let world_epoch = if stores {
+                    world.read().replay.storage_epoch
+                } else {
+                    0
+                };
                 if let Some(&ecs_entity) = world.read().entity_by_id.get(&entity_id) {
                     // entity already exists
                     let Ok(mut loaded_by) = loaded_by_query.get_mut(ecs_entity) else {
@@ -604,22 +866,33 @@ impl GamePacketHandler<'_> {
                         // what went wrong and print an error
 
                         let entity_in_ecs = entity_query.get(ecs_entity).is_ok();
-
-                        if entity_in_ecs {
-                            error!(
-                                "LoadedBy for entity {entity_id:?} ({ecs_entity:?}) isn't in the ecs, but the entity is in entity_by_id"
-                            );
+                        let missing = if entity_in_ecs {
+                            "LoadedBy for entity"
                         } else {
-                            error!(
-                                "Entity {entity_id:?} ({ecs_entity:?}) isn't in the ecs, but the entity is in entity_by_id"
-                            );
-                        }
+                            "Entity"
+                        };
+                        error!(
+                            "{missing} {entity_id:?} ({ecs_entity:?}) isn't in the ecs, but the entity is in entity_by_id"
+                        );
+                        // decode error hook: the world's entity index and the
+                        // ecs disagree, so the add is dropped
+                        record_decode_error(DecodeErrorKind::EntityIndex);
                         return;
                     };
                     loaded_by.insert(self.player);
 
                     // per-client id index
                     entity_id_index.insert(entity_id, ecs_entity);
+                    if stores {
+                        let spawn = p.clone();
+                        let epoch = crate::attach_hooks::epoch_for(
+                            local_query.get(ecs_entity).is_ok(),
+                            world_epoch,
+                        );
+                        store_entity(&mut commands, ecs_entity, epoch, move |s| {
+                            s.spawn.get_or_insert(spawn);
+                        });
+                    }
 
                     debug!("added to LoadedBy of entity {ecs_entity:?} with id {entity_id:?}");
                     return;
@@ -627,7 +900,14 @@ impl GamePacketHandler<'_> {
 
                 // entity doesn't exist in the global index!
 
-                let bundle = p.as_entity_bundle(world_name.to_owned());
+                let mut bundle = p.as_entity_bundle(world_name.to_owned());
+                // the spawn's rotation, as vanilla's recreateFromPacket sets
+                // it (packed degrees); without it an entity that never
+                // rotated after its spawn faced (0, 0)
+                bundle.direction = azalea_entity::LookDirection::new(
+                    f32::from(p.y_rot) * 360. / 256.,
+                    f32::from(p.x_rot) * 360. / 256.,
+                );
                 let mut spawned =
                     commands.spawn((entity_id, LoadedBy(HashSet::from([self.player])), bundle));
                 let ecs_entity: Entity = spawned.id();
@@ -646,79 +926,130 @@ impl GamePacketHandler<'_> {
                 );
 
                 // add the GameProfileComponent if the uuid is in the tab list
-                if let Some(tab_list) = tab_list {
-                    // (technically this makes it possible for non-player
-                    // entities to have GameProfileComponents but the server
-                    // would have to be doing something really weird)
-                    if let Some(player_info) = tab_list.get(&p.uuid) {
-                        spawned.insert(GameProfileComponent(player_info.profile.clone()));
-                    }
+                // (technically this makes it possible for non-player entities
+                // to have GameProfileComponents but the server would have to
+                // be doing something really weird)
+                let profile = tab_list.and_then(|t| t.get(&p.uuid));
+                if let Some(player_info) = profile {
+                    spawned.insert(GameProfileComponent(player_info.profile.clone()));
+                } else if p.entity_type == EntityKind::Player {
+                    // 1.21.4 createEntityFromPacket skips a player whose
+                    // uuid isn't in the tab list ("Server attempted to add
+                    // player prior to sending player info"). We keep it,
+                    // marked and counted, since a hidden player is worse than
+                    // one without a profile. Its profile is added if the entry
+                    // comes later. A stale tab list (after a bad tab list
+                    // packet) is one cause.
+                    warn!("player {} spawned without a tab list entry", p.uuid);
+                    // decode error hook: a player entity without a profile
+                    record_decode_error(DecodeErrorKind::MissingProfile);
+                    spawned.insert(bad_packet::MissingProfile { tab_list_stale });
                 }
 
                 // the bundle doesn't include the default entity metadata so we
                 // add that separately
                 p.apply_metadata(&mut spawned);
+                if stores {
+                    spawned.insert(ReplayEntityState {
+                        spawn: Some(p.clone()),
+                        epoch: crate::attach_hooks::epoch_for(false, world_epoch),
+                        ..Default::default()
+                    });
+                }
             },
         );
     }
 
     pub fn set_entity_data(&mut self, p: &ClientboundSetEntityData) {
+        let stores = self.stores_replay();
+        // the client keeps its own entity's state (KeepOwnState)
+        let keep_own = self.ecs.get::<KeepOwnState>(self.player).is_some();
         as_system::<(
             Commands,
             Query<(&EntityIdIndex, &WorldHolder)>,
-            // this is a separate query since it's applied on the entity id that's being updated
-            // instead of the player that received the packet
+            // this is a separate query since it's applied on the entity id
+            // that's being updated instead of the player that received the
+            // packet
             Query<&EntityKindComponent>,
-        )>(self.ecs, |(mut commands, query, entity_kind_query)| {
-            let (entity_id_index, world_holder) = query.get(self.player).unwrap();
+            Query<(), With<LocalEntity>>,
+        )>(
+            self.ecs,
+            |(mut commands, query, entity_kind_query, local_query)| {
+                let Ok((entity_id_index, world_holder)) = query.get(self.player) else {
+                    warn!("Got set_entity_data packet but our player is missing components");
+                    // decode error hook: our own player's components are
+                    // missing
+                    record_decode_error(DecodeErrorKind::HandlerState);
+                    return;
+                };
 
-            let entity = entity_id_index.get_by_minecraft_entity(p.id);
+                let entity = entity_id_index.get_by_minecraft_entity(p.id);
 
-            let Some(entity) = entity else {
-                // some servers like hypixel trigger this a lot :(
-                debug!(
-                    "Server sent an entity data packet for an entity id ({}) that we don't know about",
-                    p.id
-                );
-                return;
-            };
+                let Some(entity) = entity else {
+                    // some servers like hypixel trigger this a lot :(
+                    debug!(
+                        "Server sent an entity data packet for an entity id ({}) that we don't know about",
+                        p.id
+                    );
+                    // decode error hook: entity id not in our index
+                    // (CappedEntity if our entity cap dropped it)
+                    record_decode_error(entity_id_index.unknown_kind(p.id));
+                    return;
+                };
 
-            let Ok(entity_kind) = entity_kind_query.get(entity) else {
-                debug!(
-                    "Server sent an entity data packet for an entity id ({}) that we have indexed as {entity} but they don't have EntityKind. Maybe a second local client that just disconnected?",
-                    p.id
-                );
-                return;
-            };
-            let entity_kind = **entity_kind;
+                let Ok(entity_kind) = entity_kind_query.get(entity) else {
+                    debug!(
+                        "Server sent an entity data packet for an entity id ({}) that we have indexed as {entity} but they don't have EntityKind. Maybe a second local client that just disconnected?",
+                        p.id
+                    );
+                    return;
+                };
+                let entity_kind = **entity_kind;
 
-            debug!("Got set entity data packet {p:?} for entity of kind {entity_kind:?}");
+                debug!("Got set entity data packet {p:?} for entity of kind {entity_kind:?}");
 
-            let packed_items = p.packed_items.clone().to_vec();
-
-            // we use RelativeEntityUpdate because it makes sure changes aren't
-            // made multiple times
-            commands.entity(entity).queue(RelativeEntityUpdate::new(
-                world_holder.partial.clone(),
-                move |entity| {
-                    let entity_id = entity.id();
-                    entity.world_scope(|world| {
-                        let mut commands = world.commands();
-                        let mut entity_commands = commands.entity(entity_id);
-                        if let Err(e) =
-                            apply_metadata(&mut entity_commands, entity_kind, packed_items)
-                        {
-                            warn!("{e}");
-                        }
-                        world.flush();
+                if stores || (keep_own && entity == self.player) {
+                    let items = p.packed_items.clone();
+                    let epoch = crate::attach_hooks::epoch_for(
+                        local_query.get(entity).is_ok(),
+                        world_holder.shared.read().replay.storage_epoch,
+                    );
+                    store_entity(&mut commands, entity, epoch, move |s| {
+                        s.merge_metadata(&items)
                     });
-                },
-            ));
-        });
+                }
+                let packed_items = p.packed_items.clone().to_vec();
+
+                // we use RelativeEntityUpdate because it makes sure changes
+                // aren't made multiple times
+                commands.entity(entity).queue(RelativeEntityUpdate::new(
+                    world_holder.partial.clone(),
+                    move |entity| {
+                        let entity_id = entity.id();
+                        entity.world_scope(|world| {
+                            let mut commands = world.commands();
+                            let mut entity_commands = commands.entity(entity_id);
+                            if let Err(e) =
+                                apply_metadata(&mut entity_commands, entity_kind, packed_items)
+                            {
+                                warn!("{e}");
+                                // decode error hook: metadata that doesn't fit
+                                // the entity is skipped
+                                record_decode_error(DecodeErrorKind::PacketHandler);
+                            }
+                            world.flush();
+                        });
+                    },
+                ));
+            },
+        );
     }
 
-    pub fn update_attributes(&mut self, _p: &ClientboundUpdateAttributes) {
+    pub fn update_attributes(&mut self, p: &ClientboundUpdateAttributes) {
         // debug!("Got update attributes packet {p:?}");
+        // merged in place only for an entity the client keeps: nothing is
+        // copied otherwise
+        self.store_for_entity(p.entity_id, |s| s.merge_attributes(&p.values));
     }
 
     pub fn set_entity_motion(&mut self, p: &ClientboundSetEntityMotion) {
@@ -730,7 +1061,12 @@ impl GamePacketHandler<'_> {
             Query<(&EntityIdIndex, &WorldHolder)>,
             EntityUpdateQuery,
         )>(self.ecs, |(mut commands, query, entity_update_query)| {
-            let (entity_id_index, world_holder) = query.get(self.player).unwrap();
+            let Ok((entity_id_index, world_holder)) = query.get(self.player) else {
+                warn!("Got set_entity_motion packet but our player is missing components");
+                // decode error hook: our own player's components are missing
+                record_decode_error(DecodeErrorKind::HandlerState);
+                return;
+            };
 
             let Some(entity) = entity_id_index.get_by_minecraft_entity(p.id) else {
                 // note that this log (and some other ones like the one in
@@ -741,6 +1077,9 @@ impl GamePacketHandler<'_> {
                     "Got set entity motion packet for unknown entity id {}",
                     p.id
                 );
+                // decode error hook: entity id not in our index (CappedEntity
+                // if our entity cap dropped it)
+                record_decode_error(entity_id_index.unknown_kind(p.id));
                 return;
             };
 
@@ -761,6 +1100,9 @@ impl GamePacketHandler<'_> {
 
     pub fn set_entity_link(&mut self, p: &ClientboundSetEntityLink) {
         debug!("Got set entity link packet {p:?}");
+        // destination 0: unleashed (vanilla finds no holder)
+        let dest = Some(p.dest_id).filter(|d| d.0 != 0);
+        self.store_for_entity(p.source_id, move |s| s.leash_holder = dest);
     }
 
     pub fn initialize_border(&mut self, p: &ClientboundInitializeBorder) {
@@ -779,7 +1121,12 @@ impl GamePacketHandler<'_> {
         debug!("Got set health packet {p:?}");
 
         as_system::<Query<(&mut Health, &mut Hunger)>>(self.ecs, |mut query| {
-            let (mut health, mut hunger) = query.get_mut(self.player).unwrap();
+            let Ok((mut health, mut hunger)) = query.get_mut(self.player) else {
+                warn!("Got set_health packet but our player is missing components");
+                // decode error hook: our own player's components are missing
+                record_decode_error(DecodeErrorKind::HandlerState);
+                return;
+            };
 
             **health = p.health;
             (hunger.food, hunger.saturation) = (p.food, p.saturation);
@@ -794,7 +1141,12 @@ impl GamePacketHandler<'_> {
         debug!("Got set experience packet {p:?}");
 
         as_system::<Query<&mut Experience>>(self.ecs, |mut query| {
-            let mut experience = query.get_mut(self.player).unwrap();
+            let Ok(mut experience) = query.get_mut(self.player) else {
+                warn!("Got set_experience packet but our player is missing components");
+                // decode error hook: our own player's components are missing
+                record_decode_error(DecodeErrorKind::HandlerState);
+                return;
+            };
             experience.progress = p.experience_progress;
             experience.level = p.experience_level;
             experience.total = p.total_experience;
@@ -807,10 +1159,19 @@ impl GamePacketHandler<'_> {
         as_system::<(Commands, Query<(&EntityIdIndex, &WorldHolder)>)>(
             self.ecs,
             |(mut commands, query)| {
-                let (entity_id_index, world_holder) = query.get(self.player).unwrap();
+                let Ok((entity_id_index, world_holder)) = query.get(self.player) else {
+                    warn!("Got teleport_entity packet but our player is missing components");
+                    // decode error hook: our own player's components are
+                    // missing
+                    record_decode_error(DecodeErrorKind::HandlerState);
+                    return;
+                };
 
                 let Some(entity) = entity_id_index.get_by_minecraft_entity(p.id) else {
-                    warn!("Got teleport entity packet for unknown entity id {}", p.id);
+                    debug!("Got teleport entity packet for unknown entity id {}", p.id);
+                    // decode error hook: entity id not in our index
+                    // (CappedEntity if our entity cap dropped it)
+                    record_decode_error(entity_id_index.unknown_kind(p.id));
                     return;
                 };
 
@@ -824,8 +1185,12 @@ impl GamePacketHandler<'_> {
                         entity.world_scope(move |world| {
                             let mut query =
                                 world.query::<(&mut Physics, &mut LookDirection, &mut Position)>();
-                            let (mut physics, mut look_direction, mut position) =
-                                query.get_mut(world, entity_id).unwrap();
+                            let Ok((mut physics, mut look_direction, mut position)) = query.get_mut(world, entity_id) else {
+                                warn!("Got teleport_entity packet but the entity is missing components every entity has");
+                                // decode error hook: an indexed entity without the components every entity has
+                                record_decode_error(DecodeErrorKind::EntityIndex);
+                                return;
+                            };
                             let old_position = *position;
                             relative.apply(
                                 &change,
@@ -847,7 +1212,10 @@ impl GamePacketHandler<'_> {
         debug!("Got update advancements packet {p:?}");
     }
 
-    pub fn rotate_head(&mut self, _p: &ClientboundRotateHead) {}
+    pub fn rotate_head(&mut self, p: &ClientboundRotateHead) {
+        let yaw = p.y_head_rot;
+        self.store_for_entity(p.entity_id, move |s| s.head_yaw = Some(yaw));
+    }
 
     pub fn move_entity_pos(&mut self, p: &ClientboundMoveEntityPos) {
         as_system::<(
@@ -942,12 +1310,16 @@ impl GamePacketHandler<'_> {
 
     pub fn remove_entities(&mut self, p: &ClientboundRemoveEntities) {
         debug!("Got remove entities packet {p:?}");
+        let mut removed = Vec::new();
 
         as_system::<(Query<&mut EntityIdIndex>, Query<&mut LoadedBy>)>(
             self.ecs,
             |(mut query, mut entity_query)| {
                 let Ok(mut entity_id_index) = query.get_mut(self.player) else {
                     warn!("our local player doesn't have EntityIdIndex");
+                    // decode error hook: the client the packet arrived on lacks
+                    // its own components, so the packet is dropped
+                    record_decode_error(DecodeErrorKind::HandlerState);
                     return;
                 };
 
@@ -956,12 +1328,17 @@ impl GamePacketHandler<'_> {
                         debug!(
                             "Tried to remove entity with id {id} but it wasn't in the EntityIdIndex. This may be expected on certain server setups (like if they're using VeryManyPlayers)."
                         );
+                        // decode error hook: entity id not in our index
+                        // (CappedEntity if our entity cap dropped it)
+                        record_decode_error(entity_id_index.unknown_kind(id));
                         continue;
                     };
                     let Ok(mut loaded_by) = entity_query.get_mut(entity) else {
                         warn!(
                             "tried to despawn entity {id} but it doesn't have a LoadedBy component",
                         );
+                        // decode error hook: indexed entity without LoadedBy
+                        record_decode_error(DecodeErrorKind::EntityIndex);
                         continue;
                     };
 
@@ -973,12 +1350,72 @@ impl GamePacketHandler<'_> {
                     // client
 
                     loaded_by.remove(&self.player);
+                    removed.push(entity);
                 }
             },
+        );
+        for entity in removed {
+            bad_packet::entity_removed(self.ecs, entity);
+        }
+        crate::resources::forget_entity_updates(
+            self.ecs,
+            self.player,
+            p.entity_ids.iter().copied(),
         );
     }
     pub fn player_chat(&mut self, p: &ClientboundPlayerChat) {
         debug!("Got player chat packet {p:?}");
+
+        // vanilla handlePlayerChat + markMessageAsProcessed: resolve the
+        // body's packed last-seen list, push it to the signature cache, track
+        // the signature, acknowledge past 64 pending
+        let mut uncached = false;
+        as_system::<(
+            Commands,
+            Query<(
+                &mut crate::secure_chat::SecureChatState,
+                Option<&crate::secure_chat::SecureChatMutation>,
+            )>,
+        )>(self.ecs, |(mut commands, mut query)| {
+            let Ok((mut st, mutation)) = query.get_mut(self.player) else {
+                // decode error hook: player chat before a play login (no chat
+                // state yet); the message is dropped
+                record_decode_error(DecodeErrorKind::HandlerState);
+                return;
+            };
+            let Some(last_seen) = st.cache.unpack_all(&p.body.last_seen) else {
+                // vanilla disconnects
+                // (`multiplayer.disconnect.invalid_packet`): the message can't
+                // go into the cache or the window, so the server's view of both
+                // and ours would part; closed below
+                warn!("player chat refers to a signature that isn't cached");
+                record_decode_error(DecodeErrorKind::HandlerState);
+                uncached = true;
+                return;
+            };
+            st.cache.push(&last_seen, p.signature.as_ref());
+            if let Some(sig) = &p.signature {
+                st.received_signed += 1;
+                if st.tracker.add_pending(sig.clone(), true)
+                    && st.tracker.offset() > crate::secure_chat::ACK_THRESHOLD
+                    && let Some(offset) = st.take_ack(mutation)
+                {
+                    commands.trigger(SendGamePacketEvent::new(
+                        self.player,
+                        ServerboundChatAck { messages: offset },
+                    ));
+                }
+            }
+        });
+
+        if uncached {
+            crate::bad_packet::close_connection(
+                self.ecs,
+                self.player,
+                UNCACHED_SIGNATURE_CLOSE.to_owned(),
+            );
+            return;
+        }
 
         as_system::<MessageWriter<_>>(self.ecs, |mut events| {
             events.write(ChatReceivedEvent {
@@ -1019,9 +1456,14 @@ impl GamePacketHandler<'_> {
     pub fn block_update(&mut self, p: &ClientboundBlockUpdate) {
         debug!("Got block update packet {p:?}");
 
-        as_system::<Query<&mut QueuedServerBlockUpdates>>(self.ecs, |mut query| {
-            let mut queued = query.get_mut(self.player).unwrap();
-            queued.list.push((p.pos, p.block_state));
+        as_system::<Query<(&mut QueuedServerBlockUpdates, &WorldHolder)>>(self.ecs, |mut query| {
+            let Ok((mut queued, holder)) = query.get_mut(self.player) else {
+                warn!("Got block_update packet but our player is missing components");
+                // decode error hook: our own player's components are missing
+                record_decode_error(DecodeErrorKind::HandlerState);
+                return;
+            };
+            queued.push(&holder.shared, p.pos, p.block_state);
         });
     }
 
@@ -1032,11 +1474,16 @@ impl GamePacketHandler<'_> {
     pub fn section_blocks_update(&mut self, p: &ClientboundSectionBlocksUpdate) {
         debug!("Got section blocks update packet {p:?}");
 
-        as_system::<Query<&mut QueuedServerBlockUpdates>>(self.ecs, |mut query| {
-            let mut queued = query.get_mut(self.player).unwrap();
+        as_system::<Query<(&mut QueuedServerBlockUpdates, &WorldHolder)>>(self.ecs, |mut query| {
+            let Ok((mut queued, holder)) = query.get_mut(self.player) else {
+                warn!("Got section_blocks_update packet but our player is missing components");
+                // decode error hook: our own player's components are missing
+                record_decode_error(DecodeErrorKind::HandlerState);
+                return;
+            };
             for new_state in &p.states {
                 let pos = p.section_pos + new_state.pos;
-                queued.list.push((pos, new_state.state));
+                queued.push(&holder.shared, pos, new_state.state);
             }
         });
     }
@@ -1046,15 +1493,55 @@ impl GamePacketHandler<'_> {
 
         debug!("Got game event packet {p:?}");
 
-        #[allow(clippy::single_match)]
         match p.event {
             EventType::ChangeGameMode => {
                 as_system::<Query<&mut GameMode>>(self.ecs, |mut query| {
-                    let mut game_mode = query.get_mut(self.player).unwrap();
+                    let Ok(mut game_mode) = query.get_mut(self.player) else {
+                        warn!("Got game_event packet but our player is missing components");
+                        // decode error hook: our own player's components are
+                        // missing
+                        record_decode_error(DecodeErrorKind::HandlerState);
+                        return;
+                    };
                     if let Some(new_game_mode) = GameMode::from_id(p.param as u8) {
                         *game_mode = new_game_mode;
                     }
                 });
+            }
+            EventType::WinGame => {
+                // the end credits: the server removed us from every level and
+                // respawns us in the overworld on PERFORM_RESPAWN (vanilla
+                // sends it when the credits screen closes)
+                as_system::<(
+                    Commands,
+                    Res<crate::respawn::CreditsRespawnDelay>,
+                    Query<Has<crate::respawn::PendingCreditsRespawn>>,
+                    Query<&mut AutoReplies>,
+                    Query<(), With<crate::attach_hooks::GameplayGate>>,
+                )>(
+                    self.ecs,
+                    |(mut commands, delay, pending, mut replies, gated)| {
+                        // attach hook: a human's client answers the credits.
+                        // The bot owes the answer if the human leaves first,
+                        // and also when the client is only gated, since the
+                        // gate would drop the answer.
+                        if !reply_allowed_for(&mut replies, self.player, |r| &mut r.credits_respawn)
+                            || gated.contains(self.player)
+                        {
+                            commands
+                                .entity(self.player)
+                                .insert(crate::respawn::MutedCreditsRespawn);
+                            return;
+                        }
+                        let pending = pending.get(self.player).unwrap_or(false);
+                        crate::respawn::credits_respawn(
+                            &mut commands,
+                            self.player,
+                            delay.0,
+                            pending,
+                        );
+                    },
+                );
             }
             _ => {}
         }
@@ -1070,6 +1557,7 @@ impl GamePacketHandler<'_> {
 
     pub fn set_equipment(&mut self, p: &ClientboundSetEquipment) {
         debug!("Got set equipment packet {p:?}");
+        self.store_for_entity(p.entity_id, |s| s.merge_equipment(&p.slots.slots));
     }
 
     pub fn update_mob_effect(&mut self, p: &ClientboundUpdateMobEffect) {
@@ -1080,13 +1568,21 @@ impl GamePacketHandler<'_> {
             Query<(&EntityIdIndex, &WorldHolder)>,
             EntityUpdateQuery,
         )>(self.ecs, |(mut commands, query, entity_update_query)| {
-            let (entity_id_index, world_holder) = query.get(self.player).unwrap();
+            let Ok((entity_id_index, world_holder)) = query.get(self.player) else {
+                warn!("Got update_mob_effect packet but our player is missing components");
+                // decode error hook: our own player's components are missing
+                record_decode_error(DecodeErrorKind::HandlerState);
+                return;
+            };
 
             let Some(entity) = entity_id_index.get_by_minecraft_entity(p.entity_id) else {
                 debug!(
                     "Got update mob effect packet for unknown entity id {}",
                     p.entity_id
                 );
+                // decode error hook: entity id not in our index (CappedEntity
+                // if our entity cap dropped it)
+                record_decode_error(entity_id_index.unknown_kind(p.entity_id));
                 return;
             };
 
@@ -1107,13 +1603,21 @@ impl GamePacketHandler<'_> {
         });
     }
 
+    pub fn add_experience_orb(&mut self, _p: &ClientboundAddExperienceOrb) {}
+
     pub fn award_stats(&mut self, _p: &ClientboundAwardStats) {}
 
     pub fn block_changed_ack(&mut self, p: &ClientboundBlockChangedAck) {
         as_system::<Query<(&WorldHolder, &mut BlockStatePredictionHandler)>>(
             self.ecs,
             |mut query| {
-                let (local_player, mut prediction_handler) = query.get_mut(self.player).unwrap();
+                let Ok((local_player, mut prediction_handler)) = query.get_mut(self.player) else {
+                    warn!("Got block_changed_ack packet but our player is missing components");
+                    // decode error hook: our own player's components are
+                    // missing
+                    record_decode_error(DecodeErrorKind::HandlerState);
+                    return;
+                };
                 let world = local_player.shared.read();
                 prediction_handler.end_prediction_up_to(p.seq, &world);
             },
@@ -1122,7 +1626,11 @@ impl GamePacketHandler<'_> {
 
     pub fn block_destruction(&mut self, _p: &ClientboundBlockDestruction) {}
 
-    pub fn block_entity_data(&mut self, _p: &ClientboundBlockEntityData) {}
+    /// Attach hook: kept in its chunk only while the client keeps replay data,
+    /// in its place among the queued block updates. Upstream drops it.
+    pub fn block_entity_data(&mut self, p: &ClientboundBlockEntityData) {
+        crate::attach_hooks::queue_block_entity_data(self.ecs, self.player, p);
+    }
 
     pub fn block_event(&mut self, p: &ClientboundBlockEvent) {
         debug!("Got block event packet {p:?}");
@@ -1136,17 +1644,32 @@ impl GamePacketHandler<'_> {
         debug!("Got container set content packet {p:?}");
 
         as_system::<(Commands, Query<&mut Inventory>)>(self.ecs, |(mut commands, mut query)| {
-            let mut inventory = query.get_mut(self.player).unwrap();
+            let Ok(mut inventory) = query.get_mut(self.player) else {
+                warn!("Got container_set_content packet but our player is missing components");
+                // decode error hook: our own player's components are missing
+                record_decode_error(DecodeErrorKind::HandlerState);
+                return;
+            };
 
-            // container id 0 is always the player's inventory
+            // 1.21.4 ClientPacketListener.handleContainerContent and
+            // AbstractContainerMenu.initializeContents: the menu takes the
+            // items, the carried item and the state id. A stale state id makes
+            // the server answer the next click with a full resync.
             if p.container_id == 0 {
-                // this is just so it has the same type as the `else` block
+                // container id 0 is always the player's inventory, open or not
                 for (i, slot) in p.items.iter().enumerate() {
-                    if let Some(slot_mut) = inventory.inventory_menu.slot_mut(i) {
-                        *slot_mut = slot.clone();
-                    }
+                    inventory.set_inventory_menu_slot(i, slot.clone());
+                }
+                inventory.inventory_menu_state_id = p.state_id;
+                if inventory.id == 0 {
+                    inventory.state_id = p.state_id;
+                    inventory.carried = p.carried_item.clone();
                 }
             } else {
+                if p.container_id == inventory.id {
+                    inventory.state_id = p.state_id;
+                    inventory.carried = p.carried_item.clone();
+                }
                 commands.trigger(SetContainerContentEvent {
                     entity: self.player,
                     slots: p.items.clone(),
@@ -1154,6 +1677,8 @@ impl GamePacketHandler<'_> {
                 });
             }
         });
+        // the full content of the open container ends an inventory resync
+        bad_packet::container_content_received(self.ecs, self.player, p.container_id);
     }
 
     pub fn container_set_data(&mut self, p: &ClientboundContainerSetData) {
@@ -1173,7 +1698,12 @@ impl GamePacketHandler<'_> {
         debug!("Got container set slot packet {p:?}");
 
         as_system::<Query<&mut Inventory>>(self.ecs, |mut query| {
-            let mut inventory = query.get_mut(self.player).unwrap();
+            let Ok(mut inventory) = query.get_mut(self.player) else {
+                warn!("Got container_set_slot packet but our player is missing components");
+                // decode error hook: our own player's components are missing
+                record_decode_error(DecodeErrorKind::HandlerState);
+                return;
+            };
 
             if p.container_id == -1 {
                 // -1 means carried item
@@ -1182,26 +1712,21 @@ impl GamePacketHandler<'_> {
                 if let Some(slot) = inventory.inventory_menu.slot_mut(p.slot.into()) {
                     *slot = p.item_stack.clone();
                 }
-            } else {
-                let is_creative_mode_and_inventory_closed = false;
-                // technically minecraft has slightly different behavior here if
-                // you're in creative mode and have your inventory open
-                if p.container_id == 0 && azalea_inventory::Player::is_hotbar_slot(p.slot.into()) {
-                    // minecraft also sets a "pop time" here which is used for
-                    // an animation but that's not really
-                    // necessary
-                    if let Some(slot) = inventory.inventory_menu.slot_mut(p.slot.into()) {
-                        *slot = p.item_stack.clone();
-                    }
-                } else if p.container_id == inventory.id
-                    && (p.container_id != 0 || !is_creative_mode_and_inventory_closed)
-                {
-                    // var2.containerMenu.setItem(var4, var1.getStateId(),
-                    // var3);
-                    if let Some(slot) = inventory.menu_mut().slot_mut(p.slot.into()) {
-                        *slot = p.item_stack.clone();
-                        inventory.state_id = p.state_id;
-                    }
+            } else if p.container_id == 0 {
+                // 1.21.4 handleContainerSetSlot: container 0 is
+                // `player.inventoryMenu.setItem(slot, stateId, item)` for any
+                // slot, whatever container is open (minecraft also sets a "pop
+                // time" for the hotbar animation, not needed here)
+                inventory.set_inventory_menu_slot(p.slot.into(), p.item_stack.clone());
+                inventory.inventory_menu_state_id = p.state_id;
+                if inventory.id == 0 {
+                    inventory.state_id = p.state_id;
+                }
+            } else if p.container_id == inventory.id {
+                // player.containerMenu.setItem(slot, stateId, item)
+                if let Some(slot) = inventory.menu_mut().slot_mut(p.slot.into()) {
+                    *slot = p.item_stack.clone();
+                    inventory.state_id = p.state_id;
                 }
             }
         });
@@ -1224,7 +1749,33 @@ impl GamePacketHandler<'_> {
 
     pub fn custom_chat_completions(&mut self, _p: &ClientboundCustomChatCompletions) {}
 
-    pub fn delete_chat(&mut self, _p: &ClientboundDeleteChat) {}
+    pub fn delete_chat(&mut self, p: &ClientboundDeleteChat) {
+        debug!("Got delete chat packet");
+        let mut uncached = false;
+        as_system::<Query<&mut crate::secure_chat::SecureChatState>>(self.ecs, |mut query| {
+            let Ok(mut st) = query.get_mut(self.player) else {
+                // decode error hook: a delete before a play login
+                record_decode_error(DecodeErrorKind::HandlerState);
+                return;
+            };
+            match st.cache.unpack(&p.signature) {
+                Some(sig) => st.tracker.ignore_pending(&sig),
+                None => {
+                    // vanilla handleDeleteChat disconnects (invalid packet)
+                    warn!("delete chat refers to a signature that isn't cached");
+                    record_decode_error(DecodeErrorKind::HandlerState);
+                    uncached = true;
+                }
+            }
+        });
+        if uncached {
+            crate::bad_packet::close_connection(
+                self.ecs,
+                self.player,
+                UNCACHED_SIGNATURE_CLOSE.to_owned(),
+            );
+        }
+    }
 
     pub fn explode(&mut self, p: &ClientboundExplode) {
         debug!("Got explode packet {p:?}");
@@ -1242,16 +1793,30 @@ impl GamePacketHandler<'_> {
     pub fn forget_level_chunk(&mut self, p: &ClientboundForgetLevelChunk) {
         debug!("Got forget level chunk packet {p:?}");
 
-        as_system::<Query<&WorldHolder>>(self.ecs, |mut query| {
-            let local_player = query.get_mut(self.player).unwrap();
+        as_system::<Query<(&WorldHolder, Option<&mut bad_packet::UnknownChunks>)>>(
+            self.ecs,
+            |mut query| {
+                let Ok((local_player, unknown)) = query.get_mut(self.player) else {
+                    warn!("Got forget_level_chunk packet but our player is missing components");
+                    // decode error hook: our own player's components are
+                    // missing
+                    record_decode_error(DecodeErrorKind::HandlerState);
+                    return;
+                };
 
-            let mut partial_world = local_player.partial.write();
+                let mut world = local_player.shared.write();
+                let mut partial_world = local_player.partial.write();
 
-            partial_world.chunks.limited_set(&p.pos, None);
-        });
+                // the chunk's entry in the shared storage goes with it
+                partial_world
+                    .chunks
+                    .limited_set_and_prune(&p.pos, None, &mut world.chunks);
+                bad_packet::chunk_known(unknown, &p.pos);
+            },
+        );
     }
 
-    pub fn mount_screen_open(&mut self, _p: &ClientboundMountScreenOpen) {}
+    pub fn horse_screen_open(&mut self, _p: &ClientboundHorseScreenOpen) {}
 
     pub fn map_item_data(&mut self, _p: &ClientboundMapItemData) {}
 
@@ -1301,7 +1866,12 @@ impl GamePacketHandler<'_> {
             Query<(&MinecraftEntityId, Option<&Dead>)>,
             MessageWriter<_>,
         )>(self.ecs, |(mut commands, mut query, mut events)| {
-            let (entity_id, dead) = query.get_mut(self.player).unwrap();
+            let Ok((entity_id, dead)) = query.get_mut(self.player) else {
+                warn!("Got player_combat_kill packet but our player is missing components");
+                // decode error hook: our own player's components are missing
+                record_decode_error(DecodeErrorKind::HandlerState);
+                return;
+            };
 
             if *entity_id == p.player_id && dead.is_none() {
                 commands.entity(self.player).insert(Dead);
@@ -1323,13 +1893,21 @@ impl GamePacketHandler<'_> {
             Query<(&EntityIdIndex, &WorldHolder)>,
             EntityUpdateQuery,
         )>(self.ecs, |(mut commands, query, entity_update_query)| {
-            let (entity_id_index, world_holder) = query.get(self.player).unwrap();
+            let Ok((entity_id_index, world_holder)) = query.get(self.player) else {
+                warn!("Got remove_mob_effect packet but our player is missing components");
+                // decode error hook: our own player's components are missing
+                record_decode_error(DecodeErrorKind::HandlerState);
+                return;
+            };
 
             let Some(entity) = entity_id_index.get_by_minecraft_entity(p.entity_id) else {
                 debug!(
                     "Got remove mob effect packet for unknown entity id {}",
                     p.entity_id
                 );
+                // decode error hook: entity id not in our index (CappedEntity
+                // if our entity cap dropped it)
+                record_decode_error(entity_id_index.unknown_kind(p.entity_id));
                 return;
             };
 
@@ -1390,8 +1968,21 @@ impl GamePacketHandler<'_> {
                     query.get_mut(self.player)
                 else {
                     warn!("Got respawn packet but player doesn't have the required components");
+                    // decode error hook: the client the packet arrived on lacks
+                    // its own components, so the packet is dropped
+                    record_decode_error(DecodeErrorKind::HandlerState);
                     return;
                 };
+
+                // a respawn after the end credits that hasn't gone out yet is
+                // stale now: the server moved us anyway
+                // so is one owed after a death while frozen: health still
+                // reads 0 until the server's SetHealth after this
+                commands.entity(self.player).remove::<(
+                    crate::respawn::PendingCreditsRespawn,
+                    crate::respawn::MutedCreditsRespawn,
+                    crate::respawn::FrozenDeathRespawn,
+                )>();
 
                 let new_world_name = WorldName(p.common.dimension.clone());
 
@@ -1407,6 +1998,13 @@ impl GamePacketHandler<'_> {
                     let Some((_dimension_type, dimension_data)) =
                         p.common.dimension_type(client_registries)
                     else {
+                        warn!(
+                            "Got respawn packet with a dimension type that isn't in our registries: {:?}",
+                            p.common.dimension_type
+                        );
+                        // decode error hook: unknown registry id, the packet
+                        // is dropped
+                        record_decode_error(DecodeErrorKind::PacketHandler);
                         return;
                     };
 
@@ -1459,35 +2057,69 @@ impl GamePacketHandler<'_> {
                     .entity(self.player)
                     .remove::<(Dead, HasClientLoaded)>();
             },
-        )
+        );
+        // attach hook: the counts follow the client into the Respawn's world
+        // before the next packet of this read batch is decoded
+        crate::attach_hooks::reconcile_one(self.ecs, self.player);
     }
 
     pub fn start_configuration(&mut self, _p: &ClientboundStartConfiguration) {
         debug!("Got start configuration packet");
 
-        as_system::<(Commands, Query<(&mut RawConnection, &mut WorldHolder)>)>(
-            self.ecs,
-            |(mut commands, mut query)| {
-                let Some((mut raw_conn, mut world_holder)) = query.get_mut(self.player).ok() else {
-                    warn!("Got start configuration packet but player doesn't have a RawConnection");
-                    return;
-                };
-                raw_conn.state = ConnectionProtocol::Configuration;
-
+        as_system::<(
+            Commands,
+            Query<(&mut RawConnection, &mut WorldHolder)>,
+            Query<(
+                &mut crate::secure_chat::SecureChatState,
+                Option<&crate::secure_chat::SecureChatMutation>,
+            )>,
+        )>(self.ecs, |(mut commands, mut query, mut chat)| {
+            let Some((mut raw_conn, mut world_holder)) = query.get_mut(self.player).ok() else {
+                warn!("Got start configuration packet but player doesn't have a RawConnection");
+                // decode error hook: the client the packet arrived on lacks
+                // its own components, so the packet is dropped
+                record_decode_error(DecodeErrorKind::HandlerState);
+                return;
+            };
+            // vanilla handleConfigurationStart: acknowledge what's
+            // pending before leaving play
+            if let Ok((mut st, mutation)) = chat.get_mut(self.player)
+                && let Some(offset) = st.take_ack(mutation)
+            {
                 commands.trigger(SendGamePacketEvent::new(
                     self.player,
-                    ServerboundConfigurationAcknowledged,
+                    ServerboundChatAck { messages: offset },
                 ));
+            }
 
-                commands
-                    .entity(self.player)
-                    .insert(crate::client::InConfigState)
-                    .remove::<crate::JoinedClientBundle>()
-                    .remove::<EntityBundle>();
+            raw_conn.state = ConnectionProtocol::Configuration;
 
-                world_holder.reset();
-            },
-        );
+            commands.trigger(SendGamePacketEvent::new(
+                self.player,
+                ServerboundConfigurationAcknowledged,
+            ));
+            // the next server (a proxy switch) gets a new chat session
+            // after its play Login, as vanilla's handleLogin
+            commands
+                .entity(self.player)
+                .remove::<crate::secure_chat::SecureChatState>();
+            #[cfg(feature = "online-mode")]
+            commands.entity(self.player).remove::<(
+                crate::chat_signing::ChatSigningSession,
+                crate::chat_signing::BrokenChatKey,
+            )>();
+
+            commands
+                .entity(self.player)
+                .insert(crate::client::InConfigState)
+                .remove::<crate::JoinedClientBundle>()
+                .remove::<EntityBundle>();
+
+            world_holder.reset();
+        });
+        // attach hook: the counts follow the client into the empty world of
+        // reset() before the next packet of this read batch is decoded
+        crate::attach_hooks::reconcile_one(self.ecs, self.player);
     }
 
     pub fn entity_position_sync(&mut self, p: &ClientboundEntityPositionSync) {
@@ -1504,10 +2136,22 @@ impl GamePacketHandler<'_> {
         )>(
             self.ecs,
             |(mut commands, mut query, mut entity_query, entity_update_query)| {
-                let (entity_id_index, world_holder) = query.get_mut(self.player).unwrap();
+                let Ok((entity_id_index, world_holder)) = query.get_mut(self.player) else {
+                    warn!("Got entity_position_sync packet but our player is missing components");
+                    // decode error hook: our own player's components are
+                    // missing
+                    record_decode_error(DecodeErrorKind::HandlerState);
+                    return;
+                };
 
                 let Some(entity) = entity_id_index.get_by_minecraft_entity(p.id) else {
-                    debug!("Got teleport entity packet for unknown entity id {}", p.id);
+                    debug!(
+                        "Got entity position sync packet for unknown entity id {}",
+                        p.id
+                    );
+                    // decode error hook: entity id not in our index
+                    // (CappedEntity if our entity cap dropped it)
+                    record_decode_error(entity_id_index.unknown_kind(p.id));
                     return;
                 };
 
@@ -1527,25 +2171,34 @@ impl GamePacketHandler<'_> {
                 let Ok((mut physics, mut position, mut look_direction, local_entity)) =
                     entity_query.get_mut(entity)
                 else {
+                    warn!(
+                        "Got entity position sync packet for an indexed entity without Physics/Position {}",
+                        p.id
+                    );
+                    // decode error hook: indexed entity missing components
+                    record_decode_error(DecodeErrorKind::EntityIndex);
                     return;
                 };
 
                 physics.vec_delta_codec.set_base(new_position);
 
+                // vanilla 1.21.4 handleEntityPositionSync: the codec base is
+                // always set, the rest only for entities this client doesn't
+                // control
                 let is_client_authoritative = local_entity.is_some();
-                if is_client_authoritative {
-                    debug!("Ignoring entity position sync packet for local player");
-                    return;
-                }
+                if !is_client_authoritative {
+                    physics.set_on_ground(new_on_ground);
 
-                physics.set_on_ground(new_on_ground);
+                    if **position != new_position {
+                        **position = new_position;
+                    }
 
-                if **position != new_position {
-                    **position = new_position;
-                }
-
-                if *look_direction != new_look_direction {
-                    *look_direction = new_look_direction;
+                    // a non-finite rotation is discarded, as vanilla's
+                    // `Entity.setYRot` / `setXRot` do
+                    let new_look_direction = new_look_direction.finite_or(*look_direction);
+                    if *look_direction != new_look_direction {
+                        *look_direction = new_look_direction;
+                    }
                 }
             },
         );
@@ -1561,7 +2214,15 @@ impl GamePacketHandler<'_> {
     pub fn set_camera(&mut self, _p: &ClientboundSetCamera) {}
     pub fn set_display_objective(&mut self, _p: &ClientboundSetDisplayObjective) {}
     pub fn set_objective(&mut self, _p: &ClientboundSetObjective) {}
-    pub fn set_passengers(&mut self, _p: &ClientboundSetPassengers) {}
+    pub fn set_passengers(&mut self, p: &ClientboundSetPassengers) {
+        self.store_for_entity(p.vehicle, |s| {
+            // copy at most the cap, not the whole list
+            s.passengers = p.passengers.iter().take(PASSENGERS_CAP).copied().collect();
+            if p.passengers.len() > PASSENGERS_CAP {
+                count_replay_capped();
+            }
+        });
+    }
     pub fn set_player_team(&mut self, p: &ClientboundSetPlayerTeam) {
         debug!("Got set player team packet {p:?}");
     }
@@ -1609,13 +2270,43 @@ impl GamePacketHandler<'_> {
         debug!("Got set held slot packet {p:?}");
 
         as_system::<Query<&mut Inventory>>(self.ecs, |mut query| {
-            let mut inventory = query.get_mut(self.player).unwrap();
+            let Ok(mut inventory) = query.get_mut(self.player) else {
+                warn!("Got set_held_slot packet but our player is missing components");
+                // decode error hook: our own player's components are missing
+                record_decode_error(DecodeErrorKind::HandlerState);
+                return;
+            };
             if p.slot <= 8 {
                 inventory.selected_hotbar_slot = p.slot as u8;
             }
         });
     }
-    pub fn set_player_inventory(&mut self, _p: &ClientboundSetPlayerInventory) {}
+    pub fn set_player_inventory(&mut self, p: &ClientboundSetPlayerInventory) {
+        debug!("Got set player inventory packet {p:?}");
+
+        // 1.21.4 handleSetPlayerInventory:
+        // `player.getInventory().setItem(slot, contents)`
+        as_system::<Query<&mut Inventory>>(self.ecs, |mut query| {
+            let Ok(mut inventory) = query.get_mut(self.player) else {
+                warn!("Got set player inventory packet but our player doesn't have an Inventory");
+                record_decode_error(DecodeErrorKind::HandlerState);
+                return;
+            };
+            // vanilla reads the slot as a signed varint; a negative one throws
+            // in `NonNullList.set` and the client disconnects with a packet
+            // error. Indexes past the offhand do nothing there, so they do
+            // nothing here.
+            if p.slot > i32::MAX as u32 {
+                warn!(
+                    "Got set player inventory packet with negative slot {}",
+                    p.slot as i32
+                );
+                record_decode_error(DecodeErrorKind::PacketHandler);
+                return;
+            }
+            inventory.set_player_inventory_item(p.slot, p.contents.clone());
+        });
+    }
     pub fn projectile_power(&mut self, _p: &ClientboundProjectilePower) {}
     pub fn custom_report_details(&mut self, _p: &ClientboundCustomReportDetails) {}
     pub fn server_links(&mut self, _p: &ClientboundServerLinks) {}
@@ -1623,40 +2314,6 @@ impl GamePacketHandler<'_> {
     pub fn recipe_book_add(&mut self, _p: &ClientboundRecipeBookAdd) {}
     pub fn recipe_book_remove(&mut self, _p: &ClientboundRecipeBookRemove) {}
     pub fn recipe_book_settings(&mut self, _p: &ClientboundRecipeBookSettings) {}
-    pub fn test_instance_block_status(&mut self, _p: &ClientboundTestInstanceBlockStatus) {}
-    pub fn waypoint(&mut self, _p: &ClientboundWaypoint) {}
-
-    pub fn clear_dialog(&mut self, p: &ClientboundClearDialog) {
-        debug!("Got clear dialog packet {p:?}");
-    }
-    pub fn show_dialog(&mut self, p: &ClientboundShowDialog) {
-        debug!("Got show dialog packet {p:?}");
-    }
-
-    pub fn debug_block_value(&mut self, p: &ClientboundDebugBlockValue) {
-        debug!("Got debug block value packet {p:?}");
-    }
-    pub fn debug_chunk_value(&mut self, p: &ClientboundDebugChunkValue) {
-        debug!("Got debug chunk value packet {p:?}");
-    }
-    pub fn debug_entity_value(&mut self, p: &ClientboundDebugEntityValue) {
-        debug!("Got debug entity value packet {p:?}");
-    }
-
-    pub fn debug_event(&mut self, p: &ClientboundDebugEvent) {
-        debug!("Got debug event packet {p:?}");
-    }
-    pub fn game_test_highlight_pos(&mut self, p: &ClientboundGameTestHighlightPos) {
-        debug!("Got game test highlight pos packet {p:?}");
-    }
-
-    pub fn low_disk_space_warning(&mut self, p: &ClientboundLowDiskSpaceWarning) {
-        debug!("Got low disk space warning packet {p:?}");
-    }
-
-    pub fn game_rule_values(&mut self, p: &ClientboundGameRuleValues) {
-        debug!("Got game rule values packet {p:?}");
-    }
 }
 
 struct MoveEntity {
@@ -1677,7 +2334,12 @@ fn move_entity(
     mut entity_query: MoveEntityQuery,
     entity_update_query: EntityUpdateQuery,
 ) {
-    let (entity_id_index, world_holder) = player_query.get(player_entity).unwrap();
+    let Ok((entity_id_index, world_holder)) = player_query.get(player_entity) else {
+        warn!("Got move_entity packet but our player is missing components");
+        // decode error hook: our own player's components are missing
+        record_decode_error(DecodeErrorKind::HandlerState);
+        return;
+    };
 
     let entity_id = p.entity_id;
     let entity = entity_id_index.get_by_minecraft_entity(entity_id);
@@ -1685,11 +2347,16 @@ fn move_entity(
     let Some(entity) = entity else {
         // often triggered by hypixel :(
         debug!("Got move entity packet for unknown entity id {entity_id}");
+        // decode error hook: entity id not in our index (CappedEntity if our
+        // entity cap dropped it)
+        record_decode_error(entity_id_index.unknown_kind(entity_id));
         return;
     };
 
     let Ok((mut physics, mut position, mut look_direction)) = entity_query.get_mut(entity) else {
         debug!("Got move entity packet for entity with missing components {entity_id}");
+        // decode error hook: indexed entity missing components
+        record_decode_error(DecodeErrorKind::EntityIndex);
         return;
     };
 

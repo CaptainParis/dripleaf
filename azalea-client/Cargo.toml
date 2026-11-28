@@ -33,8 +33,9 @@ parking_lot.workspace = true
 regex.workspace = true
 reqwest = { workspace = true, optional = true, features = ["socks"] }
 simdnbt.workspace = true
+socket2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "time"] }
 tracing.workspace = true
 uuid.workspace = true
 # TODO: this is here to make bevy show system names in conflict warnings.
@@ -43,12 +44,22 @@ bevy_utils = { workspace = true, features = ["debug"] }
 
 [dev-dependencies]
 eyre.workspace = true
+# cert_clone_per_frame: a real RSA key for the test account
+rand = { workspace = true, features = ["sys_rng"] }
+# connection_tasks: a server's RSA key pair for the encryption handshake
+rsa = { workspace = true }
+# frame_rate: the ECS runner on a current-thread runtime and LocalSet
+tokio = { workspace = true, features = ["rt", "time"] }
 
 [features]
 default = ["log", "packet-event", "online-mode"]
 # enables bevy_log::LogPlugin by default
 log = ["bevy_log"]
 packet-event = []
+# `SecureChatMutation`: secure chat fault injection for one client (wrong
+# offset, acks off). Tests use it to check that a broken chat state is caught.
+# Test builds only (dev-dependencies). A normal build has no such component.
+secure-chat-mutation = []
 online-mode = [
     "azalea-auth/online-mode",
     "azalea-protocol/online-mode",

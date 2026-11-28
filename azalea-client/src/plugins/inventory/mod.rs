@@ -6,18 +6,17 @@ use azalea_entity::{PlayerAbilities, inventory::Inventory as Inv};
 use azalea_inventory::operations::ClickOperation;
 pub use azalea_inventory::*;
 use azalea_protocol::packets::game::{
-    s_container_click::{HashedStack, ServerboundContainerClick},
-    s_container_close::ServerboundContainerClose,
+    s_container_click::ServerboundContainerClick, s_container_close::ServerboundContainerClose,
     s_set_carried_item::ServerboundSetCarriedItem,
 };
 use azalea_registry::builtin::MenuKind;
-use azalea_world::{WorldName, Worlds};
 use bevy_app::{App, Plugin};
 use bevy_ecs::prelude::*;
 use indexmap::IndexMap;
 use tracing::{error, warn};
 
 use crate::{
+    bad_packet::InventoryUnknown,
     inventory::equipment_effects::{collect_equipment_changes, handle_equipment_changes},
     packet::game::SendGamePacketEvent,
 };
@@ -69,7 +68,10 @@ pub struct MenuOpenedEvent {
     pub title: FormattedText,
 }
 fn handle_menu_opened_trigger(event: On<MenuOpenedEvent>, mut query: Query<&mut Inv>) {
-    let mut inventory = query.get_mut(event.entity).unwrap();
+    let Ok(mut inventory) = query.get_mut(event.entity) else {
+        warn!("Got MenuOpenedEvent for an entity without an inventory");
+        return;
+    };
     inventory.id = event.window_id;
     inventory.container_menu = Some(Menu::from_kind(event.menu_type));
     inventory.container_menu_title = Some(event.title.clone());
@@ -93,7 +95,10 @@ fn handle_container_close_event(
     mut commands: Commands,
     query: Query<(Entity, &Inv)>,
 ) {
-    let (entity, inventory) = query.get(close_container.entity).unwrap();
+    let Ok((entity, inventory)) = query.get(close_container.entity) else {
+        warn!("Tried to close a container, but the client has no inventory");
+        return;
+    };
     if close_container.id != inventory.id {
         warn!(
             "Tried to close container with ID {}, but the current container ID is {}",
@@ -129,7 +134,10 @@ pub fn handle_client_side_close_container_trigger(
     event: On<ClientsideCloseContainerEvent>,
     mut query: Query<&mut Inv>,
 ) {
-    let mut inventory = query.get_mut(event.entity).unwrap();
+    let Ok(mut inventory) = query.get_mut(event.entity) else {
+        warn!("Got ClientsideCloseContainerEvent for an entity without an inventory");
+        return;
+    };
 
     // copy the Player part of the container_menu to the inventory_menu
     if let Some(inventory_menu) = inventory.container_menu.take() {
@@ -151,13 +159,19 @@ pub fn handle_client_side_close_container_trigger(
         // not implemented for now because i'm not sure if that's worth worrying
         // about.
 
+        // network-safe: player_slots_range() is a range of this menu's own
+        // slots
         let new_inventory = inventory_menu.slots()[inventory_menu.player_slots_range()].to_vec();
+        // network-safe: the player slots of every menu are the 36 of the player
+        // inventory
         let new_inventory = <[ItemStack; 36]>::try_from(new_inventory).unwrap();
         *inventory.inventory_menu.as_player_mut().inventory = new_inventory;
     }
 
     inventory.id = 0;
     inventory.container_menu_title = None;
+    // back to the inventory menu and its own state id
+    inventory.state_id = inventory.inventory_menu_state_id;
 }
 
 #[derive(Debug, EntityEvent)]
@@ -165,15 +179,73 @@ pub struct ContainerClickEvent {
     pub entity: Entity,
     pub window_id: i32,
     pub operation: ClickOperation,
+    /// Whether this is a survival reflex, such as a totem swap.
+    ///
+    /// A reflex runs even while the inventory is unknown after a bad packet,
+    /// and the server's reply resyncs the state. Ordinary clicks (`false`)
+    /// made while the inventory is unknown are held and then cancelled, never
+    /// sent. See
+    /// [`ClickCancelledByResync`](crate::bad_packet::ClickCancelledByResync).
+    pub reflex: bool,
+}
+impl ContainerClickEvent {
+    /// An ordinary click.
+    pub fn new(entity: Entity, window_id: i32, operation: impl Into<ClickOperation>) -> Self {
+        Self {
+            entity,
+            window_id,
+            operation: operation.into(),
+            reflex: false,
+        }
+    }
+    /// A reflex click: never waits for an inventory resync.
+    pub fn reflex(entity: Entity, window_id: i32, operation: impl Into<ClickOperation>) -> Self {
+        Self {
+            reflex: true,
+            ..Self::new(entity, window_id, operation)
+        }
+    }
 }
 pub fn handle_container_click_event(
     container_click: On<ContainerClickEvent>,
     mut commands: Commands,
-    mut query: Query<(Entity, &mut Inv, Option<&PlayerAbilities>, &WorldName)>,
-    worlds: Res<Worlds>,
+    mut query: Query<(
+        Entity,
+        &mut Inv,
+        Option<&PlayerAbilities>,
+        Has<InventoryUnknown>,
+    )>,
 ) {
-    let (entity, mut inventory, player_abilities, world_name) =
-        query.get_mut(container_click.entity).unwrap();
+    let Ok((entity, mut inventory, player_abilities, unknown)) =
+        query.get_mut(container_click.entity)
+    else {
+        warn!("Tried to click a container, but the client has no inventory");
+        return;
+    };
+    if unknown && !container_click.reflex {
+        // The click was decided on an inventory that may be wrong. Hold it
+        // and cancel it when the resync ends (bad packet policy).
+        let (window_id, operation) = (container_click.window_id, container_click.operation.clone());
+        commands.queue(move |ecs: &mut World| {
+            crate::bad_packet::defer_click(ecs, entity, window_id, operation);
+        });
+        return;
+    }
+    if container_click.reflex && container_click.window_id == 0 && inventory.id != 0 {
+        // A reflex for the player's inventory while a container is open,
+        // perhaps one opened by a packet we couldn't decode. The server
+        // ignores clicks for another container id, so close the container
+        // first, as a player would, then click.
+        let open = inventory.id;
+        commands.trigger(CloseContainerEvent { entity, id: open });
+        commands.trigger(ContainerClickEvent {
+            entity,
+            window_id: 0,
+            operation: container_click.operation.clone(),
+            reflex: true,
+        });
+        return;
+    }
     if inventory.id != container_click.window_id {
         error!(
             "Tried to click container with ID {}, but the current container ID is {}. Click packet won't be sent.",
@@ -182,10 +254,6 @@ pub fn handle_container_click_event(
         return;
     }
 
-    let Some(world) = worlds.get(world_name) else {
-        return;
-    };
-
     let old_slots = inventory.menu().slots();
     inventory.simulate_click(
         &container_click.operation,
@@ -193,18 +261,14 @@ pub fn handle_container_click_event(
     );
     let new_slots = inventory.menu().slots();
 
-    let registry_holder = &world.read().registries;
-
     // see which slots changed after clicking and put them in the map the server
-    // uses this to check if we desynced
-    let mut changed_slots: IndexMap<u16, HashedStack> = IndexMap::new();
-    for (slot_index, old_slot) in old_slots.iter().enumerate() {
-        let new_slot = &new_slots[slot_index];
+    // uses this to check if we desynced. 1.21.4
+    // MultiPlayerGameMode.handleInventoryMouseClick sends copies of the full
+    // item stacks (1.21.5 switched to hashed stacks).
+    let mut changed_slots: IndexMap<u16, ItemStack> = IndexMap::new();
+    for (slot_index, (old_slot, new_slot)) in old_slots.iter().zip(&new_slots).enumerate() {
         if old_slot != new_slot {
-            changed_slots.insert(
-                slot_index as u16,
-                HashedStack::from_item_stack(new_slot, registry_holder),
-            );
+            changed_slots.insert(slot_index as u16, new_slot.clone());
         }
     }
 
@@ -221,7 +285,7 @@ pub fn handle_container_click_event(
             button_num: container_click.operation.button_num(),
             click_type: container_click.operation.click_type(),
             changed_slots,
-            carried_item: HashedStack::from_item_stack(&inventory.carried, registry_holder),
+            carried_item: inventory.carried.clone(),
         },
     ));
 }
@@ -239,7 +303,10 @@ pub fn handle_set_container_content_trigger(
     set_container_content: On<SetContainerContentEvent>,
     mut query: Query<&mut Inv>,
 ) {
-    let mut inventory = query.get_mut(set_container_content.entity).unwrap();
+    let Ok(mut inventory) = query.get_mut(set_container_content.entity) else {
+        warn!("Got SetContainerContentEvent for an entity without an inventory");
+        return;
+    };
 
     if set_container_content.container_id != inventory.id {
         warn!(
@@ -270,7 +337,10 @@ pub fn handle_set_selected_hotbar_slot_event(
     set_selected_hotbar_slot: On<SetSelectedHotbarSlotEvent>,
     mut query: Query<&mut Inv>,
 ) {
-    let mut inventory = query.get_mut(set_selected_hotbar_slot.entity).unwrap();
+    let Ok(mut inventory) = query.get_mut(set_selected_hotbar_slot.entity) else {
+        warn!("Got SetSelectedHotbarSlotEvent for an entity without an inventory");
+        return;
+    };
     inventory.selected_hotbar_slot = set_selected_hotbar_slot.slot;
 }
 

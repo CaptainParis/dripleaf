@@ -4,20 +4,38 @@
 
 use std::{
     io::Cursor,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
-use azalea_core::position::ChunkPos;
+use azalea_core::{
+    decode_errors::{DecodeErrorKind, record_decode_error},
+    position::ChunkPos,
+};
 use azalea_protocol::packets::game::{
     c_level_chunk_with_light::ClientboundLevelChunkWithLight,
+    c_light_update::ClientboundLightUpdatePacketData,
     s_chunk_batch_received::ServerboundChunkBatchReceived,
+};
+use azalea_registry::identifier::Identifier;
+use azalea_world::{
+    Chunk, World,
+    chunk::{
+        block_entities::{BLOCK_ENTITY_NBT_CAP, is_sign_kind},
+        light::{LightDataError, LightLayer},
+    },
 };
 use bevy_app::{App, Plugin, Update};
 use bevy_ecs::prelude::*;
-use tracing::{error, trace};
+use parking_lot::RwLock;
+use tracing::{error, trace, warn};
 
 use crate::{
-    inventory::InventorySystems, local_player::WorldHolder, packet::game::SendGamePacketEvent,
+    attach_hooks::{AutoReplies, reply_allowed},
+    bad_packet::UnknownChunks,
+    inventory::InventorySystems,
+    local_player::WorldHolder,
+    packet::game::SendGamePacketEvent,
     respawn::perform_respawn,
 };
 
@@ -45,6 +63,11 @@ impl Plugin for ChunksPlugin {
 pub struct ReceiveChunkEvent {
     pub entity: Entity,
     pub packet: ClientboundLevelChunkWithLight,
+    /// The client's world when the packet arrived. A chunk whose world was
+    /// replaced by a `Respawn` or play `Login` later in the same frame is
+    /// dropped, since vanilla applies it to the old level, which then goes
+    /// away.
+    pub world: Weak<RwLock<World>>,
 }
 
 #[derive(Clone, Component, Debug)]
@@ -65,16 +88,43 @@ pub struct ChunkBatchFinishedEvent {
 }
 
 pub fn handle_receive_chunk_event(
+    mut commands: Commands,
     mut events: MessageReader<ReceiveChunkEvent>,
-    mut query: Query<&WorldHolder>,
+    mut query: Query<(&WorldHolder, Option<&mut UnknownChunks>)>,
 ) {
     for event in events.read() {
         let pos = ChunkPos::new(event.packet.x, event.packet.z);
 
-        let local_player = query.get_mut(event.entity).unwrap();
+        let Ok((local_player, mut unknown)) = query.get_mut(event.entity) else {
+            warn!("Got a chunk but our player is missing components");
+            // decode error hook: our own player's components are missing
+            record_decode_error(DecodeErrorKind::HandlerState);
+            continue;
+        };
+        // A chunk of a world the client left in this frame, because a
+        // Respawn or Login came after it. Vanilla applies it to the old
+        // level, which is then dropped. This is not a decode error.
+        if !std::ptr::eq(event.world.as_ptr(), Arc::as_ptr(&local_player.shared)) {
+            continue;
+        }
+        // sent again: known
+        crate::bad_packet::chunk_known(unknown.as_mut().map(|u| u.reborrow()), &pos);
 
         let mut world = local_player.shared.write();
         let mut partial_world = local_player.partial.write();
+
+        // The ring can't hold a chunk out of its range, so it is refused and
+        // counted. The hard cap per client is the ring's capacity.
+        if !partial_world.chunks.in_range(&pos) {
+            warn!(
+                "Refused chunk {pos:?} out of the chunk ring (centre {:?}, radius {})",
+                partial_world.chunks.view_center(),
+                partial_world.chunks.chunk_radius()
+            );
+            // decode error hook: a chunk past the per-client cap
+            record_decode_error(DecodeErrorKind::ChunkCap);
+            continue;
+        }
 
         // OPTIMIZATION: if we already know about the chunk from the shared
         // world (and not ourselves), then we don't need to parse it
@@ -85,22 +135,172 @@ pub fn handle_receive_chunk_event(
 
         if !this_client_has_chunk && let Some(shared_chunk) = shared_chunk {
             trace!("Skipping parsing chunk {pos:?} because we already know about it");
-            partial_world.chunks.limited_set(&pos, Some(shared_chunk));
+            // A chunk that another client parsed while the world had no
+            // storage client gets this packet's block entities, without a
+            // section parse. Sign-type entries are filled the same way when
+            // the world keeps signs.
+            let counts = world.replay;
+            if counts.storage_clients > 0 || counts.sign_keepers > 0 {
+                let mut chunk = shared_chunk.write();
+                let entries = &event.packet.chunk_data.block_entities;
+                if counts.storage_clients > 0 {
+                    if !chunk.block_entities.known_at(counts.storage_epoch) {
+                        store_block_entities(&mut chunk, entries, counts);
+                    }
+                } else if !chunk.block_entities.signs_known_at(counts.sign_epoch) {
+                    store_sign_block_entities(&mut chunk, entries, counts.sign_epoch);
+                }
+            }
+            partial_world
+                .chunks
+                .limited_set_and_prune(&pos, Some(shared_chunk), &mut world.chunks);
             continue;
         }
 
         let heightmaps = &event.packet.chunk_data.heightmaps;
 
-        if let Err(e) = partial_world.chunks.replace_with_packet_data(
-            &pos,
-            &mut Cursor::new(&event.packet.chunk_data.data),
-            heightmaps,
-            &mut world.chunks,
-        ) {
+        // the biome registry sizes globally paletted biome storage
+        let biome_registry_size = world
+            .registries
+            .extra
+            .get(&Identifier::new("minecraft:worldgen/biome"))
+            .map(|r| r.map.len());
+        if let Err(e) = partial_world
+            .chunks
+            .replace_with_packet_data_and_biome_registry_size(
+                &pos,
+                &mut Cursor::new(&event.packet.chunk_data.data),
+                heightmaps,
+                &mut world.chunks,
+                biome_registry_size,
+            )
+        {
             error!(
                 "Couldn't set chunk data: {e}. World height: {}",
                 world.chunks.height()
             );
+            // decode error hook: chunks that fail to parse are unknown
+            // (treated as unloaded, bad packet policy)
+            record_decode_error(DecodeErrorKind::Chunk);
+            record_decode_error(DecodeErrorKind::ChunkUnknown);
+            partial_world
+                .chunks
+                .limited_set_and_prune(&pos, None, &mut world.chunks);
+            match unknown {
+                Some(mut u) => {
+                    u.chunks.insert(pos);
+                }
+                None => {
+                    commands.entity(event.entity).insert(UnknownChunks {
+                        chunks: [pos].into(),
+                        ..Default::default()
+                    });
+                }
+            }
+            continue;
+        }
+        // The world decides what is stored, not the client that parses. A
+        // re-parse replaces the whole chunk, so it rebuilds the entries for
+        // the clients that keep them.
+        let counts = world.replay;
+        // the chunk's light, as received (the new chunk starts with none)
+        if let Some(chunk) = partial_world.chunks.limited_get(&pos) {
+            let mut chunk = chunk.write();
+            apply_light(&mut chunk, &event.packet.light_data);
+            let entries = &event.packet.chunk_data.block_entities;
+            if counts.storage_clients > 0 {
+                // the chunk's block entities, replaced as a set
+                store_block_entities(&mut chunk, entries, counts);
+            } else if counts.sign_keepers > 0 {
+                // only the sign-type ones
+                store_sign_block_entities(&mut chunk, entries, counts.sign_epoch);
+            }
+        }
+    }
+}
+
+/// Replace the chunk's block entities with a chunk packet's.
+///
+/// The set is marked known under the world's storage epoch, and its
+/// sign-type entries under the world's sign epoch.
+pub fn store_block_entities(
+    chunk: &mut Chunk,
+    block_entities: &[azalea_protocol::packets::game::c_level_chunk_with_light::BlockEntity],
+    counts: azalea_world::ReplayCounts,
+) {
+    chunk.block_entities.clear();
+    for be in block_entities {
+        store_one(chunk, be);
+    }
+    chunk.block_entities.set_known(counts.storage_epoch);
+    chunk.block_entities.set_signs_known(counts.sign_epoch);
+}
+
+/// Replace the chunk's sign-type block entities (sign, hanging sign, banner,
+/// skull) with a chunk packet's, marked known under the world's
+/// `sign_epoch`. Other kinds are not copied.
+pub fn store_sign_block_entities(
+    chunk: &mut Chunk,
+    block_entities: &[azalea_protocol::packets::game::c_level_chunk_with_light::BlockEntity],
+    sign_epoch: u64,
+) {
+    let old: Vec<_> = chunk
+        .block_entities
+        .iter()
+        .filter(|(_, e)| is_sign_kind(e.kind))
+        .map(|(pos, _)| *pos)
+        .collect();
+    for pos in old {
+        chunk.block_entities.remove(&pos);
+    }
+    for be in block_entities.iter().filter(|be| is_sign_kind(be.kind)) {
+        store_one(chunk, be);
+    }
+    chunk.block_entities.set_signs_known(sign_epoch);
+}
+
+fn store_one(
+    chunk: &mut Chunk,
+    be: &azalea_protocol::packets::game::c_level_chunk_with_light::BlockEntity,
+) {
+    let pos = azalea_core::position::ChunkBlockPos {
+        x: be.packed_xz >> 4,
+        // the protocol's y is a signed short
+        y: i32::from(be.y as i16),
+        z: be.packed_xz & 15,
+    };
+    let mut nbt = Vec::new();
+    if azalea_buf::AzBuf::azalea_write(&be.data, &mut nbt).is_err() {
+        return;
+    }
+    let over = nbt.len() > BLOCK_ENTITY_NBT_CAP;
+    // a sign kind over the process's sign store is counted there
+    if !chunk.block_entities.set(pos, be.kind, nbt.into()) && over {
+        crate::attach_hooks::count_replay_capped();
+    }
+}
+
+/// Store a light packet's data in its chunk, both layers, as vanilla's
+/// `applyLightData` reads it. Arrays that aren't 2048 bytes (vanilla would
+/// fail the packet) leave their sections unchanged and are counted.
+pub fn apply_light(chunk: &mut Chunk, data: &ClientboundLightUpdatePacketData) {
+    let sky = chunk.light.apply(
+        LightLayer::Sky,
+        &data.sky_y_mask,
+        &data.empty_sky_y_mask,
+        &data.sky_updates,
+    );
+    let block = chunk.light.apply(
+        LightLayer::Block,
+        &data.block_y_mask,
+        &data.empty_block_y_mask,
+        &data.block_updates,
+    );
+    for r in [sky, block] {
+        if let Err(LightDataError { bad_sections }) = r {
+            warn!("{bad_sections} light sections without a 2048 byte array; left unchanged");
+            // decode error hook: light data we couldn't store
+            record_decode_error(DecodeErrorKind::Chunk);
         }
     }
 }
@@ -111,6 +311,7 @@ impl ChunkBatchInfo {
             return;
         }
         let batch_duration = self.start_time.elapsed();
+        // network-safe: batch_size is checked != 0 above
         let duration_per_chunk = batch_duration / batch_size;
         let clamped_duration = Duration::clamp(
             duration_per_chunk,
@@ -133,28 +334,40 @@ pub fn handle_chunk_batch_start_event(
     mut events: MessageReader<ChunkBatchStartEvent>,
 ) {
     for event in events.read() {
-        if let Ok(mut chunk_batch_info) = query.get_mut(event.entity) {
-            chunk_batch_info.start_time = Instant::now();
-        }
+        let Ok(mut chunk_batch_info) = query.get_mut(event.entity) else {
+            error!("Got chunk batch start but our player doesn't have ChunkBatchInfo");
+            // decode error hook: the batch is not timed
+            record_decode_error(DecodeErrorKind::HandlerState);
+            continue;
+        };
+        chunk_batch_info.start_time = Instant::now();
     }
 }
 
 pub fn handle_chunk_batch_finished_event(
-    mut query: Query<&mut ChunkBatchInfo>,
+    mut query: Query<(&mut ChunkBatchInfo, Option<&mut AutoReplies>)>,
     mut events: MessageReader<ChunkBatchFinishedEvent>,
     mut commands: Commands,
 ) {
     for event in events.read() {
-        if let Ok(mut chunk_batch_info) = query.get_mut(event.entity) {
-            chunk_batch_info.batch_finished(event.batch_size);
-            let desired_chunks_per_tick = chunk_batch_info.desired_chunks_per_tick();
-            commands.trigger(SendGamePacketEvent::new(
-                event.entity,
-                ServerboundChunkBatchReceived {
-                    desired_chunks_per_tick,
-                },
-            ));
+        let Ok((mut chunk_batch_info, replies)) = query.get_mut(event.entity) else {
+            error!("Got chunk batch finished but our player doesn't have ChunkBatchInfo");
+            // decode error hook: no chunk_batch_received is sent, so the server
+            // stops sending chunks
+            record_decode_error(DecodeErrorKind::HandlerState);
+            continue;
+        };
+        chunk_batch_info.batch_finished(event.batch_size);
+        let desired_chunks_per_tick = chunk_batch_info.desired_chunks_per_tick();
+        if !reply_allowed(replies, |r| &mut r.chunk_batch_received) {
+            continue;
         }
+        commands.trigger(SendGamePacketEvent::new(
+            event.entity,
+            ServerboundChunkBatchReceived {
+                desired_chunks_per_tick,
+            },
+        ));
     }
 }
 
@@ -168,6 +381,8 @@ pub struct ChunkReceiveSpeedAccumulator {
 }
 impl ChunkReceiveSpeedAccumulator {
     pub fn new(capacity: usize) -> Self {
+        // at least one entry, so the index always has a slot
+        let capacity = capacity.max(1);
         Self {
             batch_sizes: vec![0; capacity],
             batch_durations: vec![0; capacity],
@@ -177,9 +392,13 @@ impl ChunkReceiveSpeedAccumulator {
     }
 
     pub fn accumulate(&mut self, batch_size: u32, batch_duration: Duration) {
+        // network-safe: index is always < len: it starts at 0 and wraps by `%
+        // len`, and new() makes len at least 1
         self.batch_sizes[self.index] = batch_size;
+        // network-safe: index < len, as above
         self.batch_durations[self.index] =
             f32::clamp(batch_duration.as_millis() as f32, 0., 15000.) as u32;
+        // network-safe: len is at least 1 (new())
         self.index = (self.index + 1) % self.batch_sizes.len();
         if self.filled_size < self.batch_sizes.len() {
             self.filled_size += 1;
@@ -190,12 +409,15 @@ impl ChunkReceiveSpeedAccumulator {
         let mut total_batch_size = 0;
         let mut total_batch_duration = 0;
         for i in 0..self.filled_size {
+            // network-safe: i < filled_size <= len
             total_batch_size += self.batch_sizes[i];
+            // network-safe: i < filled_size <= len
             total_batch_duration += self.batch_durations[i];
         }
         if total_batch_size == 0 {
             return 0.;
         }
+        // network-safe: f64 division, the zero total is handled above
         total_batch_duration as f64 / total_batch_size as f64
     }
 }

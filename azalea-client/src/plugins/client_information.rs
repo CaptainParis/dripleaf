@@ -7,13 +7,24 @@ use bevy_ecs::prelude::*;
 use tracing::{debug, warn};
 
 use super::packet::config::SendConfigPacketEvent;
-use crate::{brand::send_brand, packet::login::InLoginState};
+use crate::{
+    attach_hooks::{AutoReplies, reply_allowed},
+    brand::send_brand,
+    packet::login::InLoginState,
+};
 
 /// Send [`ServerboundClientInformation`] on join.
 pub struct ClientInformationPlugin;
 impl Plugin for ClientInformationPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, send_client_information.after(send_brand));
+        app.add_systems(
+            Update,
+            send_client_information
+                .after(send_brand)
+                // each checks its own `AutoReplies` switch, so their order
+                // doesn't matter
+                .ambiguous_with(crate::chunks::handle_chunk_batch_finished_event),
+        );
     }
 }
 
@@ -21,8 +32,12 @@ pub fn send_client_information(
     mut commands: Commands,
     mut removed: RemovedComponents<InLoginState>,
     query: Query<&ClientInformation>,
+    mut replies: Query<&mut AutoReplies>,
 ) {
     for entity in removed.read() {
+        if !reply_allowed(replies.get_mut(entity).ok(), |r| &mut r.client_information) {
+            continue;
+        }
         let client_information = match query.get(entity).ok() {
             Some(i) => i,
             None => {

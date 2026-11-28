@@ -163,6 +163,8 @@ pub struct TaskPoolThreadAssignmentPolicy {
 impl TaskPoolThreadAssignmentPolicy {
     /// Determine the number of threads to use for this task pool
     fn get_number_of_threads(&self, remaining_threads: usize, total_threads: usize) -> usize {
+        // network-safe: percent comes from our own TaskPoolOptions (constants),
+        // not network data
         assert!(self.percent >= 0.0);
         let mut desired = (total_threads as f32 * self.percent).round() as usize;
 
@@ -173,5 +175,200 @@ impl TaskPoolThreadAssignmentPolicy {
         // threads than are available, this is intended. An example case
         // where this might happen is a device with <= 2 threads.
         desired.clamp(self.min_threads, self.max_threads)
+    }
+}
+
+/// Which bot the work on the current thread belongs to, and spawning tasks on
+/// the shared pools so that a panic in one is charged to the bot that
+/// spawned it.
+///
+/// Bevy's IO and async compute pools are shared by every app in the process.
+/// A task Azalea spawns there is wrapped in an [`OwnedTask`] that carries the
+/// owner (a bot id set on the bot's thread with [`set_thread_owner`]): while
+/// the task is polled the pool thread runs as that owner (so a panic hook can
+/// tell whose panic it is), and if the task panics the reporter set with
+/// [`set_task_panic_reporter`] is told which owner it was before the panic
+/// goes on to whoever awaits the task.
+pub mod owner {
+    use std::{
+        any::Any,
+        cell::Cell,
+        future::Future,
+        panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+        pin::Pin,
+        sync::OnceLock,
+        task::{Context, Poll},
+        time::Duration,
+    };
+
+    use bevy_tasks::{AsyncComputeTaskPool, IoTaskPool, Task};
+
+    /// Time cap of the TCP connect and handshake task.
+    pub const CONNECT_CAP: Duration = Duration::from_secs(30);
+    /// Time cap of the session server join task.
+    pub const AUTH_CAP: Duration = Duration::from_secs(60);
+    /// Time cap of the chat signing certificate fetch.
+    pub const CERTS_CAP: Duration = Duration::from_secs(60);
+    /// Time cap of one write of the packet writer task; past it the server
+    /// isn't reading (vanilla kicks a silent client after 30 s) and the
+    /// connection ends.
+    pub const WRITE_CAP: Duration = Duration::from_secs(60);
+
+    thread_local! {
+        static OWNER: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    type Reporter = Box<dyn Fn(Option<u64>, &(dyn Any + Send)) + Send + Sync>;
+    static REPORTER: OnceLock<Reporter> = OnceLock::new();
+
+    /// Set the owner of the work on this thread, returning the previous one.
+    pub fn set_thread_owner(owner: Option<u64>) -> Option<u64> {
+        OWNER.with(|o| o.replace(owner))
+    }
+
+    /// The owner of the work on this thread, if any.
+    pub fn thread_owner() -> Option<u64> {
+        OWNER.with(Cell::get)
+    }
+
+    /// Set the function told about every panic in an [`OwnedTask`] (with the
+    /// task's owner, `None` if it was spawned on a thread without one). Only
+    /// the first call has an effect; returns whether this one did.
+    pub fn set_task_panic_reporter(
+        reporter: impl Fn(Option<u64>, &(dyn Any + Send)) + Send + Sync + 'static,
+    ) -> bool {
+        REPORTER.set(Box::new(reporter)).is_ok()
+    }
+
+    /// Report a panic caught by code that keeps running after it (a hook
+    /// called from a connection task), charged to the current thread's
+    /// owner, as an [`OwnedTask`]'s panic would be.
+    pub fn report_caught_panic(payload: &(dyn Any + Send)) {
+        if let Some(report) = REPORTER.get() {
+            report(thread_owner(), payload);
+        }
+    }
+
+    /// A panic payload's message, for a close reason.
+    pub fn panic_message(payload: &(dyn Any + Send)) -> String {
+        payload
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_owned())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "non-string panic payload".to_owned())
+    }
+
+    /// A future that runs as its owner while it's polled and reports a panic
+    /// to the task panic reporter, then lets the panic continue.
+    pub struct OwnedTask<F> {
+        owner: Option<u64>,
+        inner: Pin<Box<F>>,
+    }
+
+    impl<F: Future> OwnedTask<F> {
+        /// Wrap `inner`, owned by the owner of the current thread.
+        pub fn new(inner: F) -> Self {
+            Self {
+                owner: thread_owner(),
+                inner: Box::pin(inner),
+            }
+        }
+
+        pub fn owner(&self) -> Option<u64> {
+            self.owner
+        }
+    }
+
+    impl<F: Future> Future for OwnedTask<F> {
+        type Output = F::Output;
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let owner = self.owner;
+            let previous = set_thread_owner(owner);
+            let res = catch_unwind(AssertUnwindSafe(|| self.inner.as_mut().poll(cx)));
+            set_thread_owner(previous);
+            match res {
+                Ok(poll) => poll,
+                Err(payload) => {
+                    if let Some(report) = REPORTER.get() {
+                        report(owner, &*payload);
+                    }
+                    resume_unwind(payload)
+                }
+            }
+        }
+    }
+
+    /// Spawn on the IO pool, owned by the owner of the current thread.
+    pub fn spawn_io<T: Send + 'static>(
+        future: impl Future<Output = T> + Send + 'static,
+    ) -> Task<T> {
+        IoTaskPool::get().spawn(OwnedTask::new(future))
+    }
+
+    /// Spawn on the async compute pool, owned by the owner of the current
+    /// thread.
+    pub fn spawn_async_compute<T: Send + 'static>(
+        future: impl Future<Output = T> + Send + 'static,
+    ) -> Task<T> {
+        AsyncComputeTaskPool::get().spawn(OwnedTask::new(future))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        use bevy_tasks::{TaskPoolBuilder, futures_lite::future};
+
+        use super::*;
+
+        #[test]
+        fn owner_is_set_while_polled_and_a_panic_is_reported_with_it() {
+            IoTaskPool::get_or_init(|| TaskPoolBuilder::new().num_threads(1).build());
+            static REPORTED: Mutex<Vec<Option<u64>>> = Mutex::new(Vec::new());
+            // There is one reporter per process and the first call wins. It
+            // records only this test's panic, so a panic caught by another test
+            // running in parallel (the writer's stage panic, with no owner) is
+            // ignored. A poisoned lock is still read, so the reporter never
+            // panics a second time.
+            set_task_panic_reporter(|owner, payload| {
+                if panic_message(payload).contains("injected task panic") {
+                    REPORTED
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(owner);
+                }
+            });
+
+            let seen = Arc::new(Mutex::new(None));
+            set_thread_owner(Some(7));
+            let s = seen.clone();
+            let ok = spawn_io(async move {
+                *s.lock().unwrap() = Some(thread_owner());
+                5
+            });
+            assert_eq!(future::block_on(ok), 5);
+            assert_eq!(*seen.lock().unwrap(), Some(Some(7)));
+
+            let polled = Arc::new(AtomicBool::new(false));
+            let p = polled.clone();
+            let bad = spawn_io(async move {
+                p.store(true, Ordering::SeqCst);
+                panic!("injected task panic");
+            });
+            set_thread_owner(None);
+            // the panic reaches whoever awaits the task, after the report
+            let joined = std::thread::spawn(move || future::block_on(bad)).join();
+            assert!(joined.is_err());
+            assert!(polled.load(Ordering::SeqCst));
+            let reported = REPORTED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            assert_eq!(reported, vec![Some(7)]);
+        }
     }
 }

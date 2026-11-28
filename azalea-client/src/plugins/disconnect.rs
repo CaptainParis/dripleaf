@@ -26,7 +26,8 @@ impl Plugin for DisconnectPlugin {
             (
                 update_read_packets_task_running_component,
                 remove_components_from_disconnected_players,
-                // this happens after `remove_components_from_disconnected_players` since that
+                // this happens after
+                // `remove_components_from_disconnected_players` since that
                 // system removes `IsConnectionAlive`, which ensures that
                 // `DisconnectEvent` won't get called again from
                 // `disconnect_on_connection_dead`
@@ -79,9 +80,31 @@ pub struct RemoveOnDisconnectBundle {
     // TickCounter is reset on reconnect
     pub ticks_alive: TicksConnected,
 
-    // the rest of the mining components are already removed, as JoinedClientBundle includes
-    // MineBundle
+    // the rest of the mining components are already removed, as
+    // JoinedClientBundle includes MineBundle
     pub mining: mining::Mining,
+    // an end credits respawn owed by the bot (attach hook) too
+    pub muted_credits_respawn: crate::respawn::MutedCreditsRespawn,
+    // a respawn owed after a death while frozen (attach hook)
+    pub frozen_death_respawn: crate::respawn::FrozenDeathRespawn,
+    // a respawn after the end credits belongs to the old connection
+    pub pending_credits_respawn: crate::respawn::PendingCreditsRespawn,
+
+    /// The attach hook state belongs to the session. The next session starts
+    /// without it, and the proxy adds what it needs again.
+    pub attach: AttachHooksBundle,
+}
+
+#[derive(Bundle)]
+pub struct AttachHooksBundle {
+    pub frame_tap: crate::attach_hooks::InboundFrameTap,
+    pub gate: crate::attach_hooks::GameplayGate,
+    pub written: crate::attach_hooks::WrittenGamePackets,
+    pub replies: crate::attach_hooks::AutoReplies,
+    pub frozen: azalea_entity::Frozen,
+    pub replay_storage: crate::attach_hooks::ReplayStorage,
+    pub tab_extras: crate::attach_hooks::ReplayTabExtras,
+    pub entity_state: crate::attach_hooks::ReplayEntityState,
 }
 
 /// A system that removes the several components from our clients when they get
@@ -110,6 +133,7 @@ pub fn remove_components_from_disconnected_players(
         // in theory this could be inefficient if we have massive swarms... but
         // in practice this is fine.
         for mut loaded_by in &mut loaded_by_query.iter_mut() {
+            // network-safe: HashSet::remove by key, not an index
             loaded_by.remove(entity);
         }
     }
@@ -130,14 +154,25 @@ fn update_read_packets_task_running_component(
 
 #[allow(clippy::type_complexity)]
 fn disconnect_on_connection_dead(
-    query: Query<(Entity, &IsConnectionAlive), (Changed<IsConnectionAlive>, With<LocalEntity>)>,
+    query: Query<
+        (Entity, &IsConnectionAlive, Option<&RawConnection>),
+        // in configuration too (first join or a server switch), so a closed
+        // connection always ends with a DisconnectEvent
+        (
+            Changed<IsConnectionAlive>,
+            Or<(With<LocalEntity>, With<crate::InConfigState>)>,
+        ),
+    >,
     mut disconnect_events: MessageWriter<DisconnectEvent>,
 ) {
-    for (entity, &is_connection_alive) in &query {
+    for (entity, &is_connection_alive, conn) in &query {
         if !*is_connection_alive {
             disconnect_events.write(DisconnectEvent {
                 entity,
-                reason: None,
+                // set when we closed it ourselves (bad packet policy)
+                reason: conn
+                    .and_then(|c| c.close_reason())
+                    .map(|r| FormattedText::from(r)),
             });
         }
     }

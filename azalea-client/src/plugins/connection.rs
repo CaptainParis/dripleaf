@@ -10,7 +10,6 @@ use std::{
     },
 };
 
-use azalea_crypto::Aes128CfbEnc;
 use azalea_protocol::{
     connect::{RawReadConnection, RawWriteConnection},
     packets::{
@@ -22,25 +21,41 @@ use azalea_protocol::{
 };
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
-use bevy_tasks::{IoTaskPool, futures_lite::future};
+use bevy_tasks::futures_lite::future;
 use thiserror::Error;
-use tokio::{
-    io::AsyncWriteExt,
-    net::tcp::OwnedWriteHalf,
-    sync::mpsc::{self},
-};
 use tracing::{debug, error, info, trace};
+
+mod reader;
+mod writer;
+
+pub use reader::{CIPHER_WAIT_CAP, INBOUND_BUDGET, RawFrame, RawFrameHook};
+pub use writer::{
+    ConnectionWriter, EnqueueTap, OutboundStage, Outgoing, Packets, Stamp, WRITE_QUEUE_CAP,
+    WriteSource, in_enqueue_tap,
+};
 
 use super::packet::{
     config::ReceiveConfigPacketEvent, game::ReceiveGamePacketEvent, login::ReceiveLoginPacketEvent,
 };
-use crate::packet::{config, game, login};
+use crate::{
+    attach_hooks::InboundFrameTap,
+    bad_packet,
+    packet::{config, game, login},
+};
 
 pub struct ConnectionPlugin;
 impl Plugin for ConnectionPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(PreUpdate, (read_packets, poll_all_writer_tasks).chain());
     }
+}
+
+/// The threshold a `LoginCompression` packet sets. A negative one turns
+/// compression off, as in vanilla's `Connection.setupCompression`. Reading it
+/// as `threshold as u32` would give about 4 G instead: compression on, and
+/// every packet framed with a data-length prefix the server does not expect.
+pub(crate) fn compression_threshold(t: i32) -> Option<u32> {
+    if t < 0 { None } else { Some(t as u32) }
 }
 
 pub fn read_packets(ecs: &mut World) {
@@ -72,36 +87,76 @@ pub fn read_packets(ecs: &mut World) {
     // RawConnection::injected_clientbound_packets for more info
     for (entity, raw_packets) in entities_with_injected_packets {
         for raw_packet in raw_packets {
-            let conn = conn_query.get(ecs, entity).unwrap();
+            let Ok(conn) = conn_query.get(ecs, entity) else {
+                break;
+            };
+            if !conn.is_alive {
+                // closed by the bad packet policy
+                break;
+            }
             let state = conn.state;
 
             trace!("Received injected packet with bytes: {raw_packet:?}");
-            if let Err(e) =
-                handle_raw_packet(ecs, &raw_packet, entity, state, &mut queued_packet_events)
-            {
-                error!("Error reading injected packet: {e}");
-            }
+            read_one_packet(
+                ecs,
+                Arc::from(raw_packet),
+                entity,
+                state,
+                &mut queued_packet_events,
+            );
         }
     }
 
     for entity in entities_handling_packets {
         loop {
-            let mut conn = conn_query.get_mut(ecs, entity).unwrap();
-            let net_conn = conn.net_conn().unwrap();
-            let read_res = net_conn.reader.try_read();
-            let state = conn.state;
-            match read_res {
-                Ok(Some(raw_packet)) => {
-                    let raw_packet = Arc::<[u8]>::from(raw_packet);
-                    if let Err(e) = handle_raw_packet(
-                        ecs,
-                        &raw_packet,
+            let Ok(mut conn) = conn_query.get_mut(ecs, entity) else {
+                break;
+            };
+            let Some(net_conn) = conn.net_conn() else {
+                // closed (by the bad packet policy, or a handler)
+                break;
+            };
+            // frames the reader task split, in order, each with the state it
+            // was split in
+            let read_res = match net_conn.reader.try_next() {
+                reader::Next::Frame(state, raw) => Ok(Some((state, raw))),
+                reader::Next::Empty => Ok(None),
+                reader::Next::Error(e) => Err(e),
+                // our own code stopped the reader (the frame hook panicked)
+                reader::Next::Fault(reason) => {
+                    close_for_fault(ecs, entity, reason);
+                    break;
+                }
+                // the ECS never answered the encryption request: report it as
+                // an auth failure, with the reason
+                reader::Next::CipherTimeout(reason) => {
+                    ecs.write_message(crate::login::AuthFailedEvent {
                         entity,
-                        state,
-                        &mut queued_packet_events,
-                    ) {
-                        error!("Error reading packet: {e}");
+                        error: reason.clone(),
+                        invalid_session: false,
+                        rate_limited: false,
+                    });
+                    close_for_fault(ecs, entity, reason);
+                    break;
+                }
+                // the reader task panicked (reported with its owner) or was
+                // dropped: the connection can't be read any more
+                reader::Next::Gone => {
+                    close_for_fault(
+                        ecs,
+                        entity,
+                        "the connection's reader task stopped".to_owned(),
+                    );
+                    break;
+                }
+            };
+            match read_res {
+                Ok(Some((state, raw_packet))) => {
+                    let raw_packet: Arc<[u8]> = Arc::from(raw_packet);
+                    if let Some(mut tap) = ecs.get_mut::<InboundFrameTap>(entity) {
+                        tap.push(state, raw_packet.clone());
                     }
+                    read_one_packet(ecs, raw_packet, entity, state, &mut queued_packet_events);
                 }
                 Ok(None) => {
                     // no packets available
@@ -110,15 +165,17 @@ pub fn read_packets(ecs: &mut World) {
                 Err(err) => {
                     log_for_error(&err);
 
-                    if matches!(
-                        &*err,
-                        ReadPacketError::IoError { .. } | ReadPacketError::ConnectionClosed
-                    ) {
-                        info!("Server closed connection");
-                        // ungraceful disconnect :(
-                        conn.network = None;
-                        // setting this will make us send a DisconnectEvent
-                        conn.is_alive = false;
+                    match &*err {
+                        ReadPacketError::IoError { .. } | ReadPacketError::ConnectionClosed => {
+                            info!("Server closed connection");
+                            // ungraceful disconnect :(
+                            conn.network = None;
+                            // setting this will make us send a DisconnectEvent
+                            conn.is_alive = false;
+                        }
+                        // bad length, inflate failure, size mismatch: the
+                        // byte stream is lost (counted by the reader)
+                        _ => bad_packet::handle_frame_error(ecs, entity, &err),
                     }
 
                     break;
@@ -130,6 +187,71 @@ pub fn read_packets(ecs: &mut World) {
     queued_packet_events.write_messages(ecs);
 }
 
+/// The protocol state of a serverbound packet enum (the state its ids mean),
+/// for the writer's [`Stamp`].
+fn serverbound_state<P: 'static>() -> ConnectionProtocol {
+    use std::any::TypeId;
+
+    use azalea_protocol::packets::{
+        config::ServerboundConfigPacket, game::ServerboundGamePacket,
+        handshake::ServerboundHandshakePacket, login::ServerboundLoginPacket,
+        status::ServerboundStatusPacket,
+    };
+    let t = TypeId::of::<P>();
+    if t == TypeId::of::<ServerboundGamePacket>() {
+        ConnectionProtocol::Game
+    } else if t == TypeId::of::<ServerboundConfigPacket>() {
+        ConnectionProtocol::Configuration
+    } else if t == TypeId::of::<ServerboundLoginPacket>() {
+        ConnectionProtocol::Login
+    } else if t == TypeId::of::<ServerboundStatusPacket>() {
+        ConnectionProtocol::Status
+    } else if t == TypeId::of::<ServerboundHandshakePacket>() {
+        ConnectionProtocol::Handshake
+    } else {
+        // not a serverbound enum (a test writing as a server): stamped as
+        // game, which no writer user looks at for it
+        debug!(
+            "a write of {} stamped as the game state",
+            std::any::type_name::<P>()
+        );
+        ConnectionProtocol::Game
+    }
+}
+
+/// Close the connection because of our own code, not the server (a hook in a
+/// connection task panicked, or the reader task died): the socket is shut
+/// down and a `DisconnectEvent` with `reason` follows. The panic itself was
+/// reported to the task panic reporter.
+fn close_for_fault(ecs: &mut World, entity: Entity, reason: String) {
+    error!("closing the connection: {reason}");
+    if let Some(socket) = ecs.get::<ConnectionSocket>(entity) {
+        let _ = socket.0.shutdown(std::net::Shutdown::Both);
+    }
+    if let Some(mut conn) = ecs.get_mut::<RawConnection>(entity) {
+        conn.close(reason);
+    }
+}
+
+/// Decode and handle one raw packet; a packet that can't be decoded goes to
+/// the bad packet policy.
+///
+/// There is no hook to change the bytes here. Tests corrupt packets either in
+/// the networkless simulation (`Simulation::receive_raw_packet`) or on the
+/// wire, in a proxy between the client and the server. That way nothing in a
+/// real connection's path can be told to alter packets.
+fn read_one_packet(
+    ecs: &mut World,
+    raw_packet: Arc<[u8]>,
+    entity: Entity,
+    state: ConnectionProtocol,
+    queued_packet_events: &mut QueuedPacketEvents,
+) {
+    if let Err(e) = handle_raw_packet(ecs, &raw_packet, entity, state, queued_packet_events) {
+        bad_packet::handle_bad_packet(ecs, entity, state, raw_packet, &e);
+    }
+}
+
 fn poll_all_writer_tasks(mut conn_query: Query<&mut RawConnection>) {
     for mut conn in conn_query.iter_mut() {
         if let Some(net_conn) = &mut conn.network {
@@ -138,8 +260,12 @@ fn poll_all_writer_tasks(mut conn_query: Query<&mut RawConnection>) {
 
             if net_conn.poll_writer().is_some() {
                 // means the writer task ended
+                let reason = net_conn.writer.abort_reason();
                 conn.network = None;
                 conn.is_alive = false;
+                if conn.close_reason.is_none() {
+                    conn.close_reason = reason;
+                }
             }
         }
     }
@@ -165,6 +291,16 @@ fn log_for_error(error: &ReadPacketError) {
     }
 }
 
+/// An owned duplicate of the socket of the client's current connection,
+/// taken when the connection was made (before its stream was split).
+///
+/// For closing the connection from outside the ECS, for example from a
+/// watchdog thread while the bot's own thread is stuck:
+/// `socket.shutdown(Shutdown::Both)` ends it for both halves and the server
+/// sees a normal disconnect. Replaced on every new connection.
+#[derive(Clone, Component, Debug)]
+pub struct ConnectionSocket(pub std::sync::Arc<socket2::Socket>);
+
 /// The client's connection to the server.
 #[derive(Component)]
 pub struct RawConnection {
@@ -183,6 +319,9 @@ pub struct RawConnection {
     pub(crate) network: Option<NetworkConnection>,
     pub state: ConnectionProtocol,
     pub(crate) is_alive: bool,
+    /// Why we closed the connection ourselves, if we did (sent as the
+    /// reason of the `DisconnectEvent`).
+    pub(crate) close_reason: Option<String>,
 
     /// This exists for internal testing purposes and probably shouldn't be used
     /// for normal bots.
@@ -197,19 +336,42 @@ impl RawConnection {
         writer: RawWriteConnection,
         state: ConnectionProtocol,
     ) -> Self {
-        let task_pool = IoTaskPool::get();
+        Self::with_configs(
+            reader,
+            writer,
+            state,
+            reader::ReaderConfig::default(),
+            writer::WriterConfig::default(),
+        )
+    }
 
-        let (network_packet_writer_tx, network_packet_writer_rx) =
-            mpsc::unbounded_channel::<Box<[u8]>>();
+    pub(crate) fn with_configs(
+        read: RawReadConnection,
+        write: RawWriteConnection,
+        state: ConnectionProtocol,
+        reader_config: reader::ReaderConfig,
+        writer_config: writer::WriterConfig,
+    ) -> Self {
+        let (writer, write_task) = writer::writer(write.write_stream, writer_config);
+        // a connection handed over mid-login keeps its encoding state, in
+        // channel order before anything else
+        if let Some(cipher) = write.enc_cipher {
+            let _ = writer.set_encryption(cipher);
+        }
+        if write.compression_threshold.is_some() {
+            let _ = writer.set_compression_threshold(write.compression_threshold);
+        }
+        let (reader, read_task) = reader::reader(read, state, writer.clone(), reader_config);
 
-        let writer_task =
-            task_pool.spawn(write_task(network_packet_writer_rx, writer.write_stream));
+        // Compat: the tasks use tokio IO and timers
+        let writer_task = crate::task_pool::owner::spawn_io(async_compat::Compat::new(write_task));
+        let reader_task = crate::task_pool::owner::spawn_io(async_compat::Compat::new(read_task));
 
         let mut conn = Self::new_networkless(state);
         conn.network = Some(NetworkConnection {
             reader,
-            enc_cipher: writer.enc_cipher,
-            network_packet_writer_tx,
+            reader_task,
+            writer,
             writer_task,
         });
 
@@ -221,12 +383,29 @@ impl RawConnection {
             network: None,
             state,
             is_alive: true,
+            close_reason: None,
             injected_clientbound_packets: Vec::new(),
         }
     }
 
     pub fn is_alive(&self) -> bool {
         self.is_alive
+    }
+
+    /// Why we closed the connection ourselves, if we did.
+    pub fn close_reason(&self) -> Option<&str> {
+        self.close_reason.as_deref()
+    }
+
+    /// Close the connection from our side: the network halves are dropped
+    /// and a `DisconnectEvent` with `reason` follows. Use
+    /// [`bad_packet::close_connection`] to also shut down the socket at once.
+    pub fn close(&mut self, reason: String) {
+        self.network = None;
+        self.is_alive = false;
+        if self.close_reason.is_none() {
+            self.close_reason = Some(reason);
+        }
     }
 
     /// Write a packet to the server without emitting any events.
@@ -237,7 +416,7 @@ impl RawConnection {
     /// [`SendGamePacketEvent`]: crate::packet::game::SendGamePacketEvent
     /// [`SendConfigPacketEvent`]: crate::packet::config::SendConfigPacketEvent
     /// [`SendLoginPacketEvent`]: crate::packet::login::SendLoginPacketEvent
-    pub fn write<P: ProtocolPacket + Debug>(
+    pub fn write<P: ProtocolPacket + Debug + 'static>(
         &mut self,
         packet: impl Packet<P>,
     ) -> Result<(), WritePacketError> {
@@ -254,8 +433,64 @@ impl RawConnection {
         Ok(())
     }
 
+    /// Write a game packet an attach proxy sends for the human through the
+    /// send observer (`Origin::Proxy`), stamped [`WriteSource::Forwarded`]
+    /// like [`Self::write_forwarded`]'s.
+    pub fn write_from_proxy<P: ProtocolPacket + Debug + 'static>(
+        &mut self,
+        packet: impl Packet<P>,
+    ) -> Result<(), WritePacketError> {
+        let Some(network) = &mut self.network else {
+            return Ok(());
+        };
+        let packet = packet.into_variant();
+        let raw_packet = serialize_packet(&packet)?;
+        network.write_raw_stamped(Stamp::forwarded(serverbound_state::<P>()), raw_packet)
+    }
+
+    /// Write a packet that is already encoded (id and body, as an attached
+    /// client sent it) through this connection's compression and cipher.
+    /// The writer task does this and stamps it [`WriteSource::Forwarded`].
+    /// The packet is written only if the connection is in `state`.
+    ///
+    /// No event is sent for it, so the game send observer (and its gate)
+    /// never sees it.
+    pub fn write_forwarded(
+        &mut self,
+        state: ConnectionProtocol,
+        raw_packet: &[u8],
+    ) -> Result<(), WritePacketError> {
+        if self.state != state {
+            return Err(WritePacketError::WrongState {
+                expected: state,
+                got: self.state,
+            });
+        }
+        let Some(network) = &mut self.network else {
+            return Err(WritePacketError::NotConnected);
+        };
+        network.write_raw_stamped(Stamp::forwarded(state), raw_packet.into())
+    }
+
     pub fn net_conn(&mut self) -> Option<&mut NetworkConnection> {
         self.network.as_mut()
+    }
+
+    /// A handle to this connection's writer channel, for writers outside
+    /// the ECS. `None` without a network connection.
+    pub fn writer(&self) -> Option<ConnectionWriter> {
+        self.network.as_ref().map(|n| n.writer.clone())
+    }
+
+    /// Set (or remove) the hook the reader task runs on every frame before
+    /// the ECS sees it. Per connection: set it again after a reconnect.
+    /// Returns whether there is a network connection to set it on.
+    pub fn set_frame_hook(&mut self, hook: Option<std::sync::Arc<dyn RawFrameHook>>) -> bool {
+        let Some(network) = &self.network else {
+            return false;
+        };
+        *network.reader.shared.hook.write() = hook;
+        true
     }
 }
 
@@ -269,6 +504,8 @@ pub fn handle_raw_packet(
     let stream = &mut Cursor::new(raw_packet);
     match state {
         ConnectionProtocol::Handshake => {
+            // network-safe: we never set a connection to the handshake state
+            // (it's only the first packet we send)
             unreachable!()
         }
         ConnectionProtocol::Game => {
@@ -280,6 +517,8 @@ pub fn handle_raw_packet(
                 .push(ReceiveGamePacketEvent { entity, packet });
         }
         ConnectionProtocol::Status => {
+            // network-safe: we never set a connection to the status state (a
+            // client app only logs in)
             unreachable!()
         }
         ConnectionProtocol::Login => {
@@ -304,38 +543,47 @@ pub fn handle_raw_packet(
 }
 
 pub struct NetworkConnection {
-    reader: RawReadConnection,
-    // compression threshold is in the RawReadConnection
-    pub enc_cipher: Option<Aes128CfbEnc>,
-
+    /// The ECS side of the reader task (frames in, the cipher out).
+    reader: reader::ReaderHandle,
+    /// Owns the read half; dropping it stops reading.
+    #[allow(dead_code)]
+    reader_task: bevy_tasks::Task<()>,
+    /// The ordered channel to the writer task, which compresses and
+    /// encrypts.
+    writer: ConnectionWriter,
     pub writer_task: bevy_tasks::Task<()>,
-    /// A queue of raw TCP packets to send.
-    ///
-    /// These will not be modified further, they should already be serialized
-    /// and compressed and encrypted before being added here.
-    network_packet_writer_tx: mpsc::UnboundedSender<Box<[u8]>>,
 }
 impl NetworkConnection {
-    pub fn write<P: ProtocolPacket + Debug>(
+    pub fn write<P: ProtocolPacket + Debug + 'static>(
         &mut self,
         packet: impl Packet<P>,
     ) -> Result<(), WritePacketError> {
         let packet = packet.into_variant();
         let raw_packet = serialize_packet(&packet)?;
-        self.write_raw(&raw_packet)?;
-
-        Ok(())
+        self.write_raw_stamped(Stamp::ecs(serverbound_state::<P>()), raw_packet)
     }
 
-    pub fn write_raw(&mut self, raw_packet: &[u8]) -> Result<(), WritePacketError> {
-        let network_packet = azalea_protocol::write::encode_to_network_packet(
-            raw_packet,
-            self.reader.compression_threshold,
-            &mut self.enc_cipher,
-        );
-        self.network_packet_writer_tx
-            .send(network_packet.into_boxed_slice())?;
-        Ok(())
+    /// Queue a plain encoded packet (id and body) made for `state`; the
+    /// writer task compresses and encrypts it.
+    pub fn write_raw(
+        &mut self,
+        state: ConnectionProtocol,
+        raw_packet: &[u8],
+    ) -> Result<(), WritePacketError> {
+        self.writer.send(Stamp::ecs(state), raw_packet.into())
+    }
+
+    fn write_raw_stamped(
+        &mut self,
+        stamp: Stamp,
+        raw_packet: Box<[u8]>,
+    ) -> Result<(), WritePacketError> {
+        self.writer.send(stamp, raw_packet)
+    }
+
+    /// The writer channel's handle.
+    pub fn writer(&self) -> &ConnectionWriter {
+        &self.writer
     }
 
     /// Makes sure packets get sent and returns Some(()) if the connection has
@@ -345,33 +593,26 @@ impl NetworkConnection {
         future::block_on(poll_once_res)
     }
 
+    /// Set the compression threshold of packets written from now on (an
+    /// ordered control message in the writer channel). The reader task
+    /// applies `LoginCompression` to the read side by itself.
     pub fn set_compression_threshold(&mut self, threshold: Option<u32>) {
         trace!("Set compression threshold to {threshold:?}");
-        self.reader.compression_threshold = threshold;
+        let _ = self.writer.set_compression_threshold(threshold);
     }
     /// Set the encryption key that is used to encrypt and decrypt packets.
     ///
-    /// The same key is used for both reading and writing.
+    /// The same key is used for both reading and writing: packets queued
+    /// from now on are encrypted (an ordered control message in the writer
+    /// channel, so a packet queued before, like `Key`, goes out plain), and
+    /// the reader task, paused after the encryption request, gets the
+    /// cipher.
     pub fn set_encryption_key(&mut self, key: [u8; 16]) {
         trace!("Enabled protocol encryption");
         let (enc_cipher, dec_cipher) = azalea_crypto::create_cipher(&key);
-        self.reader.dec_cipher = Some(dec_cipher);
-        self.enc_cipher = Some(enc_cipher);
+        let _ = self.writer.set_encryption(enc_cipher);
+        self.reader.set_cipher(dec_cipher);
     }
-}
-
-async fn write_task(
-    mut network_packet_writer_rx: mpsc::UnboundedReceiver<Box<[u8]>>,
-    mut write_half: OwnedWriteHalf,
-) {
-    while let Some(network_packet) = network_packet_writer_rx.recv().await {
-        if let Err(e) = write_half.write_all(&network_packet).await {
-            debug!("Error writing packet to server: {e}");
-            break;
-        };
-    }
-
-    trace!("write task is done");
 }
 
 #[derive(Debug, Error)]
@@ -381,12 +622,94 @@ pub enum WritePacketError {
         expected: ConnectionProtocol,
         got: ConnectionProtocol,
     },
+    #[error("no network connection")]
+    NotConnected,
     #[error(transparent)]
     Encoding(#[from] azalea_protocol::write::PacketEncodeError),
-    #[error(transparent)]
-    SendError {
-        #[from]
-        #[backtrace]
-        source: mpsc::error::SendError<Box<[u8]>>,
-    },
+    /// The connection's writer is gone (the connection was dropped or
+    /// closed, or its writer task stopped).
+    #[error("the connection's writer is closed")]
+    Closed,
+    /// The writer channel holds more than [`WRITE_QUEUE_CAP`] bytes; the
+    /// writer was stopped and the connection closes.
+    #[error("the connection's write queue is over its cap")]
+    QueueFull,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use azalea_protocol::connect::Connection;
+    use bevy_ecs::system::RunSystemOnce;
+    use bevy_tasks::{AsyncComputeTaskPool, ComputeTaskPool, IoTaskPool, TaskPoolBuilder};
+
+    use super::*;
+
+    #[test]
+    fn a_full_write_queue_closes_the_connection_with_its_reason() {
+        IoTaskPool::get_or_init(|| TaskPoolBuilder::new().num_threads(1).build());
+        ComputeTaskPool::get_or_init(|| TaskPoolBuilder::new().num_threads(1).build());
+        AsyncComputeTaskPool::get_or_init(|| TaskPoolBuilder::new().num_threads(1).build());
+        let rt = writer::tests::rt();
+        let (client, _server) = rt.block_on(writer::tests::pair());
+        // the server never reads
+        let conn = rt.block_on(async {
+            let (read, write) = Connection::new_from_stream(client)
+                .await
+                .unwrap()
+                .login()
+                .into_split_raw();
+            RawConnection::with_configs(
+                read,
+                write,
+                ConnectionProtocol::Game,
+                reader::ReaderConfig::default(),
+                writer::WriterConfig {
+                    queue_cap: 1 << 20,
+                    write_cap: Duration::from_secs(60),
+                },
+            )
+        });
+        let mut world = World::new();
+        let e = world.spawn(conn).id();
+        let mut full = false;
+        for _ in 0..4000 {
+            match world
+                .get_mut::<RawConnection>(e)
+                .unwrap()
+                .net_conn()
+                .unwrap()
+                .write_raw(ConnectionProtocol::Game, &vec![0u8; 64 << 10])
+            {
+                Ok(()) => {}
+                Err(WritePacketError::QueueFull) => {
+                    full = true;
+                    break;
+                }
+                Err(e) => panic!("{e}"),
+            }
+            bevy_tasks::tick_global_task_pools_on_main_thread();
+        }
+        assert!(full);
+        let t0 = Instant::now();
+        while world.get::<RawConnection>(e).unwrap().network.is_some()
+            && t0.elapsed() < Duration::from_secs(5)
+        {
+            world.run_system_once(poll_all_writer_tasks).unwrap();
+            // this crate's tests have single-threaded pools: run the IO
+            // tasks here
+            bevy_tasks::tick_global_task_pools_on_main_thread();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let conn = world.get::<RawConnection>(e).unwrap();
+        assert!(conn.network.is_none(), "the writer task didn't end");
+        assert!(!conn.is_alive());
+        assert!(
+            conn.close_reason()
+                .is_some_and(|r| r.contains("write queue over cap")),
+            "{:?}",
+            conn.close_reason()
+        );
+    }
 }

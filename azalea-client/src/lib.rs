@@ -1,5 +1,4 @@
 #![doc = include_str!("../README.md")]
-#![feature(error_generic_member_access)]
 #![allow(clippy::type_complexity, reason = "Bevy Query types")]
 
 pub mod account;
@@ -8,6 +7,7 @@ pub mod local_player;
 pub mod ping;
 pub mod player;
 mod plugins;
+pub mod predict;
 
 #[cfg(feature = "log")]
 #[doc(hidden)]
@@ -25,7 +25,8 @@ pub use azalea_protocol::common::client_information::ClientInformation;
 // version.
 pub use bevy_tasks;
 pub use client::{
-    InConfigState, InGameState, JoinedClientBundle, LocalPlayerBundle, start_ecs_runner,
+    FrameTimeHook, InConfigState, InGameState, JoinedClientBundle, LocalPlayerBundle,
+    start_ecs_runner,
 };
 pub use movement::{StartSprintEvent, StartWalkEvent};
 pub use plugins::*;

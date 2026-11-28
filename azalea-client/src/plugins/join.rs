@@ -14,7 +14,7 @@ use azalea_protocol::{
 use azalea_world::World;
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
-use bevy_tasks::{IoTaskPool, Task, futures_lite::future};
+use bevy_tasks::{Task, futures_lite::future};
 use parking_lot::RwLock;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
@@ -53,7 +53,8 @@ pub struct StartJoinServerEvent {
     pub account: Account,
     pub connect_opts: ConnectOpts,
 
-    // this is mpsc instead of oneshot so it can be cloned (since it's sent in an event)
+    // this is mpsc instead of oneshot so it can be cloned (since it's sent in
+    // an event)
     pub start_join_callback_tx: Option<mpsc::UnboundedSender<Entity>>,
 }
 
@@ -134,12 +135,14 @@ pub fn handle_start_join_server_event(
         let mut entity_mut = commands.entity(entity);
 
         entity_mut.insert((
-            // add the Account to the entity now so plugins can access it earlier
+            // add the Account to the entity now so plugins can access it
+            // earlier
             event.account.to_owned(),
-            // localentity is always present for our clients, even if we're not actually logged
-            // in
+            // localentity is always present for our clients, even if we're not
+            // actually logged in
             LocalEntity,
-            // this is inserted early so the user can always access and modify it
+            // this is inserted early so the user can always access and modify
+            // it
             ClientInformation::default(),
             // ConnectOpts is inserted as a component here
             event.connect_opts.clone(),
@@ -148,9 +151,8 @@ pub fn handle_start_join_server_event(
             // immediately when the connection is created
         ));
 
-        let task_pool = IoTaskPool::get();
         let connect_opts = event.connect_opts.clone();
-        let task = task_pool.spawn(async_compat::Compat::new(
+        let task = crate::task_pool::owner::spawn_io(async_compat::Compat::new(
             create_conn_and_send_intention_packet(connect_opts),
         ));
 
@@ -159,6 +161,20 @@ pub fn handle_start_join_server_event(
 }
 
 async fn create_conn_and_send_intention_packet(
+    opts: ConnectOpts,
+) -> Result<LoginConn, ConnectionError> {
+    let cap = crate::task_pool::owner::CONNECT_CAP;
+    tokio::time::timeout(cap, connect_and_send_intention_packet(opts))
+        .await
+        .unwrap_or_else(|_| {
+            Err(ConnectionError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("connecting took longer than {cap:?}"),
+            )))
+        })
+}
+
+async fn connect_and_send_intention_packet(
     opts: ConnectOpts,
 ) -> Result<LoginConn, ConnectionError> {
     let mut conn = if let Some(proxy) = opts.server_proxy {
@@ -208,12 +224,15 @@ pub fn poll_create_connection_task(
 
             let (read_conn, write_conn) = conn.into_split();
             let (read_conn, write_conn) = (read_conn.raw, write_conn.raw);
+            if let Some(socket) = &read_conn.socket {
+                entity_mut.insert(crate::connection::ConnectionSocket(socket.clone()));
+            }
 
             let world = World::default();
             let world_holder = WorldHolder::new(
                 entity,
-                // default to an empty world, it'll be set correctly later when we
-                // get the login packet
+                // default to an empty world, it'll be set correctly later when
+                // we get the login packet
                 Arc::new(RwLock::new(world)),
             );
 
@@ -230,6 +249,10 @@ pub fn poll_create_connection_task(
                 },
                 InLoginState,
             ));
+            // attach hook: counted in the new (empty) world at once
+            commands.queue(move |ecs: &mut bevy_ecs::world::World| {
+                crate::attach_hooks::reconcile_one(ecs, entity)
+            });
 
             commands.trigger(SendLoginPacketEvent::new(
                 entity,
