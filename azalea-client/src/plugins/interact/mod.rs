@@ -1,14 +1,19 @@
 pub mod pick;
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+};
 
 use azalea_block::BlockState;
 use azalea_core::{
-    delta::LpVec3,
     direction::Direction,
     game_type::GameMode,
     hit_result::{BlockHitResult, HitResult},
-    position::{BlockPos, Vec3},
+    position::{BlockPos, Vec3, Vec3f32},
     tick::GameTick,
 };
 use azalea_entity::{
@@ -26,8 +31,10 @@ use azalea_physics::{
     collision::entity_collisions::update_last_bounding_box,
 };
 use azalea_protocol::packets::game::{
-    ServerboundInteract, ServerboundUseItem, s_interact::InteractionHand,
-    s_swing::ServerboundSwing, s_use_item_on::ServerboundUseItemOn,
+    ServerboundInteract, ServerboundUseItem,
+    s_interact::{self, InteractionHand},
+    s_swing::ServerboundSwing,
+    s_use_item_on::ServerboundUseItemOn,
 };
 use azalea_world::World;
 use bevy_app::{App, Plugin, Update};
@@ -37,7 +44,10 @@ use tracing::warn;
 use super::mining::Mining;
 use crate::{
     attack::handle_attack_event,
-    interact::pick::{HitResultComponent, update_hit_result_component},
+    interact::pick::{
+        HitResultComponent, HitResultOnInputs, PickTick, PickWorldGen, mark_pick_tick,
+        track_pick_world, update_hit_result_component,
+    },
     inventory::InventorySystems,
     local_player::PermissionLevel,
     movement::MoveEventsSystems,
@@ -50,12 +60,27 @@ pub struct InteractPlugin;
 impl Plugin for InteractPlugin {
     fn build(&self, app: &mut App) {
         app.add_message::<StartUseItemEvent>()
+            // the hit result check reads these. Adding a message twice is
+            // harmless, so whichever plugin builds first adds them.
+            .add_message::<crate::packet::game::ReceiveGamePacketEvent>()
+            .add_message::<crate::packet::config::ReceiveConfigPacketEvent>()
+            .add_message::<crate::bad_packet::BadPacketEvent>()
+            .add_message::<crate::disconnect::DisconnectEvent>()
+            .init_resource::<PickTick>()
+            .init_resource::<PickWorldGen>()
+            .add_systems(GameTick, mark_pick_tick)
+            .add_systems(
+                bevy_app::Last,
+                track_pick_world.run_if(resource_exists::<HitResultOnInputs>),
+            )
             .add_systems(
                 Update,
                 (
                     update_attributes_for_gamemode,
-                    handle_start_use_item_event,
+                    // attach hook: a frozen player uses nothing
+                    handle_start_use_item_event.run_if(azalea_entity::not_frozen),
                     update_hit_result_component
+                        .run_if(not(resource_exists::<HitResultOnInputs>))
                         .after(clamp_look_direction)
                         .after(update_last_bounding_box),
                 )
@@ -67,7 +92,9 @@ impl Plugin for InteractPlugin {
             )
             .add_systems(
                 GameTick,
-                handle_start_use_item_queued.before(PhysicsSystems),
+                handle_start_use_item_queued
+                    .before(PhysicsSystems)
+                    .run_if(azalea_entity::not_frozen),
             )
             .add_observer(handle_entity_interact)
             .add_observer(handle_swing_arm_trigger);
@@ -76,11 +103,46 @@ impl Plugin for InteractPlugin {
 
 /// A component that contains information about our local block state
 /// predictions.
-#[derive(Clone, Component, Debug, Default)]
+///
+/// Cloning it copies the sequence into a new counter (clones don't share
+/// it); [`Self::sequence_counter`] shares it.
+#[derive(Component, Debug, Default)]
 pub struct BlockStatePredictionHandler {
     /// The total number of changes that this client has made to blocks.
-    seq: u32,
+    ///
+    /// Writers outside the ECS share it through [`SequenceCounter`], so both
+    /// draw from one counter.
+    seq: SequenceCounter,
     server_state: HashMap<BlockPos, ServerVerifiedState>,
+}
+impl Clone for BlockStatePredictionHandler {
+    fn clone(&self) -> Self {
+        Self {
+            seq: SequenceCounter(Arc::new(AtomicU32::new(self.seq.get()))),
+            server_state: self.server_state.clone(),
+        }
+    }
+}
+
+/// The block-prediction sequence of one client
+/// ([`BlockStatePredictionHandler::sequence_counter`]): a shared counter,
+/// usable from any thread. Every user draws the next number with
+/// [`Self::next`], so no number is used twice.
+#[derive(Clone, Debug, Default)]
+pub struct SequenceCounter(Arc<AtomicU32>);
+impl SequenceCounter {
+    /// Increment the sequence and return the new value (the number to send).
+    pub fn next(&self) -> u32 {
+        self.0.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+    }
+    /// The last number drawn.
+    pub fn get(&self) -> u32 {
+        self.0.load(Ordering::Acquire)
+    }
+    /// Continue above `seq`; never lowers it.
+    pub fn set_at_least(&self, seq: u32) {
+        self.0.fetch_max(seq, Ordering::AcqRel);
+    }
 }
 #[derive(Clone, Debug)]
 struct ServerVerifiedState {
@@ -96,8 +158,27 @@ impl BlockStatePredictionHandler {
     /// Get the next sequence number that we're going to use and increment the
     /// value.
     pub fn start_predicting(&mut self) -> u32 {
-        self.seq += 1;
-        self.seq
+        self.seq.next()
+    }
+
+    /// The last sequence number used.
+    pub fn seq(&self) -> u32 {
+        self.seq.get()
+    }
+
+    /// The shared counter behind [`Self::start_predicting`], for writers
+    /// outside the ECS. The component is made again on every entry into the
+    /// game state (with the sequence back at 0, as before), so fetch the
+    /// counter again then.
+    pub fn sequence_counter(&self) -> SequenceCounter {
+        self.seq.clone()
+    }
+
+    /// Continue above `seq`, the highest sequence an attached client sent
+    /// through the proxy. The server's acks for the client's sequences then
+    /// can't end the bot's own predictions. Never lowers it.
+    pub fn set_seq_at_least(&mut self, seq: u32) {
+        self.seq.set_at_least(seq);
     }
 
     /// Should be called right before the client updates a block with its
@@ -114,11 +195,15 @@ impl BlockStatePredictionHandler {
         old_state: BlockState,
         player_pos: Vec3,
     ) {
+        // Use the number last drawn. If a writer outside the ECS drew one
+        // after this client's `start_predicting`, the state is kept until that
+        // later ack instead of being rolled back early.
+        let seq = self.seq.get();
         self.server_state
             .entry(pos)
-            .and_modify(|s| s.seq = self.seq)
+            .and_modify(|s| s.seq = seq)
             .or_insert(ServerVerifiedState {
-                seq: self.seq,
+                seq,
                 block_state: old_state,
                 player_pos,
             });
@@ -330,6 +415,11 @@ pub fn handle_entity_interact(
         return;
     };
 
+    let Ok(target_position) = target_query.get(trigger.target) else {
+        warn!("tried to interact with an entity without the entity having a position");
+        return;
+    };
+
     let location = if let Some(l) = trigger.location {
         l
     } else {
@@ -341,29 +431,41 @@ pub fn handle_entity_interact(
         } else {
             // if we're not looking at the entity, make up a value that's good
             // enough by using the entity's position
-            let Ok(target_position) = target_query.get(trigger.target) else {
-                warn!("tried to look at an entity without the entity having a position");
-                return;
-            };
             **target_position
         }
     };
 
-    let interact = ServerboundInteract {
-        entity_id,
-        hand: InteractionHand::MainHand,
-        location: LpVec3::from(location),
-        using_secondary_action: physics_state.trying_to_crouch,
-    };
-    commands.trigger(SendGamePacketEvent::new(trigger.client, interact.clone()));
+    let using_secondary_action = physics_state.trying_to_crouch;
+    let hand = InteractionHand::MainHand;
+
+    // 1.21.4 Minecraft.startUseItem calls MultiPlayerGameMode.interactAt, which
+    // sends the hit location relative to the entity...
+    commands.trigger(SendGamePacketEvent::new(
+        trigger.client,
+        ServerboundInteract {
+            entity_id,
+            action: s_interact::ActionType::InteractAt {
+                location: Vec3f32::from(location - **target_position),
+                hand,
+            },
+            using_secondary_action,
+        },
+    ));
 
     // TODO: this is true if the interaction failed, which i think can only
     // happen in certain cases when interacting with armor stands
     let consumes_action = false;
     if !consumes_action {
-        // but yes, most of the time vanilla really does send two identical
-        // interact packets like this
-        commands.trigger(SendGamePacketEvent::new(trigger.client, interact));
+        // ...and then MultiPlayerGameMode.interact if that didn't consume the
+        // action
+        commands.trigger(SendGamePacketEvent::new(
+            trigger.client,
+            ServerboundInteract {
+                entity_id,
+                action: s_interact::ActionType::Interact { hand },
+                using_secondary_action,
+            },
+        ));
     }
 }
 
@@ -469,5 +571,42 @@ fn update_attributes_for_gamemode(
                 .entity_interaction_range
                 .remove(&creative_entity_interaction_range_modifier().id);
         }
+    }
+}
+
+#[cfg(test)]
+mod sequence_tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn the_ecs_and_an_outside_writer_never_draw_the_same_number() {
+        let mut handler = BlockStatePredictionHandler::default();
+        let counter = handler.sequence_counter();
+        let outside =
+            std::thread::spawn(move || (0..20_000).map(|_| counter.next()).collect::<Vec<_>>());
+        let mine: Vec<u32> = (0..20_000).map(|_| handler.start_predicting()).collect();
+        let theirs = outside.join().unwrap();
+        let all: HashSet<u32> = mine.iter().chain(&theirs).copied().collect();
+        assert_eq!(all.len(), 40_000, "a number was drawn twice");
+        assert_eq!(handler.seq(), 40_000);
+        assert!(mine.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn set_at_least_never_lowers_and_clones_do_not_share() {
+        let mut handler = BlockStatePredictionHandler::default();
+        handler.set_seq_at_least(10);
+        assert_eq!(handler.seq(), 10);
+        handler.set_seq_at_least(3);
+        assert_eq!(handler.seq(), 10);
+        let counter = handler.sequence_counter();
+        assert_eq!(counter.next(), 11);
+        assert_eq!(handler.start_predicting(), 12);
+        let mut copy = handler.clone();
+        assert_eq!(copy.start_predicting(), 13);
+        assert_eq!(handler.seq(), 12, "the clone has its own counter");
+        assert_eq!(counter.get(), 12);
     }
 }

@@ -1,6 +1,8 @@
 use bevy_app::{PluginGroup, PluginGroupBuilder};
 
+pub mod attach_hooks;
 pub mod attack;
+pub mod bad_packet;
 pub mod block_update;
 pub mod brand;
 #[cfg(feature = "online-mode")]
@@ -20,7 +22,9 @@ pub mod mining;
 pub mod movement;
 pub mod packet;
 pub mod pong;
+pub mod resources;
 pub mod respawn;
+pub mod secure_chat;
 pub mod task_pool;
 pub mod tick_counter;
 pub mod tick_end;
@@ -59,7 +63,9 @@ impl PluginGroup for DefaultPlugins {
             .add(connection::ConnectionPlugin)
             .add(login::LoginPlugin)
             .add(join::JoinPlugin)
-            .add(cookies::CookiesPlugin);
+            .add(cookies::CookiesPlugin)
+            .add(resources::ResourcesPlugin)
+            .add(attach_hooks::AttachHooksPlugin);
         #[cfg(feature = "online-mode")]
         {
             group = group.add(chat_signing::ChatSigningPlugin);

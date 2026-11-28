@@ -111,6 +111,9 @@ impl AccountTrait for MicrosoftAccount {
     fn certs(&self) -> Option<azalea_auth::certs::Certificates> {
         self.certs.lock().as_ref().cloned()
     }
+    fn with_certs(&self, f: &mut dyn FnMut(Option<&azalea_auth::certs::Certificates>)) {
+        f(self.certs.lock().as_ref())
+    }
     fn set_certs(&self, certs: azalea_auth::certs::Certificates) {
         *self.certs.lock() = Some(certs);
     }
@@ -211,6 +214,9 @@ impl AccountTrait for MicrosoftWithAccessTokenAccount {
     }
     fn certs(&self) -> Option<azalea_auth::certs::Certificates> {
         self.certs.lock().as_ref().cloned()
+    }
+    fn with_certs(&self, f: &mut dyn FnMut(Option<&azalea_auth::certs::Certificates>)) {
+        f(self.certs.lock().as_ref())
     }
     fn set_certs(&self, certs: azalea_auth::certs::Certificates) {
         *self.certs.lock() = Some(certs);

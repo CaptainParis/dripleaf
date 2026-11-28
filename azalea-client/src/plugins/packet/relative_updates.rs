@@ -62,7 +62,12 @@ impl RelativeEntityUpdate {
 ///
 /// If an entity is local (i.e. it's a client/LocalEntity), this component
 /// should NOT be present in the entity.
+///
+/// It's absent until the entity's first accepted relative update, then
+/// updated in place. Sparse-set storage, so that first insert doesn't move the
+/// entity to another table.
 #[derive(Component, Debug, Deref, DerefMut)]
+#[component(storage = "SparseSet")]
 pub struct UpdatesReceived(u32);
 
 pub type EntityUpdateQuery<'world, 'state, 'a> = Query<
@@ -70,7 +75,7 @@ pub type EntityUpdateQuery<'world, 'state, 'a> = Query<
     'state,
     (
         &'a MinecraftEntityId,
-        Option<&'a UpdatesReceived>,
+        Option<&'a mut UpdatesReceived>,
         Option<&'a LocalEntity>,
     ),
 >;
@@ -83,7 +88,7 @@ pub fn should_apply_entity_update(
     commands: &mut Commands,
     partial_world: &mut PartialWorld,
     entity: Entity,
-    entity_update_query: EntityUpdateQuery,
+    mut entity_update_query: EntityUpdateQuery,
 ) -> bool {
     let partial_entity_infos = &mut partial_world.entity_infos;
 
@@ -93,7 +98,8 @@ pub fn should_apply_entity_update(
         return true;
     };
 
-    let Ok((minecraft_entity_id, updates_received, local_entity)) = entity_update_query.get(entity)
+    let Ok((minecraft_entity_id, updates_received, local_entity)) =
+        entity_update_query.get_mut(entity)
     else {
         // this can happen when the entity despawns in the same Update that we
         // got a relative update for it
@@ -111,8 +117,8 @@ pub fn should_apply_entity_update(
         .get(minecraft_entity_id)
         .copied();
 
-    let can_update = if let Some(updates_received) = updates_received {
-        this_client_updates_received.unwrap_or(1) == **updates_received
+    let can_update = if let Some(updates_received) = &updates_received {
+        this_client_updates_received.unwrap_or(1) == ***updates_received
     } else {
         // no UpdatesReceived means the entity was just spawned
         true
@@ -123,9 +129,17 @@ pub fn should_apply_entity_update(
             .updates_received
             .insert(*minecraft_entity_id, new_updates_received);
 
-        commands
-            .entity(entity)
-            .insert(UpdatesReceived(new_updates_received));
+        // every caller runs this once per system run and applies its commands
+        // before the next one, so writing in place now gives the same value at
+        // every later read as the insert command did
+        match updates_received {
+            Some(mut updates_received) => **updates_received = new_updates_received,
+            None => {
+                commands
+                    .entity(entity)
+                    .insert(UpdatesReceived(new_updates_received));
+            }
+        }
 
         return true;
     }

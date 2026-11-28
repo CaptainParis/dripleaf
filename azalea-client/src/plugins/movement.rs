@@ -1,14 +1,10 @@
 use azalea_core::{
-    entity_id::MinecraftEntityId,
-    game_type::GameMode,
-    position::{Vec2, Vec3},
-    tick::GameTick,
+    entity_id::MinecraftEntityId, game_type::GameMode, position::Vec3, tick::GameTick,
 };
 use azalea_entity::{
     ActiveEffects, Attributes, Crouching, EntityGeometryUpdateSystems, HasClientLoaded, Jumping,
     LastSentPosition, LocalEntity, LookDirection, OnClimbable, Physics, PlayerAbilities, Pose,
     Position,
-    dimensions::calculate_dimensions,
     inventory::Inventory,
     metadata::{self, FallFlying, Sprinting},
     update_bounding_box,
@@ -20,8 +16,12 @@ use azalea_inventory::{
 use azalea_physics::{
     PhysicsSystems, ai_step,
     client_movement::{ClientMovementState, SprintDirection, WalkDirection},
-    collision::entity_collisions::{AabbQuery, CollidableEntityQuery, update_last_bounding_box},
-    travel::{no_collision, travel},
+    collision::entity_collisions::{
+        AabbQuery, CollidableEntityQuery, EcsColliders, update_last_bounding_box,
+    },
+    player::{AiStepEnv, PoseEnv},
+    predict::SentInput,
+    travel::travel,
 };
 use azalea_protocol::{
     common::movements::MoveFlags,
@@ -36,14 +36,12 @@ use azalea_protocol::{
         },
     },
 };
-use azalea_registry::builtin::{EntityKind, MobEffect};
-use azalea_world::World;
 use bevy_app::{App, Plugin, Update};
 use bevy_ecs::prelude::*;
 
 use crate::{
     local_player::{Hunger, WorldHolder},
-    packet::game::SendGamePacketEvent,
+    packet::game::{Origin, SendGamePacketEvent},
 };
 
 pub struct MovementPlugin;
@@ -56,6 +54,7 @@ impl Plugin for MovementPlugin {
                 Update,
                 (handle_sprint, handle_walk)
                     .chain()
+                    .run_if(azalea_entity::not_frozen)
                     .in_set(MoveEventsSystems)
                     .after(update_bounding_box)
                     .after(update_last_bounding_box),
@@ -72,15 +71,21 @@ impl Plugin for MovementPlugin {
                         .in_set(PhysicsSystems)
                         .before(ai_step)
                         .before(azalea_physics::fluids::update_in_water_state_and_do_fluid_pushing),
-                    send_player_input_packet,
                     update_pose.before(EntityGeometryUpdateSystems),
+                    send_shift_key_state,
+                    send_player_input_packet,
                     send_sprinting_if_needed
                         .after(azalea_entity::update_in_loaded_chunk)
                         .after(travel)
                         .after(EntityGeometryUpdateSystems),
                     send_position,
+                    // rockets tick after the local player in the client level
+                    azalea_physics::fireworks::boost_from_attached_fireworks,
                 )
-                    .chain(),
+                    .chain()
+                    // attach hook: a frozen player's own movement doesn't run
+                    // and isn't sent
+                    .run_if(azalea_entity::not_frozen),
             )
             .add_observer(handle_knockback);
     }
@@ -177,7 +182,9 @@ pub fn send_position(
                     }
                     .into_variant(),
                 )
-            } else if physics.last_on_ground() != physics.on_ground() {
+            } else if physics.last_on_ground() != physics.on_ground()
+                || physics_state.last_horizontal_collision != physics.horizontal_collision
+            {
                 Some(ServerboundMovePlayerStatusOnly { flags }.into_variant())
             } else {
                 None
@@ -194,6 +201,7 @@ pub fn send_position(
 
             let on_ground = physics.on_ground();
             physics.set_last_on_ground(on_ground);
+            physics_state.last_horizontal_collision = physics.horizontal_collision;
             // minecraft checks for autojump here, but also autojump is bad so
 
             packet
@@ -203,13 +211,55 @@ pub fn send_position(
             commands.trigger(SendGamePacketEvent {
                 sent_by: entity,
                 packet,
+                origin: Origin::Bot,
             });
+        }
+    }
+}
+
+/// Tell the server when we start or stop pressing the shift key.
+///
+/// The 1.21.4 server only learns that we're sneaking from this packet
+/// (`ServerGamePacketListenerImpl.handlePlayerCommand` -> `setShiftKeyDown`),
+/// not from [`ServerboundPlayerInput`]. Like `LocalPlayer.sendShiftKeyState`,
+/// this runs every tick before the player input and position are sent.
+pub fn send_shift_key_state(
+    mut query: Query<(Entity, &MinecraftEntityId, &mut ClientMovementState), With<HasClientLoaded>>,
+    mut commands: Commands,
+) {
+    for (entity, minecraft_entity_id, mut physics_state) in query.iter_mut() {
+        // LocalPlayer.isShiftKeyDown is the current input's shift key
+        let shift_key_down = physics_state.trying_to_crouch;
+        if shift_key_down != physics_state.was_shift_key_down {
+            let action = if shift_key_down {
+                s_player_command::Action::PressShiftKey
+            } else {
+                s_player_command::Action::ReleaseShiftKey
+            };
+            commands.trigger(SendGamePacketEvent::new(
+                entity,
+                ServerboundPlayerCommand {
+                    id: *minecraft_entity_id,
+                    action,
+                    data: 0,
+                },
+            ));
+            physics_state.was_shift_key_down = shift_key_down;
         }
     }
 }
 
 #[derive(Clone, Component, Debug, Default, Eq, PartialEq)]
 pub struct LastSentInput(pub ServerboundPlayerInput);
+impl LastSentInput {
+    /// The keys movement reads back (the crouch rule, the glide start).
+    pub fn sent(&self) -> SentInput {
+        SentInput {
+            shift: self.0.shift,
+            jump: self.0.jump,
+        }
+    }
+}
 pub fn send_player_input_packet(
     mut query: Query<(
         Entity,
@@ -239,6 +289,7 @@ pub fn send_player_input_packet(
             commands.trigger(SendGamePacketEvent {
                 sent_by: entity,
                 packet: input.clone().into_variant(),
+                origin: Origin::Bot,
             });
             commands.entity(entity).insert(LastSentInput(input));
         }
@@ -275,28 +326,14 @@ pub fn send_sprinting_if_needed(
     }
 }
 
-/// Updates the [`PhysicsState::move_vector`] based on the
-/// [`PhysicsState::move_direction`].
+/// Updates the [`ClientMovementState::move_vector`] based on the
+/// [`ClientMovementState::move_direction`].
+///
+/// Like 1.21.4 `KeyboardInput.tick`, the impulses are -1, 0 or 1 on each axis
+/// and are not normalized.
 pub(crate) fn tick_controls(mut query: Query<&mut ClientMovementState>) {
     for mut physics_state in query.iter_mut() {
-        let mut forward_impulse: f32 = 0.;
-        let mut left_impulse: f32 = 0.;
-        let move_direction = physics_state.move_direction;
-
-        if move_direction.forward() {
-            forward_impulse += 1.;
-        } else if move_direction.backward() {
-            forward_impulse -= 1.;
-        }
-
-        if move_direction.left() {
-            left_impulse += 1.;
-        } else if move_direction.right() {
-            left_impulse -= 1.;
-        }
-
-        let move_vector = Vec2::new(left_impulse, forward_impulse).normalized();
-        physics_state.move_vector = move_vector;
+        azalea_physics::player::tick_controls(&mut physics_state);
     }
 }
 
@@ -308,7 +345,7 @@ pub fn local_player_ai_step(
     mut query: Query<
         (
             Entity,
-            &ClientMovementState,
+            &mut ClientMovementState,
             &PlayerAbilities,
             &metadata::Swimming,
             &metadata::SleepingPos,
@@ -330,7 +367,7 @@ pub fn local_player_ai_step(
 ) {
     for (
         entity,
-        physics_state,
+        mut physics_state,
         abilities,
         swimming,
         sleeping_pos,
@@ -346,98 +383,44 @@ pub fn local_player_ai_step(
         mut attributes,
     ) in query.iter_mut()
     {
-        // server ai step
-
-        let is_swimming = **swimming;
-        // TODO: implement passengers
-        let is_passenger = false;
-        let is_sleeping = sleeping_pos.is_some();
-
         let world = world_holder.shared.read();
-        let ctx = CanPlayerFitCtx {
-            world: &world,
-            entity,
-            position: *position,
+        let colliders = EcsColliders {
+            source_entity: Some(entity),
             aabb_query: &aabb_query,
             collidable_entity_query: &collidable_entity_query,
-            physics: &physics,
         };
-
-        let new_crouching = !abilities.flying
-            && !is_swimming
-            && !is_passenger
-            && (last_sent_input.is_some_and(|i| i.0.shift)
-                || !is_sleeping
-                    && !can_player_fit_within_blocks_and_entities_when(&ctx, Pose::Standing))
-            && can_player_fit_within_blocks_and_entities_when(&ctx, Pose::Crouching);
-        if **crouching != new_crouching {
+        let env = AiStepEnv {
+            world: &world,
+            colliders: &colliders,
+            position: **position,
+            abilities,
+            swimming: **swimming,
+            sleeping: sleeping_pos.is_some(),
+            enough_food_to_sprint: hunger.is_none_or(Hunger::is_enough_to_sprint),
+            last_sent: last_sent_input.map(LastSentInput::sent),
+            fall_flying: **fall_flying,
+            pose: *pose,
+        };
+        // the copies are written back only on a change, so change detection
+        // still works
+        let mut new_sprinting = **sprinting;
+        let mut new_crouching = **crouching;
+        azalea_physics::player::local_player_ai_step(
+            &env,
+            &mut physics_state,
+            &mut physics,
+            &mut new_sprinting,
+            &mut new_crouching,
+            attributes.bypass_change_detection(),
+        );
+        if new_crouching != **crouching {
             **crouching = new_crouching;
         }
-
-        // TODO: food data and abilities
-        // let has_enough_food_to_sprint = self.food_data().food_level ||
-        // self.abilities().may_fly;
-        let has_enough_food_to_sprint = hunger.is_none_or(Hunger::is_enough_to_sprint);
-
-        // TODO: double tapping w to sprint i think
-
-        let trying_to_sprint = physics_state.trying_to_sprint;
-
-        // TODO: swimming
-        let is_underwater = false;
-        let is_in_water = physics.is_in_water();
-
-        let is_fall_flying = **fall_flying;
-        // TODO: passenger
-        let is_passenger = false;
-        // TODO: using items
-        let using_item = false;
-        // TODO: status effects
-        let has_blindness = false;
-
-        let has_enough_impulse = has_enough_impulse_to_start_sprinting(physics_state);
-
-        // LocalPlayer.canStartSprinting
-        let can_start_sprinting = !**sprinting
-            && has_enough_impulse
-            && has_enough_food_to_sprint
-            && !using_item
-            && !has_blindness
-            && (!is_passenger || is_underwater)
-            && (!is_fall_flying || is_underwater)
-            && (!is_moving_slowly(&crouching, fall_flying, pose, is_in_water) || is_underwater)
-            && (!is_in_water || is_underwater);
-        if trying_to_sprint && can_start_sprinting {
-            set_sprinting(true, &mut sprinting, &mut attributes);
+        if new_sprinting != **sprinting {
+            **sprinting = new_sprinting;
+            // the sprint modifier changed with it
+            attributes.set_changed();
         }
-
-        if **sprinting {
-            // TODO: swimming
-
-            let vehicle_can_sprint = false;
-            // shouldStopRunSprinting
-            let should_stop_sprinting = has_blindness
-                || (is_passenger && !vehicle_can_sprint)
-                || !has_enough_impulse
-                || !has_enough_food_to_sprint
-                || (physics.horizontal_collision && !physics.minor_horizontal_collision)
-                || (is_in_water && !is_underwater);
-            if should_stop_sprinting {
-                set_sprinting(false, &mut sprinting, &mut attributes);
-            }
-        }
-
-        // TODO: replace those booleans when using items and passengers are
-        // properly implemented
-        let move_vector = modify_input(
-            physics_state.move_vector,
-            false,
-            false,
-            is_moving_slowly(&crouching, fall_flying, pose, is_in_water),
-            &attributes,
-        );
-        physics.x_acceleration = move_vector.x;
-        physics.z_acceleration = move_vector.y;
     }
 }
 
@@ -476,17 +459,21 @@ pub fn process_fall_flying_activation(
         mut fall_flying,
     ) in query.iter_mut()
     {
-        // TODO: creative fly toggle
-        let creative_flight_toggled = false;
-
-        if **jumping
-            && !creative_flight_toggled
-            && last_sent_input.is_some_and(|input| !input.0.jump)
-            && !**onclimbable
-            && can_start_fall_flying(&fall_flying, abilities, inv, physics, active_effects)
-        {
-            // split `tryToStartFallFlying` into condition check
-            **fall_flying = true; // Player.startFallFlying()
+        let last_sent = last_sent_input.map(LastSentInput::sent);
+        // the inventory is read only when the rest could start a glide
+        let has_glider = **jumping && last_sent.is_some_and(|i| !i.jump) && has_usable_glider(inv);
+        let mut new_fall_flying = **fall_flying;
+        if azalea_physics::player::process_fall_flying_activation(
+            **jumping,
+            last_sent,
+            **onclimbable,
+            &mut new_fall_flying,
+            abilities,
+            has_glider,
+            physics,
+            active_effects,
+        ) {
+            **fall_flying = new_fall_flying;
             commands.trigger(SendGamePacketEvent::new(
                 entity,
                 s_player_command::ServerboundPlayerCommand {
@@ -499,33 +486,19 @@ pub fn process_fall_flying_activation(
     }
 }
 
-// Player.tryToStartFallFlying()
-fn can_start_fall_flying(
-    already_fall_flying: &FallFlying,
-    abilities: &PlayerAbilities,
-    inv: &Inventory,
-    physics: &Physics,
-    active_effects: &ActiveEffects,
-) -> bool {
-    (!**already_fall_flying)
-        && (!abilities.flying)
-
-        // LivingEntity.canGlide()
-        && !physics.on_ground()
-        // TODO: && !isPassenger()
-        && !active_effects.0.contains_key(&MobEffect::Levitation)
-        && EquipmentSlot::values().iter().any(|slot| {
-            inv.get_equipment(*slot).is_some_and(|stack| {
-                // LivingEntity.canGlideUsing()
-                stack.get_component::<components::Glider>().is_some()
-                    && stack.get_component::<components::Equippable>().is_some_and(
-                        |equippable| equippable.slot == *slot
-                    )
-                    && !next_damage_will_break(stack)
-            })
+/// An equipped glider that the next damage won't break (the inventory half
+/// of `Player.tryToStartFallFlying`).
+pub fn has_usable_glider(inv: &Inventory) -> bool {
+    EquipmentSlot::values().iter().any(|slot| {
+        inv.get_equipment(*slot).is_some_and(|stack| {
+            // LivingEntity.canGlideUsing()
+            stack.get_component::<components::Glider>().is_some()
+                && stack
+                    .get_component::<components::Equippable>()
+                    .is_some_and(|equippable| equippable.slot == *slot)
+                && !next_damage_will_break(stack)
         })
-
-        && !physics.is_in_water()
+    })
 }
 
 // ItemStack.nextDamageWillBreak()
@@ -541,74 +514,6 @@ fn next_damage_will_break(stack: &ItemStack) -> bool {
         return false;
     }
     damage.amount >= max_damage.amount - 1
-}
-
-// LocalPlayer.isMovingSlowly
-fn is_moving_slowly(
-    crouching: &Crouching,
-    fall_flying: &FallFlying,
-    pose: &Pose,
-    is_in_water: bool,
-) -> bool {
-    if **crouching {
-        return true;
-    }
-
-    // Entity.isVisuallyCrawling
-    if is_in_water {
-        return false;
-    }
-
-    // LivingEntity.isVisuallySwimming override
-    match *pose {
-        Pose::Swimming => true,
-        Pose::FallFlying => !**fall_flying,
-        // There is going to be a slowdown for a tick when the server sets the Fallflying shared
-        // flag while the client is still in the FallFlying Pose And that is totally
-        // intended
-        _ => false,
-    }
-}
-
-// LocalPlayer.modifyInput
-fn modify_input(
-    mut move_vector: Vec2,
-    is_using_item: bool,
-    is_passenger: bool,
-    moving_slowly: bool,
-    attributes: &Attributes,
-) -> Vec2 {
-    if move_vector.length_squared() == 0. {
-        return move_vector;
-    }
-
-    move_vector *= 0.98;
-    if is_using_item && !is_passenger {
-        move_vector *= 0.2;
-    }
-
-    if moving_slowly {
-        let sneaking_speed = attributes.sneaking_speed.calculate() as f32;
-        move_vector *= sneaking_speed;
-    }
-
-    modify_input_speed_for_square_movement(move_vector)
-}
-fn modify_input_speed_for_square_movement(move_vector: Vec2) -> Vec2 {
-    let length = move_vector.length();
-    if length == 0. {
-        return move_vector;
-    }
-    let scaled_to_inverse_length = move_vector * (1. / length);
-    let dist = distance_to_unit_square(scaled_to_inverse_length);
-    let scale = (length * dist).min(1.);
-    scaled_to_inverse_length * scale
-}
-fn distance_to_unit_square(v: Vec2) -> f32 {
-    let x = v.x.abs();
-    let y = v.y.abs();
-    let ratio = if y > x { x / y } else { y / x };
-    (1. + ratio * ratio).sqrt()
 }
 
 /// An event sent when the client starts walking.
@@ -667,34 +572,6 @@ pub fn handle_sprint(
 /// instead.
 ///
 /// Returns true if the operation was successful.
-fn set_sprinting(
-    sprinting: bool,
-    currently_sprinting: &mut Sprinting,
-    attributes: &mut Attributes,
-) -> bool {
-    **currently_sprinting = sprinting;
-    if sprinting {
-        attributes
-            .movement_speed
-            .try_insert(azalea_entity::attributes::sprinting_modifier())
-            .is_ok()
-    } else {
-        attributes
-            .movement_speed
-            .remove(&azalea_entity::attributes::sprinting_modifier().id)
-            .is_none()
-    }
-}
-
-// Whether the player is moving fast enough to be able to start sprinting.
-fn has_enough_impulse_to_start_sprinting(physics_state: &ClientMovementState) -> bool {
-    // if self.underwater() {
-    //     self.has_forward_impulse()
-    // } else {
-    physics_state.move_vector.y > 0.8
-    // }
-}
-
 /// An event sent by the server that sets or adds to our velocity.
 ///
 /// Usually `KnockbackKind::Set` is used for normal knockback and
@@ -735,6 +612,9 @@ pub fn update_pose(
         &GameMode,
         &WorldHolder,
         &Position,
+        &PlayerAbilities,
+        &metadata::Swimming,
+        &metadata::SleepingPos,
     )>,
     aabb_query: AabbQuery,
     collidable_entity_query: CollidableEntityQuery,
@@ -748,73 +628,43 @@ pub fn update_pose(
         &game_mode,
         world_holder,
         position,
+        abilities,
+        swimming,
+        sleeping_pos,
     ) in query.iter_mut()
     {
         let world = world_holder.shared.read();
-        let world = &*world;
-        let ctx = CanPlayerFitCtx {
-            world,
-            entity,
-            position: *position,
+        let colliders = EcsColliders {
+            source_entity: Some(entity),
             aabb_query: &aabb_query,
             collidable_entity_query: &collidable_entity_query,
+        };
+        let new_pose = azalea_physics::player::update_pose(&PoseEnv {
+            world: &world,
+            colliders: &colliders,
             physics,
-        };
-
-        if !can_player_fit_within_blocks_and_entities_when(&ctx, Pose::Swimming) {
-            continue;
-        }
-
-        // TODO: implement everything else from getDesiredPose: sleeping,
-        // swimming, fallFlying, spinAttack
-        let desired_pose = if physics_state.trying_to_crouch {
-            Pose::Crouching
-        } else if **fall_flying {
-            Pose::FallFlying
-        } else {
-            Pose::Standing
-        };
-
-        // TODO: passengers
-        let is_passenger = false;
-
-        // canPlayerFitWithinBlocksAndEntitiesWhen
-        let new_pose = if game_mode == GameMode::Spectator
-            || is_passenger
-            || can_player_fit_within_blocks_and_entities_when(&ctx, desired_pose)
-        {
-            desired_pose
-        } else if can_player_fit_within_blocks_and_entities_when(&ctx, Pose::Crouching) {
-            Pose::Crouching
-        } else {
-            Pose::Swimming
-        };
+            position: **position,
+            fall_flying: **fall_flying,
+            sleeping: sleeping_pos.is_some(),
+            swimming: **swimming,
+            trying_to_crouch: physics_state.trying_to_crouch,
+            flying: abilities.flying,
+            game_mode,
+        });
 
         // avoid triggering change detection
-        if new_pose != *pose {
+        if let Some(new_pose) = new_pose
+            && new_pose != *pose
+        {
             *pose = new_pose;
         }
     }
 }
 
-struct CanPlayerFitCtx<'world, 'state, 'a, 'b> {
-    world: &'a World,
-    entity: Entity,
-    position: Position,
-    aabb_query: &'a AabbQuery<'world, 'state, 'b>,
-    collidable_entity_query: &'a CollidableEntityQuery<'world, 'state>,
-    physics: &'a Physics,
-}
-fn can_player_fit_within_blocks_and_entities_when(ctx: &CanPlayerFitCtx, pose: Pose) -> bool {
-    no_collision(
-        ctx.world,
-        Some(ctx.entity),
-        ctx.aabb_query,
-        ctx.collidable_entity_query,
-        ctx.physics,
-        &calculate_dimensions(EntityKind::Player, pose)
-            .make_bounding_box(*ctx.position)
-            .deflate_all(1.0e-7),
-        false,
-    )
+fn set_sprinting(
+    sprinting: bool,
+    currently_sprinting: &mut Sprinting,
+    attributes: &mut Attributes,
+) -> bool {
+    azalea_physics::player::set_sprinting(sprinting, &mut currently_sprinting.0, attributes)
 }

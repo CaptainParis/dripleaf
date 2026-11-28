@@ -6,7 +6,10 @@ use super::packet::{
     config::{ConfigPingEvent, SendConfigPacketEvent},
     game::GamePingEvent,
 };
-use crate::packet::game::SendGamePacketEvent;
+use crate::{
+    attach_hooks::{AutoReplies, reply_allowed},
+    packet::game::SendGamePacketEvent,
+};
 
 /// A plugin that replies to [`ClientboundPing`] packets with
 /// [`ServerboundPong`].
@@ -23,7 +26,14 @@ impl Plugin for PongPlugin {
     }
 }
 
-pub fn reply_to_game_ping(ping: On<GamePingEvent>, mut commands: Commands) {
+pub fn reply_to_game_ping(
+    ping: On<GamePingEvent>,
+    mut replies: Query<&mut AutoReplies>,
+    mut commands: Commands,
+) {
+    if !reply_allowed(replies.get_mut(ping.entity).ok(), |r| &mut r.pong) {
+        return;
+    }
     commands.trigger(SendGamePacketEvent::new(
         ping.entity,
         game::ServerboundPong { id: ping.packet.id },

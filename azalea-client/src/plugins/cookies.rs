@@ -36,6 +36,13 @@ impl Plugin for CookiesPlugin {
     }
 }
 
+/// At most this many cookies per client.
+///
+/// Vanilla keeps every cookie, so a server could grow the map without bound
+/// by storing distinct keys. Past this cap a new key is dropped, but a stored
+/// key still updates.
+pub const MAX_COOKIES: usize = 256;
+
 /// A component that holds arbitrary data sent by the server, that our client
 /// temporarily stores and persists across transfers.
 #[derive(Component, Default)]
@@ -99,10 +106,95 @@ pub fn handle_store_cookie(
     mut query: Query<&mut ServerCookies>,
 ) {
     if let Ok(mut server_cookies) = query.get_mut(store_cookie.entity) {
+        // a new key past the cap is dropped, a stored one still updates
+        if server_cookies.map.len() >= MAX_COOKIES
+            && !server_cookies.map.contains_key(&store_cookie.key)
+        {
+            tracing::debug!(
+                "dropped a cookie past the {MAX_COOKIES} the client keeps: {}",
+                store_cookie.key
+            );
+            return;
+        }
         server_cookies
             .map
             .insert(store_cookie.key.clone(), store_cookie.payload.clone());
     } else {
         warn!("got StoreCookieEvent for a client without ServerCookies")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use azalea_protocol::{
+        packets::{config::ClientboundConfigPacket, game::ClientboundGamePacket},
+        read::deserialize_packet,
+        write::serialize_packet,
+    };
+    use bevy_ecs::world::World;
+
+    use super::*;
+
+    fn store(world: &mut World, entity: Entity, key: &str, len: usize) {
+        world.trigger(StoreCookieEvent {
+            entity,
+            key: Identifier::new(key),
+            payload: vec![1; len],
+        });
+    }
+
+    /// A server can't grow the cookie map without bound. Past `MAX_COOKIES`
+    /// keys a new key is dropped, and a stored one still updates.
+    #[test]
+    fn the_cookie_map_is_bounded() {
+        let mut world = World::new();
+        world.add_observer(handle_store_cookie);
+        let e = world.spawn(ServerCookies::default()).id();
+        for i in 0..10_000 {
+            store(&mut world, e, &format!("x:k{i}"), 8);
+        }
+        let map = &world.get::<ServerCookies>(e).unwrap().map;
+        assert_eq!(map.len(), MAX_COOKIES);
+        store(&mut world, e, "x:k0", 3);
+        assert_eq!(
+            world.get::<ServerCookies>(e).unwrap().map[&Identifier::new("x:k0")],
+            vec![1; 3]
+        );
+    }
+
+    /// A stored cookie payload is at most 5 KiB, as in vanilla
+    /// `ClientboundStoreCookiePacket`. A longer one fails to decode.
+    #[test]
+    fn a_store_cookie_payload_over_5_kib_fails_to_decode() {
+        for (len, ok) in [(5120, true), (5121, false)] {
+            let game = serialize_packet(&ClientboundGamePacket::StoreCookie(
+                game::ClientboundStoreCookie {
+                    key: Identifier::new("x:k"),
+                    payload: vec![0; len],
+                },
+            ))
+            .unwrap();
+            assert_eq!(
+                deserialize_packet::<ClientboundGamePacket>(&mut std::io::Cursor::new(&game[..]))
+                    .is_ok(),
+                ok,
+                "game, {len} bytes"
+            );
+            let config = serialize_packet(&ClientboundConfigPacket::StoreCookie(
+                config::ClientboundStoreCookie {
+                    key: Identifier::new("x:k"),
+                    payload: vec![0; len],
+                },
+            ))
+            .unwrap();
+            assert_eq!(
+                deserialize_packet::<ClientboundConfigPacket>(&mut std::io::Cursor::new(
+                    &config[..]
+                ))
+                .is_ok(),
+                ok,
+                "config, {len} bytes"
+            );
+        }
     }
 }
