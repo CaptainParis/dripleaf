@@ -17,22 +17,18 @@ use azalea_core::{
 };
 use azalea_entity::{
     Attributes, Jumping, LookDirection, OnClimbable, Physics, PlayerAbilities, Pose, Position,
-    metadata::Sprinting,
+    dimensions::EntityDimensions, metadata::Sprinting,
 };
 use azalea_registry::builtin::BlockKind;
 use azalea_world::{ChunkStorage, World};
-use bevy_ecs::{entity::Entity, world::Mut};
 pub use blocks::BlockWithShape;
 pub use discrete_voxel_shape::*;
-use entity_collisions::{CollidableEntityQuery, get_entity_collisions};
+use entity_collisions::{EntityColliders, get_entity_collisions};
 pub use shape::*;
 use tracing::warn;
 
 use self::world_collisions::get_block_collisions;
-use crate::{
-    client_movement::ClientMovementState, collision::entity_collisions::AabbQuery,
-    travel::no_collision,
-};
+use crate::{client_movement::ClientMovementState, travel::no_collision};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MoverType {
@@ -49,9 +45,7 @@ fn collide(ctx: &MoveCtx, movement: Vec3) -> Vec3 {
     let entity_collisions = get_entity_collisions(
         ctx.world,
         &entity_bounding_box.expand_towards(movement),
-        Some(ctx.source_entity),
-        ctx.aabb_query,
-        ctx.collidable_entity_query,
+        ctx.colliders,
     );
     let world = ctx.world;
     let collided_delta = if movement.length_squared() == 0.0 {
@@ -110,17 +104,18 @@ fn collide(ctx: &MoveCtx, movement: Vec3) -> Vec3 {
     collided_delta
 }
 
-pub struct MoveCtx<'world, 'state, 'a, 'b> {
+pub struct MoveCtx<'a> {
     pub mover_type: MoverType,
     pub world: &'a World,
-    pub position: Mut<'a, Position>,
+    pub position: &'a mut Vec3,
     pub physics: &'a mut Physics,
-    pub source_entity: Entity,
-    pub aabb_query: &'a AabbQuery<'world, 'state, 'b>,
-    pub collidable_entity_query: &'a CollidableEntityQuery<'world, 'state>,
+    pub colliders: &'a dyn EntityColliders,
     pub physics_state: Option<&'a ClientMovementState>,
     pub attributes: &'a Attributes,
     pub abilities: Option<&'a PlayerAbilities>,
+    pub dimensions: &'a EntityDimensions,
+    /// Gliding with an elytra this tick (vanilla `isFallFlying`).
+    pub fall_flying: bool,
 
     pub direction: LookDirection,
     pub sprinting: Sprinting,
@@ -129,10 +124,103 @@ pub struct MoveCtx<'world, 'state, 'a, 'b> {
     pub jumping: Jumping,
 }
 
+/// A block's speed factor (vanilla `Block.getSpeedFactor`). Honey (also 0.4)
+/// is not handled yet.
+fn speed_factor_of(block: BlockState) -> f32 {
+    match BlockKind::from(block) {
+        BlockKind::SoulSand => 0.4,
+        _ => 1.0,
+    }
+}
+
+/// Vanilla `LivingEntity.getBlockSpeedFactor`: the feet block's factor
+/// unless it is 1 (and the feet block is not water or a bubble column), then
+/// the block 0.500001 below the feet's; lerped towards 1 by
+/// `movement_efficiency`. The block below is in the supporting block's
+/// column (`Physics::main_supporting_block_pos`), as vanilla's.
+pub(crate) fn block_speed_factor(
+    world: &World,
+    position: Vec3,
+    physics: &Physics,
+    attributes: &Attributes,
+) -> f32 {
+    let feet = world
+        .get_block_state(BlockPos::from(position))
+        .unwrap_or_default();
+    let mut f = speed_factor_of(feet);
+    if f == 1.0
+        && !matches!(
+            BlockKind::from(feet),
+            BlockKind::Water | BlockKind::BubbleColumn
+        )
+    {
+        let below = world
+            .get_block_state(crate::block_pos_below_that_affects_movement(
+                world, position, physics,
+            ))
+            .unwrap_or_default();
+        f = speed_factor_of(below);
+    }
+    let efficiency = attributes.movement_efficiency.calculate() as f32;
+    // Mth.lerp(delta, start, end) = start + delta * (end - start)
+    f + efficiency * (1.0 - f)
+}
+
+/// The longest move one tick collides over.
+///
+/// Collision walks every block cell of the box swept by the move
+/// (`get_block_collisions`, like vanilla's `BlockCollisions`), so its cost
+/// grows with the move. A finite velocity of 1e5 blocks a tick cost 27-38 ms a
+/// step.
+///
+/// Vanilla 1.21.4 never gives a player anything near this in one tick from one
+/// source:
+///
+/// - `ClientboundSetEntityMotionPacket` clamps each axis to 3.9 (`Mth.clamp(x,
+///   -3.9, 3.9)` in its constructor), so its length is at most 6.75.
+/// - An explosion's knockback (`ServerExplosion`) is at most its knockback
+///   multiplier (1, or 1.22 for a wind charge) times a unit vector.
+/// - A riptide launch is 3, and a firework boost is about 1.7.
+///
+/// Only a hostile server (with an explosion knockback or a teleport delta, both
+/// doubles) or many explosions in one tick go past it. 32 leaves room for
+/// several stacked sources while it bounds the swept box to about 7 000 cells
+/// on a diagonal. In release builds that costs about 0.15 ms a step over open
+/// ground and about 2.5 ms inside solid stone. Inside stone the collisions zero
+/// the velocity, so a hostile server must resend it every tick to keep that
+/// cost up.
+pub const MAX_MOVE_PER_TICK: f64 = 32.;
+
 /// Move an entity by a given delta, checking for collisions.
 ///
 /// In Mojmap, this is `Entity.move`.
+///
+/// A non-finite component of the move means no move along that axis. It is also
+/// dropped from the velocity, because a NaN there never decays and the body
+/// would hover. A move longer than [`MAX_MOVE_PER_TICK`] is scaled down to it
+/// with its direction kept, and a finite velocity is left as it is. Both matter
+/// for the sneak edge guard (`maybe_back_off_from_edge`), which walks a
+/// move back 0.05 at a time. On 1e30 (where `x - 0.05 == x`), inf or NaN it
+/// never ended. Vanilla's own loop spins on these too.
 pub fn move_colliding(ctx: &mut MoveCtx, mut movement: Vec3) {
+    let finite = |v: f64| if v.is_finite() { v } else { 0. };
+    movement = Vec3::new(finite(movement.x), finite(movement.y), finite(movement.z));
+    let v = ctx.physics.velocity;
+    ctx.physics.velocity = Vec3::new(finite(v.x), finite(v.y), finite(v.z));
+    let len_sq = movement.length_squared();
+    if len_sq > MAX_MOVE_PER_TICK * MAX_MOVE_PER_TICK {
+        // `len_sq` may be inf for finite components near f64::MAX: scale in two
+        // steps
+        let m = movement.x.abs().max(movement.y.abs()).max(movement.z.abs());
+        // network-safe: float division never panics; m > 0 here (the move is
+        // longer than 32)
+        let unit = Vec3::new(movement.x / m, movement.y / m, movement.z / m);
+        // network-safe: float division never panics; unit.length() >= 1 (one
+        // component is +-1)
+        let k = MAX_MOVE_PER_TICK / unit.length();
+        movement = Vec3::new(unit.x * k, unit.y * k, unit.z * k);
+    }
+
     // TODO: do all these
 
     // if self.no_physics {
@@ -146,11 +234,17 @@ pub fn move_colliding(ctx: &mut MoveCtx, mut movement: Vec3) {
     //     }
     // }
 
-    // if (this.stuckSpeedMultiplier.lengthSqr() > 1.0E-7D) {
-    //     var2 = var2.multiply(this.stuckSpeedMultiplier);
-    //     this.stuckSpeedMultiplier = Vec3.ZERO;
-    //     this.setDeltaMovement(Vec3.ZERO);
-    // }
+    // vanilla: a block the entity was inside (cobweb) scales this move once
+    let stuck = ctx.physics.stuck_speed_multiplier;
+    if stuck.length_squared() > EPSILON {
+        movement = Vec3::new(
+            movement.x * stuck.x,
+            movement.y * stuck.y,
+            movement.z * stuck.z,
+        );
+        ctx.physics.stuck_speed_multiplier = Vec3::ZERO;
+        ctx.physics.velocity = Vec3::ZERO;
+    }
 
     movement = maybe_back_off_from_edge(ctx, movement);
     let collide_result = collide(ctx, movement);
@@ -172,8 +266,8 @@ pub fn move_colliding(ctx: &mut MoveCtx, mut movement: Vec3) {
             }
         };
 
-        if new_pos != ***position {
-            ***position = new_pos;
+        if new_pos != **position {
+            **position = new_pos;
         }
     }
 
@@ -186,10 +280,38 @@ pub fn move_colliding(ctx: &mut MoveCtx, mut movement: Vec3) {
     physics.vertical_collision = vertical_collision;
     let on_ground = vertical_collision && movement.y < 0.;
     physics.set_on_ground(on_ground);
+    // vanilla `checkSupportingBlock(onGround, movement)`, on the box at the
+    // new position (vanilla's setPos rebuilt it)
+    if on_ground {
+        let b = ctx.dimensions.make_bounding_box(**position);
+        let below = Aabb {
+            min: Vec3::new(b.min.x, b.min.y - 1.0E-6, b.min.z),
+            max: Vec3::new(b.max.x, b.min.y, b.max.z),
+        };
+        let mut found = world_collisions::find_supporting_block(world, **position, &below);
+        if found.is_some() || physics.on_ground_no_blocks {
+            physics.main_supporting_block_pos = found;
+        } else {
+            let back = Vec3::new(-collide_result.x, 0., -collide_result.z);
+            found = world_collisions::find_supporting_block(
+                world,
+                **position,
+                &Aabb {
+                    min: below.min + back,
+                    max: below.max + back,
+                },
+            );
+            physics.main_supporting_block_pos = found;
+        }
+        physics.on_ground_no_blocks = found.is_none();
+    } else {
+        physics.on_ground_no_blocks = false;
+        physics.main_supporting_block_pos = None;
+    }
 
     // TODO: minecraft checks for a "minor" horizontal collision here
 
-    let block_pos_below = azalea_entity::on_pos_legacy(&world.chunks, **position);
+    let block_pos_below = azalea_entity::on_pos_legacy(&world.chunks, Position::new(**position));
     let block_state_below = world.get_block_state(block_pos_below).unwrap_or_default();
 
     check_fall_damage(
@@ -224,11 +346,21 @@ pub fn move_colliding(ctx: &mut MoveCtx, mut movement: Vec3) {
 
     // sounds
 
-    // this.tryCheckInsideBlocks();
+    // vanilla `getBlockSpeedFactor` (soul sand), after the move; `Player`'s
+    // is 1 while flying or gliding
+    let flying = ctx.abilities.is_some_and(|a| a.flying);
+    let f = if flying || ctx.fall_flying {
+        1.0
+    } else {
+        block_speed_factor(world, **position, physics, ctx.attributes) as f64
+    };
+    physics.velocity = Vec3::new(
+        physics.velocity.x * f,
+        physics.velocity.y,
+        physics.velocity.z * f,
+    );
 
-    // float var25 = this.getBlockSpeedFactor();
-    // this.setDeltaMovement(this.getDeltaMovement().multiply((double)var25,
-    // 1.0D, (double)var25)); if (this.level.getBlockStatesIfLoaded(this.
+    // if (this.level.getBlockStatesIfLoaded(this.
     // getBoundingBox().deflate(1.0E-6D)).noneMatch((var0) -> {
     //    return var0.is(BlockTags.FIRE) || var0.is(Blocks.LAVA);
     // })) {
@@ -270,9 +402,7 @@ fn maybe_back_off_from_edge(move_ctx: &mut MoveCtx, mut movement: Vec3) -> Vec3 
     let fall_ctx = CanFallAtLeastCtx {
         physics: move_ctx.physics,
         world: move_ctx.world,
-        source_entity: move_ctx.source_entity,
-        aabb_query: move_ctx.aabb_query,
-        collidable_entity_query: move_ctx.collidable_entity_query,
+        colliders: move_ctx.colliders,
     };
 
     let Some(abilities) = move_ctx.abilities else {
@@ -338,12 +468,10 @@ fn is_above_ground(ctx: &CanFallAtLeastCtx, max_up_step: f32) -> bool {
         && !can_fall_at_least(ctx, 0., 0., max_up_step as f64 - ctx.physics.fall_distance)
 }
 
-pub struct CanFallAtLeastCtx<'world, 'state, 'a, 'b> {
+pub struct CanFallAtLeastCtx<'a> {
     physics: &'a Physics,
     world: &'a World,
-    source_entity: Entity,
-    aabb_query: &'a AabbQuery<'world, 'state, 'b>,
-    collidable_entity_query: &'a CollidableEntityQuery<'world, 'state>,
+    colliders: &'a dyn EntityColliders,
 }
 
 fn can_fall_at_least(
@@ -365,15 +493,7 @@ fn can_fall_at_least(
             z: aabb.max.z - EPSILON + delta_z,
         },
     };
-    no_collision(
-        ctx.world,
-        Some(ctx.source_entity),
-        ctx.aabb_query,
-        ctx.collidable_entity_query,
-        ctx.physics,
-        &aabb,
-        false,
-    )
+    no_collision(ctx.world, ctx.colliders, ctx.physics, &aabb, false)
 }
 
 fn collide_bounding_box(
@@ -471,6 +591,8 @@ pub fn fluid_shape(fluid: &FluidState, world: &ChunkStorage, pos: BlockPos) -> &
         ]
     });
 
+    // network-safe: amount is at most 8 (FluidState::from: 8, or 8 - level
+    // saturating), the table has 10
     &FLUID_SHAPES[fluid.amount as usize]
 }
 fn calculate_shape_for_fluid(amount: u8) -> VoxelShape {

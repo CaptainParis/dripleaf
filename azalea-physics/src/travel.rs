@@ -6,6 +6,7 @@ use azalea_core::{
 use azalea_entity::{
     Attributes, HasClientLoaded, Jumping, LocalEntity, LookDirection, OnClimbable, Physics,
     PlayerAbilities, Pose, Position,
+    dimensions::EntityDimensions,
     metadata::{FallFlying, Sprinting},
     move_relative, view_vector,
 };
@@ -16,11 +17,13 @@ use crate::{
     client_movement::ClientMovementState,
     collision::{
         MoveCtx, MoverType, Shapes,
-        entity_collisions::{AabbQuery, CollidableEntityQuery, get_entity_collisions},
+        entity_collisions::{
+            AabbQuery, CollidableEntityQuery, EcsColliders, EntityColliders, get_entity_collisions,
+        },
         move_colliding,
         world_collisions::{get_block_and_liquid_collisions, get_block_collisions},
     },
-    get_block_pos_below_that_affects_movement, handle_relative_friction_and_calculate_movement,
+    handle_relative_friction_and_calculate_movement,
 };
 
 /// Move the entity with the given acceleration while handling friction,
@@ -41,7 +44,8 @@ pub fn travel(
             &mut Physics,
             &mut LookDirection,
             &mut Position,
-            Option<&mut FallFlying>,
+            Option<&FallFlying>,
+            &EntityDimensions,
         ),
         (With<LocalEntity>, With<HasClientLoaded>),
     >,
@@ -61,8 +65,9 @@ pub fn travel(
         abilities,
         mut physics,
         direction,
-        position,
+        mut position,
         fall_flying,
+        dimensions,
     ) in &mut query
     {
         let Some(world_lock) = worlds.get(world_name) else {
@@ -72,17 +77,24 @@ pub fn travel(
 
         let sprinting = *sprinting.unwrap_or(&Sprinting(false));
 
+        let colliders = EcsColliders {
+            source_entity: Some(entity),
+            aabb_query: &aabb_query,
+            collidable_entity_query: &collidable_entity_query,
+        };
+        // a copy, written back only when it moved (change detection)
+        let mut new_position = **position;
         let mut ctx = MoveCtx {
             mover_type: MoverType::Own,
             world: &world,
-            position,
+            position: &mut new_position,
             physics: &mut physics,
-            source_entity: entity,
-            aabb_query: &aabb_query,
-            collidable_entity_query: &collidable_entity_query,
+            colliders: &colliders,
             physics_state,
             attributes,
             abilities,
+            dimensions,
+            fall_flying: fall_flying.is_some_and(|fall_flying| **fall_flying),
             direction: *direction,
             sprinting,
             on_climbable: *on_climbable,
@@ -90,19 +102,27 @@ pub fn travel(
             jumping: *jumping,
         };
 
-        if ctx.physics.is_in_water() || ctx.physics.is_in_lava() {
-            // minecraft also checks for `this.isAffectedByFluids() &&
-            // !this.canStandOnFluid(fluidAtBlock)` here but it doesn't matter
-            // for players
-            travel_in_fluid(&mut ctx);
-        } else if fall_flying
-            .as_deref()
-            .is_some_and(|fall_flying| **fall_flying)
-        {
-            travel_fall_flying(&mut ctx, &mut fall_flying.unwrap());
-        } else {
-            travel_in_air(&mut ctx);
+        travel_one(
+            &mut ctx,
+            fall_flying.is_some_and(|fall_flying| **fall_flying),
+        );
+        if new_position != **position {
+            **position = new_position;
         }
+    }
+}
+
+/// `LivingEntity.travel` for one player.
+pub(crate) fn travel_one(ctx: &mut MoveCtx, fall_flying: bool) {
+    if ctx.physics.is_in_water() || ctx.physics.is_in_lava() {
+        // minecraft also checks for `this.isAffectedByFluids() &&
+        // !this.canStandOnFluid(fluidAtBlock)` here but it doesn't matter
+        // for players
+        travel_in_fluid(ctx);
+    } else if fall_flying {
+        travel_fall_flying(ctx);
+    } else {
+        travel_in_air(ctx);
     }
 }
 
@@ -110,7 +130,8 @@ pub fn travel(
 fn travel_in_air(ctx: &mut MoveCtx) {
     let gravity = get_effective_gravity();
 
-    let block_pos_below = get_block_pos_below_that_affects_movement(*ctx.position);
+    let block_pos_below =
+        crate::block_pos_below_that_affects_movement(ctx.world, *ctx.position, ctx.physics);
 
     let block_below = ctx
         .world
@@ -219,9 +240,7 @@ fn travel_in_fluid(ctx: &mut MoveCtx) {
     if ctx.physics.horizontal_collision
         && is_free(
             ctx.world,
-            ctx.source_entity,
-            ctx.aabb_query,
-            ctx.collidable_entity_query,
+            ctx.colliders,
             ctx.physics,
             ctx.physics.bounding_box,
             velocity.up(0.6).down(ctx.position.y).up(y),
@@ -231,58 +250,60 @@ fn travel_in_fluid(ctx: &mut MoveCtx) {
     }
 }
 
-fn travel_fall_flying(ctx: &mut MoveCtx, fall_flying: &mut FallFlying) {
-    if *ctx.on_climbable {
-        travel_in_air(ctx);
-        **fall_flying = false; // vanilla first set to true then set to false again, quite confusing
-    } else {
-        let look = ctx.direction;
-        let look_angle = view_vector(look);
+/// 1.21.4 LivingEntity.travelFallFlying: updateFallFlyingMovement, then move.
+///
+/// Unlike 1.21.5+, there's no early exit when on a climbable block.
+fn travel_fall_flying(ctx: &mut MoveCtx) {
+    let look = ctx.direction;
+    let look_angle = view_vector(look);
 
-        let lean_angle = look.x_rot().to_radians();
+    let lean_angle = look.x_rot().to_radians();
 
-        let look_horizontal_length =
-            (look_angle.x * look_angle.x + look_angle.z * look_angle.z).sqrt();
-        let move_horizontal_length = ctx.physics.velocity.horizontal_distance();
-        let gravity = get_effective_gravity();
+    let look_horizontal_length = (look_angle.x * look_angle.x + look_angle.z * look_angle.z).sqrt();
+    let move_horizontal_length = ctx.physics.velocity.horizontal_distance();
+    let gravity = get_effective_gravity();
 
-        // vanilla convert to double first, we match vanilla here
-        let lift_force = f64::from(lean_angle).cos().powi(2);
+    // vanilla convert to double first, we match vanilla here
+    let lift_force = f64::from(lean_angle).cos().powi(2);
 
-        let mut movement = ctx.physics.velocity;
+    let mut movement = ctx.physics.velocity;
 
-        movement.y += gravity * (-1.0 + lift_force * 0.75);
-        if movement.y < 0.0 && look_horizontal_length > 0.0 {
-            let convert = movement.y * -0.1 * lift_force;
-            movement += Vec3::new(
-                look_angle.x * convert / look_horizontal_length,
-                convert,
-                look_angle.z * convert / look_horizontal_length,
-            );
-        }
-
-        if lean_angle < 0.0 && look_horizontal_length > 0.0 {
-            let convert =
-                move_horizontal_length * -azalea_core::math::sin(lean_angle) as f64 * 0.04;
-            movement += Vec3::new(
-                -look_angle.x * convert / look_horizontal_length,
-                convert * 3.2,
-                -look_angle.z * convert / look_horizontal_length,
-            );
-        }
-
-        if look_horizontal_length > 0.0 {
-            movement += Vec3::new(
-                (look_angle.x / look_horizontal_length * move_horizontal_length - movement.x) * 0.1,
-                0.0,
-                (look_angle.z / look_horizontal_length * move_horizontal_length - movement.z) * 0.1,
-            );
-        }
-
-        ctx.physics.velocity = movement.multiply(0.99f32 as f64, 0.98f32 as f64, 0.99f32 as f64);
-
-        move_colliding(ctx, ctx.physics.velocity);
+    movement.y += gravity * (-1.0 + lift_force * 0.75);
+    if movement.y < 0.0 && look_horizontal_length > 0.0 {
+        let convert = movement.y * -0.1 * lift_force;
+        // network-safe: float division (f64 and f32 don't panic)
+        movement += Vec3::new(
+            look_angle.x * convert / look_horizontal_length,
+            convert,
+            // network-safe: float division (f64 and f32 don't panic)
+            look_angle.z * convert / look_horizontal_length,
+        );
     }
+
+    if lean_angle < 0.0 && look_horizontal_length > 0.0 {
+        let convert = move_horizontal_length * -azalea_core::math::sin(lean_angle) as f64 * 0.04;
+        // network-safe: float division (f64 and f32 don't panic)
+        movement += Vec3::new(
+            -look_angle.x * convert / look_horizontal_length,
+            convert * 3.2,
+            // network-safe: float division (f64 and f32 don't panic)
+            -look_angle.z * convert / look_horizontal_length,
+        );
+    }
+
+    if look_horizontal_length > 0.0 {
+        // network-safe: float division (f64 and f32 don't panic)
+        movement += Vec3::new(
+            (look_angle.x / look_horizontal_length * move_horizontal_length - movement.x) * 0.1,
+            0.0,
+            // network-safe: float division (f64 and f32 don't panic)
+            (look_angle.z / look_horizontal_length * move_horizontal_length - movement.z) * 0.1,
+        );
+    }
+
+    ctx.physics.velocity = movement.multiply(0.99f32 as f64, 0.98f32 as f64, 0.99f32 as f64);
+
+    move_colliding(ctx, ctx.physics.velocity);
 }
 
 fn get_fluid_falling_adjusted_movement(
@@ -313,31 +334,23 @@ fn get_fluid_falling_adjusted_movement(
 
 fn is_free(
     world: &World,
-    source_entity: Entity,
-    aabb_query: &AabbQuery,
-    collidable_entity_query: &CollidableEntityQuery,
+    colliders: &dyn EntityColliders,
     entity_physics: &Physics,
     bounding_box: Aabb,
     delta: Vec3,
 ) -> bool {
     let bounding_box = bounding_box.move_relative(delta);
 
-    no_collision(
-        world,
-        Some(source_entity),
-        aabb_query,
-        collidable_entity_query,
-        entity_physics,
-        &bounding_box,
-        false,
-    ) && !contains_any_liquid(world, bounding_box)
+    no_collision(world, colliders, entity_physics, &bounding_box, false)
+        && !contains_any_liquid(world, bounding_box)
 }
 
+/// `CollisionGetter.noCollision`. The world border (not implemented) is the
+/// only part that differs between an entity and none, so no source entity is
+/// taken.
 pub fn no_collision(
     world: &World,
-    source_entity: Option<Entity>,
-    aabb_query: &AabbQuery,
-    collidable_entity_query: &CollidableEntityQuery,
+    colliders: &dyn EntityColliders,
     entity_physics: &Physics,
     aabb: &Aabb,
     include_liquid_collisions: bool,
@@ -354,18 +367,8 @@ pub fn no_collision(
         }
     }
 
-    if !get_entity_collisions(
-        world,
-        aabb,
-        source_entity,
-        aabb_query,
-        collidable_entity_query,
-    )
-    .is_empty()
-    {
+    if !get_entity_collisions(world, aabb, colliders).is_empty() {
         false
-    } else if source_entity.is_none() {
-        true
     } else {
         let collision = border_collision(entity_physics, aabb);
         if let Some(collision) = collision {
