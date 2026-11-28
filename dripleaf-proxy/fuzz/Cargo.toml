@@ -1,0 +1,30 @@
+[package]
+name = "dripleaf-proxy-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+dripleaf-proxy = { path = ".." }
+azalea-protocol = { path = "../../azalea-protocol", features = ["online-mode", "connecting"] }
+
+[[bin]]
+name = "codec"
+path = "fuzz_targets/codec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "shadow"
+path = "fuzz_targets/shadow.rs"
+test = false
+doc = false
+bench = false
+
+[lints]
+workspace = true

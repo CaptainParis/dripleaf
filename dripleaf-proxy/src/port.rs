@@ -1,0 +1,1115 @@
+//! The account side of the proxy: one `AttachPort` per
+//! account, owned by the session host so it outlives the bot apps. It holds
+//! the attach slot (at most one client per bot), the authenticated client
+//! link while it waits for the bot app to take it, and the attach fact for
+//! the session record. The acceptor admits clients through it.
+
+use std::{
+    collections::HashMap,
+    net::{SocketAddr, TcpStream},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use azalea_auth::game_profile::GameProfile;
+use parking_lot::Mutex;
+use uuid::Uuid;
+
+use crate::codec::FrameCodec;
+
+/// An immediate detach (a detach request without a phase, see
+/// [`crate::control`]): any phase.
+pub const ANY_PHASE: AttachPhase = AttachPhase::Any;
+
+/// Where the attach is (reported in the bot's session record).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AttachPhase {
+    /// The view distance refresh before the replay.
+    Refresh,
+    /// Waiting for the bot or replaying its configuration.
+    Config,
+    Chunks,
+    Rest,
+    /// The tick before the handover tick.
+    PreHandover,
+    /// From the handover tick until the client's confirm.
+    Handover,
+    Human,
+    /// Only for an armed detach: whatever the phase.
+    Any,
+}
+
+impl AttachPhase {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "Refresh" => Self::Refresh,
+            "Config" => Self::Config,
+            "Chunks" => Self::Chunks,
+            "Rest" => Self::Rest,
+            "PreHandover" => Self::PreHandover,
+            "Handover" => Self::Handover,
+            "Human" => Self::Human,
+            _ => return None,
+        })
+    }
+}
+
+/// The attach fact.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttachInfo {
+    pub uuid: Uuid,
+    pub name: String,
+    /// Unix milliseconds.
+    pub since: u64,
+    pub phase: AttachPhase,
+    /// How the refresh ended (`Done`, `Incomplete`, `Skipped(reason)`),
+    /// once it did.
+    pub refresh: Option<String>,
+}
+
+/// What the bot side says about the account, for status pings and
+/// admission. Written by the host on every record change.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BotStatus {
+    pub name: String,
+    /// The bot's session state, as shown in the server list.
+    pub state: String,
+    pub joinable: Joinable,
+    /// Seconds to the next connection attempt, if one is scheduled.
+    pub next_attempt_s: Option<u64>,
+    /// The bot's own profile (from its tab list entry): the client logs in
+    /// as the bot's player.
+    pub profile: Option<GameProfile>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Joinable {
+    /// A bot app in `Play` or `Queue`.
+    Session,
+    /// A bot app in login or configuration: the client waits.
+    Configuration,
+    /// No session.
+    No,
+}
+
+impl BotStatus {
+    pub fn new(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            state: "Offline".into(),
+            joinable: Joinable::No,
+            next_attempt_s: None,
+            profile: None,
+        }
+    }
+}
+
+/// An authenticated client, handed from the acceptor to the bot thread:
+/// the socket (non-blocking, off the acceptor's reactor) and the
+/// whole codec state, unread bytes and both ciphers included.
+pub struct ClientLink {
+    pub stream: TcpStream,
+    pub codec: FrameCodec,
+    pub peer: SocketAddr,
+    pub uuid: Uuid,
+    pub name: String,
+}
+
+#[derive(Default)]
+struct Slot {
+    attached: Option<AttachInfo>,
+    /// The link, until the bot app takes it, and when it was delivered.
+    waiting: Option<(ClientLink, std::time::Instant)>,
+    /// An armed detach: the phase and when it was armed.
+    armed: Option<(AttachPhase, std::time::Instant)>,
+}
+
+/// An armed detach expires after this long.
+pub const ARM_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A link that waits this long without a bot app taking it is closed. The
+/// hold (the link waits while the bot is in login or configuration) is
+/// capped at 60 s; a bot app that takes the link applies the rest.
+pub const WAITING_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InterventionKind {
+    Attach,
+    Detach,
+}
+
+/// Every human touch on a bot, with its reason.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Intervention {
+    pub account: String,
+    pub kind: InterventionKind,
+    pub uuid: Uuid,
+    pub name: String,
+    pub reason: String,
+    /// The attach phase when it happened (for a detach: where it landed).
+    pub phase: AttachPhase,
+    /// Unix milliseconds.
+    pub at: u64,
+}
+
+pub struct AttachPort {
+    pub account: String,
+    status: Mutex<BotStatus>,
+    slot: Mutex<Slot>,
+    registry: Arc<Counts>,
+    interventions: Mutex<Vec<Intervention>>,
+    /// System messages for the attached client (such as the drain notice).
+    notices: Mutex<Vec<String>>,
+    /// Proxy counters by name, exported by the bot app.
+    counters: Mutex<std::collections::BTreeMap<String, u64>>,
+    /// Proxy alerts for the host's alert path, the latest [`ALERTS_KEPT`].
+    alerts: Mutex<std::collections::VecDeque<String>>,
+    /// The process's login-data store, shared by every port.
+    store: Arc<crate::store::SharedStore>,
+    /// A delivered link waits in the slot: the bot app's run reads this
+    /// instead of locking the slot every `Update`.
+    link_waiting: AtomicBool,
+    /// The account's refreshes, for the rate limits (it outlives the apps).
+    refresh_history: Mutex<crate::refresh::History>,
+    /// The bot app holds a signature mirror (lazy: from attach start to
+    /// storage off); for tests.
+    mirror_live: AtomicBool,
+    /// Bumped (under the slot lock) when the host abandons the port's attach
+    /// with a stuck bot app ([`AttachPort::abandon`]). An app and a
+    /// reservation act on the slot only under the generation they were made
+    /// in, so an abandoned app that runs again can't touch the next attach.
+    generation: AtomicU64,
+}
+
+/// Alerts a port keeps until the host takes them (older ones go first).
+pub const ALERTS_KEPT: usize = 64;
+
+/// Process-wide counts and limits.
+pub struct Counts {
+    attached: AtomicUsize,
+    /// Attach slots taken (admissions) and freed, by any path: every free
+    /// goes through [`AttachPort::free_attach`], so `taken - freed` is the
+    /// slots held now.
+    taken: AtomicU64,
+    freed: AtomicU64,
+    /// Frees (and deliveries, and host give-ups) refused because they came
+    /// with a generation the port has left: an abandoned app, or a
+    /// reservation from before an abandon. A no-op each time; counted.
+    stale: AtomicU64,
+    pub max_attached: usize,
+    /// `true` while the process allocator total plus the 18 MiB margin is
+    /// below the soft cap (the runtime supplies it).
+    margin_ok: Box<dyn Fn() -> bool + Send + Sync>,
+    /// One refresh at a time per process, and the servers that ignored them.
+    refresh: Arc<crate::refresh::ProcessRefresh>,
+}
+
+/// Every account's port.
+pub struct Registry {
+    counts: Arc<Counts>,
+    ports: Mutex<HashMap<String, Arc<AttachPort>>>,
+    /// The per-process login-data store: the host makes it with the
+    /// registry, every port (and so every `ProxyPlugin`) holds it.
+    store: Arc<crate::store::SharedStore>,
+}
+
+impl Registry {
+    pub fn new(max_attached: usize, margin_ok: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            counts: Arc::new(Counts {
+                attached: AtomicUsize::new(0),
+                taken: AtomicU64::new(0),
+                freed: AtomicU64::new(0),
+                stale: AtomicU64::new(0),
+                max_attached,
+                margin_ok: Box::new(margin_ok),
+                refresh: Arc::default(),
+            }),
+            ports: Mutex::new(HashMap::new()),
+            store: Arc::default(),
+        }
+    }
+
+    /// The process's login-data store.
+    pub fn store(&self) -> &Arc<crate::store::SharedStore> {
+        &self.store
+    }
+
+    /// The port of `account`, made on first use.
+    pub fn port(&self, account: &str) -> Arc<AttachPort> {
+        self.ports
+            .lock()
+            .entry(account.into())
+            .or_insert_with(|| {
+                Arc::new(AttachPort {
+                    account: account.into(),
+                    status: Mutex::new(BotStatus::new(account)),
+                    slot: Mutex::new(Slot::default()),
+                    registry: self.counts.clone(),
+                    interventions: Mutex::new(Vec::new()),
+                    notices: Mutex::new(Vec::new()),
+                    counters: Mutex::new(Default::default()),
+                    alerts: Mutex::new(Default::default()),
+                    store: self.store.clone(),
+                    link_waiting: AtomicBool::new(false),
+                    refresh_history: Mutex::default(),
+                    mirror_live: AtomicBool::new(false),
+                    generation: AtomicU64::new(0),
+                })
+            })
+            .clone()
+    }
+
+    /// The port of `account`, if one was made.
+    pub fn get(&self, account: &str) -> Option<Arc<AttachPort>> {
+        self.ports.lock().get(account).cloned()
+    }
+
+    /// Clients attached (or being attached) in this process.
+    pub fn attached(&self) -> usize {
+        self.counts.attached.load(Ordering::SeqCst)
+    }
+
+    /// Attach slots taken and freed since the start, and stale frees
+    /// refused (see [`Counts`]).
+    pub fn totals(&self) -> AttachTotals {
+        let c = &self.counts;
+        AttachTotals {
+            taken: c.taken.load(Ordering::SeqCst),
+            freed: c.freed.load(Ordering::SeqCst),
+            stale: c.stale.load(Ordering::SeqCst),
+        }
+    }
+
+    /// The process gauges of the login-data store
+    /// (`proxy_shared_store_bytes`, `proxy_shared_store_entries`), read from
+    /// the store itself (the ports' counters only add).
+    pub fn gauges(&self) -> [(&'static str, u64); 2] {
+        let to = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        [
+            ("proxy_shared_store_bytes", to(self.store.bytes())),
+            ("proxy_shared_store_entries", to(self.store.entries())),
+        ]
+    }
+}
+
+/// [`Registry::totals`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AttachTotals {
+    pub taken: u64,
+    pub freed: u64,
+    pub stale: u64,
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn hhmm_utc(ms: u64) -> String {
+    let s = ms / 1000;
+    format!("{:02}:{:02}", (s / 3600) % 24, (s / 60) % 60)
+}
+
+/// A held attach slot. Dropped without [`Reservation::deliver`], it frees
+/// the slot again.
+pub struct Reservation {
+    port: Arc<AttachPort>,
+    delivered: bool,
+    /// The port's generation at admission: an abandon since voids it.
+    generation: u64,
+}
+
+impl Reservation {
+    /// Hand the link over: it waits in the port for the bot app. A
+    /// reservation voided by an abandon drops the link (the client is
+    /// disconnected) and leaves the slot alone.
+    pub fn deliver(mut self, link: ClientLink) {
+        self.delivered = true;
+        let mut slot = self.port.slot.lock();
+        if self.port.generation.load(Ordering::Acquire) != self.generation {
+            self.port.stale();
+            return;
+        }
+        slot.waiting = Some((link, std::time::Instant::now()));
+        self.port.link_waiting.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if !self.delivered {
+            self.port.release_for(self.generation);
+        }
+    }
+}
+
+impl AttachPort {
+    pub fn status(&self) -> BotStatus {
+        self.status.lock().clone()
+    }
+
+    pub fn set_status(&self, s: BotStatus) {
+        *self.status.lock() = s;
+    }
+
+    /// Replace the status from the previous one, under one lock (the host
+    /// and the bot thread both write it).
+    pub fn update_status(&self, f: impl FnOnce(&BotStatus) -> BotStatus) {
+        let mut s = self.status.lock();
+        *s = f(&s);
+    }
+
+    /// The bot's own profile (its app knows its tab entry).
+    /// Whether the published profile is `p` (no clone).
+    pub fn profile_is(&self, p: &GameProfile) -> bool {
+        self.status.lock().profile.as_ref() == Some(p)
+    }
+
+    pub fn set_profile(&self, p: Option<GameProfile>) {
+        self.status.lock().profile = p;
+    }
+
+    pub fn attached(&self) -> Option<AttachInfo> {
+        self.slot.lock().attached.clone()
+    }
+
+    /// The status ping's description.
+    pub fn description(&self) -> String {
+        let s = self.status();
+        let mut d = format!("{}: {}", s.name, s.state);
+        if self.attached().is_some() {
+            d.push_str(" attached");
+        }
+        d
+    }
+
+    /// Admission after auth. The allow list was checked by the caller. `Ok`
+    /// holds the slot.
+    pub fn admit(self: &Arc<Self>, uuid: Uuid, name: &str) -> Result<Reservation, String> {
+        let s = self.status();
+        let mut slot = self.slot.lock();
+        if let Some(a) = &slot.attached {
+            return Err(format!(
+                "{} already has a player (since {} UTC).",
+                s.name,
+                hhmm_utc(a.since)
+            ));
+        }
+        let c = &self.registry;
+        let n = c.attached.load(Ordering::SeqCst);
+        if n >= c.max_attached {
+            return Err(format!(
+                "Proxy busy ({n} clients attached in this process)."
+            ));
+        }
+        if !(c.margin_ok)() {
+            return Err("Proxy memory margin too small; try later.".into());
+        }
+        if s.joinable == Joinable::No || s.profile.is_none() {
+            let next = s
+                .next_attempt_s
+                .map_or_else(|| "none".to_owned(), |n| n.to_string());
+            return Err(format!(
+                "{} is not in a session (state {}, next attempt in {next} s).",
+                s.name, s.state
+            ));
+        }
+        c.attached.fetch_add(1, Ordering::SeqCst);
+        c.taken.fetch_add(1, Ordering::SeqCst);
+        slot.attached = Some(AttachInfo {
+            uuid,
+            name: name.into(),
+            since: now_ms(),
+            phase: AttachPhase::Config,
+            refresh: None,
+        });
+        let generation = self.generation.load(Ordering::Acquire);
+        drop(slot);
+        Ok(Reservation {
+            port: self.clone(),
+            delivered: false,
+            generation,
+        })
+    }
+
+    /// The bot app takes the waiting link, if any. Without one it reads one
+    /// flag and takes no lock (it runs every `Update`).
+    ///
+    /// Unchecked: no port generation. A bot app (or anything acting for
+    /// one) calls the `_for(generation)` form, so an app the host abandoned
+    /// can't act on the next app's attach.
+    pub fn take_link(&self) -> Option<ClientLink> {
+        if !self.link_waiting.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut slot = self.slot.lock();
+        self.link_waiting.store(false, Ordering::Release);
+        slot.waiting.take().map(|(l, _)| l)
+    }
+
+    /// [`AttachPort::take_link`] for an app made in `generation`: nothing
+    /// for an app the host abandoned.
+    pub fn take_link_for(&self, generation: u64) -> Option<ClientLink> {
+        if !self.link_waiting.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut slot = self.slot.lock();
+        if self.generation.load(Ordering::Acquire) != generation {
+            return None;
+        }
+        self.link_waiting.store(false, Ordering::Release);
+        slot.waiting.take().map(|(l, _)| l)
+    }
+
+    /// The port's generation: a bot app takes it when it's made.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// The host gave up the bot app that holds this port's attach (the
+    /// watchdog abandoned its stuck thread, so the app and its proxy never
+    /// drop): free the slot and any waiting link, and void everything the
+    /// old app and earlier reservations could still do. `true` if an attach
+    /// was freed.
+    pub fn abandon(&self) -> bool {
+        let mut slot = self.slot.lock();
+        self.abandon_locked(&mut slot)
+    }
+
+    /// [`AttachPort::abandon`] for an app made in `generation`, checked and
+    /// done under one lock: `None` (a no-op, counted as stale) once the port
+    /// has left that generation (an earlier abandon already gave that app's
+    /// attach up; a second one would void the next app's), else whether an
+    /// attach was freed. The host's only way to give an app's attach up.
+    pub fn abandon_for(&self, generation: u64) -> Option<bool> {
+        let mut slot = self.slot.lock();
+        if self.generation.load(Ordering::Acquire) != generation {
+            self.stale();
+            return None;
+        }
+        Some(self.abandon_locked(&mut slot))
+    }
+
+    fn abandon_locked(&self, slot: &mut Slot) -> bool {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        slot.waiting = None;
+        slot.armed = None;
+        self.link_waiting.store(false, Ordering::Release);
+        self.free_attach(slot)
+    }
+
+    /// The one place an attach slot is freed (under the slot lock): `true`
+    /// if one was held. Every path (detach, a reservation dropped, a link
+    /// never taken, the panic fallback, an abandon) comes through here, so a
+    /// slot is freed at most once and the counts follow.
+    fn free_attach(&self, slot: &mut Slot) -> bool {
+        if slot.attached.take().is_none() {
+            return false;
+        }
+        self.registry.attached.fetch_sub(1, Ordering::SeqCst);
+        self.registry.freed.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    /// A slot call refused for a stale generation (counted).
+    fn stale(&self) {
+        self.registry.stale.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Whether a delivered link waits for the bot app (no lock).
+    pub fn link_waiting(&self) -> bool {
+        self.link_waiting.load(Ordering::Acquire)
+    }
+
+    /// Whether the bot app holds a signature mirror (tests: the lazy
+    /// mirror).
+    #[doc(hidden)]
+    pub fn mirror_live(&self) -> bool {
+        self.mirror_live.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_mirror_live(&self, live: bool) {
+        self.mirror_live.store(live, Ordering::Relaxed);
+    }
+
+    /// Close a link no bot app took within [`WAITING_TTL`] (the bot never
+    /// got to a session): the slot is freed. Called by the host.
+    pub fn expire_waiting(&self) -> Option<ClientLink> {
+        let mut slot = self.slot.lock();
+        if slot
+            .waiting
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() >= WAITING_TTL)
+        {
+            let link = slot.waiting.take().map(|(l, _)| l);
+            self.link_waiting.store(false, Ordering::Release);
+            self.free_attach(&mut slot);
+            return link;
+        }
+        None
+    }
+
+    /// Arm a detach for `phase` (a detach request with a phase, see
+    /// [`crate::control`]), or
+    /// detach now (`None`: applied at the next proxy run).
+    pub fn arm_detach(&self, phase: Option<AttachPhase>) {
+        self.slot.lock().armed = Some((phase.unwrap_or(ANY_PHASE), std::time::Instant::now()));
+    }
+
+    /// The armed detach, if it hasn't expired (an expired one is dropped).
+    pub fn armed(&self) -> Option<AttachPhase> {
+        let mut slot = self.slot.lock();
+        match slot.armed {
+            Some((_, at)) if at.elapsed() >= ARM_TTL => {
+                slot.armed = None;
+                None
+            }
+            Some((p, _)) => Some(p),
+            None => None,
+        }
+    }
+
+    /// Drop an armed detach.
+    ///
+    /// Unchecked: no port generation. A bot app (or anything acting for
+    /// one) calls the `_for(generation)` form, so an app the host abandoned
+    /// can't act on the next app's attach.
+    pub fn disarm(&self) {
+        self.slot.lock().armed = None;
+    }
+
+    pub fn intervention(&self, i: Intervention) {
+        self.interventions.lock().push(i);
+    }
+
+    /// Interventions since the last call (the host logs and forwards them).
+    pub fn take_interventions(&self) -> Vec<Intervention> {
+        std::mem::take(&mut *self.interventions.lock())
+    }
+
+    /// An alert for the host's alert sink; the latest [`ALERTS_KEPT`] wait.
+    pub fn alert(&self, text: String) {
+        let mut a = self.alerts.lock();
+        if a.len() >= ALERTS_KEPT {
+            a.pop_front();
+        }
+        a.push_back(text);
+    }
+
+    pub fn take_alerts(&self) -> Vec<String> {
+        self.alerts.lock().drain(..).collect()
+    }
+
+    /// A system message for the attached client, if one is attached.
+    pub fn notice(&self, text: String) {
+        if self.attached().is_some() {
+            self.notices.lock().push(text);
+        }
+    }
+
+    pub fn take_notices(&self) -> Vec<String> {
+        std::mem::take(&mut *self.notices.lock())
+    }
+
+    /// Add `n` to counter `name`.
+    /// The process's login-data store.
+    pub fn store(&self) -> &Arc<crate::store::SharedStore> {
+        &self.store
+    }
+
+    pub fn count(&self, name: &str, n: u64) {
+        if n > 0 {
+            *self.counters.lock().entry(name.into()).or_default() += n;
+        }
+    }
+
+    pub fn counters(&self) -> std::collections::BTreeMap<String, u64> {
+        self.counters.lock().clone()
+    }
+
+    pub fn counter(&self, name: &str) -> u64 {
+        self.counters.lock().get(name).copied().unwrap_or(0)
+    }
+
+    /// The process's refresh slot and ignore memory.
+    pub fn process_refresh(&self) -> &Arc<crate::refresh::ProcessRefresh> {
+        &self.registry.refresh
+    }
+
+    /// The account's refresh history (rate limits).
+    pub fn refresh_history(&self) -> parking_lot::MutexGuard<'_, crate::refresh::History> {
+        self.refresh_history.lock()
+    }
+
+    /// The attach's refresh result, for the session record.
+    pub fn set_refresh(&self, outcome: &str) {
+        if let Some(a) = &mut self.slot.lock().attached {
+            a.refresh = Some(outcome.to_owned());
+        }
+    }
+
+    /// [`AttachPort::set_phase`], [`AttachPort::set_refresh`],
+    /// [`AttachPort::armed`] and [`AttachPort::disarm`] by an app made in
+    /// `generation`: nothing (`None`) once the host abandoned it, so a woken
+    /// abandoned app can't write the next attach's phase or refresh record,
+    /// or take a detach armed for it.
+    pub fn set_phase_for(&self, generation: u64, phase: AttachPhase) {
+        let mut slot = self.slot.lock();
+        if self.generation.load(Ordering::Acquire) == generation
+            && let Some(a) = &mut slot.attached
+        {
+            a.phase = phase;
+        }
+    }
+
+    pub fn set_refresh_for(&self, generation: u64, outcome: &str) {
+        let mut slot = self.slot.lock();
+        if self.generation.load(Ordering::Acquire) == generation
+            && let Some(a) = &mut slot.attached
+        {
+            a.refresh = Some(outcome.to_owned());
+        }
+    }
+
+    pub fn armed_for(&self, generation: u64) -> Option<AttachPhase> {
+        let mut slot = self.slot.lock();
+        if self.generation.load(Ordering::Acquire) != generation {
+            return None;
+        }
+        match slot.armed {
+            Some((_, at)) if at.elapsed() >= ARM_TTL => {
+                slot.armed = None;
+                None
+            }
+            Some((p, _)) => Some(p),
+            None => None,
+        }
+    }
+
+    pub fn disarm_for(&self, generation: u64) {
+        let mut slot = self.slot.lock();
+        if self.generation.load(Ordering::Acquire) == generation {
+            slot.armed = None;
+        }
+    }
+
+    pub fn set_phase(&self, phase: AttachPhase) {
+        if let Some(a) = &mut self.slot.lock().attached {
+            a.phase = phase;
+        }
+    }
+
+    /// Free the slot only if it still holds the attach `(uuid, since)`
+    /// (the panic fallback: the detach may have freed it already, and the
+    /// acceptor given it to the next client since). True if freed.
+    ///
+    /// Unchecked: no port generation. A bot app (or anything acting for
+    /// one) calls the `_for(generation)` form, so an app the host abandoned
+    /// can't act on the next app's attach.
+    pub fn release_if(&self, uuid: Uuid, since: u64) -> bool {
+        let mut slot = self.slot.lock();
+        self.release_if_locked(&mut slot, uuid, since)
+    }
+
+    /// [`AttachPort::release_if`] by an app made in `generation`: nothing
+    /// (counted as stale) once the host abandoned it. The panic fallback of
+    /// a woken abandoned app read the port's attach, which is the next
+    /// app's by then; without the check it freed that attach.
+    pub fn release_if_for(&self, generation: u64, uuid: Uuid, since: u64) -> bool {
+        let mut slot = self.slot.lock();
+        if self.generation.load(Ordering::Acquire) != generation {
+            self.stale();
+            return false;
+        }
+        self.release_if_locked(&mut slot, uuid, since)
+    }
+
+    fn release_if_locked(&self, slot: &mut Slot, uuid: Uuid, since: u64) -> bool {
+        if !slot
+            .attached
+            .as_ref()
+            .is_some_and(|a| a.uuid == uuid && a.since == since)
+        {
+            return false;
+        }
+        slot.waiting = None;
+        self.link_waiting.store(false, Ordering::Release);
+        self.free_attach(slot)
+    }
+
+    /// [`AttachPort::release`] by an app or reservation made in
+    /// `generation`: nothing once the host abandoned it.
+    pub fn release_for(&self, generation: u64) {
+        let mut slot = self.slot.lock();
+        if self.generation.load(Ordering::Acquire) != generation {
+            self.stale();
+            return;
+        }
+        slot.waiting = None;
+        self.link_waiting.store(false, Ordering::Release);
+        self.free_attach(&mut slot);
+    }
+
+    /// Free the slot (detach, abort, or a link never taken).
+    ///
+    /// Unchecked: no port generation. A bot app (or anything acting for
+    /// one) calls the `_for(generation)` form, so an app the host abandoned
+    /// can't act on the next app's attach.
+    pub fn release(&self) {
+        let mut slot = self.slot.lock();
+        slot.waiting = None;
+        self.link_waiting.store(false, Ordering::Release);
+        self.free_attach(&mut slot);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alerts_wait_for_the_host_bounded() {
+        let r = Registry::new(1, || true);
+        let p = r.port("A");
+        for i in 0..ALERTS_KEPT + 5 {
+            p.alert(format!("a{i}"));
+        }
+        let got = p.take_alerts();
+        assert_eq!(got.len(), ALERTS_KEPT);
+        assert_eq!(
+            got.last().map(String::as_str),
+            Some(format!("a{}", ALERTS_KEPT + 4).as_str())
+        );
+        assert!(p.take_alerts().is_empty());
+    }
+
+    fn link(uuid: u128) -> (ClientLink, std::net::TcpListener) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let s = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let peer = l.local_addr().unwrap();
+        (
+            ClientLink {
+                stream: s,
+                codec: crate::codec::FrameCodec::default(),
+                peer,
+                uuid: Uuid::from_u128(uuid),
+                name: "p".into(),
+            },
+            l,
+        )
+    }
+
+    /// The watchdog abandons a stuck bot thread with its app, so the app's
+    /// proxy never drops and never frees the slot. Without the abandon, every
+    /// later player was refused ("already has a player") until the process
+    /// restarted.
+    /// The host abandons the port's attach; anything the old app does later
+    /// (if its thread ever runs again) can't touch the next attach.
+    #[test]
+    fn an_abandoned_attach_frees_the_slot_and_the_old_app_cannot_touch_the_next() {
+        let r = Registry::new(1, || true);
+        let p = r.port("Bot");
+        joinable(&p);
+        let old_app = p.generation();
+        let (l1, _k1) = link(9);
+        p.admit(Uuid::from_u128(9), "p").unwrap().deliver(l1);
+        assert!(p.take_link_for(old_app).is_some(), "the old app took it");
+        // the old app's thread is abandoned holding the attach
+        assert!(p.admit(Uuid::from_u128(10), "q").is_err());
+        assert!(p.abandon(), "the attach was freed");
+        assert_eq!(r.attached(), 0);
+        // the next app's player gets in
+        let new_app = p.generation();
+        assert_ne!(new_app, old_app);
+        let (l2, _k2) = link(10);
+        p.admit(Uuid::from_u128(10), "q").unwrap().deliver(l2);
+        // the old app wakes: it can neither take the link nor free the slot,
+        // write the new attach's phase or refresh record, or take (or drop) a
+        // detach armed for it
+        assert!(p.take_link_for(old_app).is_none());
+        p.release_for(old_app);
+        assert_eq!(p.attached().map(|a| a.uuid), Some(Uuid::from_u128(10)));
+        p.set_phase_for(new_app, AttachPhase::Chunks);
+        p.set_phase_for(old_app, AttachPhase::Human);
+        p.set_refresh_for(old_app, "old");
+        let a = p.attached().unwrap();
+        assert_eq!((a.phase, a.refresh), (AttachPhase::Chunks, None));
+        p.arm_detach(Some(AttachPhase::Human));
+        assert_eq!(p.armed_for(old_app), None);
+        p.disarm_for(old_app);
+        assert_eq!(p.armed_for(new_app), Some(AttachPhase::Human));
+        assert_eq!(r.attached(), 1);
+        assert!(p.take_link_for(new_app).is_some());
+        p.release_for(new_app);
+        assert!(p.attached().is_none());
+        assert_eq!(r.attached(), 0);
+        // nothing attached: nothing to free
+        assert!(!p.abandon());
+    }
+
+    /// A reservation made before the abandon neither delivers into nor frees
+    /// the next app's slot.
+    #[test]
+    fn a_reservation_from_before_an_abandon_is_void() {
+        let r = Registry::new(2, || true);
+        let p = r.port("Bot");
+        joinable(&p);
+        let early = p.admit(Uuid::from_u128(9), "p").unwrap();
+        assert!(p.abandon());
+        let (l2, _k2) = link(10);
+        p.admit(Uuid::from_u128(10), "q").unwrap().deliver(l2);
+        let (l1, _k1) = link(9);
+        early.deliver(l1);
+        assert_eq!(p.attached().map(|a| a.uuid), Some(Uuid::from_u128(10)));
+        assert_eq!(r.attached(), 1);
+        // the next app gets the second player's link, not the early one
+        assert_eq!(
+            p.take_link_for(p.generation()).map(|l| l.uuid),
+            Some(Uuid::from_u128(10))
+        );
+        let early = p.admit(Uuid::from_u128(11), "r");
+        assert!(early.is_err(), "still held by the second player");
+    }
+
+    /// The host's give-up is checked and done
+    /// under one lock; a second give-up of the same app (a stall after a
+    /// connect anyway, or two stalls) is a counted no-op and leaves the next
+    /// app's attach alone.
+    #[test]
+    fn a_stale_abandon_is_a_counted_no_op() {
+        let r = Registry::new(2, || true);
+        let p = r.port("Bot");
+        joinable(&p);
+        let old_app = p.generation();
+        p.admit(Uuid::from_u128(9), "p").unwrap().deliver(link(9).0);
+        assert!(p.take_link_for(old_app).is_some());
+        assert_eq!(p.abandon_for(old_app), Some(true));
+        let new_app = p.generation();
+        p.admit(Uuid::from_u128(10), "q")
+            .unwrap()
+            .deliver(link(10).0);
+        assert!(p.take_link_for(new_app).is_some());
+        assert_eq!(p.abandon_for(old_app), None, "the port moved on");
+        assert_eq!(p.attached().map(|a| a.uuid), Some(Uuid::from_u128(10)));
+        // the old app wakes and frees: no-op, counted
+        p.release_for(old_app);
+        assert_eq!(p.attached().map(|a| a.uuid), Some(Uuid::from_u128(10)));
+        assert_eq!(
+            r.totals(),
+            AttachTotals {
+                taken: 2,
+                freed: 1,
+                stale: 2
+            }
+        );
+        assert_eq!(p.abandon_for(new_app), Some(true));
+        assert_eq!(
+            p.abandon_for(p.generation()),
+            Some(false),
+            "in its generation, nothing held"
+        );
+        assert_eq!(
+            r.totals(),
+            AttachTotals {
+                taken: 2,
+                freed: 2,
+                stale: 2
+            }
+        );
+        assert_eq!(r.attached(), 0);
+    }
+
+    /// The panic fallback of an app the host abandoned reads the port's
+    /// attach, the next app's by then. Freeing it with `release_if` dropped
+    /// the next player, and the next app's later release freed a third
+    /// player's slot. `release_if_for` refuses it.
+    #[test]
+    fn the_panic_fallback_of_an_abandoned_app_leaves_the_next_attach() {
+        let r = Registry::new(2, || true);
+        let p = r.port("Bot");
+        joinable(&p);
+        let old_app = p.generation();
+        p.admit(Uuid::from_u128(9), "p").unwrap().deliver(link(9).0);
+        assert!(p.take_link_for(old_app).is_some());
+        assert!(p.abandon());
+        let new_app = p.generation();
+        p.admit(Uuid::from_u128(10), "q")
+            .unwrap()
+            .deliver(link(10).0);
+        assert!(p.take_link_for(new_app).is_some());
+        // the old app's proxy panics: what it reads is the next app's attach
+        let a = p.attached().unwrap();
+        assert!(!p.release_if_for(old_app, a.uuid, a.since));
+        assert_eq!(p.attached().map(|a| a.uuid), Some(Uuid::from_u128(10)));
+        assert_eq!(r.attached(), 1);
+        // the next app's own fallback frees it
+        assert!(p.release_if_for(new_app, a.uuid, a.since));
+        assert_eq!(r.attached(), 0);
+        let t = r.totals();
+        assert_eq!((t.taken, t.freed, t.stale), (2, 2, 1));
+    }
+
+    /// The panic fallback's `release` could free a
+    /// slot the acceptor had meanwhile given to the next client (and drop
+    /// its delivered link). `release_if` frees only the attach it names.
+    #[test]
+    fn release_if_leaves_a_later_attach_alone() {
+        let r = Registry::new(2, || true);
+        let p = r.port("Bot");
+        joinable(&p);
+        let mut ra = p.admit(Uuid::from_u128(9), "p").unwrap();
+        // as if delivered and taken by the bot app
+        ra.delivered = true;
+        drop(ra);
+        let first = p.attached().unwrap();
+        p.release();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let rb = p.admit(Uuid::from_u128(10), "q").unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let s = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        rb.deliver(ClientLink {
+            stream: s,
+            codec: crate::codec::FrameCodec::default(),
+            peer: l.local_addr().unwrap(),
+            uuid: Uuid::from_u128(10),
+            name: "q".into(),
+        });
+        assert!(
+            !p.release_if(first.uuid, first.since),
+            "not the first attach any more"
+        );
+        assert_eq!(p.attached().map(|a| a.uuid), Some(Uuid::from_u128(10)));
+        assert!(p.take_link().is_some(), "the later delivery kept");
+        let second = p.attached().unwrap();
+        assert!(p.release_if(second.uuid, second.since));
+        assert!(p.attached().is_none());
+        assert_eq!(r.attached(), 0);
+    }
+
+    /// The bot app's run reads one flag for a
+    /// waiting link; the flag follows the slot.
+    #[test]
+    fn the_link_waiting_flag_follows_the_slot() {
+        let r = Registry::new(2, || true);
+        let p = r.port("Bot");
+        joinable(&p);
+        assert!(!p.link_waiting());
+        assert!(p.take_link().is_none());
+        let link = || {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let s = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            ClientLink {
+                stream: s,
+                codec: crate::codec::FrameCodec::default(),
+                peer: l.local_addr().unwrap(),
+                uuid: Uuid::from_u128(9),
+                name: "p".into(),
+            }
+        };
+        p.admit(Uuid::from_u128(9), "p").unwrap().deliver(link());
+        assert!(p.link_waiting());
+        assert!(p.take_link().is_some());
+        assert!(!p.link_waiting());
+        assert!(p.take_link().is_none());
+        p.release();
+        p.admit(Uuid::from_u128(9), "p").unwrap().deliver(link());
+        assert!(p.link_waiting());
+        p.release();
+        assert!(!p.link_waiting(), "a release drops the waiting link");
+        p.admit(Uuid::from_u128(9), "p").unwrap().deliver(link());
+        let a = p.attached().unwrap();
+        assert!(p.release_if(a.uuid, a.since));
+        assert!(!p.link_waiting());
+    }
+
+    /// The store's gauges come from the store.
+    #[test]
+    fn store_gauges_follow_the_store() {
+        let r = Registry::new(2, || true);
+        assert_eq!(
+            r.gauges(),
+            [
+                ("proxy_shared_store_bytes", 0),
+                ("proxy_shared_store_entries", 0)
+            ]
+        );
+        let raw: Arc<[u8]> = Arc::from(&[7u8, 1, 2, 3][..]);
+        let s = r.store().insert(
+            azalea_protocol::packets::ConnectionProtocol::Configuration,
+            raw,
+        );
+        assert_eq!(
+            r.gauges(),
+            [
+                ("proxy_shared_store_bytes", 4),
+                ("proxy_shared_store_entries", 1)
+            ]
+        );
+        drop(s);
+        assert_eq!(
+            r.gauges(),
+            [
+                ("proxy_shared_store_bytes", 0),
+                ("proxy_shared_store_entries", 0)
+            ]
+        );
+    }
+
+    fn joinable(port: &AttachPort) {
+        port.set_status(BotStatus {
+            state: "Play".into(),
+            joinable: Joinable::Session,
+            profile: Some(GameProfile::new(Uuid::from_u128(1), "Bot".into())),
+            ..BotStatus::new("Bot")
+        });
+    }
+
+    #[test]
+    fn admission_order_and_slot_lifecycle() {
+        let margin = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let m = margin.clone();
+        let r = Registry::new(2, move || m.load(Ordering::SeqCst));
+        let a = r.port("A");
+        let b = r.port("B");
+        let c = r.port("C");
+        assert!(
+            a.admit(Uuid::from_u128(9), "p")
+                .err()
+                .unwrap()
+                .starts_with("A is not in a session (state Offline")
+        );
+        for p in [&a, &b, &c] {
+            joinable(p);
+        }
+        let ra = a.admit(Uuid::from_u128(9), "p").unwrap();
+        assert_eq!(r.attached(), 1);
+        assert!(a.description().ends_with(" attached"));
+        let e = a.admit(Uuid::from_u128(9), "p").err().unwrap();
+        assert!(e.starts_with("Bot already has a player (since "), "{e}");
+        margin.store(false, Ordering::SeqCst);
+        assert_eq!(
+            b.admit(Uuid::from_u128(9), "p").err().unwrap(),
+            "Proxy memory margin too small; try later."
+        );
+        margin.store(true, Ordering::SeqCst);
+        let _rb = b.admit(Uuid::from_u128(9), "p").unwrap();
+        assert_eq!(
+            c.admit(Uuid::from_u128(9), "p").err().unwrap(),
+            "Proxy busy (2 clients attached in this process)."
+        );
+        // a reservation dropped before delivery frees its slot
+        drop(ra);
+        assert_eq!(r.attached(), 1);
+        assert!(a.attached().is_none());
+        let _rc = c.admit(Uuid::from_u128(9), "p").unwrap();
+        // release frees the slot and the count
+        c.release();
+        assert_eq!(r.attached(), 1);
+        assert!(c.attached().is_none());
+    }
+}
