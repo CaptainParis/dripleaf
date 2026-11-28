@@ -1,4 +1,7 @@
-use azalea_client::client_chat::{ChatKind, SendChatEvent, handler::SendChatKindEvent};
+use azalea_client::{
+    client_chat::{ChatKind, SendChatEvent, handler::SendChatKindEvent},
+    packet::game::Origin,
+};
 
 use crate::Client;
 
@@ -15,6 +18,7 @@ impl Client {
             entity: self.entity,
             content: message.to_owned(),
             kind: ChatKind::Message,
+            origin: Origin::Bot,
         });
     }
 
@@ -28,6 +32,7 @@ impl Client {
             entity: self.entity,
             content: command.to_owned(),
             kind: ChatKind::Command,
+            origin: Origin::Bot,
         });
     }
 

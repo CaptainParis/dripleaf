@@ -59,6 +59,7 @@ impl Plugin for DefaultPathfinderExecutionPlugin {
                 .chain()
                 .after(PhysicsSystems)
                 .after(azalea_client::movement::send_position)
+                .after(azalea_physics::fireworks::boost_from_attached_fireworks)
                 .after(MiningSystems)
                 .after(debug_render_path_with_particles)
                 .in_set(PathfinderSystems),
@@ -331,7 +332,7 @@ pub fn timeout_movement(
         // don't timeout if we're mining
         if let Some(mining) = mining {
             // also make sure we're close enough to the block that's being mined
-            if mining.pos.distance_squared_to(position.into()) < 6_i32.pow(2) {
+            if mining.pos.distance_squared_to(position.into()) < 6_f64.powi(2) {
                 // also reset the ticks_since_last_node_reached so we don't
                 // timeout after we finish mining
                 executing_path.ticks_since_last_node_reached = 0;

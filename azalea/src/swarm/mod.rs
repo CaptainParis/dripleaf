@@ -19,6 +19,10 @@ use azalea_world::Worlds;
 use bevy_app::{AppExit, PluginGroup, PluginGroupBuilder};
 use bevy_ecs::prelude::*;
 pub use builder::SwarmBuilder;
+
+/// The [`AppExit`] code `start` returns with when the ECS runner panicked (its
+/// task ended without sending an `AppExit`). The app is not resumed.
+pub const ECS_RUNNER_PANICKED: u8 = 101;
 use futures::future::BoxFuture;
 use parking_lot::RwLock;
 use tokio::{sync::mpsc, task};
@@ -195,10 +199,7 @@ impl Swarm {
         })
         .await;
         // add the state to the client
-        {
-            let mut ecs = self.ecs.write();
-            ecs.entity_mut(client.entity).insert(state);
-        }
+        insert_state(&mut self.ecs.write(), client.entity, state);
 
         let cloned_bot = client.clone();
         let swarm_tx = self.swarm_tx.clone();
@@ -259,13 +260,23 @@ impl Swarm {
                     "Sending SwarmEvent::Disconnect due to receiving an Event::Disconnect from client {}",
                     bot.entity
                 );
-                let account = bot.account();
-                swarm_tx
-                    .send(SwarmEvent::Disconnect(
-                        Box::new(account),
-                        Box::new(join_opts.clone()),
-                    ))
-                    .unwrap();
+                // the ECS runner clears the world when the app exits, which
+                // can happen in the same update as the disconnect (an app that
+                // ends with its session), so the client may be gone already
+                let account = bot.component::<Account>().map(|a| a.clone());
+                match account {
+                    Ok(account) => {
+                        // the swarm may have ended too
+                        let _ = swarm_tx.send(SwarmEvent::Disconnect(
+                            Box::new(account),
+                            Box::new(join_opts.clone()),
+                        ));
+                    }
+                    Err(_) => debug!(
+                        "client {} was gone before its disconnect was handled (the app exited)",
+                        bot.entity
+                    ),
+                }
             }
 
             // we can't handle events here (since we can't copy the handler),
@@ -357,3 +368,40 @@ impl PluginGroup for DefaultSwarmPlugins {
 /// it for you.
 #[derive(Clone, Default, Resource)]
 pub struct NoSwarmState;
+
+/// Add the bot's state to its entity, unless the entity is gone already. That
+/// happens when the join ended before the swarm took the lock again, because
+/// the app exited and cleared its world (see `Client::start_client`).
+fn insert_state<S: Component>(world: &mut World, entity: Entity, state: S) -> bool {
+    match world.get_entity_mut(entity) {
+        Ok(mut e) => {
+            e.insert(state);
+            true
+        }
+        Err(err) => {
+            warn!(
+                "client entity gone before its state was added (the join ended: app exited or world cleared): {err}"
+            );
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod insert_state_tests {
+    use super::*;
+
+    #[derive(Component)]
+    struct St;
+
+    #[test]
+    fn state_for_an_entity_already_gone_is_skipped_not_a_panic() {
+        let mut world = World::new();
+        let live = world.spawn_empty().id();
+        assert!(insert_state(&mut world, live, St));
+        assert!(world.get::<St>(live).is_some());
+        let gone = world.spawn_empty().id();
+        world.despawn(gone);
+        assert!(!insert_state(&mut world, gone, St));
+    }
+}

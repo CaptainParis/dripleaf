@@ -208,6 +208,12 @@ impl Client {
 
     /// Create a [`Client`] when you already have the ECS made with
     /// [`start_ecs_runner`]. You'd usually want to use [`Self::join`] instead.
+    ///
+    /// The entity of the returned client may already be gone. This happens
+    /// when the join ended before this function took the ECS lock again: a
+    /// connect was refused or reset at once and the app exited and cleared
+    /// its world, or the entity was despawned. Then no events are attached
+    /// and nothing arrives on `event_sender`.
     pub async fn start_client(
         StartClientOpts {
             ecs_lock,
@@ -232,10 +238,7 @@ impl Client {
         );
 
         if let Some(event_sender) = event_sender {
-            ecs_lock
-                .write()
-                .entity_mut(entity)
-                .insert(LocalPlayerEvents(event_sender));
+            insert_local_player_events(&mut ecs_lock.write(), entity, event_sender);
         }
 
         Client::new(entity, ecs_lock)
@@ -570,5 +573,108 @@ impl Client {
     /// This is a shortcut for getting the [`TicksConnected`] component.
     pub fn ticks_connected(&self) -> u64 {
         self.component::<TicksConnected>().map(|c| c.0).unwrap_or(0)
+    }
+}
+
+/// Give the client's entity its event sender. The entity can be gone already
+/// if the join ended before the starting task took the lock again (the app
+/// exited and cleared its world, or the entity was despawned). Then there is
+/// nothing to send events for, so it is skipped instead of panicking.
+fn insert_local_player_events(
+    world: &mut bevy_ecs::world::World,
+    entity: Entity,
+    event_sender: mpsc::UnboundedSender<Event>,
+) -> bool {
+    match world.get_entity_mut(entity) {
+        Ok(mut e) => {
+            e.insert(LocalPlayerEvents(event_sender));
+            true
+        }
+        Err(err) => {
+            tracing::warn!(
+                "client entity gone before its events were attached (the join ended: app exited or world cleared): {err}"
+            );
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod start_client_tests {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use azalea_client::{account::Account, join::StartJoinServerEvent};
+    use bevy_ecs::message::Messages;
+
+    use super::*;
+
+    /// `start_client` awaits its callback without the ECS lock. Here the join
+    /// answers with an entity that is gone before the client takes the lock
+    /// again, as when the app exits on a refused connect and clears its
+    /// world. The future is polled by hand so the order is deterministic.
+    #[test]
+    fn start_client_survives_its_entity_gone_before_it_takes_the_lock() {
+        let mut world = bevy_ecs::world::World::new();
+        world.init_resource::<Messages<StartJoinServerEvent>>();
+        let ecs_lock = Arc::new(RwLock::new(world));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let address = azalea_protocol::address::ResolvedAddr {
+            server: "localhost:25565".try_into().unwrap(),
+            socket: "127.0.0.1:1".parse().unwrap(),
+        };
+        let mut fut = pin!(Client::start_client(StartClientOpts {
+            ecs_lock: ecs_lock.clone(),
+            account: Account::offline("Gone"),
+            connect_opts: azalea_client::join::ConnectOpts {
+                address,
+                server_proxy: None,
+                sessionserver_proxy: None,
+            },
+            event_sender: Some(tx),
+        }));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            fut.as_mut().poll(&mut cx).is_pending(),
+            "waits for the join"
+        );
+        {
+            let mut w = ecs_lock.write();
+            let ev: Vec<_> = w
+                .resource_mut::<Messages<StartJoinServerEvent>>()
+                .drain()
+                .collect();
+            assert_eq!(ev.len(), 1);
+            let e = w.spawn_empty().id();
+            ev[0]
+                .start_join_callback_tx
+                .as_ref()
+                .unwrap()
+                .send(e)
+                .unwrap();
+            w.despawn(e);
+        }
+        let Poll::Ready(client) = fut.as_mut().poll(&mut cx) else {
+            panic!("start_client still pending after its callback");
+        };
+        assert!(
+            ecs_lock.read().get_entity(client.entity).is_err(),
+            "the entity is gone"
+        );
+    }
+
+    #[test]
+    fn events_for_an_entity_already_gone_are_skipped_not_a_panic() {
+        let mut world = bevy_ecs::world::World::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let live = world.spawn_empty().id();
+        assert!(insert_local_player_events(&mut world, live, tx.clone()));
+        assert!(world.get::<LocalPlayerEvents>(live).is_some());
+        let gone = world.spawn_empty().id();
+        world.despawn(gone);
+        assert!(!insert_local_player_events(&mut world, gone, tx));
     }
 }
