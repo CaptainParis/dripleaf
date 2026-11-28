@@ -493,3 +493,64 @@ fn proxy_origin_sends_are_stamped_forwarded() {
         .collect();
     assert_eq!(pongs, vec![WriteSource::Forwarded, WriteSource::Ecs]);
 }
+
+/// When the writer task ends because its queue is full, both halves of the
+/// socket are shut down. The server sees the end of the stream at once, even
+/// if the program holds a duplicate of the socket.
+#[test]
+fn a_writer_that_ended_shuts_the_socket_down() {
+    let _lock = init_expecting_errors();
+    let mut sim = Simulation::new(ConnectionProtocol::Game);
+    sim.receive_packet(default_login_packet());
+    sim.tick();
+    let mut server = sim.connect_socket();
+    let e = sim.entity;
+    // a duplicate of the socket, which only a shutdown can end
+    let socket = sim
+        .app
+        .world()
+        .get::<azalea_client::connection::ConnectionSocket>(e);
+    let _host_dup = socket.unwrap().0.try_clone().unwrap();
+    let big = vec![0u8; 64 << 10];
+    let mut refused = false;
+    for _ in 0..2000 {
+        let wrote = {
+            let mut conn = sim.app.world_mut().get_mut::<RawConnection>(e).unwrap();
+            conn.net_conn()
+                .map(|c| c.write_raw(ConnectionProtocol::Game, &big))
+        };
+        if !matches!(wrote, Some(Ok(()))) {
+            refused = true;
+            break;
+        }
+        pump(Duration::from_millis(1));
+    }
+    assert!(refused, "the write queue never filled");
+    let alive = |sim: &Simulation| {
+        sim.app
+            .world()
+            .get::<RawConnection>(e)
+            .is_some_and(|c| c.is_alive())
+    };
+    let t0 = Instant::now();
+    while alive(&sim) && t0.elapsed() < Duration::from_secs(5) {
+        sim.tick();
+        pump(Duration::from_millis(5));
+    }
+    assert!(!alive(&sim), "the writer's end closed the connection");
+    // the server reads to the end of the stream
+    let eof = sim.rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut b = vec![0u8; 1 << 20];
+            loop {
+                match server.read(&mut b).await {
+                    Ok(0) | Err(_) => return true,
+                    Ok(_) => {}
+                }
+            }
+        })
+        .await
+        .unwrap_or(false)
+    });
+    assert!(eof, "the server saw no end of the stream within 5 s");
+}

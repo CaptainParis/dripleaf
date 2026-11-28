@@ -73,6 +73,11 @@ pub struct RemoveOnDisconnectBundle {
     /// Resend our chat signing certs next time.
     #[cfg(feature = "online-mode")]
     pub chat_signing_session: chat_signing::ChatSigningSession,
+    /// The signed chat chain and the server's command tree belong to one
+    /// connection. The next connection starts a new chain, and the server
+    /// sends its own tree.
+    pub secure_chat: crate::secure_chat::SecureChatState,
+    pub command_tree: crate::secure_chat::CommandTree,
     /// They're not authenticated anymore if they disconnected.
     pub is_authenticated: IsAuthenticated,
     // send ServerboundPlayerLoaded next time we join.
