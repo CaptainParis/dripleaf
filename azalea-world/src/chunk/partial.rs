@@ -55,8 +55,8 @@ impl PartialChunkStorage {
     }
 
     /// How many slots hold a chunk (stale slots included: chunks the centre
-    /// moved away from stay until a chunk for the same slot replaces them or
-    /// the server forgets them).
+    /// moved away from stay until the server forgets them, see
+    /// [`Self::forget`], or a chunk for the same slot replaces them).
     pub fn loaded_count(&self) -> usize {
         self.chunks.iter().filter(|c| c.is_some()).count()
     }
@@ -305,6 +305,29 @@ impl PartialChunkStorage {
         }
     }
 
+    /// Drop the chunk at `pos`, which the server told the client to forget.
+    ///
+    /// If nothing else holds the chunk, its entry in the shared storage is
+    /// pruned too. A slot that holds a chunk of another position is left
+    /// alone.
+    ///
+    /// There is no range check. On a far move, vanilla sends
+    /// `SetChunkCacheCenter` before the forgets for the old view, so every
+    /// forgotten chunk is out of range of the new centre.
+    pub fn forget(&mut self, pos: &ChunkPos, chunk_storage: &mut ChunkStorage) {
+        let index = self.index_from_chunk_pos(pos);
+        // network-safe: index_from_chunk_pos is below view_range^2, the length
+        if self.positions[index] != Some(*pos) {
+            return;
+        }
+        // network-safe: index_from_chunk_pos is below view_range^2, the length
+        self.positions[index] = None;
+        // drop the chunk before the prune, so its entry can be pruned
+        // network-safe: index_from_chunk_pos is below view_range^2, the length
+        drop(self.chunks[index].take());
+        chunk_storage.prune(pos);
+    }
+
     /// Get an iterator over all the chunks in the storage.
     pub fn chunks(&self) -> impl Iterator<Item = &Option<Arc<RwLock<Chunk>>>> {
         self.chunks.iter()
@@ -393,6 +416,114 @@ mod tests {
         assert_eq!(ring.loaded_count(), 441);
         assert_eq!(storage.len(), 441);
         assert!(!ring.has(&ChunkPos::new(11, 0)));
+    }
+
+    /// A forget that comes after the view centre moved far away, as on a far
+    /// teleport, still frees the chunk and prunes its entry.
+    #[test]
+    fn forget_after_far_centre_move_frees_the_slot() {
+        let mut storage = ChunkStorage::default();
+        let mut ring = PartialChunkStorage::new(10);
+        let pos = ChunkPos::new(3, -2);
+        ring.set(&pos, Some(Chunk::default()), &mut storage);
+        let weak = std::sync::Arc::downgrade(&storage.get(&pos).unwrap());
+        ring.update_view_center(ChunkPos::new(32, 0));
+        ring.forget(&pos, &mut storage);
+        assert_eq!(ring.loaded_count(), 0);
+        assert_eq!(storage.len(), 0);
+        assert!(weak.upgrade().is_none(), "the chunk is freed");
+    }
+
+    /// A forget for a position its slot doesn't hold leaves the slot alone.
+    /// It does nothing on an empty slot or at extreme coordinates.
+    #[test]
+    fn forget_leaves_a_slot_holding_another_position() {
+        let mut storage = ChunkStorage::default();
+        let mut ring = PartialChunkStorage::new(10);
+        let old = ChunkPos::new(1, 0);
+        let new = ChunkPos::new(22, 0);
+        assert_eq!(
+            ring.index_from_chunk_pos(&old),
+            ring.index_from_chunk_pos(&new)
+        );
+        ring.set(&old, Some(Chunk::default()), &mut storage);
+        ring.update_view_center(ChunkPos::new(21, 0));
+        ring.set(&new, Some(Chunk::default()), &mut storage);
+        // the late forget of the old position
+        ring.forget(&old, &mut storage);
+        assert!(ring.limited_get(&new).is_some());
+        assert!(storage.get(&new).is_some());
+        assert_eq!(ring.loaded_count(), 1);
+        assert_eq!(storage.len(), 1);
+
+        // an empty slot, a position never set
+        ring.forget(&ChunkPos::new(20, 5), &mut storage);
+        assert_eq!(ring.loaded_count(), 1);
+        assert_eq!(storage.len(), 1);
+
+        // extreme coordinates: no panic
+        let mut ring = PartialChunkStorage::new(10);
+        ring.update_view_center(ChunkPos::new(i32::MAX, 0));
+        ring.forget(&ChunkPos::new(i32::MIN, i32::MIN), &mut storage);
+        assert_eq!(ring.loaded_count(), 0);
+    }
+
+    /// A forget in range frees the chunk.
+    #[test]
+    fn forget_in_range_as_before() {
+        let mut storage = ChunkStorage::default();
+        let mut ring = PartialChunkStorage::new(10);
+        let pos = ChunkPos::new(3, -2);
+        ring.set(&pos, Some(Chunk::default()), &mut storage);
+        assert!(ring.has(&pos));
+        ring.forget(&pos, &mut storage);
+        assert!(!ring.has(&pos));
+        assert_eq!(ring.loaded_count(), 0);
+        assert_eq!(storage.len(), 0);
+        assert!(storage.get(&pos).is_none());
+    }
+
+    /// A forget only removes the chunk it names. If the slot holds an older
+    /// chunk of another position, that chunk stays, even when the named
+    /// position is in range.
+    #[test]
+    fn in_range_forget_leaves_a_stale_other_chunk() {
+        let mut storage = ChunkStorage::default();
+        let mut ring = PartialChunkStorage::new(10);
+        let stale = ChunkPos::new(1, 0);
+        let pos = ChunkPos::new(22, 0);
+        ring.set(&stale, Some(Chunk::default()), &mut storage);
+        ring.update_view_center(ChunkPos::new(21, 0));
+        assert!(ring.in_range(&pos) && !ring.in_range(&stale));
+        ring.forget(&pos, &mut storage);
+        assert_eq!(ring.loaded_positions().collect::<Vec<_>>(), vec![stale]);
+        assert!(storage.get(&stale).is_some());
+        assert_eq!(storage.len(), 1);
+        assert!(!ring.has(&pos));
+        assert!(storage.get(&pos).is_none());
+    }
+
+    /// A forget out of range drops only the ring's reference. If something
+    /// else holds the chunk, it stays in the map until that holder drops it.
+    #[test]
+    fn forget_keeps_a_chunk_another_holder_has() {
+        let mut storage = ChunkStorage::default();
+        let mut ring = PartialChunkStorage::new(10);
+        let pos = ChunkPos::new(3, -2);
+        ring.set(&pos, Some(Chunk::default()), &mut storage);
+        let held = storage.get(&pos).unwrap();
+        ring.update_view_center(ChunkPos::new(32, 0));
+        ring.forget(&pos, &mut storage);
+        assert_eq!(ring.loaded_count(), 0);
+        assert_eq!(storage.len(), 1);
+        assert!(
+            storage
+                .get(&pos)
+                .is_some_and(|c| std::sync::Arc::ptr_eq(&c, &held))
+        );
+        drop(held);
+        assert_eq!(storage.sweep(), 1);
+        assert_eq!(storage.len(), 0);
     }
 
     /// Forgetting a chunk drops its weak map entry at once.
