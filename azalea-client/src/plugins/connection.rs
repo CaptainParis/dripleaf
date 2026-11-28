@@ -58,6 +58,48 @@ pub(crate) fn compression_threshold(t: i32) -> Option<u32> {
     if t < 0 { None } else { Some(t as u32) }
 }
 
+/// The most frames that one [`read_packets`] run takes from one connection.
+///
+/// A run stops after this many frames, or once it has taken at least
+/// [`READ_RUN_BYTES`] bytes. It checks the bytes before each frame, so the
+/// last frame can take the run over that size. The rest waits in the reader's
+/// channel for the next run, and the reader stops reading the socket at
+/// [`reader::INBOUND_BUDGET`].
+///
+/// The reader refills the channel during a run. Without a limit, one long
+/// run could fill the inbound frame tap, which makes a proxy detach its
+/// player. The tap's limits,
+/// [`FRAME_TAP_CAP`](crate::attach_hooks::FRAME_TAP_CAP) and
+/// [`FRAME_TAP_BYTES_CAP`](crate::attach_hooks::FRAME_TAP_BYTES_CAP), are
+/// four times these.
+pub const READ_RUN_FRAMES: usize = crate::attach_hooks::FRAME_TAP_CAP / 4;
+/// Once one [`read_packets`] run has taken at least this many frame bytes
+/// from a connection, it takes no more frames. This is not a hard limit: the
+/// last frame can go over it. See [`READ_RUN_FRAMES`].
+pub const READ_RUN_BYTES: usize = crate::attach_hooks::FRAME_TAP_BYTES_CAP / 4;
+// network-safe: compile-time const assert, never evaluated at run time
+const _: () = assert!(READ_RUN_FRAMES * 4 <= crate::attach_hooks::FRAME_TAP_CAP);
+// network-safe: compile-time const assert, never evaluated at run time
+const _: () = assert!(READ_RUN_BYTES * 4 <= crate::attach_hooks::FRAME_TAP_BYTES_CAP);
+
+/// What one [`read_packets`] run took from one connection.
+#[derive(Default)]
+struct ReadRun {
+    frames: usize,
+    bytes: usize,
+}
+
+impl ReadRun {
+    /// Whether the run may take another frame.
+    fn more(&self) -> bool {
+        self.frames < READ_RUN_FRAMES && self.bytes < READ_RUN_BYTES
+    }
+    fn took(&mut self, len: usize) {
+        self.frames += 1;
+        self.bytes += len;
+    }
+}
+
 pub fn read_packets(ecs: &mut World) {
     let mut entity_and_conn_query = ecs.query::<(Entity, &mut RawConnection)>();
     let mut conn_query = ecs.query::<&mut RawConnection>();
@@ -108,7 +150,8 @@ pub fn read_packets(ecs: &mut World) {
     }
 
     for entity in entities_handling_packets {
-        loop {
+        let mut run = ReadRun::default();
+        while run.more() {
             let Ok(mut conn) = conn_query.get_mut(ecs, entity) else {
                 break;
             };
@@ -152,6 +195,7 @@ pub fn read_packets(ecs: &mut World) {
             };
             match read_res {
                 Ok(Some((state, raw_packet))) => {
+                    run.took(raw_packet.len());
                     let raw_packet: Arc<[u8]> = Arc::from(raw_packet);
                     if let Some(mut tap) = ecs.get_mut::<InboundFrameTap>(entity) {
                         tap.push(state, raw_packet.clone());
@@ -645,6 +689,35 @@ mod tests {
     use bevy_tasks::{AsyncComputeTaskPool, ComputeTaskPool, IoTaskPool, TaskPoolBuilder};
 
     use super::*;
+
+    /// A run stops after [`READ_RUN_FRAMES`] frames, or once it has taken at
+    /// least [`READ_RUN_BYTES`] bytes. It always takes at least one frame, and
+    /// the last frame can go over the byte size.
+    #[test]
+    fn a_read_run_is_bounded_in_frames_and_bytes() {
+        let mut run = ReadRun::default();
+        let mut n = 0;
+        while run.more() {
+            run.took(3);
+            n += 1;
+        }
+        assert_eq!(n, READ_RUN_FRAMES, "tiny frames: the frame bound");
+        let mut run = ReadRun::default();
+        let mut n = 0;
+        while run.more() {
+            run.took(64 << 10);
+            n += 1;
+        }
+        assert_eq!(
+            n,
+            READ_RUN_BYTES / (64 << 10),
+            "64 KiB frames: the byte bound"
+        );
+        let mut run = ReadRun::default();
+        assert!(run.more(), "a run always takes one frame");
+        run.took(READ_RUN_BYTES * 3);
+        assert!(!run.more());
+    }
 
     #[test]
     fn a_full_write_queue_closes_the_connection_with_its_reason() {
