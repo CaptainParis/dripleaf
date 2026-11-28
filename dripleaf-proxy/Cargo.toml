@@ -1,0 +1,67 @@
+[package]
+name = "dripleaf-proxy"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Attach proxy: a vanilla 1.21.4 client attaches to a running bot's session"
+
+[features]
+# A panic inside the proxy system on demand, for tests. Test builds only (this
+# crate's own dev-dependencies turn it on); never part of a normal build.
+fault-injection = []
+# Attribution builds for a benchmark: the proxy system returns right after
+# step 1 (decoded events into SpawnInfo and the shadow), with the keep markers
+# still inserted. Never part of a normal build.
+attribution = []
+# The proxy system returns right after the keep markers are inserted (no
+# step 1), so only the engine's always-on work is left.
+attribution-markers-only = []
+# The proxy run returns before it inserts the keep markers. The system's slot,
+# dispatch and bot query still run, so this measures the system's fixed cost
+# per Update.
+attribution-entry = []
+# The attribution features stop the proxy early. Together with
+# fault-injection they do nothing, so `cargo test --all-features` runs the
+# tests the same way `--features fault-injection` does.
+
+[dependencies]
+# for the derive macros (Component, Resource, SystemSet)
+bevy_ecs = { workspace = true }
+azalea = { path = "../azalea", version = "0.16.0", default-features = false, features = [
+    "packet-event",
+] }
+azalea-auth = { workspace = true, features = ["online-mode"] }
+azalea-crypto = { workspace = true }
+azalea-protocol = { workspace = true, features = ["online-mode", "connecting"] }
+rand = { workspace = true }
+reqwest = { workspace = true, features = ["json", "rustls"] }
+rsa = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tracing.workspace = true
+uuid = { workspace = true }
+
+[dev-dependencies]
+# Turns on the crate's own fault switches in its own tests (plugin_sim: a
+# panic inside the detach). Dev-dependency features don't reach a non-test
+# build.
+dripleaf-proxy = { path = ".", features = ["fault-injection"] }
+# Azalea's simulation (test_utils needs the log feature): ProxyPlugin on a
+# simulated bot with a real loopback socket on each side
+azalea-client = { workspace = true, features = ["log", "packet-event"] }
+simdnbt = { workspace = true }
+azalea-core = { workspace = true }
+azalea-entity = { workspace = true }
+azalea-registry = { workspace = true, features = ["serde"] }
+tempfile = "3"
+# the schedule test names these types (both are already in the lock through
+# bevy_ecs)
+bevy_platform = { version = "0.20.0", default-features = false }
+indexmap = { workspace = true }
+
+[lints]
+workspace = true
