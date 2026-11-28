@@ -148,6 +148,14 @@ pub enum DecodeErrorKind {
     /// still tracks it): skipped quietly, counted apart from
     /// [`DecodeErrorKind::UnknownEntity`].
     CappedEntity,
+    /// A light section that was kept raw because packing it failed, or
+    /// because its LZ4 block didn't unpack to the received bytes. No data is
+    /// lost, but it uses more memory.
+    LightPackFallback,
+    /// A stored light section that couldn't be unpacked. It reads as never
+    /// sent, so a replay leaves it out. This should always be 0. Any other
+    /// value means a bug or memory corruption.
+    LightUnpackFailure,
 }
 
 impl DecodeErrorKind {
@@ -247,6 +255,8 @@ kinds! {
     EntityCap => entity_cap,
     LightUnloaded => light_unloaded,
     CappedEntity => capped_entity,
+    LightPackFallback => light_pack_fallback,
+    LightUnpackFailure => light_unpack_failure,
 }
 
 fn counter(kind: DecodeErrorKind) -> &'static AtomicU64 {

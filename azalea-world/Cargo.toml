@@ -17,6 +17,7 @@ azalea-core = { workspace = true, features = ["serde", "bevy_ecs"] }
 azalea-registry.workspace = true
 bevy_ecs.workspace = true
 derive_more = { workspace = true, features = ["deref", "deref_mut"] }
+lz4_flex.workspace = true
 nohash-hasher.workspace = true
 parking_lot.workspace = true
 rustc-hash.workspace = true
@@ -28,6 +29,10 @@ serde = ["dep:serde"]
 
 [[bench]]
 name = "chunks"
+harness = false
+
+[[bench]]
+name = "light"
 harness = false
 
 [lints]
