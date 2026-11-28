@@ -191,7 +191,7 @@ Other physics fixes:
 - Hooks for a proxy that hands a running session to a vanilla client: a frame tap,
   forwarded writes, switchable automatic replies, a frozen player and stored state.
   Each one is off unless you add its component to the client. Without them, a client
-  behaves as before.
+  behaves as before. [`dripleaf-proxy`](#passthrough-proxy) is a proxy built on them.
 
 ### Upstream bugs fixed
 
@@ -253,6 +253,27 @@ fixed in Dripleaf.
     was reset at once.
 
 </details>
+
+## Passthrough proxy
+
+The `dripleaf-proxy` crate lets a vanilla 1.21.4 client take over a running bot:
+
+- The bot's process listens on a port (by default on 127.0.0.1). When you join it, the proxy sends the bot's
+  world to your client and hands you control of the same server connection.
+- You play as the bot's account, and the server never sees a reconnect.
+- When you leave, the bot takes control back and carries on.
+- A joining player is checked with Mojang's session server, or by name on an offline
+  listener that accepts only loopback connections. The player must also be on the bot's
+  allow list.
+- Connections that have not logged in yet are limited per listener and per address. An
+  address that is not loopback is banned from that listener for 15 minutes after 5
+  refused logins to it within 10 minutes.
+
+To use it, take a port from a `Registry`, add `ProxyPlugin` to the bot, start an
+`Acceptor`, and mark the bot joinable once it is in play, and not joinable when it
+disconnects. See
+[`dripleaf-proxy/examples/attach.rs`](dripleaf-proxy/examples/attach.rs) for a short
+setup, and the crate docs for the details.
 
 ## Benchmarks
 
@@ -320,6 +341,73 @@ How to read these numbers:
   2 times for the small reconnect values. The machine was shared with other work during the
   runs.
 
+### Against ZenithProxy
+
+[ZenithProxy](https://github.com/rfresh2/ZenithProxy) is a Java proxy that keeps a
+Minecraft account online and lets a player take it over. Its 1.21.4 build (3.8.2) was run
+both on the JVM and as its native Linux build. Each build ran with the flags of its own
+launcher (`-Xmx300M` on the JVM, `-Xmx225M` native); a smaller heap would lower the
+JVM build's RSS. It was compared with a plain Dripleaf bot,
+and with a Dripleaf bot running the passthrough proxy. Everything ran against a local
+vanilla 1.21.4 server, with no network access other than loopback.
+
+Dripleaf runs all accounts in one process. ZenithProxy runs one process per account, so
+its numbers are summed over its processes. Memory is resident memory (RSS), because the
+JVM's heap is only part of what its process uses. Each cell shows both runs.
+
+| | Dripleaf bot | Dripleaf + proxy | ZenithProxy (JVM) | ZenithProxy (native) |
+|---|---|---|---|---|
+| 1 account, idle: RSS (MiB) | 39.7 / 39.9 | 41.3 / 41.0 | 292.9 / 290.5 | 180.3 / 183.1 |
+| 1 account, after moving: RSS (MiB) | 99.6 / 91.4 | 112.1 / 99.4 | 304.6 / 297.8 | 179.7 / 175.7 |
+| 1 account, moving: CPU (ms per second) | 50.9 / 46.1 | 59.2 / 55.7 | 65.4 / 63.1 | 25.7 / 26.5 |
+| 5 accounts, after moving: RSS (MiB) | 203.4 / 189.2 | 258.7 / 315.6 | 1532.4 / 1518.4 | 882.3 / 879.2 |
+| Each extra account: RSS (MiB) | 25.9 / 24.5 | 36.7 / 54.1 | 306.9 / 305.1 | 175.7 / 175.9 |
+| 5 accounts, moving: CPU (ms per account per second) | 19.6 / 15.0 | 85.9 / 39.0 | 64.7 / 65.9 | 24.9 / 24.5 |
+| Rejoin after a kick, median (s) | 1.2 / 1.2 | 1.2 / 1.2 | 2.6 / 2.6 | 2.5 / 2.6 |
+
+Dripleaf's reconnect waits 1 s. ZenithProxy's waits 1 s plus a random 0 to 1 s.
+
+A scripted client then joined each proxy 10 times while the account stood in the world:
+
+| | Dripleaf proxy | ZenithProxy (JVM) | ZenithProxy (native) |
+|---|---|---|---|
+| Connect to the last chunk of the view, median (ms) | 168 / 164 | 57 / 59 | 53 / 56 |
+| The same, first join only (ms) | 2646 / 2067 | 137 / 175 | 65 / 67 |
+| Chunks received (a direct join to the server gets 265) | 265 / 265 | 265 / 265 | 265 / 265 |
+| Position and inventory right, account still online after leaving | 10 of 10 | 10 of 10 | 10 of 10 |
+| Proxy RSS before the first join, then after the last (MiB) | 41 to 57 / 42 to 58 | 413 to 366 / 426 to 376 | 181 to 228 / 180 to 223 |
+
+How to read these numbers:
+
+- **Dripleaf uses much less memory per account.** One extra account costs about 25 MiB
+  for a plain bot and 37 to 54 MiB with the proxy, against about 176 MiB for native
+  ZenithProxy and 306 MiB on the JVM.
+- **Native ZenithProxy uses the least CPU for one account.** With 5 accounts, a plain
+  Dripleaf bot uses less CPU per account than any ZenithProxy build while idle and
+  moving. After moving, the runs split (24 and 11 against 21 for native). In the
+  reconnect loop, native ZenithProxy uses less (about 15 against 19 to 27 ms per account
+  per second).
+- **With 5 accounts, Dripleaf + proxy uses more CPU per account** than native
+  ZenithProxy in both runs, and more than the JVM build in one run. The proxy runs one plugin
+  per Bevy app, so each bot gets its own app, and each app has a fixed CPU cost (about 45
+  to 50 ms per second). Its two runs also differ a lot (39 against
+  86 ms per account per second while moving). The cause was not looked into.
+- **ZenithProxy hands over faster.** It replays the packets it kept from the server, and
+  the view is loaded in about 55 ms. Dripleaf's proxy builds the view from the bot's
+  world in about 165 ms.
+- **A Dripleaf handover with a world refresh is slow.** The proxy lowers the bot's view
+  distance and raises it again, so the server sends the outer chunks again with their
+  block entities. This takes 2 to 2.6 s. By default it runs at most once a minute and 3
+  times in 10 minutes. In this bench, joins 1, 5 and 9 refreshed, and the other 7 came
+  too soon. The first direct join to the server was slow too (5.5 to 5.9 s), so part of the
+  first join's time may be the server's.
+- **Dripleaf's handover can miss some data.** Some block entity data (such as campfire and
+  decorated pot contents, banner patterns and head skins), item frames, paintings, and
+  entity equipment and metadata near the bot can be missing
+  without a refresh. The chunks closest to the bot are never resent, so some of their
+  data can be missing even after a refresh. The checks above don't look at that data, so
+  they don't show the gap. ZenithProxy replays the server's packets, so it has it.
+
 The full results, with 1-bot runs, per-bot costs and the raw data, are in
 [`bench/results/RESULTS.md`](bench/results/RESULTS.md). To run the suite yourself, see
 [`bench/README.md`](bench/README.md).
@@ -361,6 +449,14 @@ Code written for upstream Azalea may need changes:
 
 ## Known issues
 
+- **A handover can miss some data.** By default the passthrough proxy refreshes the
+  world at most once a minute and 3 times in 10 minutes (`attach.refresh_min_interval` in
+  seconds, `attach.refresh_max_per_10min`). A player who joins outside these limits, or when the server
+  does not resend, can miss some block entity data (such as campfire and decorated pot
+  contents, banner patterns and head skins), item frames,
+  paintings, and entity equipment and metadata near the bot. The chunks closest to the
+  bot are never resent, so some of their data can be missing even after a refresh. The
+  player is told that some data is missing.
 - **Live memory grows with dimension changes.** It grows by about 0.1 MB in steps, at
   roughly doubling counts of dimension changes: about 1.2 MB over 300 portal trips. It
   looks like Bevy keeping table capacity, but it is not proven to stop. A reconnect frees
