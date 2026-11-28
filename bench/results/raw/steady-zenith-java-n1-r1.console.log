@@ -1,0 +1,697 @@
+Unpacking 1.21.4/server-1.21.4.jar (versions:1.21.4) to versions/1.21.4/server-1.21.4.jar
+Unpacking com/fasterxml/jackson/core/jackson-annotations/2.13.4/jackson-annotations-2.13.4.jar (libraries:com.fasterxml.jackson.core:jackson-annotations:2.13.4) to libraries/com/fasterxml/jackson/core/jackson-annotations/2.13.4/jackson-annotations-2.13.4.jar
+Unpacking com/fasterxml/jackson/core/jackson-core/2.13.4/jackson-core-2.13.4.jar (libraries:com.fasterxml.jackson.core:jackson-core:2.13.4) to libraries/com/fasterxml/jackson/core/jackson-core/2.13.4/jackson-core-2.13.4.jar
+Unpacking com/fasterxml/jackson/core/jackson-databind/2.13.4.2/jackson-databind-2.13.4.2.jar (libraries:com.fasterxml.jackson.core:jackson-databind:2.13.4.2) to libraries/com/fasterxml/jackson/core/jackson-databind/2.13.4.2/jackson-databind-2.13.4.2.jar
+Unpacking com/github/oshi/oshi-core/6.6.5/oshi-core-6.6.5.jar (libraries:com.github.oshi:oshi-core:6.6.5) to libraries/com/github/oshi/oshi-core/6.6.5/oshi-core-6.6.5.jar
+Unpacking com/github/stephenc/jcip/jcip-annotations/1.0-1/jcip-annotations-1.0-1.jar (libraries:com.github.stephenc.jcip:jcip-annotations:1.0-1) to libraries/com/github/stephenc/jcip/jcip-annotations/1.0-1/jcip-annotations-1.0-1.jar
+Unpacking com/google/code/gson/gson/2.11.0/gson-2.11.0.jar (libraries:com.google.code.gson:gson:2.11.0) to libraries/com/google/code/gson/gson/2.11.0/gson-2.11.0.jar
+Unpacking com/google/guava/failureaccess/1.0.2/failureaccess-1.0.2.jar (libraries:com.google.guava:failureaccess:1.0.2) to libraries/com/google/guava/failureaccess/1.0.2/failureaccess-1.0.2.jar
+Unpacking com/google/guava/guava/33.3.1-jre/guava-33.3.1-jre.jar (libraries:com.google.guava:guava:33.3.1-jre) to libraries/com/google/guava/guava/33.3.1-jre/guava-33.3.1-jre.jar
+Unpacking com/microsoft/azure/msal4j/1.17.2/msal4j-1.17.2.jar (libraries:com.microsoft.azure:msal4j:1.17.2) to libraries/com/microsoft/azure/msal4j/1.17.2/msal4j-1.17.2.jar
+Unpacking com/mojang/authlib/6.0.57/authlib-6.0.57.jar (libraries:com.mojang:authlib:6.0.57) to libraries/com/mojang/authlib/6.0.57/authlib-6.0.57.jar
+Unpacking com/mojang/brigadier/1.3.10/brigadier-1.3.10.jar (libraries:com.mojang:brigadier:1.3.10) to libraries/com/mojang/brigadier/1.3.10/brigadier-1.3.10.jar
+Unpacking com/mojang/datafixerupper/8.0.16/datafixerupper-8.0.16.jar (libraries:com.mojang:datafixerupper:8.0.16) to libraries/com/mojang/datafixerupper/8.0.16/datafixerupper-8.0.16.jar
+Unpacking com/mojang/jtracy/1.0.29/jtracy-1.0.29.jar (libraries:com.mojang:jtracy:1.0.29) to libraries/com/mojang/jtracy/1.0.29/jtracy-1.0.29.jar
+Unpacking com/mojang/logging/1.5.10/logging-1.5.10.jar (libraries:com.mojang:logging:1.5.10) to libraries/com/mojang/logging/1.5.10/logging-1.5.10.jar
+Unpacking com/nimbusds/content-type/2.3/content-type-2.3.jar (libraries:com.nimbusds:content-type:2.3) to libraries/com/nimbusds/content-type/2.3/content-type-2.3.jar
+Unpacking com/nimbusds/lang-tag/1.7/lang-tag-1.7.jar (libraries:com.nimbusds:lang-tag:1.7) to libraries/com/nimbusds/lang-tag/1.7/lang-tag-1.7.jar
+Unpacking com/nimbusds/nimbus-jose-jwt/9.40/nimbus-jose-jwt-9.40.jar (libraries:com.nimbusds:nimbus-jose-jwt:9.40) to libraries/com/nimbusds/nimbus-jose-jwt/9.40/nimbus-jose-jwt-9.40.jar
+Unpacking com/nimbusds/oauth2-oidc-sdk/11.18/oauth2-oidc-sdk-11.18.jar (libraries:com.nimbusds:oauth2-oidc-sdk:11.18) to libraries/com/nimbusds/oauth2-oidc-sdk/11.18/oauth2-oidc-sdk-11.18.jar
+Unpacking commons-io/commons-io/2.17.0/commons-io-2.17.0.jar (libraries:commons-io:commons-io:2.17.0) to libraries/commons-io/commons-io/2.17.0/commons-io-2.17.0.jar
+Unpacking io/netty/netty-buffer/4.1.115.Final/netty-buffer-4.1.115.Final.jar (libraries:io.netty:netty-buffer:4.1.115.Final) to libraries/io/netty/netty-buffer/4.1.115.Final/netty-buffer-4.1.115.Final.jar
+Unpacking io/netty/netty-codec/4.1.115.Final/netty-codec-4.1.115.Final.jar (libraries:io.netty:netty-codec:4.1.115.Final) to libraries/io/netty/netty-codec/4.1.115.Final/netty-codec-4.1.115.Final.jar
+Unpacking io/netty/netty-common/4.1.115.Final/netty-common-4.1.115.Final.jar (libraries:io.netty:netty-common:4.1.115.Final) to libraries/io/netty/netty-common/4.1.115.Final/netty-common-4.1.115.Final.jar
+Unpacking io/netty/netty-handler/4.1.115.Final/netty-handler-4.1.115.Final.jar (libraries:io.netty:netty-handler:4.1.115.Final) to libraries/io/netty/netty-handler/4.1.115.Final/netty-handler-4.1.115.Final.jar
+Unpacking io/netty/netty-resolver/4.1.115.Final/netty-resolver-4.1.115.Final.jar (libraries:io.netty:netty-resolver:4.1.115.Final) to libraries/io/netty/netty-resolver/4.1.115.Final/netty-resolver-4.1.115.Final.jar
+Unpacking io/netty/netty-transport/4.1.115.Final/netty-transport-4.1.115.Final.jar (libraries:io.netty:netty-transport:4.1.115.Final) to libraries/io/netty/netty-transport/4.1.115.Final/netty-transport-4.1.115.Final.jar
+Unpacking io/netty/netty-transport-classes-epoll/4.1.115.Final/netty-transport-classes-epoll-4.1.115.Final.jar (libraries:io.netty:netty-transport-classes-epoll:4.1.115.Final) to libraries/io/netty/netty-transport-classes-epoll/4.1.115.Final/netty-transport-classes-epoll-4.1.115.Final.jar
+Unpacking io/netty/netty-transport-native-epoll/4.1.115.Final/netty-transport-native-epoll-4.1.115.Final-linux-x86_64.jar (libraries:io.netty:netty-transport-native-epoll:4.1.115.Final:linux-x86_64) to libraries/io/netty/netty-transport-native-epoll/4.1.115.Final/netty-transport-native-epoll-4.1.115.Final-linux-x86_64.jar
+Unpacking io/netty/netty-transport-native-epoll/4.1.115.Final/netty-transport-native-epoll-4.1.115.Final-linux-aarch_64.jar (libraries:io.netty:netty-transport-native-epoll:4.1.115.Final:linux-aarch_64) to libraries/io/netty/netty-transport-native-epoll/4.1.115.Final/netty-transport-native-epoll-4.1.115.Final-linux-aarch_64.jar
+Unpacking io/netty/netty-transport-native-unix-common/4.1.115.Final/netty-transport-native-unix-common-4.1.115.Final.jar (libraries:io.netty:netty-transport-native-unix-common:4.1.115.Final) to libraries/io/netty/netty-transport-native-unix-common/4.1.115.Final/netty-transport-native-unix-common-4.1.115.Final.jar
+Unpacking it/unimi/dsi/fastutil/8.5.15/fastutil-8.5.15.jar (libraries:it.unimi.dsi:fastutil:8.5.15) to libraries/it/unimi/dsi/fastutil/8.5.15/fastutil-8.5.15.jar
+Unpacking net/java/dev/jna/jna/5.15.0/jna-5.15.0.jar (libraries:net.java.dev.jna:jna:5.15.0) to libraries/net/java/dev/jna/jna/5.15.0/jna-5.15.0.jar
+Unpacking net/java/dev/jna/jna-platform/5.15.0/jna-platform-5.15.0.jar (libraries:net.java.dev.jna:jna-platform:5.15.0) to libraries/net/java/dev/jna/jna-platform/5.15.0/jna-platform-5.15.0.jar
+Unpacking net/minidev/accessors-smart/2.5.1/accessors-smart-2.5.1.jar (libraries:net.minidev:accessors-smart:2.5.1) to libraries/net/minidev/accessors-smart/2.5.1/accessors-smart-2.5.1.jar
+Unpacking net/minidev/json-smart/2.5.1/json-smart-2.5.1.jar (libraries:net.minidev:json-smart:2.5.1) to libraries/net/minidev/json-smart/2.5.1/json-smart-2.5.1.jar
+Unpacking net/sf/jopt-simple/jopt-simple/5.0.4/jopt-simple-5.0.4.jar (libraries:net.sf.jopt-simple:jopt-simple:5.0.4) to libraries/net/sf/jopt-simple/jopt-simple/5.0.4/jopt-simple-5.0.4.jar
+Unpacking org/apache/commons/commons-lang3/3.17.0/commons-lang3-3.17.0.jar (libraries:org.apache.commons:commons-lang3:3.17.0) to libraries/org/apache/commons/commons-lang3/3.17.0/commons-lang3-3.17.0.jar
+Unpacking org/apache/logging/log4j/log4j-api/2.24.1/log4j-api-2.24.1.jar (libraries:org.apache.logging.log4j:log4j-api:2.24.1) to libraries/org/apache/logging/log4j/log4j-api/2.24.1/log4j-api-2.24.1.jar
+Unpacking org/apache/logging/log4j/log4j-core/2.24.1/log4j-core-2.24.1.jar (libraries:org.apache.logging.log4j:log4j-core:2.24.1) to libraries/org/apache/logging/log4j/log4j-core/2.24.1/log4j-core-2.24.1.jar
+Unpacking org/apache/logging/log4j/log4j-slf4j2-impl/2.24.1/log4j-slf4j2-impl-2.24.1.jar (libraries:org.apache.logging.log4j:log4j-slf4j2-impl:2.24.1) to libraries/org/apache/logging/log4j/log4j-slf4j2-impl/2.24.1/log4j-slf4j2-impl-2.24.1.jar
+Unpacking org/joml/joml/1.10.8/joml-1.10.8.jar (libraries:org.joml:joml:1.10.8) to libraries/org/joml/joml/1.10.8/joml-1.10.8.jar
+Unpacking org/lz4/lz4-java/1.8.0/lz4-java-1.8.0.jar (libraries:org.lz4:lz4-java:1.8.0) to libraries/org/lz4/lz4-java/1.8.0/lz4-java-1.8.0.jar
+Unpacking org/ow2/asm/asm/9.6/asm-9.6.jar (libraries:org.ow2.asm:asm:9.6) to libraries/org/ow2/asm/asm/9.6/asm-9.6.jar
+Unpacking org/slf4j/slf4j-api/2.0.16/slf4j-api-2.0.16.jar (libraries:org.slf4j:slf4j-api:2.0.16) to libraries/org/slf4j/slf4j-api/2.0.16/slf4j-api-2.0.16.jar
+Starting net.minecraft.server.Main
+[20:11:46] [ServerMain/INFO]: Environment: Environment[sessionHost=https://sessionserver.mojang.com, servicesHost=https://api.minecraftservices.com, name=PROD]
+[20:11:46] [Yggdrasil Key Fetcher/ERROR]: Failed to request yggdrasil public key
+com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://api.minecraftservices.com/publickeys due to Network is unreachable
+	at com.mojang.authlib.minecraft.client.MinecraftClient.readInputStream(MinecraftClient.java:111) ~[authlib-6.0.57.jar:?]
+	at com.mojang.authlib.minecraft.client.MinecraftClient.get(MinecraftClient.java:56) ~[authlib-6.0.57.jar:?]
+	at com.mojang.authlib.yggdrasil.YggdrasilServicesKeyInfo.fetch(YggdrasilServicesKeyInfo.java:114) ~[authlib-6.0.57.jar:?]
+	at com.mojang.authlib.yggdrasil.YggdrasilServicesKeyInfo$1.run(YggdrasilServicesKeyInfo.java:89) ~[authlib-6.0.57.jar:?]
+	at java.base/java.util.concurrent.Executors$RunnableAdapter.call(Unknown Source) ~[?:?]
+	at java.base/java.util.concurrent.FutureTask.run(Unknown Source) ~[?:?]
+	at java.base/java.util.concurrent.ScheduledThreadPoolExecutor$ScheduledFutureTask.run(Unknown Source) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.runWorker(Unknown Source) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor$Worker.run(Unknown Source) ~[?:?]
+	at java.base/java.lang.Thread.run(Unknown Source) [?:?]
+Caused by: java.net.SocketException: Network is unreachable
+	at java.base/sun.nio.ch.Net.connect0(Native Method) ~[?:?]
+	at java.base/sun.nio.ch.Net.connect(Unknown Source) ~[?:?]
+	at java.base/sun.nio.ch.Net.connect(Unknown Source) ~[?:?]
+	at java.base/sun.nio.ch.NioSocketImpl.connect(Unknown Source) ~[?:?]
+	at java.base/java.net.SocksSocketImpl.connect(Unknown Source) ~[?:?]
+	at java.base/java.net.Socket.connect(Unknown Source) ~[?:?]
+	at java.base/sun.security.ssl.SSLSocketImpl.connect(Unknown Source) ~[?:?]
+	at java.base/sun.net.NetworkClient.doConnect(Unknown Source) ~[?:?]
+	at java.base/sun.net.www.http.HttpClient.openServer(Unknown Source) ~[?:?]
+	at java.base/sun.net.www.http.HttpClient.openServer(Unknown Source) ~[?:?]
+	at java.base/sun.net.www.protocol.https.HttpsClient.<init>(Unknown Source) ~[?:?]
+	at java.base/sun.net.www.protocol.https.HttpsClient.New(Unknown Source) ~[?:?]
+	at java.base/sun.net.www.protocol.https.AbstractDelegateHttpsURLConnection.getNewHttpClient(Unknown Source) ~[?:?]
+	at java.base/sun.net.www.protocol.http.HttpURLConnection.plainConnect0(Unknown Source) ~[?:?]
+	at java.base/sun.net.www.protocol.http.HttpURLConnection.plainConnect(Unknown Source) ~[?:?]
+	at java.base/sun.net.www.protocol.http.HttpURLConnection.connect(Unknown Source) ~[?:?]
+	at java.base/sun.net.www.protocol.https.AbstractDelegateHttpsURLConnection.connect(Unknown Source) ~[?:?]
+	at java.base/sun.net.www.protocol.http.HttpURLConnection.getInputStream0(Unknown Source) ~[?:?]
+	at java.base/sun.net.www.protocol.http.HttpURLConnection.getInputStream(Unknown Source) ~[?:?]
+	at java.base/java.net.HttpURLConnection.getResponseCode(Unknown Source) ~[?:?]
+	at java.base/sun.net.www.protocol.https.HttpsURLConnectionImpl.getResponseCode(Unknown Source) ~[?:?]
+	at com.mojang.authlib.minecraft.client.MinecraftClient.readInputStream(MinecraftClient.java:82) ~[authlib-6.0.57.jar:?]
+	... 9 more
+[20:11:47] [ServerMain/INFO]: Loaded 1370 recipes
+[20:11:47] [ServerMain/INFO]: Loaded 1481 advancements
+[20:11:47] [Server thread/INFO]: Starting minecraft server version 1.21.4
+[20:11:47] [Server thread/INFO]: Loading properties
+[20:11:47] [Server thread/INFO]: Default game type: CREATIVE
+[20:11:47] [Server thread/INFO]: Generating keypair
+[20:11:47] [Server thread/INFO]: Starting Minecraft server on 127.0.0.1:46955
+[20:11:47] [Server thread/INFO]: Using epoll channel type
+[20:11:47] [Server thread/WARN]: Failed to find a usable hardware address from the network interfaces; using random bytes: ed:cd:d6:87:21:29:d4:df
+[20:11:47] [Server thread/WARN]: **** SERVER IS RUNNING IN OFFLINE/INSECURE MODE!
+[20:11:47] [Server thread/WARN]: The server will make no attempt to authenticate usernames. Beware.
+[20:11:47] [Server thread/WARN]: While this makes the game possible to play without internet access, it also opens up the ability for hackers to connect with any username they choose.
+[20:11:47] [Server thread/WARN]: To change this, set "online-mode" to "true" in the server.properties file.
+[20:11:47] [Server thread/INFO]: Preparing level "world"
+[20:11:47] [Server thread/INFO]: Preparing start region for dimension minecraft:overworld
+[20:11:47] [Server thread/INFO]: Time elapsed: 24 ms
+[20:11:47] [Server thread/INFO]: Done (0.150s)! For help, type "help"
+[20:11:47] [Server thread/INFO]: Starting remote control listener
+[20:11:47] [Server thread/INFO]: Thread RCON Listener started
+[20:11:47] [Server thread/INFO]: RCON running on 127.0.0.1:56021
+[20:11:47] [RCON Listener #1/INFO]: Thread RCON Client /127.0.0.1 started
+[20:11:47] [Server thread/INFO]: [Rcon: Gamerule doMobSpawning is now set to: false]
+[20:11:47] [Server thread/INFO]: [Rcon: Gamerule doPatrolSpawning is now set to: false]
+[20:11:47] [Server thread/INFO]: [Rcon: Gamerule doTraderSpawning is now set to: false]
+[20:11:47] [Server thread/INFO]: [Rcon: Gamerule doWardenSpawning is now set to: false]
+[20:11:47] [Server thread/INFO]: [Rcon: Gamerule doInsomnia is now set to: false]
+[20:11:47] [Server thread/INFO]: [Rcon: Gamerule doDaylightCycle is now set to: false]
+[20:11:47] [Server thread/INFO]: [Rcon: Gamerule doWeatherCycle is now set to: false]
+[20:11:47] [Server thread/INFO]: [Rcon: Gamerule announceAdvancements is now set to: false]
+[20:11:47] [Server thread/INFO]: [Rcon: Gamerule spawnChunkRadius is now set to: 0]
+[20:11:47] [Server thread/INFO]: [Rcon: Set the time to 6000]
+[20:11:47] [Server thread/INFO]: [Rcon: Set the weather to clear]
+[20:11:47] [RCON Client /127.0.0.1 #2/INFO]: Thread RCON Client /127.0.0.1 shutting down
+[20:11:48] [RCON Listener #1/INFO]: Thread RCON Client /127.0.0.1 started
+[20:11:50] [Server thread/INFO]: bench00[/127.0.0.1:46909] logged in with entity id 1 at (375.5, 73.0, -183.5)
+[20:11:50] [Server thread/INFO]: bench00 joined the game
+[20:13:05] [Server thread/INFO]: [Rcon: Teleported bench00 to 2056.500000, 180.000000, 8.500000]
+[20:13:10] [Server thread/INFO]: [Rcon: Teleported bench00 to 2568.500000, 180.000000, 8.500000]
+[20:13:15] [Server thread/INFO]: [Rcon: Teleported bench00 to 3080.500000, 180.000000, 8.500000]
+[20:13:20] [Server thread/INFO]: [Rcon: Teleported bench00 to 3592.500000, 180.000000, 8.500000]
+[20:13:25] [Server thread/INFO]: [Rcon: Teleported bench00 to 4104.500000, 180.000000, 8.500000]
+[20:13:30] [Server thread/INFO]: [Rcon: Teleported bench00 to 4616.500000, 180.000000, 8.500000]
+[20:13:35] [Server thread/INFO]: [Rcon: Teleported bench00 to 5128.500000, 180.000000, 8.500000]
+[20:13:40] [Server thread/INFO]: [Rcon: Teleported bench00 to 5640.500000, 180.000000, 8.500000]
+[20:13:45] [Server thread/INFO]: [Rcon: Teleported bench00 to 6152.500000, 180.000000, 8.500000]
+[20:13:50] [Server thread/INFO]: [Rcon: Teleported bench00 to 6664.500000, 180.000000, 8.500000]
+[20:13:55] [Server thread/INFO]: [Rcon: Teleported bench00 to 7176.500000, 180.000000, 8.500000]
+[20:14:00] [Server thread/INFO]: [Rcon: Teleported bench00 to 7688.500000, 180.000000, 8.500000]
+[20:14:05] [Server thread/INFO]: [Rcon: Teleported bench00 to 8200.500000, 180.000000, 8.500000]
+[20:14:10] [Server thread/INFO]: [Rcon: Teleported bench00 to 8712.500000, 180.000000, 8.500000]
+[20:14:15] [Server thread/INFO]: [Rcon: Teleported bench00 to 9224.500000, 180.000000, 8.500000]
+[20:14:20] [Server thread/INFO]: [Rcon: Teleported bench00 to 9736.500000, 180.000000, 8.500000]
+[20:14:25] [Server thread/INFO]: [Rcon: Teleported bench00 to 10248.500000, 180.000000, 8.500000]
+[20:14:30] [Server thread/INFO]: [Rcon: Teleported bench00 to 10760.500000, 180.000000, 8.500000]
+[20:14:35] [Server thread/INFO]: [Rcon: Teleported bench00 to 11272.500000, 180.000000, 8.500000]
+[20:14:40] [Server thread/INFO]: [Rcon: Teleported bench00 to 11784.500000, 180.000000, 8.500000]
+[20:14:45] [Server thread/INFO]: [Rcon: Teleported bench00 to 12296.500000, 180.000000, 8.500000]
+[20:14:50] [Server thread/INFO]: [Rcon: Teleported bench00 to 12808.500000, 180.000000, 8.500000]
+[20:14:55] [Server thread/INFO]: [Rcon: Teleported bench00 to 13320.500000, 180.000000, 8.500000]
+[20:15:00] [Server thread/INFO]: [Rcon: Teleported bench00 to 13832.500000, 180.000000, 8.500000]
+[20:15:35] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:15:35] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:15:35] [Server thread/INFO]: bench00 left the game
+[20:15:38] [Server thread/INFO]: bench00[/127.0.0.1:53013] logged in with entity id 2211 at (13832.5, 70.0, 8.5)
+[20:15:38] [Server thread/INFO]: bench00 joined the game
+[20:15:40] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:15:40] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:15:40] [Server thread/INFO]: bench00 left the game
+[20:15:42] [Server thread/INFO]: bench00[/127.0.0.1:55601] logged in with entity id 2343 at (13832.5, 70.0, 8.5)
+[20:15:42] [Server thread/INFO]: bench00 joined the game
+[20:15:44] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:15:44] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:15:44] [Server thread/INFO]: bench00 left the game
+[20:15:47] [Server thread/INFO]: bench00[/127.0.0.1:50969] logged in with entity id 2475 at (13832.5, 70.0, 8.5)
+[20:15:47] [Server thread/INFO]: bench00 joined the game
+[20:15:49] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:15:49] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:15:49] [Server thread/INFO]: bench00 left the game
+[20:15:51] [Server thread/INFO]: bench00[/127.0.0.1:54159] logged in with entity id 2607 at (13832.5, 70.0, 8.5)
+[20:15:51] [Server thread/INFO]: bench00 joined the game
+[20:15:53] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:15:53] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:15:53] [Server thread/INFO]: bench00 left the game
+[20:15:55] [Server thread/INFO]: bench00[/127.0.0.1:42153] logged in with entity id 2739 at (13832.5, 70.0, 8.5)
+[20:15:55] [Server thread/INFO]: bench00 joined the game
+[20:15:58] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:15:58] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:15:58] [Server thread/INFO]: bench00 left the game
+[20:16:00] [Server thread/INFO]: bench00[/127.0.0.1:58437] logged in with entity id 2871 at (13832.5, 70.0, 8.5)
+[20:16:00] [Server thread/INFO]: bench00 joined the game
+[20:16:02] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:16:02] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:16:02] [Server thread/INFO]: bench00 left the game
+[20:16:05] [Server thread/INFO]: bench00[/127.0.0.1:48941] logged in with entity id 3004 at (13832.5, 70.0, 8.5)
+[20:16:05] [Server thread/INFO]: bench00 joined the game
+[20:16:07] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:16:07] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:16:07] [Server thread/INFO]: bench00 left the game
+[20:16:09] [Server thread/INFO]: bench00[/127.0.0.1:45559] logged in with entity id 3136 at (13832.5, 70.0, 8.5)
+[20:16:09] [Server thread/INFO]: bench00 joined the game
+[20:16:11] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:16:11] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:16:11] [Server thread/INFO]: bench00 left the game
+[20:16:34] [Server thread/INFO]: bench00[/127.0.0.1:44359] logged in with entity id 3269 at (13832.5, 70.0, 8.5)
+[20:16:34] [Server thread/INFO]: bench00 joined the game
+[20:16:36] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:16:36] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:16:36] [Server thread/INFO]: bench00 left the game
+[20:16:39] [Server thread/INFO]: bench00[/127.0.0.1:41751] logged in with entity id 3401 at (13832.5, 70.0, 8.5)
+[20:16:39] [Server thread/INFO]: bench00 joined the game
+[20:16:41] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:16:41] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:16:41] [Server thread/INFO]: bench00 left the game
+[20:16:43] [Server thread/INFO]: bench00[/127.0.0.1:38281] logged in with entity id 3534 at (13832.5, 70.0, 8.5)
+[20:16:43] [Server thread/INFO]: bench00 joined the game
+[20:16:45] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:16:45] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:16:45] [Server thread/INFO]: bench00 left the game
+[20:16:46] [Yggdrasil Key Fetcher/ERROR]: Failed to request yggdrasil public key
+com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://api.minecraftservices.com/publickeys due to Network is unreachable
+	at com.mojang.authlib.minecraft.client.MinecraftClient.readInputStream(MinecraftClient.java:111) ~[authlib-6.0.57.jar:?]
+	at com.mojang.authlib.minecraft.client.MinecraftClient.get(MinecraftClient.java:56) ~[authlib-6.0.57.jar:?]
+	at com.mojang.authlib.yggdrasil.YggdrasilServicesKeyInfo.fetch(YggdrasilServicesKeyInfo.java:114) ~[authlib-6.0.57.jar:?]
+	at com.mojang.authlib.yggdrasil.YggdrasilServicesKeyInfo$1.run(YggdrasilServicesKeyInfo.java:89) ~[authlib-6.0.57.jar:?]
+	at java.base/java.util.concurrent.Executors$RunnableAdapter.call(Unknown Source) ~[?:?]
+	at java.base/java.util.concurrent.FutureTask.run(Unknown Source) ~[?:?]
+	at java.base/java.util.concurrent.ScheduledThreadPoolExecutor$ScheduledFutureTask.run(Unknown Source) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor.runWorker(Unknown Source) ~[?:?]
+	at java.base/java.util.concurrent.ThreadPoolExecutor$Worker.run(Unknown Source) ~[?:?]
+	at java.base/java.lang.Thread.run(Unknown Source) [?:?]
+Caused by: java.net.SocketException: Network is unreachable
+	at java.base/sun.nio.ch.Net.connect0(Native Method) ~[?:?]
+	at java.base/sun.nio.ch.Net.connect(Unknown Source) ~[?:?]
+	at java.base/sun.nio.ch.Net.connect(Unknown Source) ~[?:?]
+	at java.base/sun.nio.ch.NioSocketImpl.connect(Unknown Source) ~[?:?]
+	at java.base/java.net.SocksSocketImpl.connect(Unknown Source) ~[?:?]
+	at java.base/java.net.Socket.connect(Unknown Source) ~[?:?]
+	at java.base/sun.security.ssl.SSLSocketImpl.connect(Unknown Source) ~[?:?]
+	at java.base/sun.net.NetworkClient.doConnect(Unknown Source) ~[?:?]
+	at java.base/sun.net.www.http.HttpClient.openServer(Unknown Source) ~[?:?]
+	at java.base/sun.net.www.http.HttpClient.openServer(Unknown Source) ~[?:?]
+	at java.base/sun.net.www.protocol.https.HttpsClient.<init>(Unknown Source) ~[?:?]
+	at java.base/sun.net.www.protocol.https.HttpsClient.New(Unknown Source) ~[?:?]
+	at java.base/sun.net.www.protocol.https.AbstractDelegateHttpsURLConnection.getNewHttpClient(Unknown Source) ~[?:?]
+	at java.base/sun.net.www.protocol.http.HttpURLConnection.plainConnect0(Unknown Source) ~[?:?]
+	at java.base/sun.net.www.protocol.http.HttpURLConnection.plainConnect(Unknown Source) ~[?:?]
+	at java.base/sun.net.www.protocol.http.HttpURLConnection.connect(Unknown Source) ~[?:?]
+	at java.base/sun.net.www.protocol.https.AbstractDelegateHttpsURLConnection.connect(Unknown Source) ~[?:?]
+	at java.base/sun.net.www.protocol.http.HttpURLConnection.getInputStream0(Unknown Source) ~[?:?]
+	at java.base/sun.net.www.protocol.http.HttpURLConnection.getInputStream(Unknown Source) ~[?:?]
+	at java.base/java.net.HttpURLConnection.getResponseCode(Unknown Source) ~[?:?]
+	at java.base/sun.net.www.protocol.https.HttpsURLConnectionImpl.getResponseCode(Unknown Source) ~[?:?]
+	at com.mojang.authlib.minecraft.client.MinecraftClient.readInputStream(MinecraftClient.java:82) ~[authlib-6.0.57.jar:?]
+	... 9 more
+[20:16:48] [Server thread/INFO]: bench00[/127.0.0.1:45865] logged in with entity id 3666 at (13832.5, 70.0, 8.5)
+[20:16:48] [Server thread/INFO]: bench00 joined the game
+[20:16:50] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:16:50] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:16:50] [Server thread/INFO]: bench00 left the game
+[20:16:52] [Server thread/INFO]: bench00[/127.0.0.1:57785] logged in with entity id 3798 at (13832.5, 70.0, 8.5)
+[20:16:52] [Server thread/INFO]: bench00 joined the game
+[20:16:55] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:16:55] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:16:55] [Server thread/INFO]: bench00 left the game
+[20:16:57] [Server thread/INFO]: bench00[/127.0.0.1:53499] logged in with entity id 3930 at (13832.5, 70.0, 8.5)
+[20:16:57] [Server thread/INFO]: bench00 joined the game
+[20:16:59] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:16:59] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:16:59] [Server thread/INFO]: bench00 left the game
+[20:17:02] [Server thread/INFO]: bench00[/127.0.0.1:49915] logged in with entity id 4062 at (13832.5, 70.0, 8.5)
+[20:17:02] [Server thread/INFO]: bench00 joined the game
+[20:17:04] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:17:04] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:17:04] [Server thread/INFO]: bench00 left the game
+[20:17:06] [Server thread/INFO]: bench00[/127.0.0.1:46147] logged in with entity id 4194 at (13832.5, 70.0, 8.5)
+[20:17:06] [Server thread/INFO]: bench00 joined the game
+[20:17:08] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:17:08] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:17:08] [Server thread/INFO]: bench00 left the game
+[20:17:11] [Server thread/INFO]: bench00[/127.0.0.1:47765] logged in with entity id 4326 at (13832.5, 70.0, 8.5)
+[20:17:11] [Server thread/INFO]: bench00 joined the game
+[20:17:13] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:17:13] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:17:13] [Server thread/INFO]: bench00 left the game
+[20:17:16] [Server thread/INFO]: bench00[/127.0.0.1:55109] logged in with entity id 4458 at (13832.5, 70.0, 8.5)
+[20:17:16] [Server thread/INFO]: bench00 joined the game
+[20:17:18] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:17:18] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:17:18] [Server thread/INFO]: bench00 left the game
+[20:17:21] [Server thread/INFO]: bench00[/127.0.0.1:54659] logged in with entity id 4590 at (13832.5, 70.0, 8.5)
+[20:17:21] [Server thread/INFO]: bench00 joined the game
+[20:17:23] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:17:23] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:17:23] [Server thread/INFO]: bench00 left the game
+[20:17:25] [Server thread/INFO]: bench00[/127.0.0.1:49053] logged in with entity id 4722 at (13832.5, 70.0, 8.5)
+[20:17:25] [Server thread/INFO]: bench00 joined the game
+[20:17:27] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:17:27] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:17:27] [Server thread/INFO]: bench00 left the game
+[20:17:30] [Server thread/INFO]: bench00[/127.0.0.1:43517] logged in with entity id 4854 at (13832.5, 70.0, 8.5)
+[20:17:30] [Server thread/INFO]: bench00 joined the game
+[20:17:32] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:17:32] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:17:32] [Server thread/INFO]: bench00 left the game
+[20:17:35] [Server thread/INFO]: bench00[/127.0.0.1:55685] logged in with entity id 4986 at (13832.5, 70.0, 8.5)
+[20:17:35] [Server thread/INFO]: bench00 joined the game
+[20:17:37] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:17:37] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:17:37] [Server thread/INFO]: bench00 left the game
+[20:17:39] [Server thread/INFO]: bench00[/127.0.0.1:48631] logged in with entity id 5118 at (13832.5, 70.0, 8.5)
+[20:17:39] [Server thread/INFO]: bench00 joined the game
+[20:17:41] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:17:41] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:17:41] [Server thread/INFO]: bench00 left the game
+[20:17:44] [Server thread/INFO]: bench00[/127.0.0.1:34247] logged in with entity id 5250 at (13832.5, 70.0, 8.5)
+[20:17:44] [Server thread/INFO]: bench00 joined the game
+[20:17:46] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:17:46] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:17:46] [Server thread/INFO]: bench00 left the game
+[20:17:49] [Server thread/INFO]: bench00[/127.0.0.1:45581] logged in with entity id 5382 at (13832.5, 70.0, 8.5)
+[20:17:49] [Server thread/INFO]: bench00 joined the game
+[20:17:51] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:17:51] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:17:51] [Server thread/INFO]: bench00 left the game
+[20:17:53] [Server thread/INFO]: bench00[/127.0.0.1:35703] logged in with entity id 5514 at (13832.5, 70.0, 8.5)
+[20:17:53] [Server thread/INFO]: bench00 joined the game
+[20:17:55] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:17:56] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:17:56] [Server thread/INFO]: bench00 left the game
+[20:17:58] [Server thread/INFO]: bench00[/127.0.0.1:43799] logged in with entity id 5646 at (13832.5, 70.0, 8.5)
+[20:17:58] [Server thread/INFO]: bench00 joined the game
+[20:18:00] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:18:00] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:18:00] [Server thread/INFO]: bench00 left the game
+[20:18:02] [Server thread/INFO]: bench00[/127.0.0.1:44839] logged in with entity id 5778 at (13832.5, 70.0, 8.5)
+[20:18:02] [Server thread/INFO]: bench00 joined the game
+[20:18:04] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:18:04] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:18:04] [Server thread/INFO]: bench00 left the game
+[20:18:06] [Server thread/INFO]: bench00[/127.0.0.1:48085] logged in with entity id 5910 at (13832.5, 70.0, 8.5)
+[20:18:06] [Server thread/INFO]: bench00 joined the game
+[20:18:08] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:18:08] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:18:08] [Server thread/INFO]: bench00 left the game
+[20:18:11] [Server thread/INFO]: bench00[/127.0.0.1:49123] logged in with entity id 6043 at (13832.5, 70.0, 8.5)
+[20:18:11] [Server thread/INFO]: bench00 joined the game
+[20:18:13] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:18:13] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:18:13] [Server thread/INFO]: bench00 left the game
+[20:18:16] [Server thread/INFO]: bench00[/127.0.0.1:41143] logged in with entity id 6176 at (13832.5, 70.0, 8.5)
+[20:18:16] [Server thread/INFO]: bench00 joined the game
+[20:18:18] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:18:18] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:18:18] [Server thread/INFO]: bench00 left the game
+[20:18:21] [Server thread/INFO]: bench00[/127.0.0.1:33687] logged in with entity id 6308 at (13832.5, 70.0, 8.5)
+[20:18:21] [Server thread/INFO]: bench00 joined the game
+[20:18:23] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:18:23] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:18:23] [Server thread/INFO]: bench00 left the game
+[20:18:25] [Server thread/INFO]: bench00[/127.0.0.1:52933] logged in with entity id 6440 at (13832.5, 70.0, 8.5)
+[20:18:25] [Server thread/INFO]: bench00 joined the game
+[20:18:27] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:18:27] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:18:27] [Server thread/INFO]: bench00 left the game
+[20:18:30] [Server thread/INFO]: bench00[/127.0.0.1:33871] logged in with entity id 6572 at (13832.5, 70.0, 8.5)
+[20:18:30] [Server thread/INFO]: bench00 joined the game
+[20:18:32] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:18:32] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:18:32] [Server thread/INFO]: bench00 left the game
+[20:18:35] [Server thread/INFO]: bench00[/127.0.0.1:58153] logged in with entity id 6704 at (13832.5, 70.0, 8.5)
+[20:18:35] [Server thread/INFO]: bench00 joined the game
+[20:18:37] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:18:37] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:18:37] [Server thread/INFO]: bench00 left the game
+[20:18:59] [Server thread/INFO]: bench00[/127.0.0.1:42255] logged in with entity id 6836 at (13832.5, 70.0, 8.5)
+[20:18:59] [Server thread/INFO]: bench00 joined the game
+[20:19:01] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:19:01] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:19:01] [Server thread/INFO]: bench00 left the game
+[20:19:04] [Server thread/INFO]: bench00[/127.0.0.1:51903] logged in with entity id 6968 at (13832.5, 70.0, 8.5)
+[20:19:04] [Server thread/INFO]: bench00 joined the game
+[20:19:06] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:19:06] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:19:06] [Server thread/INFO]: bench00 left the game
+[20:19:08] [Server thread/INFO]: bench00[/127.0.0.1:35537] logged in with entity id 7100 at (13832.5, 70.0, 8.5)
+[20:19:08] [Server thread/INFO]: bench00 joined the game
+[20:19:10] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:19:10] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:19:10] [Server thread/INFO]: bench00 left the game
+[20:19:13] [Server thread/INFO]: bench00[/127.0.0.1:43879] logged in with entity id 7233 at (13832.5, 70.0, 8.5)
+[20:19:13] [Server thread/INFO]: bench00 joined the game
+[20:19:15] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:19:15] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:19:15] [Server thread/INFO]: bench00 left the game
+[20:19:18] [Server thread/INFO]: bench00[/127.0.0.1:53891] logged in with entity id 7367 at (13832.5, 70.0, 8.5)
+[20:19:18] [Server thread/INFO]: bench00 joined the game
+[20:19:20] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:19:20] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:19:20] [Server thread/INFO]: bench00 left the game
+[20:19:23] [Server thread/INFO]: bench00[/127.0.0.1:47995] logged in with entity id 7502 at (13832.5, 70.0, 8.5)
+[20:19:23] [Server thread/INFO]: bench00 joined the game
+[20:19:25] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:19:25] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:19:25] [Server thread/INFO]: bench00 left the game
+[20:19:27] [Server thread/INFO]: bench00[/127.0.0.1:36303] logged in with entity id 7635 at (13832.5, 70.0, 8.5)
+[20:19:27] [Server thread/INFO]: bench00 joined the game
+[20:19:29] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:19:29] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:19:29] [Server thread/INFO]: bench00 left the game
+[20:19:31] [Server thread/INFO]: bench00[/127.0.0.1:37761] logged in with entity id 7770 at (13832.5, 70.0, 8.5)
+[20:19:31] [Server thread/INFO]: bench00 joined the game
+[20:19:34] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:19:34] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:19:34] [Server thread/INFO]: bench00 left the game
+[20:19:36] [Server thread/INFO]: bench00[/127.0.0.1:40335] logged in with entity id 7905 at (13832.5, 70.0, 8.5)
+[20:19:36] [Server thread/INFO]: bench00 joined the game
+[20:19:38] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:19:38] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:19:38] [Server thread/INFO]: bench00 left the game
+[20:19:40] [Server thread/INFO]: bench00[/127.0.0.1:54133] logged in with entity id 8041 at (13832.5, 70.0, 8.5)
+[20:19:40] [Server thread/INFO]: bench00 joined the game
+[20:19:42] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:19:42] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:19:42] [Server thread/INFO]: bench00 left the game
+[20:19:45] [Server thread/INFO]: bench00[/127.0.0.1:47147] logged in with entity id 8176 at (13832.5, 70.0, 8.5)
+[20:19:45] [Server thread/INFO]: bench00 joined the game
+[20:19:47] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:19:47] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:19:47] [Server thread/INFO]: bench00 left the game
+[20:19:50] [Server thread/INFO]: bench00[/127.0.0.1:34805] logged in with entity id 8311 at (13832.5, 70.0, 8.5)
+[20:19:50] [Server thread/INFO]: bench00 joined the game
+[20:19:52] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:19:52] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:19:52] [Server thread/INFO]: bench00 left the game
+[20:19:54] [Server thread/INFO]: bench00[/127.0.0.1:34169] logged in with entity id 8446 at (13832.5, 70.0, 8.5)
+[20:19:54] [Server thread/INFO]: bench00 joined the game
+[20:19:56] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:19:56] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:19:56] [Server thread/INFO]: bench00 left the game
+[20:19:59] [Server thread/INFO]: bench00[/127.0.0.1:35157] logged in with entity id 8581 at (13832.5, 70.0, 8.5)
+[20:19:59] [Server thread/INFO]: bench00 joined the game
+[20:20:01] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:20:01] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:20:01] [Server thread/INFO]: bench00 left the game
+[20:20:03] [Server thread/INFO]: bench00[/127.0.0.1:58313] logged in with entity id 8717 at (13832.5, 70.0, 8.5)
+[20:20:03] [Server thread/INFO]: bench00 joined the game
+[20:20:05] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:20:05] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:20:05] [Server thread/INFO]: bench00 left the game
+[20:20:08] [Server thread/INFO]: bench00[/127.0.0.1:60465] logged in with entity id 8852 at (13832.5, 70.0, 8.5)
+[20:20:08] [Server thread/INFO]: bench00 joined the game
+[20:20:10] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:20:10] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:20:10] [Server thread/INFO]: bench00 left the game
+[20:20:12] [Server thread/INFO]: bench00[/127.0.0.1:56553] logged in with entity id 8987 at (13832.5, 70.0, 8.5)
+[20:20:12] [Server thread/INFO]: bench00 joined the game
+[20:20:14] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:20:14] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:20:14] [Server thread/INFO]: bench00 left the game
+[20:20:17] [Server thread/INFO]: bench00[/127.0.0.1:39979] logged in with entity id 9123 at (13832.5, 70.0, 8.5)
+[20:20:17] [Server thread/INFO]: bench00 joined the game
+[20:20:19] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:20:19] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:20:19] [Server thread/INFO]: bench00 left the game
+[20:20:22] [Server thread/INFO]: bench00[/127.0.0.1:43421] logged in with entity id 9258 at (13832.5, 70.0, 8.5)
+[20:20:22] [Server thread/INFO]: bench00 joined the game
+[20:20:24] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:20:24] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:20:24] [Server thread/INFO]: bench00 left the game
+[20:20:27] [Server thread/INFO]: bench00[/127.0.0.1:34209] logged in with entity id 9394 at (13832.5, 70.0, 8.5)
+[20:20:27] [Server thread/INFO]: bench00 joined the game
+[20:20:29] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:20:29] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:20:29] [Server thread/INFO]: bench00 left the game
+[20:20:32] [Server thread/INFO]: bench00[/127.0.0.1:32943] logged in with entity id 9529 at (13832.5, 70.0, 8.5)
+[20:20:32] [Server thread/INFO]: bench00 joined the game
+[20:20:34] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:20:34] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:20:34] [Server thread/INFO]: bench00 left the game
+[20:20:36] [Server thread/INFO]: bench00[/127.0.0.1:39505] logged in with entity id 9664 at (13832.5, 70.0, 8.5)
+[20:20:36] [Server thread/INFO]: bench00 joined the game
+[20:20:38] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:20:38] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:20:38] [Server thread/INFO]: bench00 left the game
+[20:20:41] [Server thread/INFO]: bench00[/127.0.0.1:46595] logged in with entity id 9799 at (13832.5, 70.0, 8.5)
+[20:20:41] [Server thread/INFO]: bench00 joined the game
+[20:20:43] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:20:43] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:20:43] [Server thread/INFO]: bench00 left the game
+[20:20:46] [Server thread/INFO]: bench00[/127.0.0.1:55315] logged in with entity id 9934 at (13832.5, 70.0, 8.5)
+[20:20:46] [Server thread/INFO]: bench00 joined the game
+[20:20:48] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:20:48] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:20:48] [Server thread/INFO]: bench00 left the game
+[20:20:50] [Server thread/INFO]: bench00[/127.0.0.1:46655] logged in with entity id 10070 at (13832.5, 70.0, 8.5)
+[20:20:50] [Server thread/INFO]: bench00 joined the game
+[20:20:52] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:20:52] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:20:52] [Server thread/INFO]: bench00 left the game
+[20:20:55] [Server thread/INFO]: bench00[/127.0.0.1:50057] logged in with entity id 10205 at (13832.5, 70.0, 8.5)
+[20:20:55] [Server thread/INFO]: bench00 joined the game
+[20:20:57] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:20:57] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:20:57] [Server thread/INFO]: bench00 left the game
+[20:20:59] [Server thread/INFO]: bench00[/127.0.0.1:55053] logged in with entity id 10340 at (13832.5, 70.0, 8.5)
+[20:20:59] [Server thread/INFO]: bench00 joined the game
+[20:21:01] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:21:01] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:21:01] [Server thread/INFO]: bench00 left the game
+[20:21:04] [Server thread/INFO]: bench00[/127.0.0.1:51677] logged in with entity id 10476 at (13832.5, 70.0, 8.5)
+[20:21:04] [Server thread/INFO]: bench00 joined the game
+[20:21:06] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:21:06] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:21:06] [Server thread/INFO]: bench00 left the game
+[20:21:09] [Server thread/INFO]: bench00[/127.0.0.1:58813] logged in with entity id 10612 at (13832.5, 70.0, 8.5)
+[20:21:09] [Server thread/INFO]: bench00 joined the game
+[20:21:11] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:21:11] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:21:11] [Server thread/INFO]: bench00 left the game
+[20:21:14] [Server thread/INFO]: bench00[/127.0.0.1:53861] logged in with entity id 10747 at (13832.5, 70.0, 8.5)
+[20:21:14] [Server thread/INFO]: bench00 joined the game
+[20:21:16] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:21:16] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:21:16] [Server thread/INFO]: bench00 left the game
+[20:21:18] [Server thread/INFO]: bench00[/127.0.0.1:58591] logged in with entity id 10883 at (13832.5, 70.0, 8.5)
+[20:21:18] [Server thread/INFO]: bench00 joined the game
+[20:21:20] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:21:20] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:21:20] [Server thread/INFO]: bench00 left the game
+[20:21:23] [Server thread/INFO]: bench00[/127.0.0.1:60535] logged in with entity id 11018 at (13832.5, 70.0, 8.5)
+[20:21:23] [Server thread/INFO]: bench00 joined the game
+[20:21:25] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:21:25] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:21:25] [Server thread/INFO]: bench00 left the game
+[20:21:28] [Server thread/INFO]: bench00[/127.0.0.1:49739] logged in with entity id 11153 at (13832.5, 70.0, 8.5)
+[20:21:28] [Server thread/INFO]: bench00 joined the game
+[20:21:30] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:21:30] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:21:30] [Server thread/INFO]: bench00 left the game
+[20:21:33] [Server thread/INFO]: bench00[/127.0.0.1:50647] logged in with entity id 11288 at (13832.5, 70.0, 8.5)
+[20:21:33] [Server thread/INFO]: bench00 joined the game
+[20:21:35] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:21:35] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:21:35] [Server thread/INFO]: bench00 left the game
+[20:21:38] [Server thread/INFO]: bench00[/127.0.0.1:54211] logged in with entity id 11423 at (13832.5, 70.0, 8.5)
+[20:21:38] [Server thread/INFO]: bench00 joined the game
+[20:21:40] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:21:40] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:21:40] [Server thread/INFO]: bench00 left the game
+[20:21:42] [Server thread/INFO]: bench00[/127.0.0.1:39773] logged in with entity id 11558 at (13832.5, 70.0, 8.5)
+[20:21:42] [Server thread/INFO]: bench00 joined the game
+[20:21:44] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:21:44] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:21:44] [Server thread/INFO]: bench00 left the game
+[20:21:47] [Server thread/INFO]: bench00[/127.0.0.1:42283] logged in with entity id 11693 at (13832.5, 70.0, 8.5)
+[20:21:47] [Server thread/INFO]: bench00 joined the game
+[20:21:49] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:21:49] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:21:49] [Server thread/INFO]: bench00 left the game
+[20:21:51] [Server thread/INFO]: bench00[/127.0.0.1:46243] logged in with entity id 11828 at (13832.5, 70.0, 8.5)
+[20:21:51] [Server thread/INFO]: bench00 joined the game
+[20:21:53] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:21:53] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:21:53] [Server thread/INFO]: bench00 left the game
+[20:21:56] [Server thread/INFO]: bench00[/127.0.0.1:41699] logged in with entity id 11963 at (13832.5, 70.0, 8.5)
+[20:21:56] [Server thread/INFO]: bench00 joined the game
+[20:21:58] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:21:58] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:21:58] [Server thread/INFO]: bench00 left the game
+[20:22:00] [Server thread/INFO]: bench00[/127.0.0.1:43363] logged in with entity id 12099 at (13832.5, 70.0, 8.5)
+[20:22:00] [Server thread/INFO]: bench00 joined the game
+[20:22:02] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:22:02] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:22:02] [Server thread/INFO]: bench00 left the game
+[20:22:05] [Server thread/INFO]: bench00[/127.0.0.1:37975] logged in with entity id 12234 at (13832.5, 70.0, 8.5)
+[20:22:05] [Server thread/INFO]: bench00 joined the game
+[20:22:07] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:22:07] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:22:07] [Server thread/INFO]: bench00 left the game
+[20:22:09] [Server thread/INFO]: bench00[/127.0.0.1:41459] logged in with entity id 12369 at (13832.5, 70.0, 8.5)
+[20:22:09] [Server thread/INFO]: bench00 joined the game
+[20:22:12] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:22:12] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:22:12] [Server thread/INFO]: bench00 left the game
+[20:22:14] [Server thread/INFO]: bench00[/127.0.0.1:53967] logged in with entity id 12504 at (13832.5, 70.0, 8.5)
+[20:22:14] [Server thread/INFO]: bench00 joined the game
+[20:22:16] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:22:16] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:22:16] [Server thread/INFO]: bench00 left the game
+[20:22:19] [Server thread/INFO]: bench00[/127.0.0.1:53345] logged in with entity id 12640 at (13832.5, 70.0, 8.5)
+[20:22:19] [Server thread/INFO]: bench00 joined the game
+[20:22:21] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:22:21] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:22:21] [Server thread/INFO]: bench00 left the game
+[20:22:23] [Server thread/INFO]: bench00[/127.0.0.1:34751] logged in with entity id 12775 at (13832.5, 70.0, 8.5)
+[20:22:23] [Server thread/INFO]: bench00 joined the game
+[20:22:26] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:22:26] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:22:26] [Server thread/INFO]: bench00 left the game
+[20:22:28] [Server thread/INFO]: bench00[/127.0.0.1:39911] logged in with entity id 12910 at (13832.5, 70.0, 8.5)
+[20:22:28] [Server thread/INFO]: bench00 joined the game
+[20:22:30] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:22:30] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:22:30] [Server thread/INFO]: bench00 left the game
+[20:22:33] [Server thread/INFO]: bench00[/127.0.0.1:56635] logged in with entity id 13045 at (13832.5, 70.0, 8.5)
+[20:22:33] [Server thread/INFO]: bench00 joined the game
+[20:22:35] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:22:35] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:22:35] [Server thread/INFO]: bench00 left the game
+[20:22:38] [Server thread/INFO]: bench00[/127.0.0.1:58295] logged in with entity id 13180 at (13832.5, 70.0, 8.5)
+[20:22:38] [Server thread/INFO]: bench00 joined the game
+[20:22:40] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:22:40] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:22:40] [Server thread/INFO]: bench00 left the game
+[20:22:42] [Server thread/INFO]: bench00[/127.0.0.1:57725] logged in with entity id 13314 at (13832.5, 70.0, 8.5)
+[20:22:42] [Server thread/INFO]: bench00 joined the game
+[20:22:44] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:22:44] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:22:44] [Server thread/INFO]: bench00 left the game
+[20:22:46] [Server thread/INFO]: bench00[/127.0.0.1:34597] logged in with entity id 13448 at (13832.5, 70.0, 8.5)
+[20:22:46] [Server thread/INFO]: bench00 joined the game
+[20:22:48] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:22:48] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:22:48] [Server thread/INFO]: bench00 left the game
+[20:22:51] [Server thread/INFO]: bench00[/127.0.0.1:44229] logged in with entity id 13582 at (13832.5, 70.0, 8.5)
+[20:22:51] [Server thread/INFO]: bench00 joined the game
+[20:22:53] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:22:53] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:22:53] [Server thread/INFO]: bench00 left the game
+[20:22:56] [Server thread/INFO]: bench00[/127.0.0.1:58183] logged in with entity id 13716 at (13832.5, 70.0, 8.5)
+[20:22:56] [Server thread/INFO]: bench00 joined the game
+[20:22:58] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:22:58] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:22:58] [Server thread/INFO]: bench00 left the game
+[20:23:01] [Server thread/INFO]: bench00[/127.0.0.1:57801] logged in with entity id 13850 at (13832.5, 70.0, 8.5)
+[20:23:01] [Server thread/INFO]: bench00 joined the game
+[20:23:03] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:23:03] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:23:03] [Server thread/INFO]: bench00 left the game
+[20:23:05] [Server thread/INFO]: bench00[/127.0.0.1:41699] logged in with entity id 13984 at (13832.5, 70.0, 8.5)
+[20:23:05] [Server thread/INFO]: bench00 joined the game
+[20:23:07] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:23:07] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:23:07] [Server thread/INFO]: bench00 left the game
+[20:23:09] [Server thread/INFO]: bench00[/127.0.0.1:56277] logged in with entity id 14118 at (13832.5, 70.0, 8.5)
+[20:23:09] [Server thread/INFO]: bench00 joined the game
+[20:23:12] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:23:12] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:23:12] [Server thread/INFO]: bench00 left the game
+[20:23:14] [Server thread/INFO]: bench00[/127.0.0.1:44445] logged in with entity id 14252 at (13832.5, 70.0, 8.5)
+[20:23:14] [Server thread/INFO]: bench00 joined the game
+[20:23:16] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:23:16] [Server thread/INFO]: bench00 left the game
+[20:23:16] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:23:16] [Server thread/WARN]: handleDisconnection() called twice
+[20:23:18] [Server thread/INFO]: bench00[/127.0.0.1:58233] logged in with entity id 14386 at (13832.5, 70.0, 8.5)
+[20:23:18] [Server thread/INFO]: bench00 joined the game
+[20:23:20] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:23:20] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:23:20] [Server thread/INFO]: bench00 left the game
+[20:23:22] [Server thread/INFO]: bench00[/127.0.0.1:53203] logged in with entity id 14520 at (13832.5, 70.0, 8.5)
+[20:23:22] [Server thread/INFO]: bench00 joined the game
+[20:23:24] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:23:24] [Server thread/INFO]: bench00 left the game
+[20:23:24] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:23:24] [Server thread/WARN]: handleDisconnection() called twice
+[20:23:27] [Server thread/INFO]: bench00[/127.0.0.1:44573] logged in with entity id 14655 at (13832.5, 70.0, 8.5)
+[20:23:27] [Server thread/INFO]: bench00 joined the game
+[20:23:29] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:23:29] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:23:29] [Server thread/INFO]: bench00 left the game
+[20:23:31] [Server thread/INFO]: bench00[/127.0.0.1:50353] logged in with entity id 14790 at (13832.5, 70.0, 8.5)
+[20:23:31] [Server thread/INFO]: bench00 joined the game
+[20:23:33] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:23:34] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:23:34] [Server thread/INFO]: bench00 left the game
+[20:23:36] [Server thread/INFO]: bench00[/127.0.0.1:39269] logged in with entity id 14924 at (13832.5, 70.0, 8.5)
+[20:23:36] [Server thread/INFO]: bench00 joined the game
+[20:23:38] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:23:38] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:23:38] [Server thread/INFO]: bench00 left the game
+[20:23:40] [Server thread/INFO]: bench00[/127.0.0.1:32811] logged in with entity id 15058 at (13832.5, 70.0, 8.5)
+[20:23:40] [Server thread/INFO]: bench00 joined the game
+[20:23:42] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:23:42] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:23:42] [Server thread/INFO]: bench00 left the game
+[20:23:45] [Server thread/INFO]: bench00[/127.0.0.1:40767] logged in with entity id 15192 at (13832.5, 70.0, 8.5)
+[20:23:45] [Server thread/INFO]: bench00 joined the game
+[20:23:47] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:23:47] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:23:47] [Server thread/INFO]: bench00 left the game
+[20:23:49] [Server thread/INFO]: bench00[/127.0.0.1:52905] logged in with entity id 15326 at (13832.5, 70.0, 8.5)
+[20:23:49] [Server thread/INFO]: bench00 joined the game
+[20:23:51] [Server thread/INFO]: [Rcon: Kicked bench00: bench reconnect]
+[20:23:51] [Server thread/INFO]: bench00 lost connection: bench reconnect
+[20:23:51] [Server thread/INFO]: bench00 left the game
+[20:23:53] [Server thread/INFO]: bench00[/127.0.0.1:58283] logged in with entity id 15460 at (13832.5, 70.0, 8.5)
+[20:23:53] [Server thread/INFO]: bench00 joined the game
+[20:23:55] [RCON Client /127.0.0.1 #3/INFO]: Thread RCON Client /127.0.0.1 shutting down
+[20:23:56] [Server thread/INFO]: bench00 lost connection: Disconnected
+[20:23:56] [Server thread/INFO]: bench00 left the game
+[20:23:56] [RCON Listener #1/INFO]: Thread RCON Client /127.0.0.1 started
+[20:23:56] [Server thread/INFO]: [Rcon: Stopping the server]
+[20:23:56] [RCON Client /127.0.0.1 #4/INFO]: Thread RCON Client /127.0.0.1 shutting down
+[20:23:56] [Server thread/INFO]: Stopping server
+[20:23:56] [Server thread/INFO]: Saving players
+[20:23:56] [Server thread/INFO]: Saving worlds
+[20:23:56] [Server thread/INFO]: Saving chunks for level 'ServerLevel[world]'/minecraft:overworld
+[20:23:56] [Server thread/INFO]: Saving chunks for level 'ServerLevel[world]'/minecraft:the_nether
+[20:23:56] [Server thread/INFO]: Saving chunks for level 'ServerLevel[world]'/minecraft:the_end
+[20:23:56] [Server thread/INFO]: ThreadedAnvilChunkStorage (world): All chunks are saved
+[20:23:56] [Server thread/INFO]: ThreadedAnvilChunkStorage (DIM-1): All chunks are saved
+[20:23:56] [Server thread/INFO]: ThreadedAnvilChunkStorage (DIM1): All chunks are saved
+[20:23:56] [Server thread/INFO]: ThreadedAnvilChunkStorage: All dimensions are saved
+[20:23:56] [Server thread/INFO]: Thread RCON Listener stopped

@@ -253,6 +253,287 @@ def micro_section(trees_dir):
     )
 
 
+# ---- the ZenithProxy comparison (run.sh step zenith) ----
+
+ZROWS = ["plain", "proxy", "zenith-java", "zenith-native"]
+ZTITLES = {
+    "plain": "Dripleaf bot",
+    "proxy": "Dripleaf bot + passthrough proxy",
+    "zenith-java": "ZenithProxy (JVM)",
+    "zenith-native": "ZenithProxy (native)",
+    "direct": "no proxy (client joins the server)",
+}
+AROWS = ["direct", "proxy", "zenith-java", "zenith-native"]
+
+
+def load_zenith():
+    runs = {}
+    for f in sorted(glob.glob(os.path.join(raw, "steady-*-n*-r*.json"))):
+        base = os.path.basename(f)[len("steady-"):-len(".json")]
+        row, n, rep = base.rsplit("-", 2)
+        d = json.load(open(f))
+        ef = f[:-5] + ".exit"
+        d["_exit"] = open(ef).read().strip() if os.path.exists(ef) else "?"
+        runs.setdefault((row, int(n[1:])), []).append(d)
+    for v in runs.values():
+        v.sort(key=lambda d: d["rep"])
+    return runs
+
+
+def load_attach():
+    runs = {}
+    for f in sorted(glob.glob(os.path.join(raw, "attach-*-r*.json"))):
+        if f.endswith(".bot.json"):
+            continue
+        base = os.path.basename(f)[len("attach-"):-len(".json")]
+        row, rep = base.rsplit("-", 1)
+        d = json.load(open(f))
+        runs.setdefault(row, []).append(d)
+    for v in runs.values():
+        v.sort(key=lambda d: d["rep"])
+    return runs
+
+
+def zcell(runs, key, fn, kind):
+    ds = runs.get(key, [])
+    if not ds:
+        return "not run"
+    out = []
+    for d in ds:
+        try:
+            v = fn(d)
+        except (KeyError, TypeError, ZeroDivisionError, statistics.StatisticsError):
+            v = None
+        out.append(fmt(v, kind))
+    return " / ".join(out)
+
+
+def ph(name, field, per_account=False):
+    def f(d):
+        v = d["phases"][name][field]
+        return v / d["n"] if per_account else v
+    return f
+
+
+def median_rejoin(d):
+    return statistics.median(d["phases"]["reconnect"]["rejoin_seconds"])
+
+
+def heap(name):
+    def f(d):
+        h = d["phases"][name].get("jvm_heap")
+        return h["after_gc_mib"] * MIB if h else None
+    return f
+
+
+def zenith_steady(runs, n):
+    m = [
+        ("RSS at the end of idle, MiB", ph("idle", "rss_end"), "mib"),
+        ("RSS, highest while moving, MiB", ph("move", "rss_max"), "mib"),
+        ("RSS 30 s after moving, MiB", ph("after_move", "rss_end"), "mib"),
+        ("RSS after the reconnect loop, MiB", ph("reconnect", "rss_end"), "mib"),
+    ]
+    if n > 1:
+        m.append(("RSS 30 s after moving, per account, MiB", ph("after_move", "rss_end", True), "mib"))
+    m += [
+        ("JVM heap after the last GC, after moving, MiB", heap("after_move"), "mib"),
+        ("CPU idle, ms per account per s", ph("idle", "cpu_ms_per_bot_per_s"), "ms"),
+        ("CPU moving, ms per account per s", ph("move", "cpu_ms_per_bot_per_s"), "ms"),
+        ("CPU after moving, ms per account per s", ph("after_move", "cpu_ms_per_bot_per_s"), "ms"),
+        ("CPU in the reconnect loop, ms per account per s", ph("reconnect", "cpu_ms_per_bot_per_s"), "ms"),
+        ("reconnect cycles done", ph("reconnect", "cycles_done"), "int"),
+        ("rejoin time, median, s (kick to all listed again)", median_rejoin, "s"),
+        ("threads (all processes)", ph("after_move", "threads"), "int"),
+        ("processes", lambda d: d.get("processes", 1), "int"),
+        ("finished all phases", lambda d: "yes" if d.get("complete") else "NO (exit %s)" % d["_exit"], "str"),
+    ]
+    rows = [[label] + [zcell(runs, (r, n), fn, kind) for r in ZROWS] for label, fn, kind in m]
+    return table(["measure"] + [ZTITLES[r] for r in ZROWS], rows)
+
+
+def zenith_more(runs, n_big):
+    """(N - 1 account) / (N - 1) per repeat for a few measures."""
+    m = [
+        ("RSS 30 s after moving, MiB", ph("after_move", "rss_end"), "mib"),
+        ("RSS, highest while moving, MiB", ph("move", "rss_max"), "mib"),
+        ("CPU moving, ms per s", lambda d: d["phases"]["move"]["cpu_cores"] * 1000, "ms"),
+    ]
+    rows = []
+    for label, fn, kind in m:
+        r = [label]
+        for row in ZROWS:
+            big, one = runs.get((row, n_big), []), runs.get((row, 1), [])
+            vals = []
+            for d1, d2 in zip(one, big):
+                try:
+                    vals.append(fmt((fn(d2) - fn(d1)) / (n_big - 1), kind))
+                except (KeyError, TypeError):
+                    vals.append("-")
+            r.append(" / ".join(vals) or "not run")
+        rows.append(r)
+    return table(["one more account"] + [ZTITLES[r] for r in ZROWS], rows)
+
+
+def cycles_of(d, ok_only=True):
+    return [c for c in d.get("cycles", []) if not ok_only or not c.get("error")]
+
+
+def amed(fn, skip_first=False):
+    def f(d):
+        cs = cycles_of(d)
+        if skip_first:
+            cs = [c for c in cs if c["cycle"] > 1]
+        vals = [fn(c) for c in cs if fn(c) is not None]
+        return statistics.median(vals) if vals else None
+    return f
+
+
+def first_cycle(fn):
+    def f(d):
+        cs = [c for c in d.get("cycles", []) if c["cycle"] == 1 and not c.get("error")]
+        return fn(cs[0]) if cs else None
+    return f
+
+
+def attach_table(runs):
+    def ms(k):
+        return lambda c: c["ms"].get(k)
+
+    def proxy_rss_growth(d):
+        cs = d.get("cycles", [])
+        if not cs or not d.get("pids"):
+            return None
+        return cs[-1]["proxy"]["rss_after"] - cs[0]["proxy"]["rss_before"]
+
+    def proxy_field(k, which):
+        def f(d):
+            cs = d.get("cycles", [])
+            if not cs or not d.get("pids"):
+                return None
+            return (cs[0] if which == "first" else cs[-1])["proxy"][k]
+        return f
+
+    def peak(d):
+        cs = d.get("cycles", [])
+        if not cs or not d.get("pids"):
+            return None
+        return max(c["proxy"]["rss_peak_attached"] for c in cs)
+
+    def count(pred):
+        return lambda d: sum(1 for c in d.get("cycles", []) if pred(c))
+
+    def count_acct(pred):
+        # nothing to compare when the client joins as itself
+        return lambda d: None if not d.get("account") else sum(1 for c in d.get("cycles", []) if pred(c))
+
+    m = [
+        ("cycles without an error (of %s)" % "/".join(str(len(d.get("cycles", []))) for d in next(iter(runs.values()), [])),
+         count(lambda c: not c.get("error")), "int"),
+        ("connect to in play (game login packet), ms, median", amed(ms("play")), "ms0"),
+        ("connect to own position, ms, median", amed(ms("position")), "ms0"),
+        ("connect to first chunk, ms, median", amed(ms("first_chunk")), "ms0"),
+        ("connect to last chunk of the view, ms, median", amed(ms("last_chunk")), "ms0"),
+        ("the same, first cycle only, ms", first_cycle(ms("last_chunk")), "ms0"),
+        ("the same, cycles 2 and later, median, ms", amed(ms("last_chunk"), True), "ms0"),
+        ("chunks received, median", amed(lambda c: c["chunks"]["unique"]), "int"),
+        ("of them in the 15 x 15 square around the player, median", amed(lambda c: c["chunks"]["in_view"]), "int"),
+        ("chunks received twice, total", lambda d: sum(c["chunks"]["packets"] - c["chunks"]["unique"] for c in cycles_of(d)), "int"),
+        ("KiB received up to the view loaded, median", amed(lambda c: c["bytes"].get("to_view_loaded")), "kib"),
+        ("KiB received in login and configuration, median", amed(lambda c: c["bytes"].get("login_config")), "kib"),
+        ("position matches the server's (cycles)", count_acct(lambda c: c["position"]["delta"] is not None and c["position"]["delta"] < 0.01), "int"),
+        ("inventory slots match (cycles)", count_acct(lambda c: c["inventory"]["ok"] is True), "int"),
+        ("account still online 10 s after the client left (cycles)", count_acct(lambda c: c["account_online_after"] is True), "int"),
+        ("cycles with a \"world refresh skipped\" notice", count(lambda c: any("refresh skipped" in t for t in c.get("chat", []))), "int"),
+        ("proxy CPU while attached, s per cycle, median", amed(lambda c: c["proxy"]["cpu_attached_s"]), "ms"),
+        ("proxy CPU in the 10 s after, s per cycle, median", amed(lambda c: c["proxy"]["cpu_after_s"]), "ms"),
+        ("proxy RSS before the first attach, MiB", proxy_field("rss_before", "first"), "mib"),
+        ("proxy RSS, highest while attached, MiB", peak, "mib"),
+        ("proxy RSS after the last detach, MiB", proxy_field("rss_after", "last"), "mib"),
+        ("proxy RSS growth over all cycles, MiB", proxy_rss_growth, "mib"),
+    ]
+    rows = []
+    for label, fn, kind in m:
+        r = [label]
+        for row in AROWS:
+            ds = runs.get(row, [])
+            if not ds:
+                r.append("not run")
+                continue
+            vals = []
+            for d in ds:
+                try:
+                    v = fn(d)
+                except (KeyError, TypeError, statistics.StatisticsError):
+                    v = None
+                vals.append("-" if v is None else ("%.0f" % v if kind == "ms0" else fmt(v, kind)))
+            r.append(" / ".join(vals))
+        rows.append(r)
+    return table(["measure"] + [ZTITLES[r] for r in AROWS], rows)
+
+
+def zenith_section(machine):
+    runs = load_zenith()
+    att = load_attach()
+    if not runs and not att:
+        return ""
+    out = ["## ZenithProxy comparison", ""]
+    out.append("One account is the unit. Dripleaf runs every account in one process; ZenithProxy runs one "
+               "process per account, so its numbers are summed over its processes. Memory is resident memory "
+               "(RSS) of the processes from `/proc`, CPU is user plus system time. Each cell shows both repeats "
+               "(`run 1 / run 2`). Every run is in a network namespace that has only loopback.")
+    out.append("")
+    out.append("- ZenithProxy %s; JVM build on %s with the flags of its launcher (`-Xmx300M`, G1); native "
+               "build with `-Xmx225M`" % (machine.get("zenith", "?"), machine.get("java_zenith", "?")))
+    out.append("- Dripleaf: the bench binary on the dripleaf tree (`%s`); the proxy row adds Dripleaf's "
+               "passthrough proxy (`dripleaf-proxy`) with an attach listener per account" % machine.get("rev_dripleaf", "?"))
+    out.append("")
+    ns = sorted({n for (_, n) in runs})
+    for n in ns:
+        out.append("### Steady state, %d account%s" % (n, "" if n == 1 else "s"))
+        out.append("")
+        out.append(zenith_steady(runs, n))
+        out.append("")
+    if len(ns) > 1:
+        out.append("### Cost of one more account")
+        out.append("")
+        out.append("(value at %d accounts - value at 1) / %d, per repeat." % (ns[-1], ns[-1] - 1))
+        out.append("")
+        out.append(zenith_more(runs, ns[-1]))
+        out.append("")
+    if att:
+        out.append("### Passthrough handover (attach)")
+        out.append("")
+        out.append("A scripted 1.21.4 client joins the proxy while the account stands in the world, waits until "
+                   "no new chunk came for 2 s, stays 5 s, and leaves; then 10 s of watching. Times are from the "
+                   "start of the TCP connect. Medians over the cycles of each repeat. The first column is the "
+                   "same client joining the server itself, as a reference for what vanilla sends.")
+        out.append("")
+        out.append(attach_table(att))
+        out.append("")
+        errs = []
+        for row, ds in sorted(att.items()):
+            for d in ds:
+                for c in d.get("cycles", []):
+                    if c.get("error"):
+                        errs.append("- attach %s, run %d, cycle %d: %s" % (row, d["rep"], c["cycle"], c["error"]))
+        if errs:
+            out.append("Attach errors:")
+            out.append("")
+            out += errs
+            out.append("")
+    fails = []
+    for (row, n), ds in sorted(runs.items()):
+        for d in ds:
+            for f in d.get("failures", []):
+                fails.append("- %s, %d accounts, run %d: %s" % (row, n, d["rep"], f))
+    if fails:
+        out.append("Failures in the comparison runs:")
+        out.append("")
+        out += fails
+        out.append("")
+    return "\n".join(out)
+
+
 def main():
     runs = load_runs()
     n_big = max([n for (_, n) in runs] or [20])
@@ -374,6 +655,10 @@ def main():
                     fails.append("- %s, %d bots, run %d: the server disconnected a bot %d times: %s" % (b, n, d["rep"], v, k))
             for f in d.get("library_notes", []):
                 fails.append("- %s, %d bots, run %d (library): %s" % (b, n, d["rep"], f))
+    z = zenith_section(machine)
+    if z:
+        out.append(z)
+
     out.append("## Failures and errors seen")
     out.append("")
     out.append("\n".join(fails) if fails else "None.")

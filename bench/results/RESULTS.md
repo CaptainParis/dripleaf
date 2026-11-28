@@ -167,6 +167,91 @@ Bench sources compared between trees:
 - checks (`azalea/benches/checks.rs`): same source in all present trees; missing in upstream-1.21.4
 
 
+## ZenithProxy comparison
+
+One account is the unit. Dripleaf runs every account in one process; ZenithProxy runs one process per account, so its numbers are summed over its processes. Memory is resident memory (RSS) of the processes from `/proc`, CPU is user plus system time. Each cell shows both repeats (`run 1 / run 2`). Every run is in a network namespace that has only loopback.
+
+- ZenithProxy 3.8.2 (java.1.21.4 and linux.1.21.4 builds); JVM build on openjdk version "21.0.12.1" 2026-08-18 with the flags of its launcher (`-Xmx300M`, G1); native build with `-Xmx225M`
+- Dripleaf: the bench binary on the dripleaf tree (`265ad13f`); the proxy row adds Dripleaf's passthrough proxy (`dripleaf-proxy`) with an attach listener per account
+
+### Steady state, 1 account
+
+| measure | Dripleaf bot | Dripleaf bot + passthrough proxy | ZenithProxy (JVM) | ZenithProxy (native) |
+|---|---|---|---|---|
+| RSS at the end of idle, MiB | 39.7 / 39.9 | 41.3 / 41.0 | 292.9 / 290.5 | 180.3 / 183.1 |
+| RSS, highest while moving, MiB | 99.8 / 91.2 | 112.0 / 99.2 | 327.8 / 313.0 | 190.5 / 179.2 |
+| RSS 30 s after moving, MiB | 99.6 / 91.4 | 112.1 / 99.4 | 304.6 / 297.8 | 179.7 / 175.7 |
+| RSS after the reconnect loop, MiB | 113.1 / 112.0 | 114.7 / 107.7 | 326.1 / 348.1 | 180.1 / 186.0 |
+| JVM heap after the last GC, after moving, MiB | - / - | - / - | 88.0 / 89.0 | - / - |
+| CPU idle, ms per account per s | 64.67 / 46.83 | 50.00 / 46.33 | 41.33 / 42.67 | 22.83 / 22.50 |
+| CPU moving, ms per account per s | 50.90 / 46.07 | 59.15 / 55.65 | 65.39 / 63.06 | 25.74 / 26.49 |
+| CPU after moving, ms per account per s | 45.00 / 59.67 | 54.67 / 50.00 | 32.67 / 29.67 | 21.00 / 22.00 |
+| CPU in the reconnect loop, ms per account per s | 61.55 / 52.49 | 59.66 / 56.26 | 52.80 / 56.38 | 15.42 / 15.74 |
+| reconnect cycles done | 100 / 100 | 100 / 100 | 100 / 100 | 100 / 100 |
+| rejoin time, median, s (kick to all listed again) | 1.2 / 1.2 | 1.2 / 1.2 | 2.6 / 2.6 | 2.5 / 2.6 |
+| threads (all processes) | 67 / 67 | 70 / 70 | 60 / 63 | 17 / 17 |
+| processes | 1 / 1 | 1 / 1 | 1 / 1 | 1 / 1 |
+| finished all phases | yes / yes | yes / yes | yes / yes | yes / yes |
+
+### Steady state, 5 accounts
+
+| measure | Dripleaf bot | Dripleaf bot + passthrough proxy | ZenithProxy (JVM) | ZenithProxy (native) |
+|---|---|---|---|---|
+| RSS at the end of idle, MiB | 46.1 / 45.4 | 101.1 / 101.3 | 1513.2 / 1525.4 | 919.1 / 921.9 |
+| RSS, highest while moving, MiB | 203.6 / 189.2 | 261.9 / 315.9 | 1582.6 / 1591.4 | 922.7 / 924.4 |
+| RSS 30 s after moving, MiB | 203.4 / 189.2 | 258.7 / 315.6 | 1532.4 / 1518.4 | 882.3 / 879.2 |
+| RSS after the reconnect loop, MiB | 227.3 / 242.1 | 237.0 / 321.4 | 1633.1 / 1609.3 | 897.6 / 909.7 |
+| RSS 30 s after moving, per account, MiB | 40.7 / 37.8 | 51.7 / 63.1 | 306.5 / 303.7 | 176.5 / 175.8 |
+| JVM heap after the last GC, after moving, MiB | - / - | - / - | 445.0 / 439.0 | - / - |
+| CPU idle, ms per account per s | 10.33 / 9.70 | 79.40 / 32.43 | 38.57 / 38.67 | 22.37 / 21.90 |
+| CPU moving, ms per account per s | 19.56 / 14.96 | 85.86 / 38.96 | 64.72 / 65.94 | 24.88 / 24.47 |
+| CPU after moving, ms per account per s | 24.00 / 10.80 | 54.13 / 32.67 | 30.47 / 30.87 | 20.87 / 21.07 |
+| CPU in the reconnect loop, ms per account per s | 26.69 / 18.77 | 81.44 / 46.09 | 67.19 / 59.71 | 15.80 / 14.84 |
+| reconnect cycles done | 30 / 30 | 30 / 30 | 30 / 30 | 30 / 30 |
+| rejoin time, median, s (kick to all listed again) | 1.2 / 1.2 | 1.3 / 1.2 | 3.0 / 3.0 | 2.9 / 3.0 |
+| threads (all processes) | 67 / 67 | 74 / 74 | 311 / 309 | 85 / 85 |
+| processes | 1 / 1 | 1 / 1 | 5 / 5 | 5 / 5 |
+| finished all phases | yes / yes | yes / yes | yes / yes | yes / yes |
+
+### Cost of one more account
+
+(value at 5 accounts - value at 1) / 4, per repeat.
+
+| one more account | Dripleaf bot | Dripleaf bot + passthrough proxy | ZenithProxy (JVM) | ZenithProxy (native) |
+|---|---|---|---|---|
+| RSS 30 s after moving, MiB | 25.9 / 24.5 | 36.7 / 54.1 | 306.9 / 305.1 | 175.7 / 175.9 |
+| RSS, highest while moving, MiB | 25.9 / 24.5 | 37.5 / 54.2 | 313.7 / 319.6 | 183.1 / 186.3 |
+| CPU moving, ms per s | 11.73 / 7.18 | 92.54 / 34.78 | 64.55 / 66.66 | 24.66 / 23.96 |
+
+### Passthrough handover (attach)
+
+A scripted 1.21.4 client joins the proxy while the account stands in the world, waits until no new chunk came for 2 s, stays 5 s, and leaves; then 10 s of watching. Times are from the start of the TCP connect. Medians over the cycles of each repeat. The first column is the same client joining the server itself, as a reference for what vanilla sends.
+
+| measure | no proxy (client joins the server) | Dripleaf bot + passthrough proxy | ZenithProxy (JVM) | ZenithProxy (native) |
+|---|---|---|---|---|
+| cycles without an error (of 10/10) | 10 / 10 | 10 / 10 | 10 / 10 | 10 / 10 |
+| connect to in play (game login packet), ms, median | 41 / 38 | 67 / 61 | 4 / 5 | 2 / 3 |
+| connect to own position, ms, median | 42 / 39 | 69 / 63 | 48 / 51 | 45 / 48 |
+| connect to first chunk, ms, median | 88 / 83 | 69 / 63 | 48 / 51 | 45 / 48 |
+| connect to last chunk of the view, ms, median | 325 / 321 | 168 / 164 | 57 / 59 | 53 / 56 |
+| the same, first cycle only, ms | 5870 / 5486 | 2646 / 2067 | 137 / 175 | 65 / 67 |
+| the same, cycles 2 and later, median, ms | 319 / 315 | 167 / 164 | 56 / 59 | 53 / 56 |
+| chunks received, median | 265 / 265 | 265 / 265 | 265 / 265 | 265 / 265 |
+| of them in the 15 x 15 square around the player, median | 221 / 221 | 221 / 221 | 221 / 221 | 221 / 221 |
+| chunks received twice, total | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| KiB received up to the view loaded, median | 1391.1 / 1392.1 | 1452.8 / 1455.1 | 1389.0 / 1387.0 | 1402.1 / 1399.9 |
+| KiB received in login and configuration, median | 13.9 / 13.9 | 22.4 / 22.4 | 22.5 / 22.4 | 22.5 / 22.5 |
+| position matches the server's (cycles) | - / - | 10 / 10 | 10 / 10 | 10 / 10 |
+| inventory slots match (cycles) | - / - | 10 / 10 | 10 / 10 | 10 / 10 |
+| account still online 10 s after the client left (cycles) | - / - | 10 / 10 | 10 / 10 | 10 / 10 |
+| cycles with a "world refresh skipped" notice | 0 / 0 | 7 / 7 | 0 / 0 | 0 / 0 |
+| proxy CPU while attached, s per cycle, median | 0.00 / 0.00 | 0.29 / 0.33 | 0.33 / 0.37 | 0.21 / 0.23 |
+| proxy CPU in the 10 s after, s per cycle, median | 0.00 / 0.00 | 0.36 / 0.37 | 0.28 / 0.33 | 0.22 / 0.23 |
+| proxy RSS before the first attach, MiB | - / - | 40.6 / 41.7 | 412.9 / 425.9 | 180.9 / 179.7 |
+| proxy RSS, highest while attached, MiB | - / - | 57.6 / 58.5 | 430.2 / 449.4 | 227.9 / 223.6 |
+| proxy RSS after the last detach, MiB | - / - | 56.7 / 57.5 | 366.0 / 375.7 | 227.7 / 223.4 |
+| proxy RSS growth over all cycles, MiB | - / - | 16.1 / 15.8 | -46.9 / -50.2 | 46.8 / 43.7 |
+
 ## Failures and errors seen
 
 - upstream-1.21.4, 20 bots, run 1: the server disconnected a bot 3639 times: bad packet from the bot: Packet play/serverbound/minecraft:bundle_item_selected (ahu) was larger than I expected, found 22 bytes extra whilst reading packet serverbo
@@ -275,3 +360,134 @@ may have run at the same time.
   own benches use each tree's own Cargo profile; the shared benches use the
   bench crate's profile for all three.
 
+## Notes on the ZenithProxy comparison
+
+### What the rows are
+
+- **Dripleaf bot**: the server bench binary (dripleaf build), every account in
+  one process and one app.
+- **Dripleaf bot + passthrough proxy**: the same binary with Dripleaf's
+  passthrough proxy (`dripleaf-proxy`): an attach listener per account and the
+  proxy's plugin on every bot. The proxy keeps one plugin per app, so here
+  every account runs in an app of its own (one Bevy world and schedule loop
+  each), all in one process. With nobody attached the proxy itself does little
+  (see the 1-account table); most of the extra cost at 5 accounts is the extra
+  apps, not the proxy. The bench binary tells the proxy when its bot is in
+  play, the way a host process does; nothing else of a host runs.
+- **ZenithProxy (JVM)** and **(native)**: release 3.8.2 for 1.21.4, one
+  process per account, configured as a plain local proxy (`bench/zenith/`).
+  The JVM build ran on Java 21 with the flags of Zenith's own launcher
+  (`-Xmx300M`, G1, periodic GC and native heap trimming every 30 s); the
+  native build with `-Xmx225M` and its built-in serial GC, as its launcher
+  starts it.
+- The published proxy rows were built from the `dripleaf-proxy` source before
+  it was added to this repository. That source differs from the crate here only
+  in names, comments and an extra counter, so the numbers should hold for it.
+  It was built on the same engine revision as the Dripleaf rows, with the
+  bench crates' release profile.
+
+### Reading the memory numbers
+
+- **RSS is the number to compare.** It is what the processes hold in memory,
+  for every row the same way (`VmRSS` from `/proc`, summed over Zenith's
+  processes).
+- **The JVM heap is only part of the JVM's RSS.** The JVM build held 86 to 95
+  MiB of heap after GC (about 440 MiB for 5 processes) but 290 to 350 MiB RSS
+  per process. The rest is the committed heap above the live data, metaspace
+  and class data (Zenith loads ViaVersion with its mappings for every
+  protocol version, among other things), JIT-compiled code, thread stacks and
+  GC structures. A smaller `-Xmx` would cut some of it.
+- **The native build** has no JIT and keeps its class data in the image, so
+  it starts at about 180 MiB and stays flat. It still costs about 176 MiB per
+  account, because every account is a process with its own heap, image and
+  caches.
+- **Dripleaf's numbers are glibc malloc's.** The plain bot's RSS after moving
+  is mostly chunk data the allocator keeps after frees (see the notes above on
+  RSS and live heap). For 5 accounts, Dripleaf shares one process (code,
+  registries, runtime threads), so one more account costs 25 MiB, or 37 to 54
+  MiB with one app per account. ZenithProxy has no such sharing: one more
+  account costs about 306 MiB (JVM) or 176 MiB (native).
+- The two repeats of the proxy row at 5 accounts differ a lot (259 against
+  316 MiB after moving, 79 against 32 ms CPU per account per second idle).
+  The other rows agree within a few percent. This was not looked into further.
+  Five apps on Bevy's multi-threaded executor share one compute pool, and the
+  machine was shared, which may explain it.
+
+### Reading the CPU numbers
+
+- A Dripleaf app costs about 45 to 50 ms of CPU per second at idle, whether it
+  holds 1 bot or 20 (the server-run notes above). With 5 accounts in one app
+  that is about 10 ms per account; with one app per account (the proxy row) it
+  is paid 5 times. Zenith's JVM build used about 40 ms per account per second
+  idle, the native build about 22.
+- Zenith simulates less: with no player attached it keeps the account
+  standing, answers the server, and caches what the server sends. Dripleaf
+  runs Azalea's full client simulation (physics and the game tick at 20 tps,
+  the world model, inventory, entities). Neither does anything else in this
+  bench; every Zenith module that acts on its own (anti-AFK, auto-eat,
+  auto-totem, auto-respawn, visual range, and so on) was turned off.
+- Rejoin after a kick: about 1.2 s for Dripleaf (its reconnect waits 1 s) and
+  2.5 to 3.0 s for Zenith (its auto-reconnect waits `delaySeconds` = 1 plus a
+  random 0 to 1 s, then logs in again).
+
+### The attach (handover) bench
+
+- Every proxy gave the client the same world as a direct join: 265 chunks
+  (the server sends view distance 7 plus a border ring; 221 of them are in the
+  15 x 15 square), no chunk twice, the account's position exactly, and the two
+  inventory slots filled by RCON. After the client left, the account stayed
+  on the server every time with every proxy.
+- **ZenithProxy hands over fastest** (all of the view within 53 to 59 ms of
+  the connect, cycles 2 and later). It replays its packet cache as it is, and
+  sends the game login almost at once (2 to 5 ms). The first attach of the
+  JVM build is slower (137 to 175 ms), as code is compiled the first time.
+- **Dripleaf's proxy** took about 165 ms to the last chunk when it builds the
+  view from the bot's world model alone, and 2.1 to 2.6 s when it first runs
+  a **world refresh**. In a refresh it lowers the bot's view distance to 2
+  and back, so the server sends the outer chunks again with their block
+  entities. A refresh runs at most once a minute and 3 times in 10 minutes. In
+  this bench the cycles are about 18 s apart, so cycles 1, 5 and 9 refreshed
+  and the other 7 did not. Without a refresh the client is told that some data
+  near the bot is missing (some block entity data, such as campfire and
+  decorated pot contents, banner patterns and head skins; item frames,
+  paintings, entity equipment and metadata). The
+  proxy's counters show about 286 chunks per such attach sent from the cache
+  without that data. The bench's checks (chunks, position, inventory) don't
+  look at block entities or entity details, so they don't show this
+  difference. Zenith keeps the server's packets, so it has that data.
+- Bytes are about the same for all (1.36 to 1.42 MiB to the loaded view). Both
+  proxies send about 22 KiB in login and configuration against 14 KiB from the
+  vanilla server, which leaves out data that is in the client's built-in pack.
+- Memory over 10 attaches: Dripleaf's proxy went from 41 to 57 MiB. The first
+  attach adds about 7 MiB and each refresh about 4 MiB; the attaches without
+  a refresh add almost nothing. Zenith native grew about 45 MiB over the 10
+  attaches (180 to 228 MiB). The JVM build moved between 315 and 450 MiB as
+  its heap grew and shrank.
+- CPU per attach was similar: 0.2 to 0.4 s of process CPU while attached,
+  including the account's own work in that time.
+- The scripted client answers like a vanilla client (keep-alives, teleports,
+  chunk batches at 64 chunks per tick, "player loaded", a position every
+  second). It asks for view distance 12, a vanilla client's default; the
+  server's is 7. It is not a real game client: it does not render or
+  simulate, so a real client's own loading time comes on top.
+
+### Setup notes
+
+- Every run of the step ran in a network namespace with only loopback. The
+  check before each run tried four outbound connections. All of them failed
+  with "network unreachable" (the `*.netcheck` files). Inside, ViaVersion in
+  Zenith tried an update check and logged that it could not connect.
+- Zenith's `config.json` turns off what would reach outside or act on its
+  own: Discord, the database, plugins, auto-update (`launch_config.json`),
+  queue status checks, the connection test, the server icon fetch,
+  LAN broadcast and spectators, plus the modules listed above. It lets
+  offline clients in (`verifyUsers` false, whitelist off), bound to
+  127.0.0.1. It also turns off its skylight rewrite, so chunks go out as the
+  server sent them.
+- The kick text is the same for every row. Dripleaf's bots and Zenith both
+  reconnect on their own; a cycle ends when RCON `list` shows every account
+  again.
+- The machine was shared. Server runs took turns with other jobs through a
+  lock, so no two server runs overlapped, but builds and tests of other work
+  ran at the same time. The step took 290 minutes of wall time, about 160 of
+  them in runs and the rest waiting for the lock.

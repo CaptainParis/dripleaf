@@ -8,6 +8,8 @@
 
 mod alloc;
 mod procstat;
+#[cfg(feature = "proxy")]
+mod proxy;
 mod rcon;
 
 #[cfg(feature = "api-0-11")]
@@ -90,6 +92,13 @@ pub struct Opts {
     pub join_delay_ms: u64,
     pub reconnect_delay_ms: u64,
     pub join_timeout: u64,
+    /// After the scenario, keep the bots running this long (seconds),
+    /// sampling once a second; used while an outside client attaches.
+    pub hold: u64,
+    /// With the `proxy` feature: the allow file of the attach listeners
+    /// (one UUID per line) and the first listener's port (bot i gets +i).
+    pub attach_allow: Option<String>,
+    pub attach_port: u16,
 }
 
 fn parse_args() -> Opts {
@@ -126,6 +135,9 @@ fn parse_args() -> Opts {
         join_delay_ms: u("join-delay-ms", 200),
         reconnect_delay_ms: u("reconnect-delay-ms", 1000),
         join_timeout: u("join-timeout", 180),
+        hold: u("hold", 0),
+        attach_allow: m.get("attach-allow").cloned(),
+        attach_port: u("attach-port", 25600) as u16,
     }
 }
 
@@ -133,6 +145,9 @@ fn parse_args() -> Opts {
 pub fn spot(o: &Opts, s: u64) -> (i64, i64) {
     (o.spot_x0 + s as i64 * o.spot_spacing + 8, 8)
 }
+
+/// The options, for the adapter (set once in `main`).
+pub static OPTS: std::sync::OnceLock<Opts> = std::sync::OnceLock::new();
 
 pub fn bot_names(n: usize) -> Vec<String> {
     (0..n).map(|i| format!("bench{i:02}")).collect()
@@ -279,6 +294,7 @@ fn drive(o: Opts, t0: Instant, base: Sample) {
         doc: json!({
             "build": o.build, "mc": o.mc, "n": o.n, "rep": o.rep,
             "api": adapter::API,
+            "attach_listener": cfg!(feature = "proxy"),
             "started_unix": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
             "config": {
                 "settle": o.settle, "idle": o.idle, "move_steps": o.move_steps,
@@ -356,6 +372,7 @@ fn drive(o: Opts, t0: Instant, base: Sample) {
     // way its API documents (see the adapters)
     if o.reconnects > 0 {
         let mut cycles = Vec::new();
+        let mut rejoin = Vec::new();
         let first = sample(t0);
         let mut failed = None;
         let disconnects_before = SHARED.disconnects.load(Relaxed);
@@ -364,6 +381,7 @@ fn drive(o: Opts, t0: Instant, base: Sample) {
             // a bot is back when its new connection gets the game's login
             // packet; count those rather than waiting for disconnect events,
             // which not every build delivers for every kicked bot
+            let kicked = Instant::now();
             let _ = rcon.cmd("kick @a bench reconnect");
             // the kick is done when the command returns; make sure the list
             // shows it before waiting for everyone to be back
@@ -373,6 +391,8 @@ fn drive(o: Opts, t0: Instant, base: Sample) {
                 failed = Some(format!("cycle {c}: only {back} of {} bots back on the server within 120 s", o.n));
                 break;
             }
+            // from the kick command to the server listing everyone again
+            rejoin.push(kicked.elapsed().as_secs_f64());
             thread::sleep(Duration::from_secs(2));
             let s = sample(t0);
             run.samples.push(sample_json(&s, "reconnect"));
@@ -401,6 +421,7 @@ fn drive(o: Opts, t0: Instant, base: Sample) {
         r["live_slope_per_cycle_after_10"] = json!(slope(&xs[k..], &live[k..]));
         r["rss_slope_per_cycle"] = json!(slope(&xs, &rss));
         r["live_slope_per_bot_reconnect"] = json!(slope(&xs[k..], &live[k..]) / o.n as f64);
+        r["rejoin_seconds"] = json!(rejoin);
         r["cycle_live"] = json!(live);
         r["cycle_rss"] = json!(rss);
         r["seconds_per_cycle"] = json!(if cycles.is_empty() { 0.0 } else { (cycles.last().unwrap().t - first.t) / cycles.len() as f64 });
@@ -409,12 +430,32 @@ fn drive(o: Opts, t0: Instant, base: Sample) {
 
     run.doc["complete"] = json!(true);
     run.save();
+    if o.hold > 0 {
+        eprintln!("[bench] holding for {} s", o.hold);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(o.hold) {
+            run.sample_for("hold", 1);
+            #[cfg(feature = "proxy")]
+            {
+                run.doc["proxy"] = proxy::report();
+            }
+            if run.samples.len() % 5 == 0 {
+                run.save();
+            }
+        }
+    }
+    #[cfg(feature = "proxy")]
+    {
+        run.doc["proxy"] = proxy::report();
+    }
+    run.save();
     eprintln!("[bench] done, wrote {}", o.out);
     std::process::exit(0);
 }
 
 fn main() {
     let o = parse_args();
+    OPTS.set(o.clone()).unwrap();
     let t0 = Instant::now();
     let base = sample(t0);
     let names = bot_names(o.n);
