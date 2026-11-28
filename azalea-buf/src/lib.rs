@@ -3,8 +3,12 @@
 // this is necessary for thiserror backtraces
 #![feature(error_generic_member_access)]
 
+extern crate self as azalea_buf;
+
 mod definitions;
 pub mod impls;
+pub mod limits;
+pub mod nbt;
 mod serializable_uuid;
 
 pub use azalea_buf_macros::*;
@@ -154,6 +158,40 @@ mod tests {
     fn test_read_varint_longer() {
         let buf = vec![138, 56, 0, 135, 56, 123];
         assert_eq!(i32::azalea_read_var(&mut Cursor::new(&buf)).unwrap(), 7178);
+    }
+
+    #[test]
+    fn test_write_string_limit_is_an_error() {
+        // Utf8String.write: at most 32767 UTF-16 units, an error (not a
+        // panic) past that
+        let ok = "\u{20ac}".repeat(32767);
+        let mut buf = Vec::new();
+        ok.azalea_write(&mut buf).unwrap();
+        assert_eq!(String::azalea_read(&mut Cursor::new(&buf[..])).unwrap(), ok);
+        let too_long = "\u{20ac}".repeat(32768);
+        assert!(too_long.azalea_write(&mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn test_read_varint_too_big() {
+        // VarInt.read/VarLong.read: a continuation bit on the last allowed
+        // byte is an error, not the value so far
+        let buf = vec![255, 255, 255, 255, 15];
+        assert_eq!(i32::azalea_read_var(&mut Cursor::new(&buf)).unwrap(), -1);
+        let buf = vec![255, 255, 255, 255, 255, 1];
+        assert!(matches!(
+            i32::azalea_read_var(&mut Cursor::new(&buf)),
+            Err(BufReadError::InvalidVarInt)
+        ));
+        let mut buf = vec![255; 9];
+        buf.push(1);
+        assert_eq!(i64::azalea_read_var(&mut Cursor::new(&buf)).unwrap(), -1);
+        let mut buf = vec![255; 10];
+        buf.push(1);
+        assert!(matches!(
+            i64::azalea_read_var(&mut Cursor::new(&buf)),
+            Err(BufReadError::InvalidVarLong)
+        ));
     }
 
     #[test]

@@ -8,14 +8,18 @@ use std::{
 use indexmap::IndexMap;
 
 use crate::{
-    AzBuf, AzBufLimited, AzBufVar, BufReadError, MAX_STRING_LENGTH, UnsizedByteArray, read_bytes,
-    read_utf_with_len, write_utf_with_len,
+    AzBuf, AzBufLimited, AzBufVar, BufReadError, MAX_STRING_LENGTH, UnsizedByteArray, limits,
+    read_bytes, read_utf_with_len, write_utf_with_len,
 };
 
 impl AzBuf for UnsizedByteArray {
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
-        // read to end of the buffer
-        let data = buf.get_ref()[buf.position() as usize..].to_vec();
+        // read to end of the buffer (nothing if the position is past it)
+        let data = buf
+            .get_ref()
+            .get(buf.position() as usize..)
+            .unwrap_or_default()
+            .to_vec();
         buf.set_position((buf.position()) + data.len() as u64);
         Ok(UnsizedByteArray(data))
     }
@@ -27,10 +31,16 @@ impl AzBuf for UnsizedByteArray {
 macro_rules! impl_for_map_type {
     ($ty: ident) => {
         impl<K: AzBuf + Eq + Hash, V: AzBuf> AzBuf for $ty<K, V> {
+            const MIN_ENCODED_SIZE: usize = 1;
+
             fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
-                let length = i32::azalea_read_var(buf)? as usize;
-                let mut contents = Self::with_capacity(usize::min(length, 65536));
+                let min = K::MIN_ENCODED_SIZE + V::MIN_ENCODED_SIZE;
+                let length = limits::read_collection_len(buf, min)?;
+                limits::charge_memory::<(K, V)>(length)?;
+                let mut contents =
+                    Self::with_capacity(limits::initial_capacity::<(K, V)>(buf, length, min));
                 for _ in 0..length {
+                    limits::charge_element_if_zero_size(min)?;
                     contents.insert(K::azalea_read(buf)?, V::azalea_read(buf)?);
                 }
                 Ok(contents)
@@ -47,8 +57,12 @@ macro_rules! impl_for_map_type {
         }
         impl<K: AzBuf + Eq + Hash, V: AzBufVar> AzBufVar for $ty<K, V> {
             fn azalea_read_var(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
-                let length = i32::azalea_read_var(buf)? as usize;
-                let mut contents = Self::with_capacity(usize::min(length, 65536));
+                // a VarInt is at least one byte
+                let min = K::MIN_ENCODED_SIZE + 1;
+                let length = limits::read_collection_len(buf, min)?;
+                limits::charge_memory::<(K, V)>(length)?;
+                let mut contents =
+                    Self::with_capacity(limits::initial_capacity::<(K, V)>(buf, length, min));
                 for _ in 0..length {
                     contents.insert(K::azalea_read(buf)?, V::azalea_read_var(buf)?);
                 }
@@ -70,17 +84,27 @@ macro_rules! impl_for_map_type {
 impl_for_map_type!(HashMap);
 impl_for_map_type!(IndexMap);
 
+/// Read `length` elements of `T` into a `Vec`, preallocating at most what
+/// [`limits::initial_capacity`] allows.
+fn read_elements<T: AzBuf>(buf: &mut Cursor<&[u8]>, length: usize) -> Result<Vec<T>, BufReadError> {
+    let min = T::MIN_ENCODED_SIZE;
+    limits::charge_memory::<T>(length)?;
+    let mut contents = Vec::with_capacity(limits::initial_capacity::<T>(buf, length, min));
+    for _ in 0..length {
+        limits::charge_element_if_zero_size(min)?;
+        contents.push(T::azalea_read(buf)?);
+    }
+    Ok(contents)
+}
+
 macro_rules! impl_for_list_type {
     ($ty: ty) => {
         impl<T: AzBuf> AzBuf for $ty {
+            const MIN_ENCODED_SIZE: usize = 1;
+
             default fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
-                let length = u32::azalea_read_var(buf)? as usize;
-                // we limit the capacity to not get exploited into allocating a bunch
-                let mut contents = Vec::with_capacity(usize::min(length, 65536));
-                for _ in 0..length {
-                    contents.push(T::azalea_read(buf)?);
-                }
-                Ok(contents.into())
+                let length = limits::read_collection_len(buf, T::MIN_ENCODED_SIZE)?;
+                Ok(read_elements::<T>(buf, length)?.into())
             }
             default fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
                 (self.len() as u32).azalea_write_var(buf)?;
@@ -92,8 +116,11 @@ macro_rules! impl_for_list_type {
         }
         impl<T: AzBufVar> AzBufVar for $ty {
             fn azalea_read_var(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
-                let length = i32::azalea_read_var(buf)? as usize;
-                let mut contents = Vec::with_capacity(usize::min(length, 65536));
+                // a VarInt is at least one byte
+                let length = limits::read_collection_len(buf, 1)?;
+                limits::charge_memory::<T>(length)?;
+                let mut contents =
+                    Vec::with_capacity(limits::initial_capacity::<T>(buf, length, 1));
                 for _ in 0..length {
                     contents.push(T::azalea_read_var(buf)?);
                 }
@@ -112,19 +139,17 @@ macro_rules! impl_for_list_type {
                 buf: &mut Cursor<&[u8]>,
                 limit: u32,
             ) -> Result<Self, BufReadError> {
-                let length = u32::azalea_read_var(buf)?;
-                if length > limit {
-                    return Err(BufReadError::VecLengthTooLong {
-                        length: length as u32,
-                        max_length: limit as u32,
-                    });
+                // ByteBufCodecs.readCount
+                let length = limits::read_collection_len(buf, 0)?;
+                if length > limit as usize {
+                    return Err(limits::limit_error(
+                        limits::LimitKind::CollectionLength,
+                        length as u64,
+                        limit as u64,
+                    ));
                 }
-
-                let mut contents = Vec::with_capacity(u32::min(length, 65536) as usize);
-                for _ in 0..length {
-                    contents.push(T::azalea_read(buf)?);
-                }
-                Ok(contents.into())
+                limits::check_collection_len(buf, length, T::MIN_ENCODED_SIZE)?;
+                Ok(read_elements::<T>(buf, length)?.into())
             }
         }
     };
@@ -139,7 +164,7 @@ impl_for_list_type!(Box<[T]>);
 
 impl AzBuf for Vec<u8> {
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
-        let length = i32::azalea_read_var(buf)? as usize;
+        let length = limits::read_collection_len(buf, 1)?;
         read_bytes(buf, length).map(|b| b.to_vec())
     }
     fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
@@ -150,7 +175,7 @@ impl AzBuf for Vec<u8> {
 
 impl AzBuf for Box<[u8]> {
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
-        let length = i32::azalea_read_var(buf)? as usize;
+        let length = limits::read_collection_len(buf, 1)?;
         read_bytes(buf, length).map(Box::from)
     }
     fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
@@ -160,6 +185,8 @@ impl AzBuf for Box<[u8]> {
 }
 
 impl AzBuf for String {
+    const MIN_ENCODED_SIZE: usize = 1;
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         read_utf_with_len(buf, MAX_STRING_LENGTH).map(Into::into)
     }
@@ -174,6 +201,8 @@ impl AzBufLimited for String {
 }
 
 impl AzBuf for Box<str> {
+    const MIN_ENCODED_SIZE: usize = 1;
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         read_utf_with_len(buf, MAX_STRING_LENGTH).map(Into::into)
     }
@@ -189,6 +218,8 @@ impl AzBufLimited for Box<str> {
 }
 
 impl<T: AzBuf> AzBuf for Option<T> {
+    const MIN_ENCODED_SIZE: usize = 1;
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let present = bool::azalea_read(buf)?;
         Ok(if present {
@@ -239,6 +270,8 @@ impl<T: AzBufLimited> AzBufLimited for Option<T> {
 }
 
 impl<T: AzBuf, const N: usize> AzBuf for [T; N] {
+    const MIN_ENCODED_SIZE: usize = T::MIN_ENCODED_SIZE * N;
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let mut contents = Vec::with_capacity(N);
         for _ in 0..N {
@@ -246,6 +279,8 @@ impl<T: AzBuf, const N: usize> AzBuf for [T; N] {
         }
         Ok(contents
             .try_into()
+            // network-safe: exactly N elements were pushed above (any read
+            // error returned early)
             .unwrap_or_else(|_| unreachable!("The vec is the same size as the array")))
     }
     fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
@@ -257,7 +292,10 @@ impl<T: AzBuf, const N: usize> AzBuf for [T; N] {
 }
 
 impl AzBuf for simdnbt::owned::NbtTag {
+    const MIN_ENCODED_SIZE: usize = 1;
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
+        crate::nbt::check_network_nbt(buf)?;
         Ok(simdnbt::owned::read_tag(buf).map_err(simdnbt::Error::from)?)
     }
     fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
@@ -268,7 +306,10 @@ impl AzBuf for simdnbt::owned::NbtTag {
 }
 
 impl AzBuf for simdnbt::owned::NbtCompound {
+    const MIN_ENCODED_SIZE: usize = 1;
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
+        crate::nbt::check_network_nbt(buf)?;
         match simdnbt::owned::read_tag(buf).map_err(simdnbt::Error::from)? {
             simdnbt::owned::NbtTag::Compound(compound) => Ok(compound),
             _ => Err(BufReadError::Custom("Expected compound tag".to_owned())),
@@ -282,7 +323,10 @@ impl AzBuf for simdnbt::owned::NbtCompound {
 }
 
 impl AzBuf for simdnbt::owned::Nbt {
+    const MIN_ENCODED_SIZE: usize = 1;
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
+        crate::nbt::check_network_nbt(buf)?;
         Ok(simdnbt::owned::read_unnamed(buf)?)
     }
     fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
@@ -296,6 +340,8 @@ impl<T> AzBuf for Box<T>
 where
     T: AzBuf,
 {
+    const MIN_ENCODED_SIZE: usize = T::MIN_ENCODED_SIZE;
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         T::azalea_read(buf).map(Box::new)
     }
@@ -305,6 +351,8 @@ where
 }
 
 impl<A: AzBuf, B: AzBuf> AzBuf for (A, B) {
+    const MIN_ENCODED_SIZE: usize = A::MIN_ENCODED_SIZE + B::MIN_ENCODED_SIZE;
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let a = A::azalea_read(buf)?;
         let b = B::azalea_read(buf)?;
@@ -317,6 +365,8 @@ impl<A: AzBuf, B: AzBuf> AzBuf for (A, B) {
 }
 
 impl<T: AzBuf> AzBuf for Arc<T> {
+    const MIN_ENCODED_SIZE: usize = T::MIN_ENCODED_SIZE;
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         Ok(Arc::new(T::azalea_read(buf)?))
     }

@@ -1,7 +1,10 @@
 use quote::{ToTokens, quote};
 use syn::{Data, Field, FieldsNamed, Ident, punctuated::Punctuated, token::Comma};
 
-pub fn create_fn_azalea_read(data: &Data) -> proc_macro2::TokenStream {
+pub fn create_fn_azalea_read(
+    data: &Data,
+    prelude: &proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
     match data {
         syn::Data::Struct(syn::DataStruct { fields, .. }) => match fields {
             syn::Fields::Named(FieldsNamed { named, .. }) => {
@@ -9,6 +12,7 @@ pub fn create_fn_azalea_read(data: &Data) -> proc_macro2::TokenStream {
 
                 quote! {
                     fn azalea_read(buf: &mut std::io::Cursor<&[u8]>) -> std::result::Result<Self, azalea_buf::BufReadError> {
+                        #prelude
                         #(#read_fields)*
                         Ok(Self {
                             #(#read_field_names),*
@@ -19,6 +23,7 @@ pub fn create_fn_azalea_read(data: &Data) -> proc_macro2::TokenStream {
             syn::Fields::Unit => {
                 quote! {
                     fn azalea_read(buf: &mut std::io::Cursor<&[u8]>) -> std::result::Result<Self, azalea_buf::BufReadError> {
+                        #prelude
                         Ok(Self)
                     }
                 }
@@ -28,6 +33,7 @@ pub fn create_fn_azalea_read(data: &Data) -> proc_macro2::TokenStream {
 
                 quote! {
                     fn azalea_read(buf: &mut std::io::Cursor<&[u8]>) -> std::result::Result<Self, azalea_buf::BufReadError> {
+                        #prelude
                         Ok(Self(
                             #(#read_fields),*
                         ))
@@ -130,6 +136,7 @@ pub fn create_fn_azalea_read(data: &Data) -> proc_macro2::TokenStream {
 
             quote! {
                 fn azalea_read(buf: &mut std::io::Cursor<&[u8]>) -> std::result::Result<Self, azalea_buf::BufReadError> {
+                        #prelude
                     let id = azalea_buf::AzBufVar::azalea_read_var(buf)?;
 
                     match id {
@@ -216,5 +223,31 @@ fn get_reader_call(f: &Field) -> proc_macro2::TokenStream {
             f.ident.clone(),
             field_type.to_token_stream()
         ),
+    }
+}
+
+/// A lower bound on the encoded size of the type, in bytes: the sum of the
+/// fields' lower bounds for a struct, and 1 (the VarInt variant id) for an
+/// enum. Fields read with `#[var]` or `#[limit]` start with at least one byte
+/// (a VarInt, or a length or presence prefix).
+pub fn create_min_encoded_size(data: &Data) -> proc_macro2::TokenStream {
+    match data {
+        syn::Data::Struct(syn::DataStruct { fields, .. }) => {
+            let field_sizes = fields.iter().map(|f| {
+                let special = f
+                    .attrs
+                    .iter()
+                    .any(|a| a.path().is_ident("var") || a.path().is_ident("limit"));
+                if special {
+                    quote! { 1 }
+                } else {
+                    let ty = &f.ty;
+                    quote! { <#ty as azalea_buf::AzBuf>::MIN_ENCODED_SIZE }
+                }
+            });
+            quote! { 0 #(+ #field_sizes)* }
+        }
+        syn::Data::Enum(_) => quote! { 1 },
+        _ => quote! { 0 },
     }
 }
