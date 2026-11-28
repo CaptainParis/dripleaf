@@ -18,15 +18,16 @@ members = [
     "azalea-registry",
     "azalea-world",
 ]
+exclude = ["vendor/simdnbt", "bench"]
 resolver = "3"
 
 # --- Workspace Settings ---
 
 [workspace.package]
-version = "0.16.0+mc26.2"
+version = "0.16.0+mc1.21.4"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/azalea-rs/azalea"
+repository = "https://github.com/CaptainParis/dripleaf"
 # homepage = "https://github.com/azalea-rs/azalea"
 
 [workspace.dependencies]
@@ -34,9 +35,10 @@ aes = "0.9.3"
 async-compat = "0.2.6"
 base64 = "0.23.1"
 bevy_app = "0.20.0"
-bevy_ecs = { version = "0.20.0", default-features = false, features = [
-    "multi_threaded",
-] }
+# multi_threaded (the parallel executor and par_iter on the shared compute
+# pool) is opt-in through azalea's `multi_threaded` feature. A build without
+# it runs every system of an app on that app's own thread.
+bevy_ecs = { version = "0.20.0", default-features = false }
 bevy_utils = { version = "0.20.0", default-features = false }
 bevy_log = "0.20.0"
 bevy_tasks = "0.20.0"
@@ -45,7 +47,6 @@ byteorder = "1.5.0"
 cfb8 = "0.9.1"
 chrono = { version = "0.4.45", default-features = false }
 compact_str = "0.10.0"
-crc32c = "0.6.8"
 criterion = "0.8.2"
 derive_more = "2.1.1"
 enum-as-inner = "0.7.0"
@@ -76,6 +77,7 @@ serde = "1.0.229"
 serde_json = "1.0.154"
 sha1 = "0.11.0"
 sha2 = "0.11.1"
+socket2 = "0.6.5"
 simdnbt = "0.10.0"
 # simdnbt = { git = "https://github.com/azalea-rs/simdnbt" }
 socks5-impl = "0.10.0"
@@ -142,3 +144,8 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.flate2]
 opt-level = 3
+
+# simdnbt with its borrow parser accepting 512 levels of NBT, as vanilla
+# (see vendor/simdnbt/Cargo.toml)
+[patch.crates-io]
+simdnbt = { path = "vendor/simdnbt" }

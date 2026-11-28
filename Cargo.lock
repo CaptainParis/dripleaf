@@ -230,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "azalea"
-version = "0.16.0+mc26.2"
+version = "0.16.0+mc1.21.4"
 dependencies = [
  "azalea-auth",
  "azalea-block",
@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "azalea-auth"
-version = "0.16.0+mc26.2"
+version = "0.16.0+mc1.21.4"
 dependencies = [
  "azalea-buf",
  "azalea-crypto",
@@ -291,7 +291,7 @@ dependencies = [
 
 [[package]]
 name = "azalea-block"
-version = "0.16.0+mc26.2"
+version = "0.16.0+mc1.21.4"
 dependencies = [
  "azalea-block-macros",
  "azalea-buf",
@@ -302,7 +302,7 @@ dependencies = [
 
 [[package]]
 name = "azalea-block-macros"
-version = "0.16.0+mc26.2"
+version = "0.16.0+mc1.21.4"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -311,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "azalea-brigadier"
-version = "0.16.0+mc26.2"
+version = "0.16.0+mc1.21.4"
 dependencies = [
  "azalea-buf",
  "azalea-chat",
@@ -322,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "azalea-buf"
-version = "0.16.0+mc26.2"
+version = "0.16.0+mc1.21.4"
 dependencies = [
  "azalea-buf-macros",
  "byteorder",
@@ -336,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "azalea-buf-macros"
-version = "0.16.0+mc26.2"
+version = "0.16.0+mc1.21.4"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "azalea-chat"
-version = "0.16.0+mc26.2"
+version = "0.16.0+mc1.21.4"
 dependencies = [
  "azalea-buf",
  "azalea-language",
@@ -358,7 +358,7 @@ dependencies = [
 
 [[package]]
 name = "azalea-client"
-version = "0.16.0+mc26.2"
+version = "0.16.0+mc1.21.4"
 dependencies = [
  "async-compat",
  "azalea-auth",
@@ -385,9 +385,12 @@ dependencies = [
  "indexmap",
  "minecraft_folder_path",
  "parking_lot",
+ "rand 0.10.3",
  "regex",
  "reqwest",
+ "rsa",
  "simdnbt",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -396,13 +399,12 @@ dependencies = [
 
 [[package]]
 name = "azalea-core"
-version = "0.16.0+mc26.2"
+version = "0.16.0+mc1.21.4"
 dependencies = [
  "azalea-buf",
  "azalea-chat",
  "azalea-registry",
  "bevy_ecs",
- "crc32c",
  "derive_more",
  "indexmap",
  "nohash-hasher",
@@ -416,7 +418,7 @@ dependencies = [
 
 [[package]]
 name = "azalea-crypto"
-version = "0.16.0+mc26.2"
+version = "0.16.0+mc1.21.4"
 dependencies = [
  "aes",
  "azalea-buf",
@@ -435,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "azalea-entity"
-version = "0.16.0+mc26.2"
+version = "0.16.0+mc1.21.4"
 dependencies = [
  "azalea-block",
  "azalea-buf",
@@ -450,6 +452,7 @@ dependencies = [
  "enum-as-inner",
  "nohash-hasher",
  "parking_lot",
+ "simdnbt",
  "thiserror 2.0.21",
  "tracing",
  "uuid",
@@ -459,13 +462,23 @@ dependencies = [
 name = "azalea-fuzz"
 version = "0.0.0"
 dependencies = [
+ "azalea-block",
+ "azalea-buf",
+ "azalea-chat",
+ "azalea-client",
+ "azalea-core",
+ "azalea-inventory",
  "azalea-protocol",
+ "azalea-registry",
+ "azalea-world",
  "libfuzzer-sys",
+ "serde_json",
+ "simdnbt",
 ]
 
 [[package]]
 name = "azalea-inventory"
-version = "0.16.0+mc26.2"
+version = "0.16.0+mc1.21.4"
 dependencies = [
  "azalea-auth",
  "azalea-buf",
@@ -482,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "azalea-inventory-macros"
-version = "0.16.0+mc26.2"
+version = "0.16.0+mc1.21.4"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -491,7 +504,7 @@ dependencies = [
 
 [[package]]
 name = "azalea-language"
-version = "0.16.0+mc26.2"
+version = "0.16.0+mc1.21.4"
 dependencies = [
  "compact_str",
  "serde_json",
@@ -499,7 +512,7 @@ dependencies = [
 
 [[package]]
 name = "azalea-physics"
-version = "0.16.0+mc26.2"
+version = "0.16.0+mc1.21.4"
 dependencies = [
  "azalea-block",
  "azalea-core",
@@ -509,6 +522,7 @@ dependencies = [
  "azalea-world",
  "bevy_app",
  "bevy_ecs",
+ "criterion",
  "parking_lot",
  "tracing",
  "uuid",
@@ -516,7 +530,7 @@ dependencies = [
 
 [[package]]
 name = "azalea-protocol"
-version = "0.16.0+mc26.2"
+version = "0.16.0+mc1.21.4"
 dependencies = [
  "azalea-auth",
  "azalea-block",
@@ -545,6 +559,7 @@ dependencies = [
  "serde",
  "serde_json",
  "simdnbt",
+ "socket2",
  "socks5-impl",
  "thiserror 2.0.21",
  "tokio",
@@ -556,7 +571,7 @@ dependencies = [
 
 [[package]]
 name = "azalea-protocol-macros"
-version = "0.16.0+mc26.2"
+version = "0.16.0+mc1.21.4"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -565,7 +580,7 @@ dependencies = [
 
 [[package]]
 name = "azalea-registry"
-version = "0.16.0+mc26.2"
+version = "0.16.0+mc1.21.4"
 dependencies = [
  "azalea-buf",
  "azalea-registry-macros",
@@ -575,7 +590,7 @@ dependencies = [
 
 [[package]]
 name = "azalea-registry-macros"
-version = "0.16.0+mc26.2"
+version = "0.16.0+mc1.21.4"
 dependencies = [
  "quote",
  "syn 3.0.9",
@@ -583,7 +598,7 @@ dependencies = [
 
 [[package]]
 name = "azalea-world"
-version = "0.16.0+mc26.2"
+version = "0.16.0+mc1.21.4"
 dependencies = [
  "azalea-block",
  "azalea-buf",
@@ -1195,15 +1210,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
 dependencies = [
  "libc",
-]
-
-[[package]]
-name = "crc32c"
-version = "0.6.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a47af21622d091a8f0fb295b88bc886ac74efcc613efc19f5d0b21de5c89e47"
-dependencies = [
- "rustc_version",
 ]
 
 [[package]]
@@ -3435,8 +3441,6 @@ dependencies = [
 [[package]]
 name = "simdnbt"
 version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7893a73842e21e674dde2bb31be1b949c127294f13dd52ee530d2f75a90ffe44"
 dependencies = [
  "byteorder",
  "flate2",
