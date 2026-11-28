@@ -3,7 +3,8 @@
 //! - Tab list: 1 000 synthetic player info entries with chat sessions fed to a
 //!   simulated bot. The proxy's share is the bot's live bytes with
 //!   `ReplayStorage` minus the same feed without it (Azalea keeps the tab list
-//!   either way). At most 1.2 KB per entry.
+//!   either way). Bevy's message buffers don't count (see `clear_messages`). At
+//!   most 1.2 KB per entry.
 //! - With `ReplayStorage` off (`attach.enabled = false`) every replay storage
 //!   store stays empty.
 //! - Snapshot encode: the tab list packet of 1 000 entries and the spawn
@@ -23,6 +24,7 @@ use std::{
 
 use azalea_client::{
     attach_hooks::{ReplayEntityState, ReplayStorage, ReplayTabExtras},
+    packet::game::ReceiveGamePacketEvent,
     test_utils::prelude::*,
 };
 use azalea_protocol::packets::{
@@ -32,6 +34,11 @@ use azalea_protocol::packets::{
         c_player_info_update::{ActionEnumSet, PlayerInfoEntry},
         s_chat_session_update::{ProfilePublicKeyData, RemoteChatSessionData},
     },
+};
+use bevy_ecs::{
+    change_detection::Tick,
+    message::{MessageRegistry, Messages},
+    world::Mut,
 };
 use dripleaf_proxy::encode;
 use uuid::Uuid;
@@ -104,6 +111,34 @@ fn all_actions() -> ActionEnumSet {
     }
 }
 
+/// Clears the messages of every type that the app has registered.
+///
+/// The message buffers are left out of the samples on purpose. The test
+/// measures what the bot keeps for a tab entry, but these buffers also hold
+/// the decoded packets for a while after they are applied. Bevy clears them
+/// only after fixed updates, which depend on real time. If only one of the
+/// two samples still held the packets, the difference could be wrong by about
+/// 1 KB per entry. It could then fail, or hide a real cost over the limit.
+///
+/// This says nothing about how long a running bot keeps them. It clears no
+/// components, so what is stored for the replay still counts.
+fn clear_messages(simulation: &mut Simulation) {
+    let world = simulation.app.world_mut();
+    world.resource_scope(|world, mut registry: Mut<MessageRegistry>| {
+        // Each type has two buffers, so two updates clear them both. Tick 0
+        // is older than any change, so no type is skipped as unchanged.
+        for _ in 0..2 {
+            registry.run_updates(world, Tick::new(0));
+        }
+    });
+    assert!(
+        world
+            .resource::<Messages<ReceiveGamePacketEvent>>()
+            .is_empty(),
+        "the received packets are still in their message buffers"
+    );
+}
+
 /// Live bytes the feed of `ENTRIES` adds to a fresh simulated bot.
 fn tab_feed(replay_storage: bool) -> (isize, usize) {
     let mut simulation = Simulation::new(ConnectionProtocol::Game);
@@ -130,6 +165,7 @@ fn tab_feed(replay_storage: bool) -> (isize, usize) {
     for _ in 0..3 {
         simulation.tick();
     }
+    clear_messages(&mut simulation);
     let before = LIVE.load(Ordering::Relaxed);
     for p in packets {
         simulation.receive_packet(p);
@@ -137,6 +173,7 @@ fn tab_feed(replay_storage: bool) -> (isize, usize) {
     for _ in 0..3 {
         simulation.tick();
     }
+    clear_messages(&mut simulation);
     let after = LIVE.load(Ordering::Relaxed);
     let extras = simulation
         .app
