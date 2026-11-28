@@ -89,6 +89,8 @@ static LEGACY_FORMAT_TO_COLOR: LazyLock<HashMap<&'static ChatFormatting, TextCol
             legacy_format_to_color.insert(
                 formatter,
                 TextColor {
+                    // network-safe: the table is static, and every formatter
+                    // that isn't a format or reset has a color
                     value: formatter.color().unwrap(),
                     name: Some(formatter.name().to_owned()),
                 },
@@ -99,6 +101,7 @@ static LEGACY_FORMAT_TO_COLOR: LazyLock<HashMap<&'static ChatFormatting, TextCol
 static NAMED_COLORS: LazyLock<HashMap<String, TextColor>> = LazyLock::new(|| {
     let mut named_colors = HashMap::new();
     for color in LEGACY_FORMAT_TO_COLOR.values() {
+        // network-safe: every color in the static table above has a name
         named_colors.insert(color.name.clone().unwrap(), color.clone());
     }
     named_colors
@@ -313,13 +316,25 @@ impl TryFrom<ChatFormatting> for TextColor {
     }
 }
 
+/// The key that a style field is serialized as, which is the field name unless
+/// it was given with `as "key"`.
+macro_rules! style_key {
+    ($field:ident) => {
+        stringify!($field)
+    };
+    ($field:ident, $key:literal) => {
+        $key
+    };
+}
+
 macro_rules! define_style_struct {
-    ($($(#[$doc:meta])* $field:ident : $type:ty),* $(,)?) => {
+    ($($(#[$doc:meta])* $field:ident $(as $key:literal)? : $type:ty),* $(,)?) => {
         #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
         #[non_exhaustive]
         pub struct Style {
             $(
                 #[serde(skip_serializing_if = "Option::is_none")]
+                $(#[serde(rename = $key)])?
                 $(#[$doc])*
                 pub $field: Option<$type>,
             )*
@@ -339,7 +354,7 @@ macro_rules! define_style_struct {
             {
                 $(
                     if let Some(value) = &self.$field {
-                        state.serialize_entry(stringify!($field), value)?;
+                        state.serialize_entry(style_key!($field $(, $key)?), value)?;
                     }
                 )*
                 Ok(())
@@ -362,7 +377,7 @@ macro_rules! define_style_struct {
 
                 $(
                     if let Some(value) = self.$field {
-                        compound.insert(stringify!($field), value);
+                        compound.insert(style_key!($field $(, $key)?), value);
                     }
                 )*
 
@@ -380,8 +395,8 @@ define_style_struct! {
     underlined: bool,
     strikethrough: bool,
     obfuscated: bool,
-    click_event: ClickEvent,
-    hover_event: HoverEvent,
+    click_event as "clickEvent": ClickEvent,
+    hover_event as "hoverEvent": HoverEvent,
     insertion: String,
     /// Represented as an `Identifier`.
     font: String,
@@ -415,15 +430,21 @@ impl Style {
             underlined: j.get("underlined").and_then(|v| v.as_bool()),
             strikethrough: j.get("strikethrough").and_then(|v| v.as_bool()),
             obfuscated: j.get("obfuscated").and_then(|v| v.as_bool()),
-            // TODO: impl deserialize functions for click_event and hover_event
-            click_event: Default::default(),
-            hover_event: Default::default(),
+            click_event: j.get("clickEvent").and_then(ClickEvent::deserialize),
+            hover_event: j.get("hoverEvent").and_then(HoverEvent::deserialize),
             insertion: j
                 .get("insertion")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_owned()),
             font: j.get("font").and_then(|v| v.as_str()).map(|s| s.to_owned()),
         }
+    }
+
+    /// Whether every field is unset, like vanilla `Style.isEmpty`. Unlike
+    /// [`Style::is_empty`], this also checks events, insertion, font and
+    /// shadow color.
+    pub fn is_unstyled(&self) -> bool {
+        *self == Style::default()
     }
 
     /// Check if a style has no attributes set
@@ -488,8 +509,7 @@ impl Style {
             }
         };
 
-        if color_changed {
-            let after_color = after.color.as_ref().unwrap();
+        if color_changed && let Some(after_color) = &after.color {
             ansi_codes.push_str(&Ansi::rgb(after_color.value));
         }
 
@@ -510,6 +530,44 @@ impl Style {
             obfuscated: other.obfuscated.or(self.obfuscated),
             click_event: other.click_event.clone().or(self.click_event.clone()),
             hover_event: other.hover_event.clone().or(self.hover_event.clone()),
+            insertion: other.insertion.clone().or(self.insertion.clone()),
+            font: other.font.clone().or(self.font.clone()),
+        }
+    }
+
+    /// Like [`Self::merged_with`], but takes both styles by value so nothing
+    /// is cloned. A hover event can hold a whole component tree.
+    pub fn merged_with_owned(self, other: Style) -> Style {
+        Style {
+            color: other.color.or(self.color),
+            shadow_color: other.shadow_color.or(self.shadow_color),
+            bold: other.bold.or(self.bold),
+            italic: other.italic.or(self.italic),
+            underlined: other.underlined.or(self.underlined),
+            strikethrough: other.strikethrough.or(self.strikethrough),
+            obfuscated: other.obfuscated.or(self.obfuscated),
+            click_event: other.click_event.or(self.click_event),
+            hover_event: other.hover_event.or(self.hover_event),
+            insertion: other.insertion.or(self.insertion),
+            font: other.font.or(self.font),
+        }
+    }
+
+    /// The style a component is rendered with. It is [`Self::merged_with`],
+    /// except that click and hover events are only the component's own.
+    /// Inheriting them would clone the parent's hover event (a whole component
+    /// tree) for every descendant, quadratic in the input.
+    pub(crate) fn merged_for_render(&self, other: &Style) -> Style {
+        Style {
+            color: other.color.clone().or(self.color.clone()),
+            shadow_color: other.shadow_color.or(self.shadow_color),
+            bold: other.bold.or(self.bold),
+            italic: other.italic.or(self.italic),
+            underlined: other.underlined.or(self.underlined),
+            strikethrough: other.strikethrough.or(self.strikethrough),
+            obfuscated: other.obfuscated.or(self.obfuscated),
+            click_event: other.click_event.clone(),
+            hover_event: other.hover_event.clone(),
             insertion: other.insertion.clone().or(self.insertion.clone()),
             font: other.font.clone().or(self.font.clone()),
         }
@@ -599,9 +657,8 @@ impl simdnbt::Deserialize for Style {
         let underlined = get_in_compound(&compound, "underlined").ok();
         let strikethrough = get_in_compound(&compound, "strikethrough").ok();
         let obfuscated = get_in_compound(&compound, "obfuscated").ok();
-        let click_event = get_in_compound(&compound, "click_event").ok();
-        // TODO
-        // let hover_event = get_in_compound(&compound, "hover_event")?;
+        let click_event = get_in_compound(&compound, "clickEvent").ok();
+        let hover_event = get_in_compound(&compound, "hoverEvent").ok();
         let insertion = get_in_compound(&compound, "insertion").ok();
         let font = get_in_compound(&compound, "font").ok();
         Ok(Style {
@@ -613,7 +670,7 @@ impl simdnbt::Deserialize for Style {
             strikethrough,
             obfuscated,
             click_event,
-            hover_event: None,
+            hover_event,
             insertion,
             font,
         })
