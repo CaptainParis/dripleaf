@@ -81,7 +81,6 @@ define_effect_components!(
     Knockback: Knockback,
     ArmorEffectiveness: ArmorEffectiveness,
     PostAttack: PostAttack,
-    PostPiercingAttack: PostPiercingAttack,
     HitBlock: ConditionalEntityEffect,
     ItemDamage: ConditionalValueEffect,
     Attributes: AttributeEffect,
@@ -106,6 +105,55 @@ define_effect_components!(
     PreventArmorChange: PreventArmorChange,
     TridentSpinAttackStrength: TridentSpinAttackStrength,
 );
+
+/// An [`EffectComponentUnion`] with its kind, which drops (and clones) the
+/// value as that kind.
+///
+/// The union alone never drops its value, because its fields are
+/// `ManuallyDrop`. Without this wrapper every parsed enchantment effect leaked
+/// when its registry was dropped, a few KB per session.
+pub struct EffectComponent {
+    kind: EnchantmentEffectComponentKind,
+    value: EffectComponentUnion,
+}
+
+impl EffectComponent {
+    pub fn from_effect_nbt_tag_as(
+        kind: EnchantmentEffectComponentKind,
+        tag: EffectNbtTag,
+    ) -> Result<Self, DeserializeError> {
+        Ok(Self {
+            kind,
+            value: EffectComponentUnion::from_effect_nbt_tag_as(kind, tag)?,
+        })
+    }
+
+    pub fn kind(&self) -> EnchantmentEffectComponentKind {
+        self.kind
+    }
+
+    pub fn as_resolved(&self) -> &dyn ResolvedEffectComponent {
+        // SAFETY: the value was made as `kind`
+        unsafe { self.value.as_kind(self.kind) }
+    }
+}
+
+impl Drop for EffectComponent {
+    fn drop(&mut self) {
+        // SAFETY: the value was made as `kind` and is dropped once, here
+        unsafe { self.value.drop_as(self.kind) }
+    }
+}
+
+impl Clone for EffectComponent {
+    fn clone(&self) -> Self {
+        Self {
+            kind: self.kind,
+            // SAFETY: the value was made as `kind`
+            value: unsafe { self.value.clone_as(self.kind) },
+        }
+    }
+}
 
 /// A trait that's implemented on all effect components so we can access them
 /// from [`EnchantmentData::get`](super::enchantment::EnchantmentData::get).
@@ -218,7 +266,6 @@ declare_newtype_components! {
     Knockback: ConditionalValueEffect,
     ArmorEffectiveness: ConditionalValueEffect,
     PostAttack: TargetedConditionalEffect<EntityEffect>,
-    PostPiercingAttack: ConditionalEffect<EntityEffect>,
     HitBlock: ConditionalEntityEffect,
     ItemDamage: ConditionalValueEffect,
     EquipmentDrops: ConditionalValueEffect,

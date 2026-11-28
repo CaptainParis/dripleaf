@@ -19,6 +19,101 @@ use simdnbt::borrow::NbtTag;
 
 use crate::{direction::Direction, math};
 
+/// Component arithmetic of the vector types. Positions come from the server,
+/// and an integer overflow panicked in debug and fuzz builds, so the integer
+/// types (`i32`, and `u8` for positions inside a section) never panic on
+/// overflow. How each operation relates to vanilla 1.21.4 (Java ints in
+/// `Vec3i` and `BlockPos`):
+///
+/// - `+`, `-`, `*` (by a vector or a scalar, and their `*Assign` forms), the
+///   offsets (`up`, `down`, `north`, ...), `cross`, `dot`, `length_squared`,
+///   `horizontal_distance_squared`: wrap, as Java's int `+ - *` (vanilla
+///   `Vec3i.offset`, `multiply`, `cross` wrap the same way);
+/// - `/` and `%` by a scalar: `wrapping_div` and `wrapping_rem`, as Java's int
+///   `/` and `%` (`i32::MIN / -1` is `i32::MIN`, `i32::MIN % -1` is 0); by zero
+///   they still panic, where Java throws (`ArithmeticException`), so the
+///   divisor is the caller's to check;
+/// - `distance_squared_to`, `horizontal_distance_squared_to`: not here, they
+///   are in `f64` for every type, as vanilla's `Vec3i.distSqr` (which converts
+///   the coordinates to doubles first): far apart positions don't wrap to a
+///   small distance.
+///
+/// Elsewhere, block cursors over a box (`BlockCollisionsState` in
+/// azalea-physics) saturate instead of wrapping (see there). Floats use the
+/// plain operators.
+#[doc(hidden)]
+pub trait VecComponent: Copy {
+    fn add(self, rhs: Self) -> Self;
+    fn sub(self, rhs: Self) -> Self;
+    fn mul(self, rhs: Self) -> Self;
+    fn div(self, rhs: Self) -> Self;
+    fn rem(self, rhs: Self) -> Self;
+    fn to_f64(self) -> f64;
+}
+impl VecComponent for f64 {
+    #[inline]
+    fn add(self, rhs: Self) -> Self {
+        self + rhs
+    }
+    #[inline]
+    fn sub(self, rhs: Self) -> Self {
+        self - rhs
+    }
+    #[inline]
+    fn mul(self, rhs: Self) -> Self {
+        self * rhs
+    }
+    #[inline]
+    fn div(self, rhs: Self) -> Self {
+        // network-safe: float division doesn't panic
+        self / rhs
+    }
+    #[inline]
+    fn rem(self, rhs: Self) -> Self {
+        // network-safe: float remainder doesn't panic
+        self % rhs
+    }
+    #[inline]
+    fn to_f64(self) -> f64 {
+        self
+    }
+}
+macro_rules! wrapping_component {
+    ($($t:ty),*) => {$(
+        impl VecComponent for $t {
+            #[inline]
+            fn add(self, rhs: Self) -> Self {
+                self.wrapping_add(rhs)
+            }
+            #[inline]
+            fn sub(self, rhs: Self) -> Self {
+                self.wrapping_sub(rhs)
+            }
+            #[inline]
+            fn mul(self, rhs: Self) -> Self {
+                self.wrapping_mul(rhs)
+            }
+            #[inline]
+            fn div(self, rhs: Self) -> Self {
+                // network-safe: the divisor is the caller's (by zero panics as
+                // Java throws); `MIN / -1` wraps as Java's
+                self.wrapping_div(rhs)
+            }
+            #[inline]
+            fn rem(self, rhs: Self) -> Self {
+                // network-safe: the divisor is the caller's (by zero panics as
+                // Java throws); `MIN % -1` is 0 as Java's
+                self.wrapping_rem(rhs)
+            }
+            #[inline]
+            fn to_f64(self) -> f64 {
+                self as f64
+            }
+        }
+    )*};
+}
+wrapping_component!(i32, u8);
+
 macro_rules! vec3_impl {
     ($name:ident, $type:ty) => {
         impl $name {
@@ -38,24 +133,43 @@ macro_rules! vec3_impl {
             /// z^2`.
             #[inline]
             pub fn length_squared(&self) -> $type {
-                self.x * self.x + self.y * self.y + self.z * self.z
+                <$type as VecComponent>::add(
+                    <$type as VecComponent>::add(
+                        <$type as VecComponent>::mul(self.x, self.x),
+                        <$type as VecComponent>::mul(self.y, self.y),
+                    ),
+                    <$type as VecComponent>::mul(self.z, self.z),
+                )
             }
 
-            /// Get the squared distance from this position to another position.
-            /// Equivalent to `(self - other).length_squared()`.
+            /// Get the squared distance from this position to another position,
+            /// in `f64` as vanilla's `Vec3i.distSqr` and `Vec3.distanceToSqr`:
+            /// the coordinates are converted first, so far apart integer
+            /// positions don't wrap (for [`Vec3`] this is
+            /// `(self - other).length_squared()`).
             #[inline]
-            pub fn distance_squared_to(self, other: Self) -> $type {
-                (self - other).length_squared()
+            pub fn distance_squared_to(self, other: Self) -> f64 {
+                let dx = self.x.to_f64() - other.x.to_f64();
+                let dy = self.y.to_f64() - other.y.to_f64();
+                let dz = self.z.to_f64() - other.z.to_f64();
+                dx * dx + dy * dy + dz * dz
             }
 
             #[inline]
             pub fn horizontal_distance_squared(&self) -> $type {
-                self.x * self.x + self.z * self.z
+                <$type as VecComponent>::add(
+                    <$type as VecComponent>::mul(self.x, self.x),
+                    <$type as VecComponent>::mul(self.z, self.z),
+                )
             }
 
+            /// [`Self::distance_squared_to`] without y, in `f64` for the same
+            /// reason.
             #[inline]
-            pub fn horizontal_distance_squared_to(self, other: Self) -> $type {
-                (self - other).horizontal_distance_squared()
+            pub fn horizontal_distance_squared_to(self, other: Self) -> f64 {
+                let dx = self.x.to_f64() - other.x.to_f64();
+                let dz = self.z.to_f64() - other.z.to_f64();
+                dx * dx + dz * dz
             }
 
             /// Return a new instance of this position with the y coordinate
@@ -64,7 +178,7 @@ macro_rules! vec3_impl {
             pub fn down(&self, y: $type) -> Self {
                 Self {
                     x: self.x,
-                    y: self.y - y,
+                    y: <$type as VecComponent>::sub(self.y, y),
                     z: self.z,
                 }
             }
@@ -74,7 +188,7 @@ macro_rules! vec3_impl {
             pub fn up(&self, y: $type) -> Self {
                 Self {
                     x: self.x,
-                    y: self.y + y,
+                    y: <$type as VecComponent>::add(self.y, y),
                     z: self.z,
                 }
             }
@@ -86,7 +200,7 @@ macro_rules! vec3_impl {
                 Self {
                     x: self.x,
                     y: self.y,
-                    z: self.z - z,
+                    z: <$type as VecComponent>::sub(self.z, z),
                 }
             }
             /// Return a new instance of this position with the x coordinate increased
@@ -94,7 +208,7 @@ macro_rules! vec3_impl {
             #[inline]
             pub fn east(&self, x: $type) -> Self {
                 Self {
-                    x: self.x + x,
+                    x: <$type as VecComponent>::add(self.x, x),
                     y: self.y,
                     z: self.z,
                 }
@@ -106,7 +220,7 @@ macro_rules! vec3_impl {
                 Self {
                     x: self.x,
                     y: self.y,
-                    z: self.z + z,
+                    z: <$type as VecComponent>::add(self.z, z),
                 }
             }
             /// Return a new instance of this position with the x coordinate subtracted
@@ -114,7 +228,7 @@ macro_rules! vec3_impl {
             #[inline]
             pub fn west(&self, x: $type) -> Self {
                 Self {
-                    x: self.x - x,
+                    x: <$type as VecComponent>::sub(self.x, x),
                     y: self.y,
                     z: self.z,
                 }
@@ -122,15 +236,22 @@ macro_rules! vec3_impl {
 
             #[inline]
             pub fn dot(&self, other: Self) -> $type {
-                self.x * other.x + self.y * other.y + self.z * other.z
+                <$type as VecComponent>::add(
+                    <$type as VecComponent>::add(
+                        <$type as VecComponent>::mul(self.x, other.x),
+                        <$type as VecComponent>::mul(self.y, other.y),
+                    ),
+                    <$type as VecComponent>::mul(self.z, other.z),
+                )
             }
 
             #[inline]
             pub fn cross(&self, other: Self) -> Self {
+                use VecComponent as C;
                 Self::new(
-                    self.y * other.z - self.z * other.y,
-                    self.z * other.x - self.x * other.z,
-                    self.x * other.y - self.y * other.x,
+                    C::sub(C::mul(self.y, other.z), C::mul(self.z, other.y)),
+                    C::sub(C::mul(self.z, other.x), C::mul(self.x, other.z)),
+                    C::sub(C::mul(self.x, other.y), C::mul(self.y, other.x)),
                 )
             }
 
@@ -138,16 +259,16 @@ macro_rules! vec3_impl {
             pub fn min(&self, other: Self) -> Self {
                 Self {
                     x: self.x.min(other.x),
-                    y: self.x.min(other.y),
-                    z: self.x.min(other.z),
+                    y: self.y.min(other.y),
+                    z: self.z.min(other.z),
                 }
             }
             /// Make a new position with the higher coordinates for each axis.
             pub fn max(&self, other: Self) -> Self {
                 Self {
                     x: self.x.max(other.x),
-                    y: self.x.max(other.y),
-                    z: self.x.max(other.z),
+                    y: self.y.max(other.y),
+                    z: self.z.max(other.z),
                 }
             }
 
@@ -178,9 +299,9 @@ macro_rules! vec3_impl {
             #[inline]
             fn add(self, rhs: Self) -> Self::Output {
                 $name {
-                    x: self.x + rhs.x,
-                    y: self.y + rhs.y,
-                    z: self.z + rhs.z,
+                    x: <$type as VecComponent>::add(self.x, rhs.x),
+                    y: <$type as VecComponent>::add(self.y, rhs.y),
+                    z: <$type as VecComponent>::add(self.z, rhs.z),
                 }
             }
         }
@@ -198,9 +319,9 @@ macro_rules! vec3_impl {
             #[inline]
             fn add(self, rhs: $type) -> Self::Output {
                 Self {
-                    x: self.x + rhs,
-                    y: self.y + rhs,
-                    z: self.z + rhs,
+                    x: <$type as VecComponent>::add(self.x, rhs),
+                    y: <$type as VecComponent>::add(self.y, rhs),
+                    z: <$type as VecComponent>::add(self.z, rhs),
                 }
             }
         }
@@ -208,9 +329,9 @@ macro_rules! vec3_impl {
         impl AddAssign for $name {
             #[inline]
             fn add_assign(&mut self, rhs: Self) {
-                self.x += rhs.x;
-                self.y += rhs.y;
-                self.z += rhs.z;
+                self.x = <$type as VecComponent>::add(self.x, rhs.x);
+                self.y = <$type as VecComponent>::add(self.y, rhs.y);
+                self.z = <$type as VecComponent>::add(self.z, rhs.z);
             }
         }
         impl Rem<$type> for $name {
@@ -218,10 +339,12 @@ macro_rules! vec3_impl {
 
             #[inline]
             fn rem(self, rhs: $type) -> Self::Output {
+                // operator impl: the caller checks the divisor. `MIN % -1`
+                // doesn't panic (see VecComponent::rem).
                 Self {
-                    x: self.x % rhs,
-                    y: self.y % rhs,
-                    z: self.z % rhs,
+                    x: <$type as VecComponent>::rem(self.x, rhs),
+                    y: <$type as VecComponent>::rem(self.y, rhs),
+                    z: <$type as VecComponent>::rem(self.z, rhs),
                 }
             }
         }
@@ -233,9 +356,9 @@ macro_rules! vec3_impl {
             #[inline]
             fn sub(self, other: Self) -> Self::Output {
                 Self::Output {
-                    x: self.x - other.x,
-                    y: self.y - other.y,
-                    z: self.z - other.z,
+                    x: <$type as VecComponent>::sub(self.x, other.x),
+                    y: <$type as VecComponent>::sub(self.y, other.y),
+                    z: <$type as VecComponent>::sub(self.z, other.z),
                 }
             }
         }
@@ -254,18 +377,16 @@ macro_rules! vec3_impl {
             #[inline]
             fn mul(self, multiplier: $type) -> Self::Output {
                 Self {
-                    x: self.x * multiplier,
-                    y: self.y * multiplier,
-                    z: self.z * multiplier,
+                    x: <$type as VecComponent>::mul(self.x, multiplier),
+                    y: <$type as VecComponent>::mul(self.y, multiplier),
+                    z: <$type as VecComponent>::mul(self.z, multiplier),
                 }
             }
         }
         impl MulAssign<$type> for $name {
             #[inline]
             fn mul_assign(&mut self, multiplier: $type) {
-                self.x *= multiplier;
-                self.y *= multiplier;
-                self.z *= multiplier;
+                *self = *self * multiplier;
             }
         }
 
@@ -274,19 +395,21 @@ macro_rules! vec3_impl {
 
             #[inline]
             fn div(self, divisor: $type) -> Self::Output {
+                // operator impl: the caller checks the divisor. `MIN / -1`
+                // doesn't panic (see VecComponent::div).
                 Self {
-                    x: self.x / divisor,
-                    y: self.y / divisor,
-                    z: self.z / divisor,
+                    x: <$type as VecComponent>::div(self.x, divisor),
+                    y: <$type as VecComponent>::div(self.y, divisor),
+                    z: <$type as VecComponent>::div(self.z, divisor),
                 }
             }
         }
         impl DivAssign<$type> for $name {
             #[inline]
             fn div_assign(&mut self, divisor: $type) {
-                self.x /= divisor;
-                self.y /= divisor;
-                self.z /= divisor;
+                // network-safe: uses Div above. The caller checks the divisor,
+                // and `MIN / -1` wraps.
+                *self = *self / divisor;
             }
         }
 
@@ -468,7 +591,10 @@ impl BlockPos {
 
     /// Get the distance of this vector from the origin by doing `x + y + z`.
     pub fn length_manhattan(&self) -> u32 {
-        (self.x.abs() + self.y.abs() + self.z.abs()) as u32
+        // as Java's ints (Math.abs(MIN) is MIN, the sum wraps)
+        (self.x.wrapping_abs())
+            .wrapping_add(self.y.wrapping_abs())
+            .wrapping_add(self.z.wrapping_abs()) as u32
     }
 
     /// Add or subtract `1` to one of this position's coordinates, depending on
@@ -489,17 +615,17 @@ impl BlockPos {
     /// Get the distance (as an f64) of this BlockPos to the origin by
     /// doing `sqrt(x^2 + y^2 + z^2)`.
     pub fn length(&self) -> f64 {
-        f64::sqrt((self.x * self.x + self.y * self.y + self.z * self.z) as f64)
+        self.distance_squared_to(Self::ZERO).sqrt()
     }
 
     /// Get the distance (as an f64) from this position to another position.
-    /// Equivalent to `(self - other).length()`.
+    /// In `f64` from the coordinates, as vanilla's `Math.sqrt(distSqr(other))`.
     ///
     /// Note that if you're using this in a hot path, it may be more performant
     /// to use [`BlockPos::distance_squared_to`] instead (by squaring the other
     /// side in the comparison).
     pub fn distance_to(self, other: Self) -> f64 {
-        (self - other).length()
+        self.distance_squared_to(other).sqrt()
     }
 }
 #[cfg(feature = "serde")]
@@ -508,7 +634,7 @@ impl serde::Serialize for BlockPos {
     where
         S: Serializer,
     {
-        // makes sure it gets serialized correctly for the checksum
+        // vanilla's codec encodes block positions as an int array
 
         use crate::codec_utils::IntArray;
         IntArray([self.x, self.y, self.z]).serialize(serializer)
@@ -588,7 +714,9 @@ impl Add<ChunkBlockPos> for ChunkPos {
 impl From<ChunkPos> for u64 {
     #[inline]
     fn from(pos: ChunkPos) -> Self {
-        (pos.x as u64) | ((pos.z as u64) << 32)
+        // ChunkPos.asLong: both halves masked to 32 bits, so a negative x does
+        // not sign-extend into z
+        u64::from(pos.x as u32) | (u64::from(pos.z as u32) << 32)
     }
 }
 impl From<u64> for ChunkPos {
@@ -776,7 +904,8 @@ impl nohash_hasher::IsEnabled for ChunkSectionBlockPos {}
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Clone, Debug, PartialEq)]
 pub struct GlobalPos {
-    // this is actually a ResourceKey in Minecraft, but i don't think it matters?
+    // this is actually a ResourceKey in Minecraft, but i don't think it
+    // matters?
     pub dimension: Identifier,
     pub pos: BlockPos,
 }
@@ -969,7 +1098,9 @@ impl Vec2 {
             return Vec2::ZERO;
         }
         Vec2 {
+            // network-safe: f32 division, length checked >= 1e-4 above
             x: self.x / length,
+            // network-safe: f32 division, length checked >= 1e-4 above
             y: self.y / length,
         }
     }
@@ -1062,13 +1193,13 @@ where
     <T as FromStr>::Err: fmt::Debug,
 {
     let parts = s.split_whitespace().collect::<Vec<_>>();
-    if parts.len() != 3 {
+    let [x, y, z] = parts.as_slice() else {
         return Err("Expected three values");
-    }
+    };
 
-    let x = parts[0].parse().map_err(|_| "Invalid X value")?;
-    let y = parts[1].parse().map_err(|_| "Invalid Y value")?;
-    let z = parts[2].parse().map_err(|_| "Invalid Z value")?;
+    let x = x.parse().map_err(|_| "Invalid X value")?;
+    let y = y.parse().map_err(|_| "Invalid Y value")?;
+    let z = z.parse().map_err(|_| "Invalid Z value")?;
 
     Ok([x, y, z])
 }
@@ -1103,6 +1234,107 @@ impl FromStr for Vec3 {
 
 #[cfg(test)]
 mod tests {
+
+    // min and max work per axis, as vanilla's BlockPos.min/max and
+    // AABB(Vec3, Vec3). An earlier version used x for every axis.
+    #[test]
+    fn min_max_per_axis() {
+        assert_eq!(
+            Vec3::new(1., 5., 9.).min(Vec3::new(4., 2., 7.)),
+            Vec3::new(1., 2., 7.)
+        );
+        assert_eq!(
+            Vec3::new(1., 5., 9.).max(Vec3::new(4., 2., 7.)),
+            Vec3::new(4., 5., 9.)
+        );
+        let (a, b) = (BlockPos::new(1, 5, 9), BlockPos::new(4, 2, 7));
+        assert_eq!(a.min(b), BlockPos::new(1, 2, 7));
+        assert_eq!(a.max(b), BlockPos::new(4, 5, 9));
+        assert_eq!(b.min(a), a.min(b));
+        assert_eq!(b.max(a), a.max(b));
+        let (a, b) = (Vec3i::new(1, 5, 9), Vec3i::new(4, 2, 7));
+        assert_eq!(a.min(b), Vec3i::new(1, 2, 7));
+        assert_eq!(a.max(b), Vec3i::new(4, 5, 9));
+        let (a, b) = (ChunkSectionPos::new(1, 5, 9), ChunkSectionPos::new(4, 2, 7));
+        // ChunkSectionPos derives Ord, so `a.min(b)` is Ord::min (by-value
+        // receivers resolve first); call the per-axis method by path
+        assert_eq!(ChunkSectionPos::min(&a, b), ChunkSectionPos::new(1, 2, 7));
+        assert_eq!(ChunkSectionPos::max(&a, b), ChunkSectionPos::new(4, 5, 9));
+    }
+
+    // Found by the handler_sequence fuzz target. A server-set position at the
+    // edge of the i32 range overflowed `down(1)` in on_pos. Vanilla's int
+    // maths wraps.
+    #[test]
+    fn block_pos_arithmetic_wraps_as_java() {
+        let edge = BlockPos::new(i32::MAX, i32::MIN, 0);
+        assert_eq!(edge.down(1), BlockPos::new(i32::MAX, i32::MAX, 0));
+        assert_eq!(
+            edge + BlockPos::new(1, 0, 0),
+            BlockPos::new(i32::MIN, i32::MIN, 0)
+        );
+        assert_eq!(
+            edge - BlockPos::new(0, 1, 0),
+            BlockPos::new(i32::MAX, i32::MAX, 0)
+        );
+        let _ = edge.length_squared();
+        let _ = edge.cross(edge.up(1));
+        let mut m = edge;
+        m *= 3;
+        assert_eq!(m, edge * 3);
+        assert_eq!(
+            BlockPos::new(i32::MIN, 0, 0).length_manhattan(),
+            i32::MIN as u32
+        );
+        // floats unchanged
+        assert_eq!(
+            Vec3::new(1., 2., 3.) - Vec3::new(1., 1., 1.),
+            Vec3::new(0., 1., 2.)
+        );
+    }
+
+    // `%` and `/` by -1 at i32::MIN overflow in Rust; Java's int ops give 0
+    // and i32::MIN
+    #[test]
+    #[allow(clippy::modulo_one)]
+    fn rem_and_div_by_minus_one_at_i32_min_dont_panic() {
+        let min = BlockPos::new(i32::MIN, i32::MIN, 7);
+        assert_eq!(min % -1, BlockPos::new(0, 0, 0));
+        assert_eq!(min / -1, BlockPos::new(i32::MIN, i32::MIN, -7));
+        let mut d = Vec3i::new(i32::MIN, 1, 2);
+        d /= -1;
+        assert_eq!(d, Vec3i::new(i32::MIN, -1, -2));
+        assert_eq!(
+            ChunkSectionPos::new(i32::MIN, 0, 0) % -1,
+            ChunkSectionPos::ZERO
+        );
+        // still Rust's (and Java's) remainder otherwise
+        assert_eq!(BlockPos::new(-7, 7, 16) % 16, BlockPos::new(-7, 7, 0));
+    }
+
+    // vanilla Vec3i.distSqr is in doubles: positions far apart don't wrap to a
+    // small (or negative) distance
+    #[test]
+    fn integer_distance_is_in_f64_as_vanilla_dist_sqr() {
+        let a = BlockPos::new(i32::MAX, 0, 0);
+        let b = BlockPos::new(i32::MIN, 0, 0);
+        let d = (i32::MAX as f64) - (i32::MIN as f64);
+        assert_eq!(a.distance_squared_to(b), d * d);
+        assert_eq!(a.horizontal_distance_squared_to(b), d * d);
+        assert_eq!(a.distance_to(b), d);
+        assert_eq!(b.length(), -(i32::MIN as f64));
+        // (wrapping, the difference is -1 and the square 1)
+        assert_eq!((a - b).length_squared(), 1);
+        assert_eq!(
+            BlockPos::new(1, 2, 3).distance_squared_to(BlockPos::new(4, 6, 3)),
+            25.
+        );
+        assert_eq!(
+            Vec3::new(1., 2., 3.).distance_squared_to(Vec3::new(4., 6., 3.)),
+            25.
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -1166,5 +1398,16 @@ mod tests {
         let mut buf = Cursor::new(&buf[..]);
         let chunk_pos = ChunkPos::from(u64::azalea_read(&mut buf).unwrap());
         assert_eq!(chunk_pos, ChunkPos::new(2, -1));
+    }
+
+    #[test]
+    fn test_chunk_pos_negative_x_round_trip() {
+        // vanilla ChunkPos.asLong(-9, -5)
+        let long = (-9i64 & 0xFFFF_FFFF) | ((-5i64 & 0xFFFF_FFFF) << 32);
+        assert_eq!(u64::from(ChunkPos::new(-9, -5)), long as u64);
+        let mut buf = Vec::new();
+        ChunkPos::new(-9, 3).azalea_write(&mut buf).unwrap();
+        let chunk_pos = ChunkPos::azalea_read(&mut Cursor::new(&buf[..])).unwrap();
+        assert_eq!(chunk_pos, ChunkPos::new(-9, 3));
     }
 }
