@@ -290,13 +290,28 @@ impl ContainerHandleRef {
 
     /// Simulate a click in the container and send the packet to perform the
     /// action.
+    ///
+    /// While the inventory is unknown after a bad packet, the click isn't
+    /// sent. Once the resync ends it is cancelled with a
+    /// [`ClickCancelledByResync`](azalea_client::bad_packet::ClickCancelledByResync),
+    /// so you can decide again based on the real content.
     pub fn click(&self, operation: impl Into<ClickOperation>) {
-        let operation = operation.into();
-        self.client.ecs.write().trigger(ContainerClickEvent {
-            entity: self.client.entity,
-            window_id: self.id,
+        self.client.ecs.write().trigger(ContainerClickEvent::new(
+            self.client.entity,
+            self.id,
             operation,
-        });
+        ));
+    }
+
+    /// Like [`Self::click`], but for a survival reflex such as a totem swap.
+    /// It runs at once even while the inventory is unknown after a bad
+    /// packet, instead of being held and cancelled.
+    pub fn reflex_click(&self, operation: impl Into<ClickOperation>) {
+        self.client.ecs.write().trigger(ContainerClickEvent::reflex(
+            self.client.entity,
+            self.id,
+            operation,
+        ));
     }
 }
 
