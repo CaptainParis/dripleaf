@@ -2,7 +2,7 @@ use azalea_block::fluid_state::FluidKind;
 use azalea_core::position::{BlockPos, ChunkPos, Vec3};
 use azalea_registry::builtin::EntityKind;
 use azalea_world::WorldName;
-use bevy_ecs::{bundle::Bundle, component::Component};
+use bevy_ecs::{bundle::Bundle, component::Component, query::With, system::Query};
 use derive_more::{Deref, DerefMut};
 use uuid::Uuid;
 
@@ -83,6 +83,24 @@ pub struct EntityKindComponent(pub EntityKind);
 #[derive(Clone, Component, Copy, Debug, Default)]
 pub struct LocalEntity;
 
+/// A local player with this marker is frozen, for example while a human
+/// controls it. Its physics and travel, position, input, sprint and sneak
+/// sending, mining, attacks and item use don't run, because those systems take
+/// [`not_frozen`] as a run condition. Its model is still updated from the
+/// server's packets.
+///
+/// The run condition applies to the whole app. If any local player is frozen,
+/// none of these systems run for any local player in that app. In a swarm
+/// (several local players in one app), freezing one player freezes them all,
+/// so don't freeze a swarm's players one by one.
+#[derive(Clone, Component, Copy, Debug, Default)]
+pub struct Frozen;
+
+/// Run condition: no local player of the app is [`Frozen`].
+pub fn not_frozen(frozen: Query<(), (With<LocalEntity>, With<Frozen>)>) -> bool {
+    frozen.is_empty()
+}
+
 impl FluidOnEyes {
     pub fn new(fluid: FluidKind) -> Self {
         Self(fluid)
@@ -90,7 +108,7 @@ impl FluidOnEyes {
 }
 
 #[derive(Clone, Component, Copy, Debug, Deref, DerefMut, PartialEq)]
-pub struct OnClimbable(bool);
+pub struct OnClimbable(pub bool);
 
 /// A component that indicates whether the player is currently sneaking.
 ///

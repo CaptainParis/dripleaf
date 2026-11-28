@@ -19,10 +19,13 @@ pub fn handle_add_effect(
         return;
     };
 
-    active_effects.insert(add_effect.id, add_effect.data.clone());
+    // vanilla's MobEffectInstance clamps the amplifier to 0..=255 before its
+    // modifier is made
+    let data = add_effect.data.clone().clamped();
+    active_effects.insert(add_effect.id, data.clone());
 
     if let Some((attribute, modifier)) = attribute_modifier_for_effect(add_effect.id) {
-        let modifier = modifier.create(add_effect.data.amplifier);
+        let modifier = modifier.create(data.amplifier);
         if let Some(attribute) = attributes.get_mut(attribute) {
             attribute.insert(modifier);
         }
@@ -44,6 +47,7 @@ pub fn handle_remove_effects(
     };
 
     for &effect in &remove_effects.effects {
+        // network-safe: ActiveEffects::remove by effect key, not an index
         active_effects.remove(effect);
 
         if let Some((attribute, modifier)) = attribute_modifier_for_effect(effect) {

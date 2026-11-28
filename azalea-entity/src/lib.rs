@@ -219,11 +219,27 @@ impl LookDirection {
         }
 
         let sensitivity = sensitivity * 0.15;
+        // network-safe: f32 division
         let delta_y_rot = (delta_y_rot / sensitivity).round() * sensitivity;
+        // network-safe: f32 division
         let delta_x_rot = (delta_x_rot / sensitivity).round() * sensitivity;
 
         self.y_rot += delta_y_rot;
         self.x_rot += delta_x_rot;
+    }
+
+    /// Returns this look with each non-finite component replaced by the one
+    /// from `old`. Use it for a rotation from the network. Vanilla 1.21.4's
+    /// `Entity.setYRot` and `setXRot` discard a non-finite rotation ("Invalid
+    /// entity rotation ..., discarding"). Without this, a NaN pitch stays in
+    /// the look.
+    #[must_use]
+    pub fn finite_or(self, old: LookDirection) -> Self {
+        let keep = |new: f32, old: f32| if new.is_finite() { new } else { old };
+        Self {
+            y_rot: keep(self.y_rot, old.y_rot),
+            x_rot: keep(self.x_rot, old.x_rot),
+        }
     }
 
     /// Force the [`Self::x_rot`] to be between -90 and 90 degrees, and return
@@ -307,6 +323,14 @@ pub struct Physics {
     pub was_touching_water: bool,
 
     pub fall_distance: f64,
+    /// Vanilla's `stuckSpeedMultiplier`: set by a block the entity is inside
+    /// (cobweb), applied to the next move and then cleared.
+    pub stuck_speed_multiplier: Vec3,
+    /// Vanilla's `mainSupportingBlockPos`: the block the entity stands on,
+    /// set by each move (`checkSupportingBlock`); `None` in the air.
+    pub main_supporting_block_pos: Option<BlockPos>,
+    /// Vanilla's `onGroundNoBlocks`.
+    pub on_ground_no_blocks: bool,
     // TODO: implement remaining_fire_ticks
     pub remaining_fire_ticks: i32,
 }
@@ -341,6 +365,9 @@ impl Physics {
             was_touching_water: false,
 
             fall_distance: 0.,
+            stuck_speed_multiplier: Vec3::ZERO,
+            main_supporting_block_pos: None,
+            on_ground_no_blocks: false,
             remaining_fire_ticks: 0,
         }
     }
@@ -390,15 +417,18 @@ impl Attributes {
         // TODO: do the correct defaults for everything, some
         // entities have different defaults
         Attributes {
-            movement_speed: AttributeInstance::new(0.1f32 as f64),
-            sneaking_speed: AttributeInstance::new(0.3),
-            attack_speed: AttributeInstance::new(4.0),
-            water_movement_efficiency: AttributeInstance::new(0.0),
-            mining_efficiency: AttributeInstance::new(0.0),
-            block_interaction_range: AttributeInstance::new(4.5),
-            entity_interaction_range: AttributeInstance::new(3.0),
-            step_height: AttributeInstance::new(0.6),
-            block_break_speed: AttributeInstance::new(1.0),
+            // ranges: vanilla 1.21.4's `Attributes` registrations
+            // (`RangedAttribute(name, default, min, max)`)
+            movement_speed: AttributeInstance::ranged(0.1f32 as f64, 0.0, 1024.0),
+            sneaking_speed: AttributeInstance::ranged(0.3, 0.0, 1.0),
+            attack_speed: AttributeInstance::ranged(4.0, 0.0, 1024.0),
+            water_movement_efficiency: AttributeInstance::ranged(0.0, 0.0, 1.0),
+            movement_efficiency: AttributeInstance::ranged(0.0, 0.0, 1.0),
+            mining_efficiency: AttributeInstance::ranged(0.0, 0.0, 1024.0),
+            block_interaction_range: AttributeInstance::ranged(4.5, 0.0, 64.0),
+            entity_interaction_range: AttributeInstance::ranged(3.0, 0.0, 64.0),
+            step_height: AttributeInstance::ranged(0.6, 0.0, 10.0),
+            block_break_speed: AttributeInstance::ranged(1.0, 0.0, 1024.0),
         }
     }
 }

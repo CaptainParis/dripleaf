@@ -45,9 +45,14 @@ pub struct Inventory {
     pub carried: ItemStack,
     /// An identifier used by the server to track client inventory desyncs.
     ///
-    /// This is sent on every container click, and it's only ever updated when
-    /// the server sends a new container update.
+    /// This is the state id of the menu that's currently open; it's sent on
+    /// every container click, and it's only ever updated when the server sends
+    /// a new container update.
     pub state_id: u32,
+    /// The state id of the player's inventory menu (container 0), which vanilla
+    /// keeps separately from the open container's. It becomes
+    /// [`Self::state_id`] again when the container is closed.
+    pub inventory_menu_state_id: u32,
 
     pub quick_craft_status: QuickCraftStatusKind,
     pub quick_craft_kind: QuickCraftKind,
@@ -64,6 +69,43 @@ pub struct Inventory {
 }
 
 impl Inventory {
+    /// Sets slot `i` of the player's inventory menu (container 0). While
+    /// another container is open, its player slots show the same items (vanilla
+    /// shares the `Slot` objects between the two menus), so they're updated
+    /// too.
+    pub fn set_inventory_menu_slot(&mut self, i: usize, item: ItemStack) {
+        if let Some(menu) = &mut self.container_menu
+            && (9..=44).contains(&i)
+        {
+            let at = *menu.player_slots_range().start() + (i - 9);
+            if let Some(slot) = menu.slot_mut(at) {
+                *slot = item.clone();
+            }
+        }
+        if let Some(slot) = self.inventory_menu.slot_mut(i) {
+            *slot = item;
+        }
+    }
+
+    /// 1.21.4 `Inventory.setItem`: sets slot `i` of the player's inventory
+    /// container, whose indexes are 0..=8 hotbar, 9..=35 the rest of the
+    /// inventory, 36..=39 armor (feet, legs, chest, head) and 40 the offhand.
+    /// Other indexes do nothing, as in vanilla.
+    ///
+    /// This is a different index space from the inventory menu's (see
+    /// [`Self::set_inventory_menu_slot`]); returns the menu slot that was set.
+    pub fn set_player_inventory_item(&mut self, i: u32, item: ItemStack) -> Option<usize> {
+        let menu_slot = match i {
+            0..=8 => 36 + i as usize,
+            9..=35 => i as usize,
+            36..=39 => 8 - (i as usize - 36),
+            40 => 45,
+            _ => return None,
+        };
+        self.set_inventory_menu_slot(menu_slot, item);
+        Some(menu_slot)
+    }
+
     /// Returns a reference to the currently active menu.
     ///
     /// If a container is open then it'll return [`Self::container_menu`],
@@ -148,6 +190,7 @@ impl Inventory {
                     if self.quick_craft_slots.len() == 1 {
                         // if we only clicked one slot, then turn this
                         // QuickCraftClick into a PickupClick
+                        // network-safe: len() == 1 checked above
                         let slot = *self.quick_craft_slots.iter().next().unwrap();
                         self.reset_quick_craft();
                         self.simulate_click(
@@ -188,7 +231,12 @@ impl Inventory {
                                 return self.reset_quick_craft();
                             };
 
-                            slot = self.menu().slot(next_slot as usize).unwrap();
+                            // the menu can have changed since the slot was
+                            // added (the server opened another one)
+                            let Some(next) = self.menu().slot(next_slot as usize) else {
+                                return self.reset_quick_craft();
+                            };
+                            slot = next;
                             slot_index = next_slot;
                             item_stack = &self.carried;
 
@@ -207,6 +255,8 @@ impl Inventory {
 
                         // get the ItemStackData for the slot
                         let ItemStack::Present(slot) = slot else {
+                            // network-safe: the loop above only breaks on a
+                            // present slot
                             unreachable!("the loop above requires the slot to be present to break")
                         };
 
@@ -230,13 +280,17 @@ impl Inventory {
                             new_carried.count = max_stack_size;
                         }
 
-                        carried_count -= new_carried.count - slot_item_count;
+                        // counts come from the server (any positive i32)
+                        carried_count = carried_count
+                            .saturating_sub(new_carried.count.saturating_sub(slot_item_count));
                         // we have to inline self.menu_mut() here to avoid the
                         // borrow checker complaining
                         let menu = match &mut self.container_menu {
                             Some(menu) => menu,
                             _ => &mut self.inventory_menu,
                         };
+                        // network-safe: the slot was read from this menu at
+                        // this index in the loop above
                         *menu.slot_mut(slot_index as usize).unwrap() =
                             ItemStack::Present(new_carried);
                     }
@@ -320,6 +374,7 @@ impl Inventory {
                                 {
                                     // swap slot_item and carried
                                     self.carried = slot_item.clone();
+                                    // network-safe: slot was checked at the top
                                     let slot_item = self.menu_mut().slot_mut(slot).unwrap();
                                     *slot_item = carried.into();
                                 }
@@ -330,7 +385,10 @@ impl Inventory {
                                     carried.kind.max_stack_size() - carried.count,
                                 )
                             {
-                                self.carried.as_present_mut().unwrap().count += removed.count();
+                                // network-safe: carried is present (the
+                                // if let above); counts saturate
+                                let carried = self.carried.as_present_mut().unwrap();
+                                carried.count = carried.count.saturating_add(removed.count());
                                 // slot.onTake(player, removed);
                             }
                         } else {
@@ -358,74 +416,106 @@ impl Inventory {
                 let slot = slot as usize;
                 loop {
                     let new_slot_item = self.menu_mut().quick_move_stack(slot);
-                    let slot_item = self.menu().slot(slot).unwrap();
+                    // a slot the menu doesn't have (the server can open a
+                    // different menu than the bot expects)
+                    let Some(slot_item) = self.menu().slot(slot) else {
+                        break;
+                    };
                     if new_slot_item.is_empty() || slot_item.kind() != new_slot_item.kind() {
                         break;
                     }
                 }
             }
             ClickOperation::Swap(s) => {
-                let source_slot_index = s.source_slot as usize;
-                let target_slot_index = s.target_slot as usize;
-
-                let Some(source_slot) = self.menu().slot(source_slot_index) else {
+                // 1.21.4 AbstractContainerMenu.doClick, SWAP: the button is a
+                // player inventory index (hotbar 0..9, or 40 for the offhand),
+                // swapped with the clicked menu slot
+                let slot_index = s.source_slot as usize;
+                let button = s.target_slot as usize;
+                if !(button < 9 || button == 40) {
+                    return;
+                }
+                // where inventory index `button` is: in the open menu, or (the
+                // offhand while a container is open) only in the inventory menu
+                let in_open_menu = button != 40 || self.id == 0;
+                let inventory_slot_index = if button == 40 {
+                    45
+                } else {
+                    *self.menu().hotbar_slots_range().start() + button
+                };
+                let Some(slot_item) = self.menu().slot(slot_index).cloned() else {
                     return;
                 };
-                let Some(target_slot) = self.menu().slot(target_slot_index) else {
+                let inventory_item = if in_open_menu {
+                    self.menu().slot(inventory_slot_index).cloned()
+                } else {
+                    self.inventory_menu.slot(inventory_slot_index).cloned()
+                };
+                let Some(inventory_item) = inventory_item else {
                     return;
                 };
-                if source_slot.is_empty() && target_slot.is_empty() {
+                if inventory_item.is_empty() && slot_item.is_empty() {
                     return;
                 }
 
-                if target_slot.is_empty() {
-                    if self.menu().may_pickup(source_slot_index) {
-                        let source_slot = source_slot.clone();
-                        let target_slot = self.menu_mut().slot_mut(target_slot_index).unwrap();
-                        *target_slot = source_slot;
+                let (new_inventory_item, new_slot_item) = if inventory_item.is_empty() {
+                    if !self.menu().may_pickup(slot_index) {
+                        return;
                     }
-                } else if source_slot.is_empty() {
-                    let target_item = target_slot
-                        .as_present()
-                        .expect("target slot was already checked to not be empty");
-                    if self.menu().may_place(source_slot_index, target_item) {
-                        // get the target_item but mutable
-                        let source_max_stack_size = self.menu().max_stack_size(source_slot_index);
-
-                        let target_slot = self.menu_mut().slot_mut(target_slot_index).unwrap();
-                        let new_source_slot =
-                            target_slot.split(source_max_stack_size.try_into().unwrap());
-                        *self.menu_mut().slot_mut(source_slot_index).unwrap() = new_source_slot;
-                    }
-                } else if self.menu().may_pickup(source_slot_index) {
-                    let ItemStack::Present(target_item) = target_slot else {
-                        unreachable!("target slot is not empty but is not present");
+                    (slot_item, ItemStack::Empty)
+                } else if slot_item.is_empty() {
+                    let ItemStack::Present(item) = &inventory_item else {
+                        return;
                     };
-                    if self.menu().may_place(source_slot_index, target_item) {
-                        let source_max_stack = self.menu().max_stack_size(source_slot_index);
-                        if target_slot.count() > source_max_stack {
-                            // if there's more than the max stack size in the
-                            // target slot
-
-                            let target_slot = self.menu_mut().slot_mut(target_slot_index).unwrap();
-                            let new_source_slot =
-                                target_slot.split(source_max_stack.try_into().unwrap());
-                            *self.menu_mut().slot_mut(source_slot_index).unwrap() = new_source_slot;
-                            // if !self.inventory_menu.add(new_source_slot) {
-                            //     player.drop(new_source_slot, true);
-                            // }
-                        } else {
-                            // normal swap
-                            let new_target_slot = source_slot.clone();
-                            let new_source_slot = target_slot.clone();
-
-                            let target_slot = self.menu_mut().slot_mut(target_slot_index).unwrap();
-                            *target_slot = new_target_slot;
-
-                            let source_slot = self.menu_mut().slot_mut(source_slot_index).unwrap();
-                            *source_slot = new_source_slot;
-                        }
+                    if !self.menu().may_place(slot_index, item) {
+                        return;
                     }
+                    let max = self
+                        .menu()
+                        .max_stack_size(slot_index)
+                        .min(item.kind.max_stack_size());
+                    let mut rest = inventory_item.clone();
+                    if item.count > max {
+                        let placed = rest.split(max.max(0) as u32);
+                        (rest, placed)
+                    } else {
+                        (ItemStack::Empty, rest)
+                    }
+                } else {
+                    let ItemStack::Present(item) = &inventory_item else {
+                        return;
+                    };
+                    if !self.menu().may_pickup(slot_index)
+                        || !self.menu().may_place(slot_index, item)
+                    {
+                        return;
+                    }
+                    let max = self
+                        .menu()
+                        .max_stack_size(slot_index)
+                        .min(item.kind.max_stack_size());
+                    if item.count > max {
+                        // vanilla puts the slot's item back into the
+                        // inventory (or drops it); the server's answer
+                        // corrects us if this differs
+                        let mut rest = inventory_item.clone();
+                        let placed = rest.split(max.max(0) as u32);
+                        (rest, placed)
+                    } else {
+                        (slot_item, inventory_item)
+                    }
+                };
+
+                if let Some(slot) = self.menu_mut().slot_mut(slot_index) {
+                    *slot = new_slot_item;
+                }
+                let target = if in_open_menu {
+                    self.menu_mut().slot_mut(inventory_slot_index)
+                } else {
+                    self.inventory_menu.slot_mut(inventory_slot_index)
+                };
+                if let Some(target) = target {
+                    *target = new_inventory_item;
                 }
             }
             ClickOperation::Clone(CloneClick { slot }) => {
@@ -472,7 +562,9 @@ impl Inventory {
             }) => {
                 let source_slot_index = *source_slot_index as usize;
 
-                let source_slot = self.menu().slot(source_slot_index).unwrap();
+                let Some(source_slot) = self.menu().slot(source_slot_index) else {
+                    return;
+                };
                 let target_slot = self.carried.clone();
 
                 if target_slot.is_empty()
@@ -482,6 +574,7 @@ impl Inventory {
                 }
 
                 let ItemStack::Present(target_slot_item) = &target_slot else {
+                    // network-safe: not empty, so present
                     unreachable!("target slot is not empty but is not present");
                 };
 
@@ -494,6 +587,7 @@ impl Inventory {
 
                     for i in iterator {
                         if target_slot_item.count < target_slot_item.kind.max_stack_size() {
+                            // network-safe: i < menu len
                             let checking_slot = self.menu().slot(i).unwrap();
                             if let ItemStack::Present(checking_item) = checking_slot
                                 && can_item_quick_replace(checking_slot, &target_slot, true)
@@ -503,6 +597,7 @@ impl Inventory {
                             {
                                 // get the checking_slot and checking_item again
                                 // but mutable
+                                // network-safe: i < menu len
                                 let checking_slot = self.menu_mut().slot_mut(i).unwrap();
 
                                 let taken_item = checking_slot.split(checking_slot.count() as u32);
@@ -510,9 +605,12 @@ impl Inventory {
                                 // now extend the carried item
                                 let target_slot = &mut self.carried;
                                 let ItemStack::Present(target_slot_item) = target_slot else {
+                                    // network-safe: carried was present above
+                                    // and only grows here
                                     unreachable!("target slot is not empty but is not present");
                                 };
-                                target_slot_item.count += taken_item.count();
+                                target_slot_item.count =
+                                    target_slot_item.count.saturating_add(taken_item.count());
                             }
                         }
                     }
@@ -531,6 +629,8 @@ impl Inventory {
     /// their main hand.
     pub fn held_item(&self) -> &ItemStack {
         self.get_equipment(EquipmentSlot::Mainhand)
+            // network-safe: selected_hotbar_slot is at most 8 (set_held_slot
+            // checks it) and every menu has 9 hotbar slots
             .expect("The main hand item should always be present")
     }
 
@@ -565,8 +665,8 @@ impl Inventory {
         } else if let ItemStack::Present(slot_item) = slot_item
             && slot_item.is_same_item_and_components(&src_item)
         {
-            src_item.count -= take_count as i32;
-            slot_item.count += take_count as i32;
+            src_item.count = src_item.count.saturating_sub(take_count as i32);
+            slot_item.count = slot_item.count.saturating_add(take_count as i32);
         }
 
         src_item.into()
@@ -585,13 +685,13 @@ impl Inventory {
         if count <= 0 {
             return None;
         }
-        // vanilla calls .remove here but i think it has the same behavior as
-        // split?
+        // 1.21.4 Slot.tryRemove -> Slot.remove -> Container.removeItem splits
+        // the stack in the slot, so the slot keeps what's left (a partial
+        // pickup, like a right click on a stack, takes half and leaves half).
         let removed = slot_item.split(count as u32);
-
-        if removed.is_present() && slot_item.is_empty() {
-            *self.menu_mut().slot_mut(slot).unwrap() = ItemStack::Empty;
-        }
+        slot_item.update_empty();
+        // network-safe: read from this index above
+        *self.menu_mut().slot_mut(slot).unwrap() = slot_item;
 
         Some(removed)
     }
@@ -608,19 +708,15 @@ impl Inventory {
                 menu.slot(main_hand_slot_idx)?
             }
             EquipmentSlot::Offhand => &player.offhand,
-            EquipmentSlot::Feet => &player.armor[3],
-            EquipmentSlot::Legs => &player.armor[2],
-            EquipmentSlot::Chest => &player.armor[1],
-            EquipmentSlot::Head => &player.armor[0],
+            EquipmentSlot::Feet => &player.armor[3], // network-safe: fixed array
+            EquipmentSlot::Legs => &player.armor[2], // network-safe: fixed array
+            EquipmentSlot::Chest => &player.armor[1], // network-safe: fixed array
+            EquipmentSlot::Head => &player.armor[0], // network-safe: fixed array
             EquipmentSlot::Body => {
                 // TODO: when riding entities is implemented, mount/horse
                 // inventories should be implemented too. note that horse
                 // inventories aren't a normal menu (they're not in MenuKind),
                 // maybe they should be a separate field in `Inventory`?
-                return None;
-            }
-            EquipmentSlot::Saddle => {
-                // TODO: implement riding entities, see above
                 return None;
             }
         };
@@ -661,11 +757,15 @@ fn get_quick_craft_slot_count(
     slot_item_count: i32,
 ) {
     item.count = match quick_craft_kind {
-        QuickCraftKind::Left => item.count / quick_craft_slots.len() as i32,
+        // no slots: nothing is split (vanilla never asks with none)
+        QuickCraftKind::Left => item
+            .count
+            .checked_div(quick_craft_slots.len() as i32)
+            .unwrap_or(item.count),
         QuickCraftKind::Right => 1,
         QuickCraftKind::Middle => item.kind.max_stack_size(),
     };
-    item.count += slot_item_count;
+    item.count = item.count.saturating_add(slot_item_count);
 }
 
 impl Default for Inventory {
@@ -677,6 +777,7 @@ impl Default for Inventory {
             container_menu_title: None,
             carried: ItemStack::Empty,
             state_id: 0,
+            inventory_menu_state_id: 0,
             quick_craft_status: QuickCraftStatusKind::Start,
             quick_craft_kind: QuickCraftKind::Middle,
             quick_craft_slots: HashSet::new(),
@@ -687,7 +788,7 @@ impl Default for Inventory {
 
 #[cfg(test)]
 mod tests {
-    use azalea_inventory::SlotList;
+    use azalea_inventory::{SlotList, operations::SwapClick};
     use azalea_registry::builtin::ItemKind;
 
     use super::*;
@@ -708,6 +809,7 @@ mod tests {
             container_menu_title: None,
             carried: ItemStack::Empty,
             state_id: 0,
+            inventory_menu_state_id: 0,
             quick_craft_status: QuickCraftStatusKind::Start,
             quick_craft_kind: QuickCraftKind::Middle,
             quick_craft_slots: HashSet::new(),
@@ -724,6 +826,193 @@ mod tests {
         assert_eq!(
             &new_slots[*Menu::CRAFTING_PLAYER_SLOTS.start()],
             &spruce_planks
+        );
+    }
+
+    fn with_shulker(contents: &[(usize, ItemStack)], player: &[(usize, ItemStack)]) -> Inventory {
+        let mut menu = Menu::ShulkerBox {
+            contents: SlotList::default(),
+            player: SlotList::default(),
+        };
+        for (i, item) in contents.iter().chain(player.iter()) {
+            *menu.slot_mut(*i).unwrap() = item.clone();
+        }
+        Inventory {
+            id: 1,
+            container_menu: Some(menu),
+            ..Inventory::default()
+        }
+    }
+
+    // 1.21.4 Slot.tryRemove: a right click takes half and leaves the rest
+    #[test]
+    fn test_right_click_picks_up_half() {
+        let mut inventory = with_shulker(&[(0, ItemStack::new(ItemKind::Cobblestone, 10))], &[]);
+        inventory.simulate_click(
+            &ClickOperation::Pickup(PickupClick::Right { slot: Some(0) }),
+            &PlayerAbilities::default(),
+        );
+        assert_eq!(inventory.carried, ItemStack::new(ItemKind::Cobblestone, 5));
+        assert_eq!(
+            inventory.menu().slot(0),
+            Some(&ItemStack::new(ItemKind::Cobblestone, 5))
+        );
+    }
+
+    // 1.21.4 ShulkerBoxMenu.quickMoveStack: contents go to the player inventory
+    // last slot first (the end of the hotbar)
+    #[test]
+    fn test_shift_click_from_shulker_fills_hotbar_end_first() {
+        let mut inventory = with_shulker(&[(0, ItemStack::new(ItemKind::Elytra, 1))], &[]);
+        inventory.simulate_click(
+            &ClickOperation::QuickMove(QuickMoveClick::Left { slot: 0 }),
+            &PlayerAbilities::default(),
+        );
+        let slots = inventory.menu().slots();
+        assert_eq!(slots[0], ItemStack::Empty);
+        assert_eq!(slots[62], ItemStack::new(ItemKind::Elytra, 1));
+    }
+
+    // AbstractContainerMenu.moveItemStackTo merges into a partial stack
+    #[test]
+    fn test_shift_click_into_shulker_merges() {
+        let mut inventory = with_shulker(
+            &[(5, ItemStack::new(ItemKind::Obsidian, 1))],
+            &[(62, ItemStack::new(ItemKind::Obsidian, 31))],
+        );
+        inventory.simulate_click(
+            &ClickOperation::QuickMove(QuickMoveClick::Left { slot: 62 }),
+            &PlayerAbilities::default(),
+        );
+        let slots = inventory.menu().slots();
+        assert_eq!(slots[5], ItemStack::new(ItemKind::Obsidian, 32));
+        assert_eq!(slots[62], ItemStack::Empty);
+        assert_eq!(slots[0], ItemStack::Empty);
+    }
+
+    // 1.21.4 doClick SWAP: the button is a player inventory index (40 is the
+    // offhand), swapped with the clicked slot; nothing is duplicated
+    #[test]
+    fn test_swap_to_offhand_in_inventory_menu() {
+        let mut inventory = Inventory::default();
+        *inventory.inventory_menu.slot_mut(20).unwrap() =
+            ItemStack::new(ItemKind::TotemOfUndying, 1);
+        *inventory.inventory_menu.slot_mut(45).unwrap() = ItemStack::new(ItemKind::Dirt, 3);
+        inventory.simulate_click(
+            &ClickOperation::Swap(SwapClick {
+                source_slot: 20,
+                target_slot: 40,
+            }),
+            &PlayerAbilities::default(),
+        );
+        let slots = inventory.menu().slots();
+        assert_eq!(slots[45], ItemStack::new(ItemKind::TotemOfUndying, 1));
+        assert_eq!(slots[20], ItemStack::new(ItemKind::Dirt, 3));
+
+        // into an empty hotbar slot: moved, not copied
+        inventory.simulate_click(
+            &ClickOperation::Swap(SwapClick {
+                source_slot: 45,
+                target_slot: 2,
+            }),
+            &PlayerAbilities::default(),
+        );
+        let slots = inventory.menu().slots();
+        assert_eq!(slots[38], ItemStack::new(ItemKind::TotemOfUndying, 1));
+        assert_eq!(slots[45], ItemStack::Empty);
+
+        // a button that isn't a hotbar index or the offhand does nothing
+        let before = inventory.menu().slots();
+        inventory.simulate_click(
+            &ClickOperation::Swap(SwapClick {
+                source_slot: 20,
+                target_slot: 12,
+            }),
+            &PlayerAbilities::default(),
+        );
+        assert_eq!(inventory.menu().slots(), before);
+    }
+
+    #[test]
+    fn test_swap_with_container_open() {
+        let mut inventory = with_shulker(
+            &[(3, ItemStack::new(ItemKind::TotemOfUndying, 1))],
+            // hotbar 0 of the shulker menu
+            &[(54, ItemStack::new(ItemKind::Stone, 64))],
+        );
+        inventory.simulate_click(
+            &ClickOperation::Swap(SwapClick {
+                source_slot: 3,
+                target_slot: 0,
+            }),
+            &PlayerAbilities::default(),
+        );
+        let slots = inventory.menu().slots();
+        assert_eq!(slots[3], ItemStack::new(ItemKind::Stone, 64));
+        assert_eq!(slots[54], ItemStack::new(ItemKind::TotemOfUndying, 1));
+        // the offhand isn't in the shulker menu: it's the inventory menu's
+        inventory.simulate_click(
+            &ClickOperation::Swap(SwapClick {
+                source_slot: 54,
+                target_slot: 40,
+            }),
+            &PlayerAbilities::default(),
+        );
+        assert_eq!(inventory.menu().slots()[54], ItemStack::Empty);
+        assert_eq!(
+            inventory.inventory_menu.slots()[45],
+            ItemStack::new(ItemKind::TotemOfUndying, 1)
+        );
+    }
+
+    // 1.21.4 Inventory.setItem (ClientboundSetPlayerInventory): items 0..36
+    // (hotbar first), armor 36..40 (feet first), offhand 40
+    #[test]
+    fn test_set_player_inventory_item_slots() {
+        let mut inventory = Inventory::default();
+        let cases = [
+            (0, 36),
+            (8, 44),
+            (9, 9),
+            (35, 35),
+            (36, 8),
+            (39, 5),
+            (40, 45),
+        ];
+        for (i, (index, menu_slot)) in cases.into_iter().enumerate() {
+            let item = ItemStack::new(ItemKind::Stone, i as i32 + 1);
+            assert_eq!(
+                inventory.set_player_inventory_item(index, item.clone()),
+                Some(menu_slot)
+            );
+            assert_eq!(inventory.inventory_menu.slot(menu_slot), Some(&item));
+        }
+        let player = inventory.inventory_menu.as_player();
+        assert_eq!(player.armor[3], ItemStack::new(ItemKind::Stone, 5), "feet");
+        assert_eq!(player.armor[0], ItemStack::new(ItemKind::Stone, 6), "head");
+        assert_eq!(player.offhand, ItemStack::new(ItemKind::Stone, 7));
+        // past the offhand: nothing, as in vanilla
+        let before = inventory.inventory_menu.slots();
+        assert_eq!(
+            inventory.set_player_inventory_item(41, ItemStack::new(ItemKind::Dirt, 1)),
+            None
+        );
+        assert_eq!(inventory.inventory_menu.slots(), before);
+    }
+
+    // the open container's player slots show the same items
+    #[test]
+    fn test_set_player_inventory_item_with_container_open() {
+        let mut inventory = with_shulker(&[], &[]);
+        inventory.set_player_inventory_item(0, ItemStack::new(ItemKind::Elytra, 1));
+        // shulker: 27 contents, then 27 inventory, then 9 hotbar
+        assert_eq!(
+            inventory.menu().slot(54),
+            Some(&ItemStack::new(ItemKind::Elytra, 1))
+        );
+        assert_eq!(
+            inventory.inventory_menu.slot(36),
+            Some(&ItemStack::new(ItemKind::Elytra, 1))
         );
     }
 }
