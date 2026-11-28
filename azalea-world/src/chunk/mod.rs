@@ -432,10 +432,13 @@ impl Section {
         let previous_state = self.states.get_and_set(pos, state);
         self.block_version = next_write(self.block_version);
 
-        if previous_state.is_air() && !state.is_air() {
-            self.block_count += 1;
-        } else if !previous_state.is_air() && state.is_air() {
-            self.block_count -= 1;
+        // Count blocks as vanilla does. The count starts as the server's,
+        // which can be lower than the number of blocks, so it saturates
+        // instead of wrapping.
+        match (previous_state.counts_as_air(), state.counts_as_air()) {
+            (true, false) => self.block_count = self.block_count.saturating_add(1),
+            (false, true) => self.block_count = self.block_count.saturating_sub(1),
+            _ => {}
         }
 
         previous_state
@@ -527,6 +530,34 @@ mod tests {
 
     fn stone() -> BlockState {
         BlockKind::Stone.into()
+    }
+
+    /// Air, cave air and void air all count as air, as in vanilla's
+    /// `LevelChunkSection.recalcBlockCounts`. The count never wraps, even if
+    /// the server's count is lower than the number of blocks.
+    #[test]
+    fn the_block_count_is_vanillas_and_never_wraps() {
+        let cave: BlockState = BlockKind::CaveAir.into();
+        let void: BlockState = BlockKind::VoidAir.into();
+        let p = ChunkSectionBlockPos::new(1, 2, 3);
+        let mut s = Section::default();
+        assert_eq!(s.block_count, 0);
+        s.get_and_set_block_state(p, stone());
+        assert_eq!(s.block_count, 1);
+        s.get_and_set_block_state(p, cave);
+        assert_eq!(s.block_count, 0, "stone to cave air: one block fewer");
+        s.get_and_set_block_state(p, void);
+        assert_eq!(s.block_count, 0, "cave air to void air: still none");
+        s.get_and_set_block_state(p, stone());
+        assert_eq!(s.block_count, 1);
+        // the server said 0 with a block in the section
+        s.block_count = 0;
+        s.get_and_set_block_state(p, BlockState::AIR);
+        assert_eq!(s.block_count, 0, "no wrap below 0");
+        // the largest count the server can send
+        s.block_count = u16::MAX;
+        s.get_and_set_block_state(p, stone());
+        assert_eq!(s.block_count, u16::MAX, "no wrap above the top");
     }
 
     #[test]
