@@ -84,13 +84,17 @@ fn section_version(world: &World, chunk: ChunkPos, section: i32) -> Option<u64> 
 /// pad is only defensive: the clip reads only the cells the segment passes
 /// through, and those are all inside the unpadded box.
 ///
-/// Returns `None` for a non-finite or too large box, which isn't stamped.
+/// The sections replace the contents of `out`, so the caller can reuse one
+/// `Vec`. Returns `false` with `out` empty for a non-finite or too large box,
+/// which isn't stamped.
 fn ray_sections(
     world: &World,
     eye: Vec3,
     look: &LookDirection,
     range: f64,
-) -> Option<Vec<SectionStamp>> {
+    out: &mut Vec<SectionStamp>,
+) -> bool {
+    out.clear();
     let end = eye + view_vector(*look) * range;
     let lo =
         Vec3::new(eye.x.min(end.x), eye.y.min(end.y), eye.z.min(end.z)) - Vec3::new(1., 1., 1.);
@@ -98,14 +102,13 @@ fn ray_sections(
         Vec3::new(eye.x.max(end.x), eye.y.max(end.y), eye.z.max(end.z)) + Vec3::new(1., 1., 1.);
     let span = (hi.x - lo.x).max(hi.y - lo.y).max(hi.z - lo.z);
     if !span.is_finite() || span > STAMP_SPAN {
-        return None;
+        return false;
     }
     let min_y = world.chunks.min_y();
     // network-safe: the box is finite and at most STAMP_SPAN wide
     let (bx0, bx1) = (lo.x.floor() as i32, hi.x.floor() as i32);
     let (by0, by1) = (lo.y.floor() as i32, hi.y.floor() as i32);
     let (bz0, bz1) = (lo.z.floor() as i32, hi.z.floor() as i32);
-    let mut out = Vec::new();
     for cx in bx0.div_euclid(16)..=bx1.div_euclid(16) {
         for cz in bz0.div_euclid(16)..=bz1.div_euclid(16) {
             let chunk = ChunkPos::new(cx, cz);
@@ -123,7 +126,7 @@ fn ray_sections(
             }
         }
     }
-    Some(out)
+    true
 }
 
 /// Whether every stamped section still holds the version it had.
@@ -446,7 +449,7 @@ pub fn update_hit_result_component_on_inputs(
     *seen = Some(generation.0);
     for (
         entity,
-        hit_result,
+        mut hit_result,
         last,
         position,
         dimensions,
@@ -496,13 +499,17 @@ pub fn update_hit_result_component_on_inputs(
         // Stamp before the pick, as with the write count, so a write between
         // the two shows as a changed version next time. `pick` clips blocks
         // to the larger range.
-        let sections = ray_sections(
+        let mut sections = hit_result
+            .as_mut()
+            .map(|h| std::mem::take(&mut h.sections))
+            .unwrap_or_default();
+        ray_sections(
             &world,
             inputs.eye,
             &inputs.look,
             inputs.block_range.max(inputs.entity_range),
-        )
-        .unwrap_or_default();
+            &mut sections,
+        );
         let fresh = pick(PickOpts {
             source_entity: entity,
             look_direction: inputs.look,
