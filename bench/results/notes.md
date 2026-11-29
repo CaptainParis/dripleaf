@@ -1,5 +1,10 @@
 ## Notes
 
+The Dripleaf results, including the ZenithProxy comparison, are older. They were
+measured with the engine at commit `265ad13f` and do not include later changes,
+such as compressed light, freeing old chunks after a far move, and the entity
+system changes. The text below describes the measured version.
+
 ### What is compared with what
 
 - `upstream 0.11 (1.21.4)` and `Dripleaf (1.21.4)` play the same game version against
@@ -24,12 +29,13 @@
   entries, and one bot had 493 live chunks and 6,625 entries. The count keeps
   growing with the distance travelled. Dripleaf removes the dead entries
   (5,534 and 493, the same as the live chunks).
-- **Dripleaf uses more live heap while moving, not less.** About 10.4 MiB per bot
+- **Dripleaf used more live heap while moving, not less.** About 10.4 MiB per bot
   against 7.2 MiB upstream, and about 221 MiB against 155 MiB for 20 bots.
-  Dripleaf keeps each chunk's light data as the server sends it (up to 2 KiB per
-  light section); upstream drops light data. That is the likely reason. Its
-  resident memory (RSS) is still about the same as upstream 26.2 and much lower
-  than 0.11, because RSS is mostly allocator behavior (see below).
+  The measured version kept light sections that were not all 0 or all 15
+  uncompressed (2 KiB each); upstream drops light data. That is the likely
+  reason. Light is now compressed, but these results do not include that.
+  Dripleaf's resident memory (RSS) was still about the same as upstream 26.2 and
+  much lower than 0.11, because RSS is mostly allocator behavior (see below).
 - **Reconnects.** Bytes kept per bot per reconnect: Dripleaf 0.4 to 0.8 KiB,
   upstream 26.2 5.1 to 7.6 KiB, upstream 0.11 43 to 63 KiB per bench cycle.
 - **0.11 sends a bad packet after a rejoin.** With 0.11's documented reconnect
@@ -112,9 +118,11 @@ may have run at the same time.
   proxy's plugin on every bot. The proxy keeps one plugin per app, so here
   every account runs in an app of its own (one Bevy world and schedule loop
   each), all in one process. With nobody attached the proxy itself does little
-  (see the 1-account table); most of the extra cost at 5 accounts is the extra
-  apps, not the proxy. The bench binary tells the proxy when its bot is in
-  play, the way a host process does; nothing else of a host runs.
+  (see the 1-account table). The plain row runs every account in one app, so the
+  difference between the two rows at 5 accounts includes the cost of the extra
+  apps. At 5 accounts, the proxy's own cost was not measured separately. The
+  bench binary tells the proxy when its bot is in play, the way a host process
+  does; nothing else of a host runs.
 - **ZenithProxy (JVM)** and **(native)**: release 3.8.2 for 1.21.4, one
   process per account, configured as a plain local proxy (`bench/zenith/`).
   The JVM build ran on Java 21 with the flags of Zenith's own launcher
@@ -146,7 +154,7 @@ may have run at the same time.
   is mostly chunk data the allocator keeps after frees (see the notes above on
   RSS and live heap). For 5 accounts, Dripleaf shares one process (code,
   registries, runtime threads), so one more account costs 25 MiB, or 37 to 54
-  MiB with one app per account. ZenithProxy has no such sharing: one more
+  MiB with the proxy and one app per account. ZenithProxy has no such sharing: one more
   account costs about 306 MiB (JVM) or 176 MiB (native).
 - The two repeats of the proxy row at 5 accounts differ a lot (259 against
   316 MiB after moving, 79 against 32 ms CPU per account per second idle).
@@ -158,8 +166,9 @@ may have run at the same time.
 
 - A Dripleaf app costs about 45 to 50 ms of CPU per second at idle, whether it
   holds 1 bot or 20 (the server-run notes above). With 5 accounts in one app
-  that is about 10 ms per account; with one app per account (the proxy row) it
-  is paid 5 times. Zenith's JVM build used about 40 ms per account per second
+  that is about 10 ms per account; the proxy row has one app per
+  account and used 79 / 32 ms per account per second idle. How much of this
+  comes from the extra apps was not measured. Zenith's JVM build used about 40 ms per account per second
   idle, the native build about 22.
 - Zenith simulates less: with no player attached it keeps the account
   standing, answers the server, and caches what the server sends. Dripleaf
