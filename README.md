@@ -82,6 +82,10 @@ lists each bug on its own.
     entry for every chunk it had ever seen.
   - The entity indexes drop entities that left, and the empty sets they leave.
   - The `Worlds` map forgets worlds that no client holds.
+- **Far moves free the old chunks.** Before, the chunks around the old position stayed in
+  memory until new chunks replaced them.
+- **Stored light is compressed.** Light sections that are not all 0 or all 15 are kept as
+  LZ4 blocks, or raw if LZ4 isn't smaller. They read back as the bytes the server sent.
 - **Limits per client.**
   - A client stores only the chunks in its chunk ring: the square of chunks within view
     distance + 3 of the player, as the vanilla client does. Chunks outside it are refused.
@@ -90,6 +94,8 @@ lists each bug on its own.
   - A client stores at most 256 cookies of at most 5 KiB each.
   - Each refused chunk or dropped entity is counted in `decode_errors()` (`ChunkCap`,
     `EntityCap`).
+  - In one `Update`, a client stops taking frames after 16384 frames, or once it has taken
+    at least 4 MiB. The last frame can go over that. The rest waits for the next `Update`.
 - **The network read buffer** gives back the bytes it has read, even when reads end in the
   middle of a frame. Before, such a connection kept every byte it had received.
 
@@ -159,6 +165,8 @@ Other physics fixes:
   fewer instructions after the fix.
 - **Each connection has its own reader and writer task.** They do decryption,
   decompression, compression and encryption, so this work leaves the main thread.
+- **Entity systems do less repeated work.** Two systems skip entities whose relevant
+  data did not change, and two others look up each world and chunk less often.
 - **Compressed frames reuse one decoder per thread** instead of creating a new one for
   each frame.
 - **Background tasks have a time limit,** and each one knows which client started it. The
@@ -199,7 +207,7 @@ These bugs were in upstream Azalea at the fork point (number 18 is in simdnbt). 
 fixed in Dripleaf.
 
 <details>
-<summary>41 bugs</summary>
+<summary>43 bugs</summary>
 
 1. Enchantment effects were never freed: about 5.6 KB leaked per reconnect.
 2. `ItemStack::with_component` leaked the component it replaced.
@@ -251,6 +259,10 @@ fixed in Dripleaf.
 40. An entity added by `AddEntity` faced yaw 0 and pitch 0 until it moved.
 41. `start_client` and the swarm panicked with "Entity not yet spawned" when a connection
     was reset at once.
+42. After a far move, the chunks around the old position stayed in memory until new chunks
+    took their slots.
+43. A section's block count treated cave air and void air as blocks. It could also wrap,
+    or panic in debug builds.
 
 </details>
 
@@ -287,7 +299,14 @@ versions:
 
 Each version played against a local vanilla server of its own game version. The world seed
 and the scenario were the same. Each run was done twice. The cells below show both runs
-(run 1 / run 2). These are 20 bots in one process:
+(run 1 / run 2).
+
+**The Dripleaf results here are older.** They were measured with the engine at commit
+`265ad13f`. The proxy results used that engine and the `dripleaf-proxy` source from before
+it was added to this repository. These results do not include later changes, such as
+compressed light, freeing old chunks after a far move, and the entity system changes.
+
+These are 20 bots in one process:
 
 | | Upstream 0.11 (1.21.4) | Fork point (26.2) | Dripleaf (1.21.4) |
 |---|---|---|---|
@@ -318,9 +337,10 @@ How to read these numbers:
   and the fork point. Most of the gap between 0.11 and Dripleaf comes from that upstream
   work, not from Dripleaf. The fork point plays a different game version, though, so small
   differences between it and Dripleaf can come from the game version.
-- **Dripleaf uses more live heap while moving:** about 221 MiB against 155 MiB. The likely
+- **Dripleaf used more live heap while moving:** about 221 MiB against 155 MiB. The likely
   reason is that Dripleaf keeps the light data of each chunk, and upstream throws it away.
-  Resident memory is about the same as the fork point's.
+  Light was not compressed yet in these runs. Resident memory was about the same as the
+  fork point's.
 - **0.16 uses more CPU at idle than 0.11.** At idle, both 0.16 builds have a fixed cost of
   about 50 ms of CPU per second, plus about 1.5 ms per bot. 0.11 has a fixed cost of 10 to
   13 ms and a similar cost per bot. One simulated tick costs about
@@ -354,6 +374,10 @@ vanilla 1.21.4 server, with no network access other than loopback.
 Dripleaf runs all accounts in one process. ZenithProxy runs one process per account, so
 its numbers are summed over its processes. Memory is resident memory (RSS), because the
 JVM's heap is only part of what its process uses. Each cell shows both runs.
+
+The two Dripleaf columns use different layouts. The plain bots share one Bevy app, but
+with the proxy each bot has its own app. So with 5 accounts, and in the "each extra
+account" row, the difference between the columns is not the cost of the proxy alone.
 
 | | Dripleaf bot | Dripleaf + proxy | ZenithProxy (JVM) | ZenithProxy (native) |
 |---|---|---|---|---|
@@ -389,8 +413,8 @@ How to read these numbers:
   per second).
 - **With 5 accounts, Dripleaf + proxy uses more CPU per account** than native
   ZenithProxy in both runs, and more than the JVM build in one run. The proxy runs one plugin
-  per Bevy app, so each bot gets its own app, and each app has a fixed CPU cost (about 45
-  to 50 ms per second). Its two runs also differ a lot (39 against
+  per Bevy app, so each bot gets its own app. How much of the extra CPU comes from the
+  extra apps was not measured. Its two runs also differ a lot (39 against
   86 ms per account per second while moving). The cause was not looked into.
 - **ZenithProxy hands over faster.** It replays the packets it kept from the server, and
   the view is loaded in about 55 ms. Dripleaf's proxy builds the view from the bot's
@@ -442,10 +466,33 @@ Code written for upstream Azalea may need changes:
   - Signed chat waits 1.5 s after a new chat session or a signed command. Paper checks chat
     and commands on different threads, and a message sent too early fails. A held message
     waits at most 10 s. At most 64 are held, and the oldest are dropped past that. A client
-    in configuration drops a message held past 10 s.
+    in configuration drops a message held past 10 s. Held messages are dropped when the
+    connection closes.
   - Chunks outside the chunk ring and entities past 4096 per client are dropped.
   - Chat NBT is limited to 2 MiB, which is stricter than vanilla.
   - A pathfinder search stops after 60 s.
+  - `update_old_position` and `update_fluid_on_eyes` no longer mark `Physics` and
+    `FluidOnEyes` as changed when their values stay the same. Do not use
+    `Changed<Physics>` or `Changed<FluidOnEyes>` to run code every tick. This also
+    affects code written for earlier revisions of Dripleaf.
+  - One `Update` may leave frames for the next one (see [Memory](#memory)).
+
+If you used Dripleaf at commit `8f5bec0a` or earlier, these things changed too:
+
+- **Light:** `ChunkLight` no longer has the fields `sky` and `block`. Use its methods, such
+  as `kind`, `bytes` and `sections_with_bytes`. `LightSection::Data` no longer holds the
+  bytes, and `LightSection::bytes()` is gone.
+- **New public fields and variants.** Code that builds these structs or matches every
+  variant must change:
+  - `ClientView` has `gated`.
+  - `AppResources` has `light_bytes_unique`.
+  - `RemoveOnDisconnectBundle` has `secure_chat` and `command_tree`.
+  - `DecodeErrorKind` has `LightPackFallback` and `LightUnpackFailure`. `DecodeErrorCounts`
+    has a field for each.
+- **`handle_send_chat_kind_event` has new parameters.** It takes a query for
+  `GameplayGate`, and with the `online-mode` feature also one for `RawConnection`.
+- **A disconnect removes `SecureChatState` and `CommandTree` from the client.** Before,
+  they stayed.
 
 ## Known issues
 
@@ -465,10 +512,6 @@ Code written for upstream Azalea may need changes:
   held more memory after each move. The cause is not known.
 - **The reader and writer tasks** add about 1.4 MB of resident memory per process, and
   0.3 MB per client.
-- **`Section::block_count`** uses unchecked `u16` arithmetic, and it counts only plain air
-  as air. Vanilla also counts cave air and void air.
-- **Secure chat after a reconnect** breaks if you reuse the same client entity. Use a new
-  client for each connection.
 - **Some time limits are long.** A stuck connection can take up to 70 s to close by itself.
 - **Physics not done yet:** honey, sweet berry bushes, powder snow, and the Weaving effect.
 - **Block writes made straight to `Section::states`** are not counted, so the section
