@@ -198,12 +198,10 @@ impl SignatureCache {
 }
 
 /// Faults a client injects into its own secure chat state, such as a wrong
-/// offset or no acknowledgements. Tests use it to check that a broken state is
-/// caught.
+/// offset or no acknowledgements. A test hook for outside harnesses.
 ///
-/// Only available with the `secure-chat-mutation` feature, which is meant for
-/// test builds. Without it the type has no values, so no client can carry one
-/// and every `Option<&SecureChatMutation>` is `None`.
+/// Needs the `secure-chat-mutation` feature (off by default). Without it the
+/// type has no values, so every `Option<&SecureChatMutation>` is `None`.
 #[cfg(feature = "secure-chat-mutation")]
 #[derive(Clone, Component, Debug, Default, PartialEq, Eq)]
 pub struct SecureChatMutation {

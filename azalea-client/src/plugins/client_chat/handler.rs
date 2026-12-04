@@ -92,28 +92,22 @@ pub struct ClientView {
 
 /// Signed chat held after a chat session update and after a signed command.
 ///
-/// Paper decodes chat on its Netty thread but signed commands on its server
-/// thread. So chat waits [`crate::chat_signing::SESSION_SETTLE`] after a
-/// session update, and [`COMMAND_SETTLE`] after a signed command (the
-/// `fence`).
+/// Paper decodes chat and signed commands on different threads, so chat waits
+/// [`crate::chat_signing::SESSION_SETTLE`] after a session update and
+/// [`COMMAND_SETTLE`] after a signed command (the `fence`).
 ///
 /// Rules:
 /// - Only messages that would be signed are held.
 /// - Signed commands wait only behind held messages, never for the session.
-/// - A bot command never waits behind held messages from another origin, so a
-///   human's held chat after a detach doesn't delay the bot. The exception is a
-///   head that has waited [`HOLD_CAP`] minus [`COMMAND_SETTLE`] while in game:
-///   the bot command then goes right behind it, so bot commands that renew the
-///   fence never starve the head. Out of game, the head waits for the game.
-/// - Signed bot commands keep their order. An unsigned one (no signable
-///   argument, or no session) goes at once.
-/// - A bot command behind the bot's own held chat still waits for that chat and
-///   for every entry ahead of it.
+/// - A bot command does not wait behind held messages from another origin,
+///   unless the head has waited [`HOLD_CAP`] minus [`COMMAND_SETTLE`] in game.
+///   Then it goes right behind the head. Out of game, the head waits.
+/// - Signed bot commands keep their order. Unsigned ones go at once.
+/// - A bot command behind the bot's own held chat waits for everything ahead.
 ///
-/// A held queue is released in order when the session settles and no fence
-/// holds, when the session goes away (the messages go unsigned, as vanilla
-/// without a session), or at [`HOLD_CAP`]. A despawned client's entries are
-/// dropped.
+/// The queue is released in order when the session settles and no fence holds,
+/// when the session goes away (messages go unsigned), or at [`HOLD_CAP`]. A
+/// despawned client's entries are dropped.
 #[derive(Debug, Default)]
 pub struct ChatHold {
     held: std::collections::HashMap<

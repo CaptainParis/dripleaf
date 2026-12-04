@@ -1,7 +1,6 @@
 //! The local player's part of a tick (`LocalPlayer.aiStep`, the pose and the
 //! glide start), as plain functions. `azalea-client`'s movement systems call
-//! them, and so does the forward model ([`crate::predict`]); they used to
-//! live in those systems.
+//! them, and so does the forward model ([`crate::predict`]).
 
 use azalea_core::{game_type::GameMode, position::Vec3};
 use azalea_entity::{

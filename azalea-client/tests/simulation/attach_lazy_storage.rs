@@ -1,4 +1,4 @@
-//! Lazy replay storage in the engine:
+//! Lazy replay storage in the client:
 //! - the client's own state, kept under `KeepOwnState`
 //! - chunks linked from a shared world
 //! - per-world storage counts, epochs, and the clear when storage goes off

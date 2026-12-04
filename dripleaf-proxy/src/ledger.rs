@@ -114,7 +114,7 @@ impl Ledger {
         });
     }
 
-    /// The bot's reply of `kind` was written (the engine's
+    /// The bot's reply of `kind` was written (the client's
     /// `WrittenGamePackets` report): it closes the
     /// oldest open `Bot` server half of that kind.
     pub fn bot_reply_written(&mut self, kind: Kind) {

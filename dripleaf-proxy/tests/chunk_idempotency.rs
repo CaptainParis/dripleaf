@@ -136,21 +136,6 @@ fn a_chunk_encoded_at_any_point_then_the_queue_equals_the_direct_apply() {
                     }
                     _ => String::new(),
                 };
-                for (i, f) in queue.iter().enumerate() {
-                    match f {
-                        ClientboundGamePacket::BlockUpdate(u)
-                            if (u.pos.x, u.pos.y, u.pos.z) == (1, 64, 1) =>
-                        {
-                            eprintln!("{i}: block {:?}", u.block_state)
-                        }
-                        ClientboundGamePacket::BlockEntityData(u)
-                            if (u.pos.x, u.pos.y, u.pos.z) == (1, 64, 1) =>
-                        {
-                            eprintln!("{i}: block entity data")
-                        }
-                        _ => {}
-                    }
-                }
                 panic!(
                     "seed {seed}, chunk encoded after {k} frames: {} vs {} bytes, first difference at {at:?}\n\
                      client block entities {}\ndirect block entities {}",

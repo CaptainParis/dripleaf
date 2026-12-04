@@ -154,27 +154,15 @@ pub fn mark_pick_tick(mut tick: ResMut<PickTick>) {
 /// components, may have changed since [`update_hit_result_component`] last
 /// ran.
 ///
-/// Any of these counts as a change:
+/// It reports a change when, in this frame or the previous one, an inbound
+/// packet was handled or a client of this app disconnected (`Update` copy
+/// only; [`track_pick_world`] compares section versions instead); when a
+/// `GameTick` ran; or when another entity's pickable state, living marker or
+/// world changed, or it despawned.
 ///
-/// - An inbound packet was handled (decoded, or by the bad packet policy), or a
-///   client of this app disconnected, in this frame or the previous one. This
-///   applies to the `Update` copy only. [`track_pick_world`] compares blocks by
-///   section version instead. Every change the server makes to the world or to
-///   other entities comes from a packet. A disconnect drops that client's
-///   chunks and its entity's metadata, and in a swarm another client may be
-///   looking at either. The previous frame covers changes made by a system that
-///   runs after the hit result.
-/// - A `GameTick` ran (local simulation).
-/// - Another entity's pickable state changed, it lost its living marker, a
-///   client lost its world, or an entity despawned. This uses change detection,
-///   so the order of the systems that made the change doesn't matter.
-///
-/// Block writes are compared per player, not here. The `Update` copy uses the
-/// write count of the player's own world ([`ChunkStorageTrait::block_writes`],
-/// stored with the result). The on-inputs path uses the section versions its
-/// ray can read ([`ray_sections`]). Either way, a write in another world
-/// can't change what this player picks. That world may belong to another
-/// bot's app in the same process, or be another dimension of a swarm.
+/// Block writes are compared per player, not here: by the write count of the
+/// player's own world ([`ChunkStorageTrait::block_writes`]) or by the section
+/// versions its ray reads ([`ray_sections`]).
 ///
 /// [`ChunkStorageTrait::block_writes`]: azalea_world::chunk::storage::ChunkStorageTrait::block_writes
 #[derive(SystemParam)]

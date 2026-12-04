@@ -464,10 +464,10 @@ pub struct Proxy {
     /// The bot connection's state as of the last frame read.
     bot_state: ConnectionProtocol,
     /// Mirror of vanilla's signature cache, fed in stream order. Lazy:
-    /// seeded at attach start from the engine's cache, dropped at storage
+    /// seeded at attach start from the client's cache, dropped at storage
     /// off, `None` while nobody is attached (32.9 KB each).
     signatures: Option<SignatureCache>,
-    /// A command tree came after the bot's latest `Login`: the engine's
+    /// A command tree came after the bot's latest `Login`: the client's
     /// `CommandTree` outlives a `Login` (a transfer), so only then is it
     /// this backend's.
     commands_since_login: bool,
@@ -604,7 +604,7 @@ pub type Readers<'w, 's> = (
 
 /// The bot owns again: every switch unmuted, `Frozen` and the gate off, in
 /// one entity access inside the proxy's exclusive run, so no system (the
-/// engine's catch-up respawns among them) sees some of the hooks on and
+/// client's catch-up respawns among them) sees some of the hooks on and
 /// some off.
 fn hooks_off(e: &mut EntityWorldMut) {
     if let Some(mut r) = e.get_mut::<AutoReplies>() {
@@ -627,7 +627,7 @@ fn storage_on(world: &mut World, bot: Entity) {
 }
 
 /// Storage off, after the hooks are off. The lazy components go and the
-/// world's storage count follows at once. At 0 the engine clears the lazy
+/// world's storage count follows at once. At 0 the client clears the lazy
 /// data in slices; sign-type entries and every bot's own state stay.
 fn storage_off(e: &mut EntityWorldMut) {
     e.remove::<(
@@ -1114,7 +1114,7 @@ impl Proxy {
             // detach turns storage off again
             self.start_attach(link, now);
             self.start_slot = None;
-            // Attach start: the signature mirror starts from the engine's
+            // Attach start: the signature mirror starts from the client's
             // cache. That is exactly the cache before the first frame the tap
             // gives this attach, since every packet read in this Update is
             // handled.

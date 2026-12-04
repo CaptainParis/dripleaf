@@ -305,7 +305,7 @@ impl Proxy {
     /// the bot's host reconnects the bot.
     pub(super) fn session_ended(&mut self, reason: Option<String>) {
         self.ended = true;
-        // the engine's disconnect cleanup takes the lazy components off; the
+        // the client's disconnect cleanup takes the lazy components off; the
         // next session's login sends the real client information
         self.lazy_off();
         self.guard.session_ended();

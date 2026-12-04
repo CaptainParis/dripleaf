@@ -3,9 +3,8 @@
 //! One task per connection owns reading, decryption, frame splitting and
 //! decompression. For each frame it tracks the connection state the frame
 //! changes, runs the raw frame hook, then forwards the frame to the ECS, where
-//! `read_packets` decodes and handles it as before. State that Azalea used to
-//! change in the ECS between two reads is tracked here, so a frame is never
-//! split or decrypted with stale state:
+//! `read_packets` decodes and handles it. State that changes between two reads
+//! is tracked here, so a frame is never split or decrypted with stale state:
 //! - `LoginCompression` applies to the read side before the next frame is split
 //!   (`LoginFinished` usually comes in the same TCP read);
 //! - after forwarding `Hello` (the encryption request) the reader stops reading

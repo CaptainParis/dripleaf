@@ -345,25 +345,13 @@ impl Section {
 
     /// The section's block version, for cheap per-section change checks.
     ///
-    /// It changes on every block write through this section's setters:
-    /// [`Self::get_and_set_block_state`], and `set_block_state` and
-    /// `get_and_set_block_state` on [`Chunk`], which every packet path and the
-    /// client's predictions use.
-    ///
-    /// The high 40 bits are a process-wide epoch, one per section made (read,
-    /// default, cloned, [`Self::new`]). A new section never takes an earlier
-    /// section's value unless 2^40 sections were made, which takes centuries.
-    /// The low 24 bits count the section's writes and wrap inside their bits,
-    /// so one section repeats a value only after exactly 2^24 writes between
-    /// two reads.
-    ///
-    /// So a reader that reads at least every 2^24 - 1 writes and sees the same
-    /// version at the same place sees the same blocks, as long as every write
-    /// went through the setters. A write straight to the public `states` is not
-    /// counted (as for [`unowned_block_writes`]).
-    ///
-    /// The version is never 0 before the epoch wraps. Biome writes do not
-    /// change it. A write of the state already there may or may not.
+    /// It changes on every write through the block setters of this section or
+    /// of [`Chunk`]. The high 40 bits are a process-wide epoch, unique per
+    /// section made. The low 24 bits count writes and wrap. So the same version
+    /// at the same place means the same blocks, if the reader reads at least
+    /// every 2^24 - 1 writes. Writes straight to `states` are not counted (as
+    /// for [`unowned_block_writes`]). Never 0 before the epoch wraps. Biome
+    /// writes do not change it; writing the state already there may or may not.
     pub fn block_version(&self) -> u64 {
         self.block_version
     }
@@ -483,23 +471,14 @@ fn count_block_write(writes: Option<&WorldBlockWrites>) {
 }
 
 /// How many single-block writes this process has made to chunks that no
-/// storage counts: a chunk never put in a [`WeakChunkStorage`]
-/// (`upsert`), or any write straight to a [`Section`]
-/// ([`Section::get_and_set_block_state`]). Every storage's
-/// [`ChunkStorageTrait::block_writes`] includes it, since such a chunk may
-/// still be one a world reads (a custom storage's).
+/// storage counts: a chunk never put in a [`WeakChunkStorage`] (`upsert`), or
+/// any write straight to a [`Section`] ([`Section::get_and_set_block_state`]).
+/// Every storage's [`ChunkStorageTrait::block_writes`] includes it.
 ///
-/// If a reader sees the same [`ChunkStorageTrait::block_writes`] of a world
-/// as before, no block of that world changed, as long as every write went
-/// through the block setters of [`Chunk`] or [`Section`]. The `states` of a
-/// section are public, and a write straight to them is counted nowhere. For
-/// example, azalea-client's hit result only recomputes when the count of the
-/// player's world (or one of its other inputs) changed.
-///
-/// The ordering is relaxed. A world's count is written and read by its own
-/// app's systems, which are ordered with each other. An unowned write in
-/// another app (another thread) may show a little late, which only matters to
-/// that app.
+/// If a world's [`ChunkStorageTrait::block_writes`] is unchanged, none of its
+/// blocks changed, as long as every write went through the setters of
+/// [`Chunk`] or [`Section`]. Writes straight to `states` are not counted.
+/// Uses relaxed ordering: a write from another app's thread may show late.
 ///
 /// [`WeakChunkStorage`]: storage::WeakChunkStorage
 /// [`ChunkStorageTrait::block_writes`]: storage::ChunkStorageTrait::block_writes

@@ -886,7 +886,7 @@ fn chat(
     .into_variant()
 }
 
-/// The signature mirror is seeded at the attach start from the engine's
+/// The signature mirror is seeded at the attach start from the client's
 /// cache, so a packed signature naming a message from before the attach
 /// start expands toward the client as a mirror fed from connect would.
 #[test]
@@ -1067,7 +1067,7 @@ fn commands() -> ClientboundGamePacket {
     .into_variant()
 }
 
-/// The engine's `CommandTree` outlives a
+/// The client's `CommandTree` outlives a
 /// `Login` (a transfer to another backend); the replay sends only a tree
 /// received after the bot's latest `Login`.
 #[test]
