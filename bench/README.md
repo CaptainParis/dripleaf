@@ -141,12 +141,14 @@ JVM build (`JAVA_ZENITH`, the 1.21.4 server's Java by default). It builds
 `builds/attach-client` and `builds/dripleaf-proxy`; the latter needs the
 `dripleaf-proxy` crate in the dripleaf tree. With a tree that doesn't have it
 the `proxy` rows are skipped; `PROXY_BIN` can name a proxy bench binary built
-elsewhere. Everyone can rerun every row.
+elsewhere.
 
-Settings are environment variables; see the top of `run.sh`. The common ones:
-`WORK` (where everything goes), `REPO` (a clone that has all three revisions;
-missing upstream revisions are fetched from GitHub), `REPS`, `N`,
-`RECONNECTS`, `JAVA_1214`, `JAVA_262`.
+Settings are environment variables; see the top of `run.sh`. Common ones:
+`WORK` (output directory), `REPO` (a clone with all three revisions; missing
+upstream revisions are fetched from GitHub), `REPS`, `N`, `RECONNECTS`,
+`JAVA_1214`, `JAVA_262`. Optional: `SERVER_LOCK` and `CARGO_LOCK` run each
+server run or cargo command under `flock` on that file, to share a machine
+with other jobs.
 
 The bench binary also runs by itself against any server you start:
 
@@ -160,7 +162,7 @@ The server needs RCON on and offline mode. Never point it at a public server.
 
 ## How long it takes
 
-Measured on a 32-thread desktop that was also doing other work:
+On a 32-thread desktop that was also doing other work:
 
 - building the three bench binaries: a few minutes per build the first time
 - micro benches: about 40 minutes (part of it compiling each tree's benches)
@@ -169,12 +171,12 @@ Measured on a 32-thread desktop that was also doing other work:
   A 20-bot run takes about 10 minutes (the 0.11 one about 24 minutes, because
   its bots get disconnected and rejoin several times per cycle, see the
   results), a 1-bot run about 4 minutes.
-- the `zenith` step: about 2 hours 40 minutes of server runs (16 steady-state
-  runs of 5 to 12 minutes and 8 attach runs of about 3 minutes), plus any
-  time spent waiting for the server lock
+- the `zenith` step: about 2 hours 40 minutes (16 steady-state runs of 5 to
+  12 minutes and 8 attach runs of about 3 minutes), plus any wait for
+  `SERVER_LOCK` if set
 
-`RESUME=1 ./run.sh server` (or `zenith`) keeps server runs that already
-finished, so an interrupted run can go on where it stopped.
+`RESUME=1 ./run.sh server` (or `zenith`) keeps finished server runs, so an
+interrupted run continues where it stopped.
 
 ## Notes on reading the numbers
 
