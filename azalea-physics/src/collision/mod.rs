@@ -168,27 +168,10 @@ pub(crate) fn block_speed_factor(
 
 /// The longest move one tick collides over.
 ///
-/// Collision walks every block cell of the box swept by the move
-/// (`get_block_collisions`, like vanilla's `BlockCollisions`), so its cost
-/// grows with the move. A finite velocity of 1e5 blocks a tick cost 27-38 ms a
-/// step.
-///
-/// Vanilla 1.21.4 never gives a player anything near this in one tick from one
-/// source:
-///
-/// - `ClientboundSetEntityMotionPacket` clamps each axis to 3.9 (`Mth.clamp(x,
-///   -3.9, 3.9)` in its constructor), so its length is at most 6.75.
-/// - An explosion's knockback (`ServerExplosion`) is at most its knockback
-///   multiplier (1, or 1.22 for a wind charge) times a unit vector.
-/// - A riptide launch is 3, and a firework boost is about 1.7.
-///
-/// Only a hostile server (with an explosion knockback or a teleport delta, both
-/// doubles) or many explosions in one tick go past it. 32 leaves room for
-/// several stacked sources while it bounds the swept box to about 7 000 cells
-/// on a diagonal. In release builds that costs about 0.15 ms a step over open
-/// ground and about 2.5 ms inside solid stone. Inside stone the collisions zero
-/// the velocity, so a hostile server must resend it every tick to keep that
-/// cost up.
+/// Collision walks every block cell of the swept box, so cost grows with the
+/// move. Vanilla 1.21.4 gives at most about 6.75 blocks a tick from one source
+/// (entity motion is clamped to 3.9 per axis). 32 leaves room for stacked
+/// sources and bounds the box to about 7000 cells on a diagonal.
 pub const MAX_MOVE_PER_TICK: f64 = 32.;
 
 /// Move an entity by a given delta, checking for collisions.

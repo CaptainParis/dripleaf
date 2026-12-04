@@ -1,9 +1,13 @@
-//! File-based detach requests. A tool writes `<control dir>/<account>.detach`
-//! (see [`write_request`]); the bot process polls the directory, arms the
-//! account's port and removes the file. Format (one JSON object):
+//! Detach requests through files, so a tool outside the bot process can end
+//! an attach.
+//!
+//! A tool writes `<control dir>/<account>.detach` ([`write_request`]). The bot
+//! process calls [`poll`], which arms a detach on the account's port and
+//! deletes the file. The file is one JSON object:
 //! `{"account": "<name>", "at_phase": null | "Config" | "Chunks" | "Rest" |
-//! "PreHandover" | "Handover" | "Human"}`. A tool that can't depend on this
-//! crate can write the same format itself.
+//! "PreHandover" | "Handover" | "Human"}`. `null` detaches at once; a phase
+//! detaches when the attach reaches it. An armed detach expires after
+//! [`ARM_TTL`](crate::port::ARM_TTL).
 
 use std::path::{Path, PathBuf};
 

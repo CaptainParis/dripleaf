@@ -27,41 +27,27 @@ pub struct PendingCreditsRespawn {
     pub at: Instant,
 }
 
-/// A `PERFORM_RESPAWN` after the end credits that nobody sent: `WIN_GAME`
-/// came, or its [`PendingCreditsRespawn`] was due, while the
-/// `credits_respawn` switch of [`AutoReplies`] was muted. That attach hook
-/// leaves the credits to a human's client.
+/// A `PERFORM_RESPAWN` owed after the end credits: `WIN_GAME` came, or its
+/// [`PendingCreditsRespawn`] was due, while the `credits_respawn` switch of
+/// [`AutoReplies`] was muted.
 ///
-/// The bot sends it once the switch is unmuted (the human detached during the
-/// credits), unless the server respawned us first (the human's client
-/// answered). While the client has a [`GameplayGate`] it waits, because the
-/// gate would drop the packet. So the order in which a proxy removes its hooks
-/// doesn't matter. An owed respawn goes as soon as nothing holds it, without
-/// [`CreditsRespawnDelay`]: the human's client already kept the credits screen
-/// open for its own time.
-///
-/// Two can go for one credits screen: a second `WIN_GAME` while muted, with
-/// a delayed one pending, owes one and keeps the pending one. And a human's
-/// `PERFORM_RESPAWN` the server hasn't answered when the human detaches
-/// isn't seen by the bot (forwarded packets bypass its send events), so the
-/// bot sends its own. Vanilla ignores a `PERFORM_RESPAWN` that respawns
-/// nothing, so both are harmless.
+/// The bot sends it once the switch is unmuted, unless the server respawned the
+/// player first. It waits while the client has a [`GameplayGate`], and does
+/// not wait for [`CreditsRespawnDelay`]. Sending two for one credits screen is
+/// harmless: vanilla ignores a `PERFORM_RESPAWN` that respawns nothing.
 ///
 /// [`AutoReplies`]: crate::attach_hooks::AutoReplies
 /// [`GameplayGate`]: crate::attach_hooks::GameplayGate
 #[derive(Clone, Component, Copy, Debug, Default)]
 pub struct MutedCreditsRespawn;
 
-/// A respawn the auto-respawn reflex owes: the player died while
-/// [`Frozen`] or gated. This happens when a human's client controlled the
-/// player through the attach hooks, or while the hooks are coming off.
+/// A respawn owed by the auto-respawn reflex: the player died while
+/// [`Frozen`] or gated (a human controlled it through the attach hooks).
 ///
-/// The server's `Respawn` clears it: the human respawned the player. Health
-/// reads 0 until the `SetHealth` that follows. Once the player is neither
-/// frozen nor gated ([`GameplayGate`]), the reflex respawns it if it is still
-/// dead and drops the marker either way. The death event comes only on the
-/// change to 0 health, so without the marker a player the human left dead
-/// would stay dead.
+/// The server's `Respawn` clears it. Once the player is neither frozen nor
+/// gated ([`GameplayGate`]), the reflex respawns it if still dead, then drops
+/// the marker. Needed because the death event fires only on the change to 0
+/// health.
 ///
 /// [`Frozen`]: azalea_entity::Frozen
 /// [`GameplayGate`]: crate::attach_hooks::GameplayGate

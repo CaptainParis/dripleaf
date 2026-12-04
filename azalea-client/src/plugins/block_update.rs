@@ -223,23 +223,14 @@ pub struct QueuedBlockEntity {
     pub nbt: Box<[u8]>,
 }
 
-/// Drop what was queued for a chunk before a chunk packet replaced it.
-///
-/// The block updates and block entity data queued for that chunk earlier in
-/// the same read batch would otherwise land on the new chunk. Vanilla
-/// applies them to the old chunk, which the packet then replaces. Dropped
+/// Drop what was queued for a chunk earlier in the read batch, before a chunk
+/// packet replaces it. Vanilla applies those entries to the old chunk. Dropped
 /// entries stay in place, marked dead, so the others keep their order.
 ///
 /// A dropped block update for a position with a pending prediction still
 /// becomes that prediction's server state, as vanilla's
-/// `setServerVerifiedBlockState` on the old chunk does, so the later ack
-/// restores it. The chunk packet's handler calls this in arrival order, and
-/// it visits only the chunk's own entries.
-///
-/// Everything queued in a world the client has since left (through a
-/// `Respawn` or `Login` earlier in the batch) is dropped first. It belongs
-/// to the old level, and none of it may reach the prediction handler, which
-/// outlives the world change.
+/// `setServerVerifiedBlockState` does. Everything queued in a world the client
+/// has since left is dropped first.
 pub(crate) fn drop_queued_for_chunk(ecs: &mut World, player: Entity, pos: ChunkPos) {
     let Some(queued) = ecs.get::<QueuedServerBlockUpdates>(player) else {
         return;

@@ -144,21 +144,15 @@ pub struct Inputs {
 pub const SNAPSHOT_MAX_RADIUS: u32 = 4;
 
 /// A snapshot ([`World::snapshot`], whole columns) around the feet for one
-/// [`step`] of `state`. Its radius comes from the horizontal velocity:
-/// `ceil((reach + 6) / 16)`, at least 1.
+/// [`step`] of `state`. Radius: `ceil((reach + 6) / 16)` from the horizontal
+/// velocity, at least 1.
 ///
-/// The radius is a guess. The tick can add to the velocity before it moves,
-/// and some checks probe past the move. So after stepping on the snapshot,
-/// call [`Snapshot::take_read_outside`]. If the step read a column outside
-/// the copy, step again on the live world. If not, the step read only the
-/// source world's blocks and its result equals the live step, bit for bit.
-///
-/// Returns `None` if the guess needs more than [`SNAPSHOT_MAX_RADIUS`] or the
-/// state is not finite.
-///
-/// The copy has no entities. Its entity index is empty, which reads as "no
-/// entity" and sets no flag. Pass colliders that don't read the world, such
-/// as the box list from `capture_colliders`, not `EcsColliders`.
+/// The radius is a guess. After stepping on the snapshot, call
+/// [`Snapshot::take_read_outside`]: if the step read outside the copy, step
+/// again on the live world; if not, the result equals the live step bit for
+/// bit. Returns `None` if the radius would pass [`SNAPSHOT_MAX_RADIUS`] or the
+/// state is not finite. The copy has no entities, so pass colliders that don't
+/// read the world (such as `capture_colliders`), not `EcsColliders`.
 pub fn snapshot_for(world: &World, state: &PhysState) -> Option<Snapshot> {
     const MARGIN: f64 = 6.;
     let v = state.physics.velocity;

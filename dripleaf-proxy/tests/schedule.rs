@@ -116,7 +116,7 @@ impl ScheduleBuildPass for Record {
                 }
                 // an exclusive system other than the proxy could read anything
                 // (bevy's apply_deferred sync points only apply commands)
-                // ... except the engine's count catch-all. Its PostUpdate run
+                // ... except the client's count catch-all. Its PostUpdate run
                 // must follow the disconnect cleanup, which follows the proxy.
                 // It only moves replay counts, and the proxy reconciles inline
                 // at attach start and at storage off.
@@ -186,7 +186,6 @@ fn packet_effects_are_applied_before_proxy_systems() {
     sim.reset(ConnectionProtocol::Configuration);
     sim.tick();
     let report = report.lock().unwrap();
-    eprintln!("{report:#?}");
     let post = report.get("PostUpdate").expect("PostUpdate built");
     assert!(post.has_proxy, "the proxy system is in PostUpdate");
     assert!(post.systems > 1);

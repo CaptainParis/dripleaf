@@ -93,7 +93,7 @@ fn teleport_cow(simulation: &mut Simulation, pos: Vec3) {
 }
 
 #[test]
-fn m1_components_are_sparse() {
+fn components_are_sparse() {
     let _lock = init();
     let mut simulation = Simulation::new(ConnectionProtocol::Game);
     let world = simulation.app.world_mut();

@@ -259,7 +259,7 @@ impl Shadow {
             P::ChangeDifficulty(_) => One::Difficulty,
             P::PlayerAbilities(_) => One::Abilities,
             // login data: handles into the process store; commands
-            // replay from the engine's CommandTree
+            // replay from the client's CommandTree
             P::UpdateRecipes(_) | P::ServerData(_) => {
                 let raw = crate::plugin::raw_of(&**p);
                 let e = self.keep(azalea::protocol::packets::ConnectionProtocol::Game, raw);

@@ -61,17 +61,12 @@ pub(crate) fn compression_threshold(t: i32) -> Option<u32> {
 /// The most frames that one [`read_packets`] run takes from one connection.
 ///
 /// A run stops after this many frames, or once it has taken at least
-/// [`READ_RUN_BYTES`] bytes. It checks the bytes before each frame, so the
-/// last frame can take the run over that size. The rest waits in the reader's
-/// channel for the next run, and the reader stops reading the socket at
-/// [`reader::INBOUND_BUDGET`].
-///
-/// The reader refills the channel during a run. Without a limit, one long
-/// run could fill the inbound frame tap, which makes a proxy detach its
-/// player. The tap's limits,
+/// [`READ_RUN_BYTES`] bytes (checked before each frame, so the last frame can
+/// go over). The rest waits for the next run; the reader stops reading the
+/// socket at [`reader::INBOUND_BUDGET`]. The frame tap's limits,
 /// [`FRAME_TAP_CAP`](crate::attach_hooks::FRAME_TAP_CAP) and
-/// [`FRAME_TAP_BYTES_CAP`](crate::attach_hooks::FRAME_TAP_BYTES_CAP), are
-/// four times these.
+/// [`FRAME_TAP_BYTES_CAP`](crate::attach_hooks::FRAME_TAP_BYTES_CAP), are four
+/// times these, so one run can't fill the tap.
 pub const READ_RUN_FRAMES: usize = crate::attach_hooks::FRAME_TAP_CAP / 4;
 /// Once one [`read_packets`] run has taken at least this many frame bytes
 /// from a connection, it takes no more frames. This is not a hard limit: the

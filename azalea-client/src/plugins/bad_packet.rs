@@ -706,29 +706,21 @@ pub(crate) fn handle_bad_packet(
     );
 }
 
-/// Packets with no safe repair whose first fields are all that matters: if
-/// those can be read (the body is cut after them, or has bytes left over),
-/// apply them as the vanilla 1.21.4 handler would, and drop the rest.
+/// For a bad packet with no safe repair: if its leading fields can be read,
+/// apply them as the vanilla 1.21.4 handler does and drop the rest.
 ///
-/// - `keep_alive` (play and configuration): answered with the same id
-///   (`ClientCommonPacketListenerImpl.handleKeepAlive`), so the server doesn't
-///   time us out;
-/// - `ping` (play and configuration): answered with a pong of the same id;
-/// - `chunk_batch_finished`: the batch size goes to the chunk rate and the
-///   `chunk_batch_received` answer is sent (`handleChunkBatchFinished`),
-///   without which the server stops sending chunks;
-/// - `block_changed_ack`: our block predictions up to the sequence end
-///   (`handleBlockChangedAck`);
-/// - `explode`: the centre and our knockback come before the particle and
-///   sound; the knockback is applied (`handleExplosion` adds it to our motion),
-///   the particle and sound (display only) are dropped.
+/// - `keep_alive`, `ping` (play and configuration): answered with the same id.
+/// - `chunk_batch_finished`: updates the chunk rate and sends
+///   `chunk_batch_received`, or the server stops sending chunks.
+/// - `block_changed_ack`: acks block predictions up to the sequence.
+/// - `explode`: applies the knockback; drops the particle and sound.
 ///
-/// The game packets built here go through the normal handler, so
+/// Built game packets go through the normal handler, so
 /// [`GamePacketHooks`](crate::packet::game::GamePacketHooks) see them, flagged
 /// [`synthesised`](crate::packet::game::GamePacketHookContext::synthesised).
-/// Configuration packets have no hooks.
 ///
-/// `None` if the packet isn't one of these or its fields can't be read.
+/// Returns `None` if the packet is not one of these or the fields can't be
+/// read.
 fn apply_prefix(
     ecs: &mut World,
     entity: Entity,

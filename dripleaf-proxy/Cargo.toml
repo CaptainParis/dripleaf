@@ -8,23 +8,18 @@ publish = false
 description = "Attach proxy: a vanilla 1.21.4 client attaches to a running bot's session"
 
 [features]
-# A panic inside the proxy system on demand, for tests. Test builds only (this
-# crate's own dev-dependencies turn it on); never part of a normal build.
+# Panic inside the proxy system on demand. Turned on by this crate's tests.
 fault-injection = []
-# Attribution builds for a benchmark: the proxy system returns right after
-# step 1 (decoded events into SpawnInfo and the shadow), with the keep markers
-# still inserted. Never part of a normal build.
+# Profiling builds that stop the proxy system early, to measure its cost.
+# Off by default. Ignored when fault-injection is on, so `--all-features`
+# tests run normally.
+# Stop after step 1 (decoded events into SpawnInfo and the shadow).
 attribution = []
-# The proxy system returns right after the keep markers are inserted (no
-# step 1), so only the engine's always-on work is left.
+# Stop after inserting the keep markers; only the client crates' always-on work
+# is left.
 attribution-markers-only = []
-# The proxy run returns before it inserts the keep markers. The system's slot,
-# dispatch and bot query still run, so this measures the system's fixed cost
-# per Update.
+# Stop before inserting the keep markers: the system's fixed cost per Update.
 attribution-entry = []
-# The attribution features stop the proxy early. Together with
-# fault-injection they do nothing, so `cargo test --all-features` runs the
-# tests the same way `--features fault-injection` does.
 
 [dependencies]
 # for the derive macros (Component, Resource, SystemSet)

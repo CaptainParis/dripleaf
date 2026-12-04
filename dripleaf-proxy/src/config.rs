@@ -236,7 +236,7 @@ impl Default for ProcessAttachConfig {
 }
 
 impl ProcessAttachConfig {
-    /// Set the engine's process-wide caps (the sign store; the tab-session
+    /// Set the client's process-wide caps (the sign store; the tab-session
     /// interner keeps its fixed caps). Called by the host at startup, before
     /// the first connect: a lowered sign cap applies only to later stores.
     pub fn apply_engine_caps(&self) {

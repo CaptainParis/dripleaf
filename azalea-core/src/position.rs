@@ -19,28 +19,18 @@ use simdnbt::borrow::NbtTag;
 
 use crate::{direction::Direction, math};
 
-/// Component arithmetic of the vector types. Positions come from the server,
-/// and an integer overflow panicked in debug and fuzz builds, so the integer
-/// types (`i32`, and `u8` for positions inside a section) never panic on
-/// overflow. How each operation relates to vanilla 1.21.4 (Java ints in
-/// `Vec3i` and `BlockPos`):
+/// Component arithmetic of the vector types. Integer types (`i32`, and `u8`
+/// inside a section) never panic on overflow and match vanilla 1.21.4's Java
+/// ints:
 ///
-/// - `+`, `-`, `*` (by a vector or a scalar, and their `*Assign` forms), the
-///   offsets (`up`, `down`, `north`, ...), `cross`, `dot`, `length_squared`,
-///   `horizontal_distance_squared`: wrap, as Java's int `+ - *` (vanilla
-///   `Vec3i.offset`, `multiply`, `cross` wrap the same way);
-/// - `/` and `%` by a scalar: `wrapping_div` and `wrapping_rem`, as Java's int
-///   `/` and `%` (`i32::MIN / -1` is `i32::MIN`, `i32::MIN % -1` is 0); by zero
-///   they still panic, where Java throws (`ArithmeticException`), so the
-///   divisor is the caller's to check;
-/// - `distance_squared_to`, `horizontal_distance_squared_to`: not here, they
-///   are in `f64` for every type, as vanilla's `Vec3i.distSqr` (which converts
-///   the coordinates to doubles first): far apart positions don't wrap to a
-///   small distance.
+/// - `+`, `-`, `*`, the offsets, `cross`, `dot`, `length_squared` and
+///   `horizontal_distance_squared` wrap.
+/// - `/` and `%` by a scalar use `wrapping_div` and `wrapping_rem`. Division by
+///   zero still panics; the caller checks the divisor.
+/// - `distance_squared_to` and `horizontal_distance_squared_to` are not here;
+///   they use `f64` for every type, as vanilla's `Vec3i.distSqr`.
 ///
-/// Elsewhere, block cursors over a box (`BlockCollisionsState` in
-/// azalea-physics) saturate instead of wrapping (see there). Floats use the
-/// plain operators.
+/// Floats use the plain operators.
 #[doc(hidden)]
 pub trait VecComponent: Copy {
     fn add(self, rhs: Self) -> Self;

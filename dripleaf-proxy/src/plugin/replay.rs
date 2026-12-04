@@ -388,9 +388,9 @@ impl Proxy {
         }
         early.extend(one(One::Health));
         early.extend(one(One::Experience));
-        // commands from the engine's tree, which the bot keeps for signing
+        // commands from the client's tree, which the bot keeps for signing
         // (the proxy keeps no copy)
-        // (only a tree received after the bot's latest Login: the engine's
+        // (only a tree received after the bot's latest Login: the client's
         // outlives a transfer to another backend)
         if self.commands_since_login {
             early.extend(

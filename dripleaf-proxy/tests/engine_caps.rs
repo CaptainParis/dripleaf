@@ -1,4 +1,4 @@
-//! The process-wide engine caps come from `ProcessAttachConfig` and are set
+//! The process-wide client caps come from `ProcessAttachConfig` and are set
 //! at startup, before the first connect. This is a one-test binary because
 //! the caps are process-wide.
 

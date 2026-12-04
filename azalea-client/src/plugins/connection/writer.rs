@@ -58,9 +58,8 @@ pub enum WriteSource {
 /// by an [`OutboundStage`].
 ///
 /// `state` is the protocol state the packets were made for (serverbound ids
-/// mean different packets in different states). The engine never reads
-/// `tag`: it is for the writer's own bookkeeping (for example the tick and
-/// grant generation a message was enqueued under). ECS writes carry `tag` 0.
+/// mean different packets in different states). The client crates never read
+/// `tag`; it is for the writer's own bookkeeping. ECS writes carry `tag` 0.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Stamp {
     pub source: WriteSource,
@@ -128,18 +127,14 @@ pub struct Outgoing {
 /// connection ([`ConnectionWriter::set_enqueue_tap`]).
 ///
 /// It runs inside the send, under the writer's order lock, on the sender's
-/// thread (the ECS thread, or an IO thread for the immediate path). Rules:
-/// - be quick;
-/// - never send on the same connection (a deadlock on the order lock; caught by
-///   a debug assertion);
-/// - never take a lock that a sender may hold around its send, such as a grant
-///   group's lock: the immediate path takes group locks, then sends (order
-///   lock), while the ECS sends (order lock) and calls the tap, so a tap taking
-///   a group lock deadlocks against it. Read a snapshot instead (for example
-///   the grants of the tick, published before the tick's writes). Code that
-///   takes such locks can check [`in_enqueue_tap`] in a debug assertion.
+/// thread. Rules:
+/// - Be quick.
+/// - Never send on the same connection (deadlock; caught by a debug assert).
+/// - Never take a lock a sender may hold around its send, such as a grant
+///   group's lock. Read a snapshot instead. [`in_enqueue_tap`] can check this
+///   in a debug assertion.
 ///
-/// A panic in the tap goes up to the sender, like any panic in its code.
+/// A panic in the tap goes up to the sender.
 pub trait EnqueueTap: Send + Sync {
     fn on_enqueue(&self, stamp: &Stamp, packets: &[Box<[u8]>]);
 }

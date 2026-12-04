@@ -56,9 +56,8 @@ default = ["log", "packet-event", "online-mode"]
 # enables bevy_log::LogPlugin by default
 log = ["bevy_log"]
 packet-event = []
-# `SecureChatMutation`: secure chat fault injection for one client (wrong
-# offset, acks off). Tests use it to check that a broken chat state is caught.
-# Test builds only (dev-dependencies). A normal build has no such component.
+# `SecureChatMutation`: secure chat fault injection. Test hook for outside
+# harnesses; off by default.
 secure-chat-mutation = []
 online-mode = [
     "azalea-auth/online-mode",
