@@ -1,5 +1,8 @@
 # Changelog
 
+> This is upstream Azalea's changelog, kept as it was at the fork point. Dripleaf's
+> changes are listed in the [README](README.md).
+
 All notable changes to Azalea will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
