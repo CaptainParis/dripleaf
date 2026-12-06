@@ -124,8 +124,19 @@ impl EntityIdIndex {
     pub fn insert(&mut self, id: MinecraftEntityId, entity: Entity) {
         // added again by the server: not capped anymore
         self.capped.retain(|c| *c != id);
-        self.entity_by_id.insert(id, entity);
-        self.id_by_entity.insert(entity, id);
+        // keep the maps one to one (upstream 7bdfa625): an id given to a new
+        // entity drops the old entity's reverse entry, and an entity under a
+        // new id drops its old id
+        if let Some(previous) = self.entity_by_id.insert(id, entity)
+            && previous != entity
+        {
+            self.id_by_entity.remove(&previous);
+        }
+        if let Some(previous) = self.id_by_entity.insert(entity, id)
+            && previous != id
+        {
+            self.entity_by_id.remove(&previous);
+        }
         trace!("Inserted {id} -> {entity:?} into a client's EntityIdIndex");
     }
 
@@ -378,5 +389,89 @@ pub fn add_entity_to_indexes(
     if let Some(uuid) = entity_uuid {
         // per-world uuid index
         entity_uuid_index.insert(uuid, ecs_entity);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entities<const N: usize>() -> [Entity; N] {
+        let mut ecs = bevy_ecs::world::World::new();
+        std::array::from_fn(|_| ecs.spawn_empty().id())
+    }
+
+    /// Both maps hold the same pairs, each way.
+    fn assert_consistent(index: &EntityIdIndex) {
+        assert_eq!(index.entity_by_id.len(), index.id_by_entity.len());
+        for (id, entity) in &index.entity_by_id {
+            assert_eq!(index.id_by_entity.get(entity), Some(id));
+        }
+    }
+
+    /// The server gives an id to a new entity: the old entity is no longer
+    /// known by that id, either way (it was left in `id_by_entity`, so a
+    /// later lookup of the old entity answered with the new one's id).
+    #[test]
+    fn reused_id_drops_the_old_entity() {
+        let [old, new] = entities();
+        let mut index = EntityIdIndex::default();
+        index.insert(MinecraftEntityId(7), old);
+        index.insert(MinecraftEntityId(7), new);
+        assert_eq!(
+            index.get_by_minecraft_entity(MinecraftEntityId(7)),
+            Some(new)
+        );
+        assert_eq!(index.get_by_ecs_entity(new), Some(MinecraftEntityId(7)));
+        assert_eq!(index.get_by_ecs_entity(old), None);
+        assert!(!index.contains_ecs_entity(old));
+        assert_eq!(index.len(), 1);
+        assert_consistent(&index);
+
+        // removing the old entity leaves the new one alone
+        assert_eq!(index.remove_by_ecs_entity(old), None);
+        assert_eq!(
+            index.get_by_minecraft_entity(MinecraftEntityId(7)),
+            Some(new)
+        );
+        assert_consistent(&index);
+    }
+
+    /// An entity added again under a new id isn't known by its old id.
+    #[test]
+    fn new_id_for_an_entity_drops_its_old_id() {
+        let [entity] = entities();
+        let mut index = EntityIdIndex::default();
+        index.insert(MinecraftEntityId(1), entity);
+        index.insert(MinecraftEntityId(2), entity);
+        assert_eq!(index.get_by_minecraft_entity(MinecraftEntityId(1)), None);
+        assert!(!index.contains_minecraft_entity(MinecraftEntityId(1)));
+        assert_eq!(index.get_by_ecs_entity(entity), Some(MinecraftEntityId(2)));
+        assert_eq!(index.len(), 1);
+        assert_consistent(&index);
+    }
+
+    /// Ids and entities swapped around stay paired one to one.
+    #[test]
+    fn mixed_reuse_stays_one_to_one() {
+        let [a, b, c] = entities();
+        let mut index = EntityIdIndex::default();
+        index.insert(MinecraftEntityId(1), a);
+        index.insert(MinecraftEntityId(2), b);
+        index.insert(MinecraftEntityId(1), b);
+        assert_consistent(&index);
+        assert_eq!(index.len(), 1);
+        index.insert(MinecraftEntityId(2), c);
+        index.insert(MinecraftEntityId(3), a);
+        assert_consistent(&index);
+        assert_eq!(index.len(), 3);
+        assert_eq!(
+            index.remove_by_minecraft_entity(MinecraftEntityId(1)),
+            Some(b)
+        );
+        assert_eq!(index.remove_by_ecs_entity(c), Some(MinecraftEntityId(2)));
+        assert_eq!(index.remove_by_ecs_entity(a), Some(MinecraftEntityId(3)));
+        assert!(index.is_empty());
+        assert_consistent(&index);
     }
 }
