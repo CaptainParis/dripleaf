@@ -66,6 +66,35 @@ fn bench_bitstorage_with(b: &mut Bencher, bits: usize, size: usize) {
 }
 
 fn bench_bitstorage(c: &mut Criterion) {
+    // reads of a whole section, in order and scattered, at the widths chunks
+    // use (4 to 8 bits for block palettes, 15 for the global palette)
+    for bits in [4usize, 5, 8, 15] {
+        let mut s = BitStorage::new(bits, 4096, None).unwrap();
+        for i in 0..4096 {
+            s.set(
+                i,
+                (i as u64).wrapping_mul(2_654_435_761) & ((1 << bits) - 1),
+            );
+        }
+        c.bench_function(
+            &format!("BitStorage::get x4096 ({bits} bits, in order)"),
+            |b| {
+                b.iter(|| {
+                    let s = black_box(&s);
+                    (0..4096).fold(0u64, |a, i| a.wrapping_add(s.get(i)))
+                })
+            },
+        );
+        c.bench_function(
+            &format!("BitStorage::get x4096 ({bits} bits, scattered)"),
+            |b| {
+                b.iter(|| {
+                    let s = black_box(&s);
+                    (0..4096usize).fold(0u64, |a, i| a.wrapping_add(s.get((i * 1597) & 4095)))
+                })
+            },
+        );
+    }
     c.bench_function("BitStorage::set (1 bit per entry)", |b| {
         bench_bitstorage_with(b, 1, 4096)
     });
