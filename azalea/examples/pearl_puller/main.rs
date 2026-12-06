@@ -25,13 +25,16 @@ use azalea::{
     protocol::packets::game::ClientboundGamePacket,
     registry::builtin::{BlockKind, EntityKind},
 };
+use azalea_attach::{AttachHandle, Controller};
 use combat::{Combat, NoCombat};
 use config::Config;
 use detect::{Tracker, find_trapdoor, is_pull_trapdoor, single_owner};
 use parking_lot::Mutex;
 use pull::Outcome;
 use registry::{Chamber, NEAR_DISTANCE, Registry};
-use request::{Command, Job, Queue, Refusal, Replies, request_pull, whitelisted};
+use request::{
+    Command, Job, Outbox, Queue, Refusal, Replies, not_attached, request_pull, whitelisted,
+};
 use serde_json::{Value, json};
 use tokio::{sync::oneshot, time::Instant};
 use uuid::Uuid;
@@ -54,6 +57,34 @@ struct Inner {
     waiters: HashMap<Uuid, oneshot::Sender<Outcome>>,
     last_failure: HashMap<Uuid, &'static str>,
     api_started: bool,
+    /// Whether a person was attached at the last tick (for the log).
+    was_attached: bool,
+    /// Whispers held while a person is attached.
+    outbox: Outbox,
+}
+
+/// Whisper `line` to `player` now, or after the detach if a person is
+/// attached (the bot's own chat doesn't reach the server meanwhile).
+fn whisper(bot: &Client, inner: &mut Inner, attached: bool, player: &str, line: &str) {
+    let dropped = inner.outbox.dropped();
+    match inner.outbox.send(attached, format!("/msg {player} {line}")) {
+        Some(msg) => bot.chat(msg),
+        None if inner.outbox.dropped() > dropped => {
+            println!("too many replies held during the attach: dropped one to {player}");
+        }
+        None => {}
+    }
+}
+
+impl Inner {
+    /// The next job to start: none while one runs or while a person is
+    /// attached (the queue keeps its jobs until they detach).
+    fn next_job(&mut self, attach_active: bool) -> Option<Job> {
+        if self.busy || attach_active {
+            return None;
+        }
+        self.queue.pop()
+    }
 }
 
 #[derive(Clone, Component)]
@@ -63,6 +94,8 @@ struct State {
     server: Arc<Mutex<pull::ServerView>>,
     /// Plug a combat module in here; the default never interferes.
     combat: Arc<dyn Combat>,
+    /// The attach listener, if `attach` is configured.
+    attach: Option<AttachHandle>,
 }
 
 impl Default for State {
@@ -72,6 +105,36 @@ impl Default for State {
             inner: Default::default(),
             server: Default::default(),
             combat: Arc::new(NoCombat),
+            attach: None,
+        }
+    }
+}
+
+/// A person attached to the bot: its controller isn't the bot (the replay,
+/// the handover or the person has its actuators), or a client was admitted
+/// and is about to get them.
+fn attach_active(bot: &Client, state: &State) -> bool {
+    let Some(handle) = &state.attach else {
+        return false;
+    };
+    handle.attached().is_some()
+        || bot
+            .component::<Controller>()
+            .is_ok_and(|c| *c != Controller::Bot)
+}
+
+/// Resolves at the first tick a person is attached (never, without attach).
+async fn attach_started(bot: Client, state: State) {
+    if state.attach.is_none() {
+        return std::future::pending().await;
+    }
+    let mut ticks = bot.get_tick_broadcaster();
+    loop {
+        if attach_active(&bot, &state) {
+            return;
+        }
+        if let Err(tokio::sync::broadcast::error::RecvError::Closed) = ticks.recv().await {
+            return std::future::pending().await;
         }
     }
 }
@@ -87,23 +150,25 @@ async fn main() -> AppExit {
             eprintln!("can't read {}: {e}", cfg.chambers_file.display());
             std::process::exit(1);
         }),
-        queue: Queue::new(cfg.queue_cap, cfg.cooldown_s * 20),
-        replies: Replies::new(cfg.cooldown_s * 20),
+        queue: Queue::new(cfg.queue_cap, Duration::from_secs(cfg.cooldown_s)),
+        replies: Replies::new(Duration::from_secs(cfg.cooldown_s)),
         home: cfg.home,
         ..Default::default()
     };
     let (account, server) = (Account::offline(&cfg.account), cfg.server.clone());
+    let attach = cfg.attach.as_ref().map(config::AttachConfig::plugin);
     let state = State {
+        attach: attach.as_ref().map(azalea_attach::AttachPlugin::handle),
         cfg: Arc::new(cfg),
         inner: Arc::new(Mutex::new(inner)),
         server: Default::default(),
         combat: Arc::new(NoCombat),
     };
-    ClientBuilder::new()
-        .set_handler(handle)
-        .set_state(state)
-        .start(account, server.as_str())
-        .await
+    let mut builder = ClientBuilder::new().set_handler(handle).set_state(state);
+    if let Some(attach) = attach {
+        builder = builder.add_plugins(attach);
+    }
+    builder.start(account, server.as_str()).await
 }
 
 async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
@@ -205,9 +270,18 @@ fn on_tick(bot: &Client, state: &State) {
         }
     }
 
-    if !inner.busy
-        && let Some(job) = inner.queue.pop()
-    {
+    let active = attach_active(bot, state);
+    if active != std::mem::replace(&mut inner.was_attached, active) {
+        if active {
+            println!("a client attached: pulls pause");
+        } else {
+            println!("the client detached: pulls resume");
+        }
+    }
+    if let Some(msg) = inner.outbox.release(active, tick) {
+        bot.chat(msg);
+    }
+    if let Some(job) = inner.next_job(active) {
         inner.busy = true;
         inner.running = Some(job.uuid);
         tokio::spawn(run_job(bot.clone(), state.clone(), job));
@@ -284,7 +358,7 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
 
     let from = bot.position().map(BlockPos::from).unwrap_or_default();
     let mut inner = state.inner.lock();
-    let tick = inner.tick;
+    let now = std::time::Instant::now();
     let answer = match cmd {
         Command::Label(label) => match inner.registry.set_label(uuid, &label) {
             true => format!("your newest chamber is now called {label}"),
@@ -297,22 +371,27 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
         Command::Pull(label) => {
             let inner = &mut *inner;
             let player = (uuid, name.clone());
-            match request_pull(
-                &inner.registry,
-                &mut inner.queue,
-                player,
-                label.as_deref(),
-                from,
-                tick,
-            ) {
+            let queued = not_attached(attach_active(bot, state)).and_then(|()| {
+                request_pull(
+                    &inner.registry,
+                    &mut inner.queue,
+                    player,
+                    label.as_deref(),
+                    from,
+                    now,
+                )
+            });
+            match queued {
                 Ok(1) if !inner.busy => "on my way".to_owned(),
                 Ok(n) => format!("queued, you're number {n}"),
                 Err(refusal) => refusal.to_string(),
             }
         }
     };
-    if inner.replies.may_reply(uuid, tick) {
-        bot.chat(format!("/msg {name} {answer}"));
+    // one answer per cooldown; inside it one short "cooldown Ns", then
+    // nothing
+    if let Some(text) = inner.replies.reply(uuid, now).text(&answer) {
+        whisper(bot, &mut inner, attach_active(bot, state), &name, &text);
     }
 }
 
@@ -368,6 +447,7 @@ impl api::Backend for BotApi {
         let inner = self.state.inner.lock();
         json!({
             "connected": self.bot.logged_in(),
+            "attached": attach_active(&self.bot, &self.state),
             "in_queue": inner.queue.contains(player) || inner.running == Some(player),
             "queue_len": inner.queue.len(),
             "last_failure": inner.last_failure.get(&player),
@@ -397,6 +477,7 @@ impl api::Backend for BotApi {
             .profile
             .name
             .clone();
+        not_attached(attach_active(&self.bot, &self.state))?;
         let from = self.bot.position().map(BlockPos::from).unwrap_or_default();
         let mut inner = self.state.inner.lock();
         let inner = &mut *inner;
@@ -406,11 +487,15 @@ impl api::Backend for BotApi {
             (player, name),
             label.as_deref(),
             from,
-            inner.tick,
+            std::time::Instant::now(),
         )?;
         let (tx, rx) = oneshot::channel();
         inner.waiters.insert(player, tx);
         Ok((place + usize::from(inner.busy), rx))
+    }
+
+    fn detach(&self) -> Option<bool> {
+        self.state.attach.as_ref().map(AttachHandle::detach)
     }
 }
 
@@ -439,11 +524,20 @@ async fn run_job(bot: Client, state: State, job: Job) {
         verify_ticks: state.cfg.verify_ticks,
     };
     let combat = &*state.combat;
-    let outcome = pull::run(&bot, &job, &opts, combat, &state.server, deadline).await;
+    let outcome = pull::unless_attached(
+        pull::run(&bot, &job, &opts, combat, &state.server, deadline),
+        attach_started(bot.clone(), state.clone()),
+    )
+    .await;
+    if outcome == Outcome::Failed(pull::Reason::Attached) {
+        // the person has the bot now: no walking
+        bot.stop_pathfinding();
+    }
     println!("pull for {}: {outcome:?}", job.player);
-    bot.chat(format!("/msg {} {}", job.player, outcome.message()));
     {
+        let attached = attach_active(&bot, &state);
         let mut inner = state.inner.lock();
+        whisper(&bot, &mut inner, attached, &job.player, outcome.message());
         record_outcome(&mut inner.registry, job.trapdoor, outcome);
         match outcome {
             Outcome::Pulled => inner.last_failure.remove(&job.uuid),
@@ -457,11 +551,50 @@ async fn run_job(bot: Client, state: State, job: Job) {
         let inner = state.inner.lock();
         (inner.home, !inner.queue.is_empty())
     };
-    if let Some(home) = home
-        && !more_jobs
-        && !pull::goto_near(&bot, home, 1.5, deadline).await
-    {
-        println!("couldn't get back home to {home}");
+    if let Some(home) = home_to_walk(outcome, home, more_jobs) {
+        let walk = pull::goto_near(&bot, home, 1.5, deadline);
+        let attached = attach_started(bot.clone(), state.clone());
+        match walk_home(walk, attached, || bot.stop_pathfinding()).await {
+            Home::Arrived => {}
+            Home::Failed => println!("couldn't get back home to {home}"),
+            Home::Attached => println!("a client attached: not walking home"),
+        }
+    }
+}
+
+/// Where to walk after a job: home, unless more jobs wait or an attach
+/// ended the job (the person has, or just had, the bot: no walk is started
+/// or re-issued for it).
+fn home_to_walk(outcome: Outcome, home: Option<BlockPos>, more_jobs: bool) -> Option<BlockPos> {
+    if more_jobs || outcome == Outcome::Failed(pull::Reason::Attached) {
+        return None;
+    }
+    home
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Home {
+    Arrived,
+    Failed,
+    /// A client attached on the way: the walk was dropped and the
+    /// pathfinder stopped (so it doesn't walk on under the client, or after
+    /// the detach).
+    Attached,
+}
+
+/// The walk home, cut by an attach like a job is.
+async fn walk_home(
+    walk: impl Future<Output = bool>,
+    attached: impl Future<Output = ()>,
+    stop_pathfinding: impl FnOnce(),
+) -> Home {
+    match pull::before_attach(walk, attached).await {
+        Some(true) => Home::Arrived,
+        Some(false) => Home::Failed,
+        None => {
+            stop_pathfinding();
+            Home::Attached
+        }
     }
 }
 
@@ -515,6 +648,99 @@ mod tests {
     #[test]
     fn removal_with_owner_staying_pulls_and_deletes_the_chamber() {
         assert_eq!(pull_and_record(true), (Outcome::Pulled, 0));
+    }
+
+    fn job(n: u128) -> Job {
+        Job {
+            uuid: Uuid::from_u128(n),
+            player: format!("p{n}"),
+            trapdoor: BlockPos::new(0, 65, 0),
+            pearl_uuid: Uuid::from_u128(100 + n),
+        }
+    }
+
+    #[test]
+    fn no_job_starts_while_attached_and_the_queue_keeps_them() {
+        let mut inner = Inner {
+            queue: Queue::new(8, Duration::ZERO),
+            ..Default::default()
+        };
+        inner.queue.push(job(1), std::time::Instant::now()).unwrap();
+        assert!(inner.next_job(true).is_none());
+        assert_eq!(inner.queue.len(), 1, "kept for after the detach");
+        assert_eq!(
+            inner.next_job(false).map(|j| j.uuid),
+            Some(Uuid::from_u128(1))
+        );
+        inner.queue.push(job(2), std::time::Instant::now()).unwrap();
+        inner.busy = true;
+        assert!(inner.next_job(false).is_none());
+    }
+
+    #[test]
+    fn requests_during_an_attach_are_busy() {
+        assert_eq!(not_attached(true), Err(Refusal::Busy));
+        assert_eq!(Refusal::Busy.to_string(), "busy");
+        assert_eq!(not_attached(false), Ok(()));
+    }
+
+    /// A job an attach ended never walks home afterwards: by the time the
+    /// walk would start the attach may be over, and the bot would set off
+    /// under a person who just detached, or the walk be re-issued after it.
+    #[test]
+    fn no_walk_home_after_a_job_an_attach_ended() {
+        let home = Some(BlockPos::new(5, 64, 5));
+        let attached = Outcome::Failed(pull::Reason::Attached);
+        assert_eq!(home_to_walk(attached, home, false), None);
+        assert_eq!(home_to_walk(Outcome::Pulled, home, false), home);
+        assert_eq!(home_to_walk(Outcome::Pulled, home, true), None, "more jobs");
+        assert_eq!(home_to_walk(Outcome::Pulled, None, false), None);
+    }
+
+    #[tokio::test]
+    async fn an_attach_cuts_the_walk_home_and_stops_the_pathfinder() {
+        let stopped = std::cell::Cell::new(0);
+        let stop = || stopped.set(stopped.get() + 1);
+        // attached while walking: the walk is dropped and the pathfinder
+        // stopped
+        let walking = std::future::pending::<bool>();
+        assert_eq!(
+            walk_home(walking, std::future::ready(()), stop).await,
+            Home::Attached
+        );
+        assert_eq!(stopped.get(), 1);
+        // no attach: the walk's own result, the pathfinder left alone
+        let stop = || stopped.set(stopped.get() + 1);
+        assert_eq!(
+            walk_home(std::future::ready(true), std::future::pending(), stop).await,
+            Home::Arrived
+        );
+        let stop = || stopped.set(stopped.get() + 1);
+        assert_eq!(
+            walk_home(std::future::ready(false), std::future::pending(), stop).await,
+            Home::Failed
+        );
+        assert_eq!(stopped.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_attach_ends_a_running_job_as_failed_attached() {
+        let never = std::future::pending::<Outcome>();
+        let attached = std::future::ready(());
+        assert_eq!(
+            pull::unless_attached(never, attached).await,
+            Outcome::Failed(pull::Reason::Attached)
+        );
+        assert_eq!(
+            Outcome::Failed(pull::Reason::Attached).message(),
+            "failed: attached"
+        );
+        // no attach: the job's own outcome
+        let done = std::future::ready(Outcome::Pulled);
+        assert_eq!(
+            pull::unless_attached(done, std::future::pending()).await,
+            Outcome::Pulled
+        );
     }
 
     #[test]

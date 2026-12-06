@@ -41,6 +41,9 @@ pub trait Backend: Send + Sync {
         player: Uuid,
         label: Option<String>,
     ) -> Result<(usize, oneshot::Receiver<Outcome>), Refusal>;
+    /// Detach the client attached to the bot. `None` if attach is off,
+    /// else whether a client was attached.
+    fn detach(&self) -> Option<bool>;
 }
 
 pub struct Auth {
@@ -235,7 +238,12 @@ pub async fn route(
             }
             pull(backend, player, label.map(str::to_owned), t.per_job).await
         }
-        (_, "/status" | "/chambers" | "/pull") => (405, String::new()),
+        ("POST", "/detach") => match backend.detach() {
+            Some(true) => (200, json!({"result": "detached"}).to_string()),
+            Some(false) => (409, failed("nobody is attached")),
+            None => (404, failed("attach is off")),
+        },
+        (_, "/status" | "/chambers" | "/pull" | "/detach") => (405, String::new()),
         _ => (404, String::new()),
     }
 }
@@ -339,6 +347,8 @@ mod tests {
     /// Answers pulls with `next` (or leaves them pending) and records labels.
     #[derive(Default)]
     struct Fake {
+        /// `None`: attach off; else whether a client is attached.
+        attached: Mutex<Option<bool>>,
         next: Mutex<Option<Result<Outcome, Refusal>>>,
         labels: Mutex<Vec<Option<String>>>,
         pending: Mutex<Vec<oneshot::Sender<Outcome>>>,
@@ -367,6 +377,14 @@ mod tests {
                 None => self.pending.lock().push(tx),
             }
             Ok((1, rx))
+        }
+        fn detach(&self) -> Option<bool> {
+            let mut a = self.attached.lock();
+            let was = *a;
+            if was.is_some() {
+                *a = Some(false);
+            }
+            was
         }
     }
 
@@ -610,5 +628,45 @@ mod tests {
         let before = b.labels.lock().len();
         assert_eq!(call("POST", "/pull?label=a%20b", alice(), &b).await.0, 400);
         assert_eq!(b.labels.lock().len(), before);
+
+        // attached: pulls are refused as busy
+        *b.next.lock() = Some(Err(Refusal::Busy));
+        assert_eq!(
+            call("POST", "/pull", alice(), &b).await,
+            (503, failed("busy"))
+        );
+        // a job cut short by an attach
+        *b.next.lock() = Some(Ok(Outcome::Failed(Reason::Attached)));
+        assert_eq!(
+            call("POST", "/pull", alice(), &b).await,
+            (200, failed("attached"))
+        );
+    }
+
+    #[tokio::test]
+    async fn detach_needs_auth_and_reports() {
+        let b = Fake::default();
+        let alice = || Some(basic("alice", "pw"));
+        assert_eq!(call("POST", "/detach", None, &b).await.0, 401);
+        let bob = Some(basic(&BOB.to_string(), "bobpw"));
+        assert_eq!(
+            call("POST", "/detach", bob, &b).await.0,
+            403,
+            "not on the whitelist"
+        );
+        assert_eq!(
+            call("POST", "/detach", alice(), &b).await,
+            (404, failed("attach is off"))
+        );
+        *b.attached.lock() = Some(true);
+        assert_eq!(call("GET", "/detach", alice(), &b).await.0, 405);
+        assert_eq!(
+            call("POST", "/detach", alice(), &b).await,
+            (200, r#"{"result":"detached"}"#.to_owned())
+        );
+        assert_eq!(
+            call("POST", "/detach", alice(), &b).await,
+            (409, failed("nobody is attached"))
+        );
     }
 }

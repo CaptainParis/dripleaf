@@ -65,6 +65,8 @@ pub enum Reason {
     Combat,
     /// The pearl went, but so did its owner: a logout, not our pull.
     OwnerLeft,
+    /// A person attached to the bot and took control.
+    Attached,
 }
 
 impl Outcome {
@@ -81,6 +83,7 @@ impl Outcome {
                 Reason::Stuck => "failed: stuck, the server didn't answer in time",
                 Reason::Combat => "failed: had to stop because of a fight",
                 Reason::OwnerLeft => "failed: you left the server",
+                Reason::Attached => "failed: attached",
             },
         }
     }
@@ -481,6 +484,31 @@ async fn wait_for_pearl(
             Ok(Err(RecvError::Closed)) => return Err(Reason::Disconnected),
             Ok(_) => {}
         }
+    }
+}
+
+/// Run a job unless `attached` resolves first: then the job is dropped
+/// where it is and ends as `Failed(Attached)` (the client has control; the
+/// bot must not walk or click).
+pub async fn unless_attached(
+    job: impl Future<Output = Outcome>,
+    attached: impl Future<Output = ()>,
+) -> Outcome {
+    before_attach(job, attached)
+        .await
+        .unwrap_or(Outcome::Failed(Reason::Attached))
+}
+
+/// Run `f` unless `attached` resolves first (`None`: the attach won and
+/// `f` was dropped where it was).
+pub async fn before_attach<T>(
+    f: impl Future<Output = T>,
+    attached: impl Future<Output = ()>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = attached => None,
+        out = f => Some(out),
     }
 }
 

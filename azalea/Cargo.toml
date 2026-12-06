@@ -54,6 +54,8 @@ bevy_log.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 base64.workspace = true
+# the pearl_puller example's optional attach listener
+azalea-attach = { path = "../azalea-attach" }
 
 [features]
 default = ["log", "serde", "packet-event", "online-mode", "multi_threaded"]

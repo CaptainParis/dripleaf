@@ -17,8 +17,10 @@ can make anyone look like anyone:
 - `label <name>` names your newest chamber.
 - `forget [label]` drops your nearest chamber (with that label).
 
-It replies at most once per `cooldown_s` per player, and not at all to
-players who aren't in the tab list or on the whitelist.
+It answers at most once per `cooldown_s` per player; a request inside the
+cooldown gets one short `cooldown Ns` and then nothing until it's over. It
+doesn't reply at all to players who aren't in the tab list or on the
+whitelist.
 
 The bot walks to the chamber, flips the trapdoor, waits for the pearl to go,
 whispers you the result and walks back home. It runs one pull at a time and
@@ -83,7 +85,8 @@ A JSON file, every field optional:
 - `home`: where the bot waits; defaults to where it spawns.
 - `whitelist`: player UUIDs. If not empty, only these players may use the
   bot. Everyone can only ever pull their own chambers.
-- `cooldown_s`: per-player time between requests.
+- `cooldown_s`: per-player time between requests (wall-clock: it runs on
+  while the bot is offline).
 - `max_clicks` (1 to 4, default 4): clicks per pull. The bot clicks again
   only after the server has acked the last click and the trapdoor it
   reports still hasn't moved 10 server ticks later, so a lagging server
@@ -108,13 +111,17 @@ queue and safety rules as a whisper.
 curl -u Notch:password -X POST 'http://127.0.0.1:8095/pull?label=base'
 # {"result":"pulled"} or {"result":"failed","reason":"..."}
 curl -u Notch:password http://127.0.0.1:8095/status
-# {"connected":true,"in_queue":false,"queue_len":0,"last_failure":null}
+# {"connected":true,"attached":false,"in_queue":false,"queue_len":0,"last_failure":null}
 curl -u Notch:password http://127.0.0.1:8095/chambers   # your chambers only
+# detach the client attached to the bot (see Attach below)
+curl -u Notch:password -X POST http://127.0.0.1:8095/detach
+# {"result":"detached"}; 409 if nobody is attached, 404 if attach is off
 ```
 
 Errors: 401 bad or missing login, 403 not whitelisted, 404 no such chamber,
 409 already queued or not online, 429 cooldown or too many failed logins
-(5 in a row lock that IP out for 30 s), 503 queue full, 504 the job
+(5 in a row lock that IP out for 30 s), 503 queue full or busy (someone is
+attached), 504 the job
 didn't report back in time. Requests are capped (8 KiB of headers, 1 KiB of
 body, 10 s to send them, 16 connections at a time).
 
@@ -122,6 +129,39 @@ body, 10 s to send them, 16 connections at a time).
 or put a TLS reverse proxy in front of it if it must be reachable from
 anywhere else. Behind a reverse proxy every client shares the proxy's IP, so
 the failed-login lockout locks them all out together.
+
+## Attach
+
+With an `attach` section the bot runs an [`azalea-attach`](../../../azalea-attach)
+listener: a vanilla 1.21.4 client can connect to it, take the bot over
+without the server seeing a reconnect, and hand it back by disconnecting.
+
+```json
+"attach": {
+  "bind": "127.0.0.1:25570",
+  "client_auth": "online",
+  "allow": ["069a79f4-44e9-4726-a5be-fca90e38aaf5"],
+  "refresh": "on"
+}
+```
+
+- **`allow` grants full control of the bot's account** to everyone on it
+  while they're attached. Empty (the default) lets nobody in.
+- `bind` must be loopback or a private address unless
+  `"allow_public_bind": true`. `client_auth` is `online` (checked with
+  Mojang's session server, no offline fallback) or `offline` (loopback
+  binds only). Bad settings refuse to start.
+- `refresh`: `on` makes the bot lower and restore its view distance once
+  per attach so the client gets complete chunks; the server sees those two
+  settings changes. `off` sends nothing extra.
+
+While someone is attached the bot starts no pulls (queued ones wait), a
+pull that was running (or the walk home after one) stops where it is and
+fails with `attached`, and new requests (whispers and `POST /pull`) get
+`busy`. The bot's own chat doesn't reach the server while a person drives,
+so whisper replies from that time (`busy`, `failed: attached`) are held, at
+most 8, and sent after the detach, one a second. `POST /detach` (any API
+user) disconnects the attached client and gives the bot back.
 
 ## Combat hooks
 

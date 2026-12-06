@@ -3,10 +3,12 @@
 use std::{
     collections::{HashMap, HashSet},
     fs,
+    net::SocketAddr,
     path::PathBuf,
 };
 
 use azalea::BlockPos;
+use azalea_attach::{AttachPlugin, ClientAuth, RefreshMode, RefreshSettings};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -33,6 +35,43 @@ pub struct Config {
     pub queue_cap: usize,
     pub chambers_file: PathBuf,
     pub api: ApiConfig,
+    /// Attach a vanilla client to the bot (`azalea-attach`). Off unless set.
+    pub attach: Option<AttachConfig>,
+}
+
+/// Where a vanilla 1.21.4 client can attach to the bot and take it over.
+/// Pulls pause while a client has control.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttachConfig {
+    /// Loopback or private unless `allow_public_bind`.
+    pub bind: SocketAddr,
+    /// `online` (Mojang's session server) or `offline` (loopback only).
+    #[serde(default)]
+    pub client_auth: ClientAuth,
+    /// Who may attach. Everyone listed gets full control of the bot's
+    /// account. Empty lets nobody in.
+    #[serde(default)]
+    pub allow: Vec<Uuid>,
+    #[serde(default)]
+    pub allow_public_bind: bool,
+    /// `on` (the server sees two view distance changes) or `off`.
+    #[serde(default)]
+    pub refresh: RefreshMode,
+}
+
+impl AttachConfig {
+    pub fn plugin(&self) -> AttachPlugin {
+        let refresh = match self.refresh {
+            RefreshMode::On => RefreshSettings::default(),
+            RefreshMode::Off => RefreshSettings::off(),
+        };
+        AttachPlugin::new(self.bind)
+            .client_auth(self.client_auth)
+            .allow(self.allow.iter().copied())
+            .allow_public_bind(self.allow_public_bind)
+            .refresh(refresh)
+    }
 }
 
 /// The optional HTTP API. Off, and only on localhost, by default.
@@ -69,6 +108,7 @@ impl Default for Config {
             queue_cap: 8,
             chambers_file: "chambers.json".into(),
             api: ApiConfig::default(),
+            attach: None,
         }
     }
 }
@@ -89,6 +129,12 @@ impl Config {
         let api = &config.api;
         if api.enabled && (api.users.is_empty() || api.users.values().any(String::is_empty)) {
             eyre::bail!("the API is enabled but has no users or an empty password");
+        }
+        if let Some(attach) = &config.attach {
+            attach
+                .plugin()
+                .check()
+                .map_err(|e| eyre::eyre!("attach: {e}"))?;
         }
         Ok(config)
     }
@@ -134,5 +180,34 @@ mod tests {
         assert_eq!(c.api.users[&Uuid::from_u128(1)], "pw");
         // disabled with no users is fine
         assert!(Config::parse(r#"{"api": {"enabled": false}}"#).is_ok());
+    }
+
+    #[test]
+    fn attach_is_off_by_default_and_checked() {
+        assert!(Config::parse("{}").unwrap().attach.is_none());
+        let user = "00000000-0000-0000-0000-000000000001";
+        let c = Config::parse(&format!(
+            r#"{{"attach": {{"bind": "127.0.0.1:25570", "allow": ["{user}"], "refresh": "off"}}}}"#
+        ))
+        .unwrap();
+        let a = c.attach.unwrap();
+        assert_eq!(a.client_auth, ClientAuth::Online);
+        assert_eq!(a.allow, [Uuid::from_u128(1)]);
+        assert_eq!(a.refresh, RefreshMode::Off);
+        // public binds need the switch, offline auth needs loopback
+        let e = Config::parse(r#"{"attach": {"bind": "8.8.8.8:25570"}}"#)
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("not loopback or private"), "{e}");
+        assert!(
+            Config::parse(r#"{"attach": {"bind": "8.8.8.8:25570", "allow_public_bind": true}}"#)
+                .is_ok()
+        );
+        let e =
+            Config::parse(r#"{"attach": {"bind": "10.0.0.2:25570", "client_auth": "offline"}}"#)
+                .err()
+                .unwrap();
+        assert!(e.to_string().contains("offline needs a loopback"), "{e}");
+        assert!(Config::parse(r#"{"attach": {"bind": "127.0.0.1:1", "typo": 1}}"#).is_err());
     }
 }

@@ -3,6 +3,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt,
+    time::{Duration, Instant},
 };
 
 use azalea::BlockPos;
@@ -64,6 +65,8 @@ pub enum Refusal {
     NotOnline,
     NoChamber,
     Denied(Deny),
+    /// A person is attached to the bot: no pulls until they detach.
+    Busy,
 }
 
 impl Refusal {
@@ -73,7 +76,7 @@ impl Refusal {
             Refusal::NotOnline | Refusal::Denied(Deny::AlreadyQueued) => 409,
             Refusal::NoChamber => 404,
             Refusal::Denied(Deny::Cooldown(_)) => 429,
-            Refusal::Denied(Deny::QueueFull) => 503,
+            Refusal::Denied(Deny::QueueFull) | Refusal::Busy => 503,
         }
     }
 }
@@ -84,19 +87,29 @@ impl fmt::Display for Refusal {
             Refusal::NotOnline => write!(f, "you have to be online"),
             Refusal::NoChamber => write!(f, "I don't know a chamber of yours with that name"),
             Refusal::Denied(deny) => deny.fmt(f),
+            Refusal::Busy => write!(f, "busy"),
         }
     }
 }
 
 /// Queue a pull of `player`'s chamber (the one `pull [label]` picks). The
 /// one path for whispers and the API. Returns the queue position.
+/// Pull requests made while a person is attached to the bot are refused.
+pub fn not_attached(attach_active: bool) -> Result<(), Refusal> {
+    if attach_active {
+        Err(Refusal::Busy)
+    } else {
+        Ok(())
+    }
+}
+
 pub fn request_pull(
     registry: &Registry,
     queue: &mut Queue,
     (player, name): (Uuid, String),
     label: Option<&str>,
     from: BlockPos,
-    tick: u64,
+    now: Instant,
 ) -> Result<usize, Refusal> {
     let c = registry
         .choose(player, label, from)
@@ -107,7 +120,7 @@ pub fn request_pull(
         trapdoor: c.trapdoor,
         pearl_uuid: c.pearl_uuid,
     };
-    queue.push(job, tick).map_err(Refusal::Denied)
+    queue.push(job, now).map_err(Refusal::Denied)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -118,40 +131,46 @@ pub struct Job {
     pub pearl_uuid: Uuid,
 }
 
-/// FIFO queue with a cap and a per-player cooldown, counted in game ticks.
+/// Whole seconds left of `d`, rounded up.
+fn secs_left(d: Duration) -> u64 {
+    u64::try_from(d.as_millis().div_ceil(1000)).unwrap_or(u64::MAX)
+}
+
+/// FIFO queue with a cap and a per-player cooldown, in wall-clock time (it
+/// runs on while the bot is offline).
 #[derive(Default)]
 pub struct Queue {
     jobs: VecDeque<Job>,
-    last_request: HashMap<Uuid, u64>,
+    last_request: HashMap<Uuid, Instant>,
     cap: usize,
-    cooldown_ticks: u64,
+    cooldown: Duration,
 }
 
 impl Queue {
-    pub fn new(cap: usize, cooldown_ticks: u64) -> Self {
+    pub fn new(cap: usize, cooldown: Duration) -> Self {
         Self {
             jobs: VecDeque::new(),
             last_request: HashMap::new(),
             cap,
-            cooldown_ticks,
+            cooldown,
         }
     }
 
     /// Queue a job. Returns its 1-based position.
-    pub fn push(&mut self, job: Job, tick: u64) -> Result<usize, Deny> {
+    pub fn push(&mut self, job: Job, now: Instant) -> Result<usize, Deny> {
         if self.jobs.iter().any(|j| j.uuid == job.uuid) {
             return Err(Deny::AlreadyQueued);
         }
         if let Some(&last) = self.last_request.get(&job.uuid) {
-            let ready_at = last + self.cooldown_ticks;
-            if tick < ready_at {
-                return Err(Deny::Cooldown((ready_at - tick).div_ceil(20)));
+            let ready_at = last + self.cooldown;
+            if now < ready_at {
+                return Err(Deny::Cooldown(secs_left(ready_at - now)));
             }
         }
         if self.jobs.len() >= self.cap {
             return Err(Deny::QueueFull);
         }
-        self.last_request.insert(job.uuid, tick);
+        self.last_request.insert(job.uuid, now);
         self.jobs.push_back(job);
         Ok(self.jobs.len())
     }
@@ -174,35 +193,143 @@ impl Queue {
 }
 
 /// At most one command reply per player per cooldown, so nobody can make
-/// the bot spam (and get it kicked for spam).
+/// the bot spam (and get it kicked for spam); a request inside the cooldown
+/// gets one short "cooldown Ns" instead, once. Wall-clock time.
 #[derive(Default)]
 pub struct Replies {
-    last: HashMap<Uuid, u64>,
-    cooldown_ticks: u64,
+    last: HashMap<Uuid, Instant>,
+    /// When a player last got the cooldown notice.
+    noticed: HashMap<Uuid, Instant>,
+    cooldown: Duration,
+}
+
+/// What a command gets back.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Reply {
+    /// The answer.
+    Full,
+    /// Inside the cooldown, the first time: the seconds left.
+    Cooldown(u64),
+    /// Inside the cooldown, told already: nothing.
+    Quiet,
+}
+
+impl Reply {
+    /// The whisper to send for `answer`, if any.
+    pub fn text(&self, answer: &str) -> Option<String> {
+        match self {
+            Reply::Full => Some(answer.to_owned()),
+            Reply::Cooldown(s) => Some(format!("cooldown {s}s")),
+            Reply::Quiet => None,
+        }
+    }
 }
 
 impl Replies {
-    pub fn new(cooldown_ticks: u64) -> Self {
+    pub fn new(cooldown: Duration) -> Self {
         Self {
             last: HashMap::new(),
-            cooldown_ticks,
+            noticed: HashMap::new(),
+            cooldown,
         }
     }
 
-    pub fn may_reply(&mut self, player: Uuid, tick: u64) -> bool {
-        match self.last.get(&player) {
-            Some(&last) if tick < last + self.cooldown_ticks => false,
-            _ => {
-                self.last.insert(player, tick);
-                true
-            }
+    pub fn reply(&mut self, player: Uuid, now: Instant) -> Reply {
+        let Some(&last) = self.last.get(&player) else {
+            self.last.insert(player, now);
+            return Reply::Full;
+        };
+        let ready_at = last + self.cooldown;
+        if now >= ready_at {
+            self.last.insert(player, now);
+            return Reply::Full;
         }
+        if self.noticed.get(&player).is_some_and(|&n| n >= last) {
+            return Reply::Quiet;
+        }
+        self.noticed.insert(player, now);
+        Reply::Cooldown(secs_left(ready_at - now))
+    }
+}
+
+/// Replies held while a person is attached: the attach drops every chat
+/// line the bot itself sends while a person drives, so a "busy" or a late
+/// "failed: attached" would be lost. Held up to [`OUTBOX_CAP`] (later ones
+/// dropped) and sent after the detach, one per [`OUTBOX_GAP`] ticks.
+#[derive(Default)]
+pub struct Outbox {
+    held: VecDeque<String>,
+    dropped: u64,
+    last_release: Option<u64>,
+}
+
+pub const OUTBOX_CAP: usize = 8;
+/// Ticks between two held replies sent after a detach.
+pub const OUTBOX_GAP: u64 = 20;
+
+impl Outbox {
+    /// The line to send now, if any (none while attached, or while held
+    /// lines wait to go out first).
+    pub fn send(&mut self, attached: bool, line: String) -> Option<String> {
+        if !attached && self.held.is_empty() {
+            return Some(line);
+        }
+        if self.held.len() < OUTBOX_CAP {
+            self.held.push_back(line);
+        } else {
+            self.dropped += 1;
+        }
+        None
+    }
+
+    /// The next held line to send at `tick` (none while attached).
+    pub fn release(&mut self, attached: bool, tick: u64) -> Option<String> {
+        if attached
+            || self.held.is_empty()
+            || self.last_release.is_some_and(|t| tick < t + OUTBOX_GAP)
+        {
+            return None;
+        }
+        self.last_release = Some(tick);
+        self.held.pop_front()
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.dropped
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replies_wait_for_the_detach_and_go_out_spaced() {
+        let mut o = Outbox::default();
+        // not attached: straight out
+        assert_eq!(o.send(false, "a".into()), Some("a".to_owned()));
+        // attached: held (the bot's chat would be dropped), up to the cap
+        for i in 0..OUTBOX_CAP + 3 {
+            assert_eq!(o.send(true, format!("m{i}")), None);
+        }
+        assert_eq!(o.dropped(), 3);
+        assert_eq!(o.release(true, 100), None, "still attached");
+        // after the detach, oldest first, one per gap
+        assert_eq!(o.release(false, 200), Some("m0".to_owned()));
+        assert_eq!(o.release(false, 201), None);
+        // a new reply queues behind the held ones
+        assert_eq!(o.send(false, "late".into()), None);
+        let mut out = Vec::new();
+        for t in 200 + OUTBOX_GAP..200 + OUTBOX_GAP * 20 {
+            out.extend(o.release(false, t));
+        }
+        let want: Vec<String> = (1..OUTBOX_CAP)
+            .map(|i| format!("m{i}"))
+            .chain(["late".to_owned()])
+            .collect();
+        assert_eq!(out, want);
+        assert_eq!(o.send(false, "b".into()), Some("b".to_owned()));
+    }
 
     fn job(n: u128) -> Job {
         Job {
@@ -243,35 +370,56 @@ mod tests {
 
     #[test]
     fn queue_is_fifo_and_capped() {
-        let mut q = Queue::new(2, 0);
-        assert_eq!(q.push(job(1), 0), Ok(1));
-        assert_eq!(q.push(job(1), 0), Err(Deny::AlreadyQueued));
-        assert_eq!(q.push(job(2), 0), Ok(2));
-        assert_eq!(q.push(job(3), 0), Err(Deny::QueueFull));
+        let t0 = Instant::now();
+        let mut q = Queue::new(2, Duration::ZERO);
+        assert_eq!(q.push(job(1), t0), Ok(1));
+        assert_eq!(q.push(job(1), t0), Err(Deny::AlreadyQueued));
+        assert_eq!(q.push(job(2), t0), Ok(2));
+        assert_eq!(q.push(job(3), t0), Err(Deny::QueueFull));
         assert_eq!(q.pop().unwrap().uuid, Uuid::from_u128(1));
         assert_eq!(q.pop().unwrap().uuid, Uuid::from_u128(2));
         assert_eq!(q.pop(), None);
         assert!(q.is_empty());
     }
 
-    #[test]
-    fn cooldown_in_ticks() {
-        let mut q = Queue::new(8, 200);
-        q.push(job(1), 1000).unwrap();
-        q.pop();
-        assert_eq!(q.push(job(1), 1050), Err(Deny::Cooldown(8)));
-        assert_eq!(q.push(job(1), 1200), Ok(1));
+    fn secs(s: f64) -> Duration {
+        Duration::from_secs_f64(s)
     }
 
+    /// The cooldown is wall-clock time: it runs on while the bot is offline
+    /// (no ticks), so a player isn't held for longer than it says.
     #[test]
-    fn one_reply_per_cooldown() {
-        let mut r = Replies::new(200);
+    fn cooldown_in_wall_clock_time() {
+        let t0 = Instant::now();
+        let mut q = Queue::new(8, secs(10.));
+        q.push(job(1), t0).unwrap();
+        q.pop();
+        assert_eq!(q.push(job(1), t0 + secs(2.5)), Err(Deny::Cooldown(8)));
+        assert_eq!(q.push(job(1), t0 + secs(10.)), Ok(1));
+    }
+
+    /// One reply per cooldown per player, and inside the cooldown one short
+    /// "cooldown Ns" (then nothing until the cooldown is over, so it can't
+    /// be used to make the bot spam).
+    #[test]
+    fn one_reply_per_cooldown_then_one_cooldown_notice() {
+        let t0 = Instant::now();
+        let mut r = Replies::new(secs(10.));
         let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        assert!(r.may_reply(a, 1000));
-        assert!(!r.may_reply(a, 1001));
-        assert!(!r.may_reply(a, 1199));
-        assert!(r.may_reply(b, 1001));
-        assert!(r.may_reply(a, 1200));
+        assert_eq!(r.reply(a, t0), Reply::Full);
+        assert_eq!(r.reply(a, t0 + secs(0.05)), Reply::Cooldown(10));
+        assert_eq!(r.reply(a, t0 + secs(1.)), Reply::Quiet);
+        assert_eq!(r.reply(a, t0 + secs(9.9)), Reply::Quiet);
+        assert_eq!(r.reply(b, t0 + secs(1.)), Reply::Full);
+        assert_eq!(r.reply(a, t0 + secs(10.)), Reply::Full);
+        assert_eq!(r.reply(a, t0 + secs(13.2)), Reply::Cooldown(7));
+        assert_eq!(r.reply(a, t0 + secs(14.)), Reply::Quiet);
+        assert_eq!(
+            Reply::Cooldown(7).text("on my way"),
+            Some("cooldown 7s".to_owned())
+        );
+        assert_eq!(Reply::Full.text("on my way"), Some("on my way".to_owned()));
+        assert_eq!(Reply::Quiet.text("on my way"), None);
     }
 
     #[test]
@@ -288,22 +436,23 @@ mod tests {
             seen_at: 0,
             removed_at: None,
         });
-        let mut q = Queue::new(1, 200);
+        let t0 = Instant::now();
+        let mut q = Queue::new(1, Duration::from_secs(10));
         let from = BlockPos::new(0, 64, 0);
         let other_req = (other, "other".to_owned());
         let me_req = (me, "me".to_owned());
-        let r = request_pull(&registry, &mut q, other_req.clone(), None, from, 0);
+        let r = request_pull(&registry, &mut q, other_req.clone(), None, from, t0);
         assert_eq!(r, Err(Refusal::NoChamber));
         assert_eq!(r.unwrap_err().status(), 404);
         assert_eq!(
-            request_pull(&registry, &mut q, me_req.clone(), None, from, 0),
+            request_pull(&registry, &mut q, me_req.clone(), None, from, t0),
             Ok(1)
         );
         assert!(q.contains(me) && q.len() == 1);
-        let again = request_pull(&registry, &mut q, me_req.clone(), None, from, 1);
+        let again = request_pull(&registry, &mut q, me_req.clone(), None, from, t0);
         assert_eq!(again.unwrap_err().status(), 409);
         q.pop();
-        let cooling = request_pull(&registry, &mut q, me_req, None, from, 2);
+        let cooling = request_pull(&registry, &mut q, me_req, None, from, t0 + secs(1.));
         assert_eq!(cooling.unwrap_err().status(), 429);
         assert_eq!(Refusal::Denied(Deny::QueueFull).status(), 503);
         assert_eq!(Refusal::NotOnline.status(), 409);
