@@ -365,7 +365,7 @@ pub fn goto_listener(
 
         let allow_mining = event.opts.allow_mining;
         let inventory_menu = if allow_mining {
-            Some(inventory.inventory_menu.clone())
+            Some((*inventory.inventory_menu).clone())
         } else {
             None
         };
@@ -674,7 +674,7 @@ pub fn path_found_listener(
                     let successors_fn: moves::SuccessorsFn = event.successors_fn;
                     let cached_world = CachedWorld::new(world_lock, origin);
                     let mining_cache = MiningCache::new(if event.allow_mining {
-                        Some(inventory.inventory_menu.clone())
+                        Some((*inventory.inventory_menu).clone())
                     } else {
                         None
                     });

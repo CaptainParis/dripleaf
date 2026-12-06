@@ -189,7 +189,7 @@ pub fn tick_execute_path(
                         is_currently_mining: mining.is_some(),
                         can_mine: true,
                         world: world_holder.shared.clone(),
-                        menu: inventory.inventory_menu.clone(),
+                        menu: (*inventory.inventory_menu).clone(),
 
                         commands: &mut commands,
                         look_at_events: &mut look_at_events,
@@ -479,7 +479,7 @@ fn run_one_simulation(
                     // don't modify the world from the simulation
                     can_mine: false,
                     world: sim.world.clone(),
-                    menu: inventory.inventory_menu.clone(),
+                    menu: (*inventory.inventory_menu).clone(),
 
                     commands: &mut commands,
                     look_at_events: &mut look_at_events,

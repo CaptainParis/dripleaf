@@ -219,9 +219,9 @@ impl ContainerHandleRef {
     pub fn menu(&self) -> AzaleaResult<Option<Menu>> {
         self.map_inventory(|inv| {
             if self.id == 0 {
-                inv.inventory_menu.clone()
+                (*inv.inventory_menu).clone()
             } else {
-                inv.container_menu.clone().unwrap()
+                inv.container_menu.as_deref().cloned().unwrap()
             }
         })
     }
@@ -265,7 +265,7 @@ impl ContainerHandleRef {
     /// # }
     /// ```
     pub fn title(&self) -> Option<FormattedText> {
-        self.map_inventory(|inv| inv.container_menu_title.clone())
+        self.map_inventory(|inv| inv.container_menu_title.as_deref().cloned())
             .ok()??
     }
 

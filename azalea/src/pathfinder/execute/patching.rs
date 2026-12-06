@@ -53,7 +53,7 @@ pub fn check_for_path_obstruction(
         let origin = executing_path.last_reached_node;
         let cached_world = CachedWorld::new(world_lock, origin);
         let mining_cache = MiningCache::new(if opts.allow_mining {
-            Some(inventory.inventory_menu.clone())
+            Some((*inventory.inventory_menu).clone())
         } else {
             None
         });
@@ -159,7 +159,7 @@ pub fn patch_path(
     let allow_mining = opts.allow_mining;
 
     let mining_cache = MiningCache::new(if allow_mining {
-        Some(inventory.inventory_menu.clone())
+        Some((*inventory.inventory_menu).clone())
     } else {
         None
     });
