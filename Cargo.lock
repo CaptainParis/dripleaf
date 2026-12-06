@@ -232,6 +232,7 @@ dependencies = [
 name = "azalea"
 version = "0.16.0+mc1.21.4"
 dependencies = [
+ "azalea-attach",
  "azalea-auth",
  "azalea-block",
  "azalea-brigadier",
@@ -266,6 +267,34 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "azalea-attach"
+version = "0.16.0+mc1.21.4"
+dependencies = [
+ "azalea",
+ "azalea-attach",
+ "azalea-auth",
+ "azalea-client",
+ "azalea-core",
+ "azalea-crypto",
+ "azalea-entity",
+ "azalea-protocol",
+ "azalea-registry",
+ "bevy_ecs",
+ "bevy_platform",
+ "indexmap",
+ "parking_lot",
+ "rand 0.10.3",
+ "reqwest",
+ "rsa",
+ "serde",
+ "serde_json",
+ "simdnbt",
  "tokio",
  "tracing",
  "uuid",
@@ -464,6 +493,7 @@ dependencies = [
 name = "azalea-fuzz"
 version = "0.0.0"
 dependencies = [
+ "azalea-attach",
  "azalea-block",
  "azalea-buf",
  "azalea-chat",

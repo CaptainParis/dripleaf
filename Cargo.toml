@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "azalea",
+    "azalea-attach",
     "azalea-auth",
     "azalea-block",
     "azalea-brigadier",
