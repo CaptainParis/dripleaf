@@ -19,7 +19,7 @@ use azalea::{
     core::position::ChunkBlockPos,
     protocol::packets::game::{ClientboundAddEntity, c_level_chunk_with_light::BlockEntity},
     registry::builtin::{BlockEntityKind, BlockKind, EntityKind},
-    world::{Chunk, palette::Palette},
+    world::Chunk,
 };
 
 /// The block entity kind of a block, as vanilla 1.21.4's
@@ -144,12 +144,10 @@ pub fn synthesized_block_entities(
     };
     for (si, section) in chunk.sections.iter().enumerate() {
         let states = &section.states;
-        let maybe = match &states.palette {
-            Palette::SingleValue(s) => state_block_entity_kind(*s).is_some(),
-            Palette::Linear(v) | Palette::Hashmap(v) => {
-                v.iter().any(|s| state_block_entity_kind(*s).is_some())
-            }
-            Palette::Global => true,
+        // None is the global palette, which can hold any state.
+        let maybe = match states.palette_entries() {
+            Some(v) => v.iter().any(|s| state_block_entity_kind(*s).is_some()),
+            None => true,
         };
         if !maybe {
             continue;

@@ -379,14 +379,17 @@ impl Section {
         // can hold a value past the last state needs its entries checked.
         // That is the global palette (15 bits). Other palettes store indexes
         // of at most 8 bits, and PaletteKind::read already checked their state
-        // ids. An index past the palette's end reads as air, as before.
-        let max_stored = (1u64 << states.bits_per_entry) - 1;
-        if max_stored > BlockState::MAX_STATE as u64 {
-            for i in 0..states.storage.size() {
-                if !BlockState::is_valid_state(states.storage.get(i) as BlockStateIntegerRepr) {
+        // ids. An index past the palette's end reads as air, as before. A
+        // single value has no storage (0 bits).
+        let max_stored = (1u64 << states.bits_per_entry()) - 1;
+        if max_stored > BlockState::MAX_STATE as u64
+            && let Some(storage) = states.storage()
+        {
+            for i in 0..storage.size() {
+                if !BlockState::is_valid_state(storage.get(i) as BlockStateIntegerRepr) {
                     return Err(BufReadError::Custom(format!(
                         "Invalid block state {} (index {i}) found in section.",
-                        states.storage.get(i)
+                        storage.get(i)
                     )));
                 }
             }
@@ -693,12 +696,15 @@ mod tests {
     fn read_with_full_state_check(buf: &mut Cursor<&[u8]>) -> Result<Section, BufReadError> {
         let block_count = u16::azalea_read(buf)?;
         let states = PalettedContainer::<BlockState>::read(buf)?;
-        for i in 0..states.storage.size() {
-            if !BlockState::is_valid_state(states.storage.get(i) as BlockStateIntegerRepr) {
-                return Err(BufReadError::Custom(format!(
-                    "Invalid block state {} (index {i}) found in section.",
-                    states.storage.get(i)
-                )));
+        // a single value has no storage: every index is 0, a valid state
+        if let Some(storage) = states.storage() {
+            for i in 0..storage.size() {
+                if !BlockState::is_valid_state(storage.get(i) as BlockStateIntegerRepr) {
+                    return Err(BufReadError::Custom(format!(
+                        "Invalid block state {} (index {i}) found in section.",
+                        storage.get(i)
+                    )));
+                }
             }
         }
         let biomes = PalettedContainer::<Biome>::read_with_registry_size(buf, None)?;

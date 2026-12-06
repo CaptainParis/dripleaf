@@ -1,6 +1,8 @@
 mod container;
 
 #[cfg(test)]
+mod reference;
+#[cfg(test)]
 mod tests;
 
 use std::{

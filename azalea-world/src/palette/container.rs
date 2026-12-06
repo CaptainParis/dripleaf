@@ -15,17 +15,38 @@ use tracing::debug;
 use super::{Palette, PaletteKind};
 use crate::BitStorage;
 
+/// The block states or biomes of a chunk section, as vanilla's
+/// `PalettedContainer`.
+///
+/// Most containers hold a single value (all air, all stone, one biome), so
+/// that case is kept inline and the container is two words; every other
+/// container (linear, hashmap and global palettes) is boxed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PalettedContainer<S: PalletedContainerKind> {
-    pub bits_per_entry: u8,
+    repr: Repr<S>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Repr<S: PalletedContainerKind> {
+    /// Every entry is this value: vanilla's single value palette, with zero
+    /// bits per entry and no storage. A container with a single value
+    /// palette is always this.
+    Single(S),
+    /// Never a single value palette.
+    Multi(Box<Multi<S>>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Multi<S: PalletedContainerKind> {
+    bits_per_entry: u8,
     /// This is usually a list of unique values that appear in the container so
     /// they can be indexed by the bit storage.
     ///
     /// Sometimes it doesn't contain anything if there's too many unique items
     /// in the bit storage, though.
-    pub palette: Palette<S>,
+    palette: Palette<S>,
     /// Compacted list of indices pointing to entry IDs in the Palette.
-    pub storage: BitStorage,
+    storage: BitStorage,
 }
 
 pub trait PalletedContainerKind:
@@ -143,16 +164,10 @@ impl SectionPos for ChunkSectionBiomePos {
 }
 
 impl<S: PalletedContainerKind> PalettedContainer<S> {
+    /// A container where every entry is `S::default()`.
     pub fn new() -> Self {
-        let palette = Palette::SingleValue(S::default());
-        let size = S::size();
-        // network-safe: empty data with 0 bits is always valid
-        let storage = BitStorage::new(0, size, Some(Box::new([]))).unwrap();
-
         PalettedContainer {
-            bits_per_entry: 0,
-            palette,
-            storage,
+            repr: Repr::Single(S::default()),
         }
     }
 
@@ -223,11 +238,20 @@ impl<S: PalletedContainerKind> PalettedContainer<S> {
             buf.set_position(buf.position() + data_len as u64 * 8);
         }
 
-        Ok(PalettedContainer {
-            bits_per_entry,
-            palette,
-            storage,
-        })
+        let repr = match palette {
+            // a single value palette only comes with 0 sent bits, which every
+            // kind stores in 0 bits
+            Palette::SingleValue(value) => {
+                debug_assert_eq!(bits_per_entry, 0);
+                Repr::Single(value)
+            }
+            palette => Repr::Multi(Box::new(Multi {
+                bits_per_entry,
+                palette,
+                storage,
+            })),
+        };
+        Ok(PalettedContainer { repr })
     }
 
     /// Calculates the index of the given position.
@@ -247,6 +271,45 @@ impl<S: PalletedContainerKind> PalettedContainer<S> {
         )
     }
 
+    /// The number of bits each entry takes in the storage: 0 for a single
+    /// value.
+    pub fn bits_per_entry(&self) -> u8 {
+        match &self.repr {
+            Repr::Single(_) => 0,
+            Repr::Multi(m) => m.bits_per_entry,
+        }
+    }
+
+    /// The kind of palette the container uses, as it would be written.
+    pub fn palette_kind(&self) -> PaletteKind {
+        match &self.repr {
+            Repr::Single(_) => PaletteKind::SingleValue,
+            Repr::Multi(m) => (&m.palette).into(),
+        }
+    }
+
+    /// The values of the palette (the one value of a single value palette),
+    /// or `None` for the global palette, which can hold any value.
+    pub fn palette_entries(&self) -> Option<&[S]> {
+        match &self.repr {
+            Repr::Single(value) => Some(std::slice::from_ref(value)),
+            Repr::Multi(m) => match &m.palette {
+                Palette::SingleValue(value) => Some(std::slice::from_ref(value)),
+                Palette::Linear(values) | Palette::Hashmap(values) => Some(values),
+                Palette::Global => None,
+            },
+        }
+    }
+
+    /// The palette indexes (global ids for the global palette), or `None`
+    /// for a single value, whose zero-bit storage reads 0 everywhere.
+    pub fn storage(&self) -> Option<&BitStorage> {
+        match &self.repr {
+            Repr::Single(_) => None,
+            Repr::Multi(m) => Some(&m.storage),
+        }
+    }
+
     /// Returns the value at the given index.
     ///
     /// # Panics
@@ -256,10 +319,20 @@ impl<S: PalletedContainerKind> PalettedContainer<S> {
     /// than 4096.
     #[inline]
     pub fn get_at_index(&self, index: usize) -> S {
-        // first get the palette id
-        let paletted_value = self.storage.get(index);
-        // and then get the value from that id
-        self.palette.value_for(paletted_value as usize)
+        match &self.repr {
+            Repr::Single(value) => {
+                // as the zero-bit storage did. network-safe: callers index
+                // with positions inside a section (below size), not with
+                // network values
+                assert!(
+                    index < S::size(),
+                    "Index {index} out of bounds (must be less than {})",
+                    S::size()
+                );
+                *value
+            }
+            Repr::Multi(m) => m.get_at_index(index),
+        }
     }
 
     /// Returns the value at the given position.
@@ -267,20 +340,40 @@ impl<S: PalletedContainerKind> PalettedContainer<S> {
         self.get_at_index(self.index_from_pos(pos))
     }
 
+    /// The boxed container to set `value` in, upgrading a single value first
+    /// when `value` differs from it; `Err` with the single value when it's
+    /// the same (a set that changes nothing, wherever it is, as the zero-bit
+    /// storage ignored it).
+    #[inline]
+    fn multi_for_set(&mut self, value: S) -> Result<&mut Multi<S>, S> {
+        if let Repr::Single(single) = self.repr {
+            if single.into() == value.into() {
+                return Err(single);
+            }
+            self.repr = Repr::Multi(Multi::single(single));
+        }
+        match &mut self.repr {
+            Repr::Multi(m) => Ok(m),
+            // network-safe: a single value was replaced just above
+            Repr::Single(_) => unreachable!("upgraded above"),
+        }
+    }
+
     /// Sets the ID at the given position and return the previous ID.
     pub fn get_and_set(&mut self, pos: S::SectionPos, value: S) -> S {
-        let paletted_value = self.id_for(value);
-        let old_paletted_value = self
-            .storage
-            .get_and_set(self.index_from_pos(pos), paletted_value as u64);
-        self.palette.value_for(old_paletted_value as usize)
+        let index = self.index_from_pos(pos);
+        match self.multi_for_set(value) {
+            Ok(m) => m.get_and_set(index, value),
+            Err(single) => single,
+        }
     }
 
     /// Sets the ID at the given index and return the previous ID. You probably
     /// want `.set` instead.
     pub fn set_at_index(&mut self, index: usize, value: S) {
-        let paletted_value = self.id_for(value);
-        self.storage.set(index, paletted_value as u64);
+        if let Ok(m) = self.multi_for_set(value) {
+            m.set_at_index(index, value);
+        }
     }
 
     /// Sets the ID at the given position and return the previous ID.
@@ -288,7 +381,61 @@ impl<S: PalletedContainerKind> PalettedContainer<S> {
         self.set_at_index(self.index_from_pos(pos), value);
     }
 
-    fn create_or_reuse_data(&self, bits_per_entry: u8) -> PalettedContainer<S> {
+    /// The palette id of `value`, adding it to the palette (and resizing)
+    /// when it isn't there.
+    pub fn id_for(&mut self, value: S) -> usize {
+        match self.multi_for_set(value) {
+            Ok(m) => m.id_for(value),
+            Err(_) => 0,
+        }
+    }
+
+    pub fn write(&self, buf: &mut impl Write) -> io::Result<()> {
+        match &self.repr {
+            Repr::Single(value) => {
+                // 0 bits, the value, and an empty long array
+                0u8.azalea_write(buf)?;
+                (*value).into().azalea_write_var(buf)?;
+                0u32.azalea_write_var(buf)
+            }
+            Repr::Multi(m) => m.write(buf),
+        }
+    }
+}
+
+impl<S: PalletedContainerKind> Multi<S> {
+    /// A single value in the boxed form, only to be resized right away by
+    /// [`Self::id_for`] with another value.
+    #[cold]
+    fn single(value: S) -> Box<Self> {
+        Box::new(Multi {
+            bits_per_entry: 0,
+            palette: Palette::SingleValue(value),
+            // network-safe: empty data with 0 bits is always valid
+            storage: BitStorage::new(0, S::size(), Some(Box::new([]))).unwrap(),
+        })
+    }
+
+    #[inline]
+    fn get_at_index(&self, index: usize) -> S {
+        // first get the palette id
+        let paletted_value = self.storage.get(index);
+        // and then get the value from that id
+        self.palette.value_for(paletted_value as usize)
+    }
+
+    fn get_and_set(&mut self, index: usize, value: S) -> S {
+        let paletted_value = self.id_for(value);
+        let old_paletted_value = self.storage.get_and_set(index, paletted_value as u64);
+        self.palette.value_for(old_paletted_value as usize)
+    }
+
+    fn set_at_index(&mut self, index: usize, value: S) {
+        let paletted_value = self.id_for(value);
+        self.storage.set(index, paletted_value as u64);
+    }
+
+    fn create_or_reuse_data(&self, bits_per_entry: u8) -> Multi<S> {
         let new_palette_type = S::bits_per_entry_to_palette_kind(bits_per_entry);
 
         let old_palette_type = (&self.palette).into();
@@ -311,10 +458,8 @@ impl<S: PalletedContainerKind> PalettedContainer<S> {
         // sanity check
         debug_assert_eq!(storage.size(), S::size());
 
-        // let palette = new_palette_type.as_empty_palette(1usize <<
-        // (bits_per_entry as usize));
         let palette = new_palette_type.as_empty_palette();
-        PalettedContainer {
+        Multi {
             bits_per_entry: storage_bits,
             palette,
             storage,
@@ -345,7 +490,7 @@ impl<S: PalletedContainerKind> PalettedContainer<S> {
         }
     }
 
-    pub fn id_for(&mut self, value: S) -> usize {
+    fn id_for(&mut self, value: S) -> usize {
         match &mut self.palette {
             Palette::SingleValue(v) => {
                 if (*v).into() != value.into() {
@@ -383,10 +528,8 @@ impl<S: PalletedContainerKind> PalettedContainer<S> {
             Palette::Global => value.into() as usize,
         }
     }
-}
 
-impl<S: PalletedContainerKind> PalettedContainer<S> {
-    pub fn write(&self, buf: &mut impl Write) -> io::Result<()> {
+    fn write(&self, buf: &mut impl Write) -> io::Result<()> {
         // vanilla writes the storage bits. A global palette read from a
         // container sent with a small registry (biomes) can have fewer bits
         // than the global range starts at, which would read back as another

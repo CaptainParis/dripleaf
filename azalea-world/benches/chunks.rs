@@ -178,5 +178,33 @@ fn bench_section_read(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, bench_chunks, bench_bitstorage, bench_section_read);
+/// Every block of a section read from the wire, one palette kind each: the
+/// hot path of block lookups.
+fn bench_section_get(c: &mut Criterion) {
+    for (name, bits, palette_len) in [
+        ("single value", 0, 1),
+        ("linear, 4 bits, 5 entries", 4, 5),
+        ("hashmap, 6 bits, 40 entries", 6, 40),
+        ("global, 15 bits", 15, 0),
+    ] {
+        let section =
+            Section::azalea_read(&mut Cursor::new(&section_bytes(bits, palette_len)[..])).unwrap();
+        c.bench_function(&format!("PalettedContainer::get_at_index ({name})"), |b| {
+            b.iter(|| {
+                let states = &black_box(&section).states;
+                for i in 0..4096 {
+                    black_box(states.get_at_index(i));
+                }
+            })
+        });
+    }
+}
+
+criterion_group!(
+    benches,
+    bench_chunks,
+    bench_bitstorage,
+    bench_section_read,
+    bench_section_get
+);
 criterion_main!(benches);
