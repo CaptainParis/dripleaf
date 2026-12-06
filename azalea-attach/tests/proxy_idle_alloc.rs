@@ -1,7 +1,8 @@
-//! With nobody attached, the proxy's run each `Update`
-//! is the CPU an attach-enabled bot pays for nothing (gate: at most +1 %
-//! instructions). It must not allocate once warmed up. Its own one-test
-//! binary, for the counting allocator.
+//! With nobody attached, the proxy's run each `Update` is CPU an
+//! attach-enabled bot pays for nothing (the budget is at most +1 %
+//! instructions). Once warmed up, `proxy_system` must not allocate on the
+//! test thread. Allocations on the proxy's other threads aren't counted.
+//! This is a one-test binary because of the counting allocator.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -68,8 +69,12 @@ fn the_proxy_run_allocates_nothing_with_nobody_attached() {
     for _ in 0..20 {
         sim.tick();
     }
-    // the proxy system alone, as PostUpdate runs it, warmed up once
+    // The proxy system alone, warmed up once. With Bevy's multi_threaded
+    // feature, the default executor allocates on every run, even for an empty
+    // system. The single-threaded one doesn't, so only the allocations of
+    // `proxy_system` count.
     let mut proxy = bevy_ecs::schedule::Schedule::default();
+    proxy.set_executor(bevy_ecs::schedule::SingleThreadedExecutor::new());
     proxy.add_systems(azalea_attach::plugin::proxy_system);
     proxy.run(sim.app.world_mut());
     BYTES.with(|b| b.set(0));
