@@ -41,23 +41,15 @@ struct Tracked {
 }
 
 /// `LastSeenMessagesTracker` with a window of 20.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LastSeenTracker {
+    /// The window's slots: empty until the first shown message (every slot
+    /// empty, as vanilla's array of nulls; 20 slots of 257 bytes a bot that
+    /// never sees chat doesn't hold), then [`LAST_SEEN_WINDOW`] long.
     entries: Vec<Option<Tracked>>,
     tail: usize,
     offset: u32,
     last_tracked: Option<MessageSignature>,
-}
-
-impl Default for LastSeenTracker {
-    fn default() -> Self {
-        Self {
-            entries: vec![None; LAST_SEEN_WINDOW],
-            tail: 0,
-            offset: 0,
-            last_tracked: None,
-        }
-    }
 }
 
 /// What a chat or signed command carries: the signatures it acknowledges
@@ -84,8 +76,14 @@ impl LastSeenTracker {
         // network-safe: constant non-zero divisor
         self.tail = (i + 1) % LAST_SEEN_WINDOW;
         self.offset = self.offset.saturating_add(1);
-        // network-safe: tail is always below LAST_SEEN_WINDOW, the length
-        self.entries[i] = entry;
+        if entry.is_some() && self.entries.is_empty() {
+            self.entries = vec![None; LAST_SEEN_WINDOW];
+        }
+        // with no slots yet, every slot is empty and a hidden message leaves
+        // its slot empty: nothing to write
+        if let Some(slot) = self.entries.get_mut(i) {
+            *slot = entry;
+        }
         true
     }
 
@@ -117,8 +115,8 @@ impl LastSeenTracker {
         for j in 0..LAST_SEEN_WINDOW {
             // network-safe: constant non-zero divisor
             let k = (self.tail + j) % LAST_SEEN_WINDOW;
-            // network-safe: k is below LAST_SEEN_WINDOW, the length
-            if let Some(t) = &mut self.entries[k] {
+            // no slots yet: every slot empty
+            if let Some(Some(t)) = self.entries.get_mut(k) {
                 acknowledged.set(j);
                 last_seen.push(t.signature.clone());
                 t.pending = false;
@@ -141,26 +139,20 @@ impl LastSeenTracker {
 
 /// `MessageSignatureCache` (128 entries): resolves packed signatures (ids)
 /// in received last-seen lists and deletes.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SignatureCache {
-    entries: Vec<Option<MessageSignature>>,
-}
-
-impl Default for SignatureCache {
-    fn default() -> Self {
-        Self {
-            entries: vec![None; SIGNATURE_CACHE_SIZE],
-        }
-    }
+    /// Vanilla's 128 slots up to the last filled one; the slots past the end
+    /// are empty. A push fills slots from the front with no gaps and never
+    /// empties one, so the filled slots are always a prefix, and the cache
+    /// grows with chat instead of holding 128 slots of 257 bytes from login.
+    entries: Vec<MessageSignature>,
 }
 
 impl SignatureCache {
     pub fn unpack(&self, p: &PackedMessageSignature) -> Option<MessageSignature> {
         match p {
             PackedMessageSignature::Signature(s) => Some((**s).clone()),
-            PackedMessageSignature::Id(id) => {
-                self.entries.get(*id as usize).and_then(|e| e.clone())
-            }
+            PackedMessageSignature::Id(id) => self.entries.get(*id as usize).cloned(),
         }
     }
 
@@ -181,12 +173,19 @@ impl SignatureCache {
         }
         let set: Vec<MessageSignature> = queue.iter().cloned().collect();
         let mut i = 0;
-        while i < self.entries.len() {
+        while i < SIGNATURE_CACHE_SIZE {
             let Some(next) = queue.pop_back() else {
                 break;
             };
-            // network-safe: the loop runs while i < len
-            let old = self.entries[i].replace(next);
+            // slot i, or the first empty slot (the filled ones are a prefix,
+            // and i only steps one past the last)
+            let old = match self.entries.get_mut(i) {
+                Some(slot) => Some(std::mem::replace(slot, next)),
+                None => {
+                    self.entries.push(next);
+                    None
+                }
+            };
             if let Some(old) = old
                 && !set.contains(&old)
             {
@@ -690,6 +689,179 @@ mod tests {
             vec![Some(sig(4)), Some(sig(2)), Some(sig(3)), Some(sig(1))]
         );
         assert_eq!(c.unpack(&PackedMessageSignature::Id(500)), None);
+    }
+
+    /// A login inserts a fresh state for every bot; it holds no heap until
+    /// chat arrives (it was 128 + 20 slots of 257 bytes, 38,036 bytes).
+    #[test]
+    fn fresh_state_allocates_nothing() {
+        let st = SecureChatState::default();
+        assert_eq!(st.cache.entries.capacity(), 0);
+        assert_eq!(st.tracker.entries.capacity(), 0);
+        let mut st = st;
+        assert_eq!(st.tracker.tracked(), 0);
+        let u = st.next_update(None);
+        assert_eq!(u.last_seen, vec![]);
+        assert_eq!(u.update.offset, 0);
+        assert_eq!(st.cache.unpack(&PackedMessageSignature::Id(0)), None);
+        st.tracker.ignore_pending(&sig(1));
+        assert_eq!(st.tracker.entries.capacity(), 0, "reads don't allocate");
+    }
+
+    /// `MessageSignatureCache` as a fixed array of 128 slots, as vanilla
+    /// keeps it (the cache before it grew on use).
+    struct FixedCache(Vec<Option<MessageSignature>>);
+    impl FixedCache {
+        fn new() -> Self {
+            Self(vec![None; SIGNATURE_CACHE_SIZE])
+        }
+        fn push(&mut self, last_seen: &[MessageSignature], signature: Option<&MessageSignature>) {
+            let mut queue: std::collections::VecDeque<_> = last_seen.iter().cloned().collect();
+            queue.extend(signature.cloned());
+            let set: Vec<_> = queue.iter().cloned().collect();
+            let mut i = 0;
+            while i < self.0.len() {
+                let Some(next) = queue.pop_back() else { break };
+                if let Some(old) = self.0[i].replace(next)
+                    && !set.contains(&old)
+                {
+                    queue.push_front(old);
+                }
+                i += 1;
+            }
+        }
+    }
+
+    /// `LastSeenMessagesTracker` with its 20 slots from the start (the
+    /// tracker before it allocated on the first message).
+    struct FixedTracker {
+        entries: Vec<Option<(MessageSignature, bool)>>,
+        tail: usize,
+        offset: u32,
+        last: Option<MessageSignature>,
+    }
+    impl FixedTracker {
+        fn new() -> Self {
+            Self {
+                entries: vec![None; LAST_SEEN_WINDOW],
+                tail: 0,
+                offset: 0,
+                last: None,
+            }
+        }
+        fn add_pending(&mut self, s: MessageSignature, acknowledged: bool) -> bool {
+            if self.last.as_ref() == Some(&s) {
+                return false;
+            }
+            self.last = Some(s.clone());
+            self.entries[self.tail] = acknowledged.then_some((s, true));
+            self.tail = (self.tail + 1) % LAST_SEEN_WINDOW;
+            self.offset = self.offset.saturating_add(1);
+            true
+        }
+        fn ignore_pending(&mut self, s: &MessageSignature) {
+            if let Some(e) = self
+                .entries
+                .iter_mut()
+                .find(|e| e.as_ref().is_some_and(|(t, p)| *p && t == s))
+            {
+                *e = None;
+            }
+        }
+        fn update(&mut self) -> (u32, Vec<MessageSignature>, Vec<usize>) {
+            let offset = std::mem::take(&mut self.offset);
+            let mut seen = Vec::new();
+            let mut bits = Vec::new();
+            for j in 0..LAST_SEEN_WINDOW {
+                if let Some((s, p)) = &mut self.entries[(self.tail + j) % LAST_SEEN_WINDOW] {
+                    bits.push(j);
+                    seen.push(s.clone());
+                    *p = false;
+                }
+            }
+            (offset, seen, bits)
+        }
+        fn tracked(&self) -> usize {
+            self.entries.iter().filter(|e| e.is_some()).count()
+        }
+    }
+
+    struct Lcg(u32);
+    impl Lcg {
+        fn below(&mut self, n: u32) -> u32 {
+            self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (self.0 >> 16) % n
+        }
+    }
+
+    /// The cache that grows on use resolves every id as the fixed array does,
+    /// over random pushes (duplicates, repeats, no own signature, more
+    /// signatures than the cache holds).
+    #[test]
+    fn growing_cache_matches_the_fixed_one() {
+        for seed in [7, 8, 9, 10] {
+            let mut r = Lcg(seed);
+            let mut new = SignatureCache::default();
+            let mut old = FixedCache::new();
+            for step in 0..1500 {
+                let seen: Vec<_> = (0..r.below(21)).map(|_| sig(r.below(200) as u8)).collect();
+                let own = (r.below(4) != 0).then(|| sig(r.below(250) as u8));
+                new.push(&seen, own.as_ref());
+                old.push(&seen, own.as_ref());
+                assert!(new.entries.capacity() <= SIGNATURE_CACHE_SIZE);
+                for id in 0..SIGNATURE_CACHE_SIZE as u32 + 4 {
+                    let want = old.0.get(id as usize).cloned().flatten();
+                    assert_eq!(
+                        new.unpack(&PackedMessageSignature::Id(id)),
+                        want,
+                        "seed {seed} step {step} id {id}"
+                    );
+                }
+            }
+            assert_eq!(new.entries.len(), SIGNATURE_CACHE_SIZE, "filled up");
+        }
+    }
+
+    /// The tracker that allocates on its first message answers as the fixed
+    /// one over random adds (shown, hidden, repeated), deletes and updates.
+    #[test]
+    fn lazy_tracker_matches_the_fixed_one() {
+        for seed in [1, 2, 3, 4] {
+            let mut r = Lcg(seed);
+            let mut new = LastSeenTracker::default();
+            let mut old = FixedTracker::new();
+            for step in 0..3000 {
+                match r.below(10) {
+                    0..=5 => {
+                        let s = sig(r.below(40) as u8);
+                        let shown = r.below(5) != 0;
+                        assert_eq!(
+                            new.add_pending(s.clone(), shown),
+                            old.add_pending(s, shown),
+                            "seed {seed} step {step}"
+                        );
+                    }
+                    6 | 7 => {
+                        let s = sig(r.below(40) as u8);
+                        new.ignore_pending(&s);
+                        old.ignore_pending(&s);
+                    }
+                    _ => {
+                        let u = new.generate_and_apply_update();
+                        let (offset, seen, bits) = old.update();
+                        assert_eq!(u.update.offset, offset, "seed {seed} step {step}");
+                        assert_eq!(u.last_seen, seen, "seed {seed} step {step}");
+                        let got: Vec<_> = (0..LAST_SEEN_WINDOW)
+                            .filter(|j| u.update.acknowledged.index(*j))
+                            .collect();
+                        assert_eq!(got, bits, "seed {seed} step {step}");
+                    }
+                }
+                assert_eq!(new.offset(), old.offset);
+                assert_eq!(new.tracked(), old.tracked());
+                assert!(new.entries.capacity() <= LAST_SEEN_WINDOW);
+            }
+        }
     }
 
     fn node(children: &[u32], redirect: Option<u32>, node_type: NodeType) -> BrigadierNodeStub {
