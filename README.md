@@ -65,6 +65,11 @@ A bot looks the same as in Azalea. See the [examples](azalea/examples).
 - **Maps shrink.** The shared chunk map removes unloaded chunks. Entity indexes drop
   entities that left and empty sets. `Worlds` forgets worlds no client holds.
 - **Far moves free the old chunks** at once.
+- **Smaller chunk sections.** A paletted container that holds one value keeps it inline
+  (16 bytes, not 104), and `BitStorage` takes 40 bytes, not 64. A section takes 48 bytes,
+  not 224.
+- **Less per bot.** The secure chat state allocates nothing until chat arrives (it was
+  about 38 KiB per login). Inventory boxes its menus (104 bytes, not 3,064; from upstream).
 - **Light is compressed.** Light sections that are not all 0 or all 15 are stored as LZ4,
   or raw if LZ4 is not smaller. They read back as the bytes the server sent.
 - **Limits per client:**
@@ -160,7 +165,7 @@ Movement was compared tick by tick with a recorded vanilla 1.21.4 client. Fixes:
 Bugs in upstream Azalea at the fork point (18 is in simdnbt), all fixed in Dripleaf.
 
 <details>
-<summary>43 bugs</summary>
+<summary>44 bugs</summary>
 
 1. Enchantment effects were never freed (about 5.6 KB per reconnect).
 2. `ItemStack::with_component` leaked the component it replaced.
@@ -216,6 +221,9 @@ Bugs in upstream Azalea at the fork point (18 is in simdnbt), all fixed in Dripl
     took their slots.
 43. A section's block count treated cave air and void air as blocks. It could also wrap,
     or panic in debug builds.
+44. `EntityIdIndex::insert` left stale entries when an id or an entity was reused, so a
+    lookup of the old entity answered with the new one's id (fixed upstream after the fork
+    point).
 
 </details>
 
@@ -250,7 +258,9 @@ Each played a local vanilla server of its own version, with the same seed and sc
 Each run was done twice; cells show `run 1 / run 2`.
 
 The Dripleaf numbers are from commit `265ad13f`. They do not include later changes such as
-compressed light, freeing old chunks after a far move, and the entity system changes.
+compressed light, freeing old chunks after a far move, and the entity system changes. See
+[Live heap after the smaller sections](#live-heap-after-the-smaller-sections) for a newer
+comparison.
 
 20 bots in one process:
 
@@ -293,6 +303,24 @@ Notes:
   malloc, which drives resident memory; live heap does not depend on it.
 - **Run-to-run spread:** live heap within 2 %. Resident memory, CPU and reconnect numbers
   vary more (up to 2x for small reconnect values). The machine was shared.
+
+### Live heap after the smaller sections
+
+A later run with the same bench and scenario compared Dripleaf before and after the smaller
+sections, chat state and inventory, 5 runs each, run in turn on one machine (2026-12-06).
+The fork point column comes from 5 runs of the same bench on 2026-11-28, against a 26.2
+server. Cells show the median and the range, in MiB of live heap.
+
+| | Fork point (26.2) | Dripleaf before | Dripleaf after |
+|---|---|---|---|
+| Idle, 1 bot | 10.89 (10.74-10.92) | 11.71 (11.64-11.83) | 10.93 (10.90-11.06) |
+| Idle, 20 bots | 16.40 (15.82-16.43) | 17.44 (17.32-17.55) | 15.70 (15.54-15.99) |
+| End of moving, 20 bots | 155.06 (154.86-155.35) | 157.90 (157.61-158.12) | 141.04 (140.65-141.28) |
+| Peak while moving, 20 bots | 165.82 (163.87-167.09) | 162.34 (160.28-163.58) | 144.56 (143.63-145.89) |
+
+Dripleaf now uses less live heap than the fork point with 20 bots, idle and moving. With
+one idle bot the two are even; most of that heap is the fixed cost of the app, not the
+bot. CPU time while idle and moving did not change beyond the spread between runs.
 
 ### Against ZenithProxy
 
