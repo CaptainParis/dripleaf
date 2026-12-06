@@ -1,0 +1,342 @@
+//! The known chambers, persisted to a JSON file.
+
+use std::{
+    fs::{self, File},
+    io::{self, Write},
+    path::PathBuf,
+};
+
+use azalea::BlockPos;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// The bot must be this close to a chamber for the server's removal of its
+/// pearl to count. Further away, the removal may only mean the pearl left
+/// our entity tracking range (Spigot and Paper track misc entities to 32
+/// blocks by default).
+pub const NEAR_DISTANCE: f64 = 16.;
+/// Ticks between a pearl's removal and the decision to drop its chamber.
+/// Since 1.21.2 a pearl is also removed when its owner logs out (it comes
+/// back when they log in); the tab-list removal follows within the same
+/// tick, so by then we can tell the two apart.
+pub const REMOVAL_CONFIRM_TICKS: u64 = 20;
+
+/// A chamber is forgotten when its trapdoor is no longer a pullable
+/// trapdoor, when the server removes its pearl while the bot is near and the
+/// owner stays online, or when its owner says `forget`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Chamber {
+    /// Where the pearl was when it settled.
+    pub pos: BlockPos,
+    pub trapdoor: BlockPos,
+    pub owner: Uuid,
+    pub pearl_uuid: Uuid,
+    pub label: Option<String>,
+    /// Unix seconds when this pearl was first registered here.
+    pub seen_at: u64,
+    /// Tick when the server removed the pearl near us, not yet confirmed.
+    #[serde(skip)]
+    pub removed_at: Option<u64>,
+}
+
+#[derive(Default)]
+pub struct Registry {
+    pub chambers: Vec<Chamber>,
+    path: PathBuf,
+    dirty: bool,
+}
+
+impl Registry {
+    /// Load the file. A missing file is an empty registry; an unreadable or
+    /// corrupt one is an error, so we never overwrite it with nothing.
+    pub fn load(path: PathBuf) -> io::Result<Self> {
+        let chambers = match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        Ok(Self {
+            chambers,
+            path,
+            dirty: false,
+        })
+    }
+
+    /// Write the file if anything changed: to a synced temp file, renamed
+    /// over the old one, then the directory synced, so a crash leaves either
+    /// the old file or the new one.
+    pub fn save_if_dirty(&mut self) -> io::Result<()> {
+        if !self.dirty {
+            return Ok(());
+        }
+        let tmp = self.path.with_extension("json.tmp");
+        let mut file = File::create(&tmp)?;
+        file.write_all(&serde_json::to_vec_pretty(&self.chambers)?)?;
+        file.sync_all()?;
+        fs::rename(&tmp, &self.path)?;
+        let dir = self.path.parent().filter(|d| !d.as_os_str().is_empty());
+        File::open(dir.unwrap_or(".".as_ref()))?.sync_all()?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// Add or refresh the chamber at `c.trapdoor`. A chamber that keeps its
+    /// owner keeps its label. Only real changes mark the file dirty.
+    pub fn upsert(&mut self, mut c: Chamber) {
+        match self
+            .chambers
+            .iter_mut()
+            .find(|old| old.trapdoor == c.trapdoor)
+        {
+            Some(old) if old.owner == c.owner && old.pearl_uuid == c.pearl_uuid => {
+                if old.pos != c.pos {
+                    old.pos = c.pos;
+                    self.dirty = true;
+                }
+            }
+            Some(old) => {
+                if old.owner == c.owner {
+                    c.label = old.label.take();
+                }
+                *old = c;
+                self.dirty = true;
+            }
+            None => {
+                self.chambers.push(c);
+                self.dirty = true;
+            }
+        }
+    }
+
+    pub fn remove_trapdoor(&mut self, trapdoor: BlockPos) -> Option<Chamber> {
+        let i = self.chambers.iter().position(|c| c.trapdoor == trapdoor)?;
+        self.dirty = true;
+        Some(self.chambers.remove(i))
+    }
+
+    /// The pearl is back in view, so an unconfirmed removal was not the end.
+    pub fn pearl_seen(&mut self, pearl: Uuid) {
+        for c in self.chambers.iter_mut().filter(|c| c.pearl_uuid == pearl) {
+            c.removed_at = None;
+        }
+    }
+
+    /// The server sent `RemoveEntities` for this pearl. Only counts if the
+    /// bot is near its chamber; [`Self::sweep`] decides later.
+    pub fn pearl_removed(&mut self, pearl: Uuid, tick: u64, near: impl Fn(&Chamber) -> bool) {
+        for c in self.chambers.iter_mut().filter(|c| c.pearl_uuid == pearl) {
+            if near(c) {
+                c.removed_at.get_or_insert(tick);
+            }
+        }
+    }
+
+    /// Drop chambers whose trapdoor is no longer a pullable trapdoor
+    /// (`trapdoor_ok` returns `Some(false)`; `None` means the chunk isn't
+    /// loaded), and chambers whose pearl was removed at least
+    /// [`REMOVAL_CONFIRM_TICKS`] ago while the owner is still online. A
+    /// removal whose owner went offline was a logout: it's forgotten.
+    pub fn sweep(
+        &mut self,
+        tick: u64,
+        trapdoor_ok: impl Fn(BlockPos) -> Option<bool>,
+        owner_online: impl Fn(Uuid) -> bool,
+    ) -> Vec<Chamber> {
+        let mut removed = Vec::new();
+        self.chambers.retain_mut(|c| {
+            let confirmed = c.removed_at.filter(|t| tick >= t + REMOVAL_CONFIRM_TICKS);
+            if trapdoor_ok(c.trapdoor) == Some(false)
+                || (confirmed.is_some() && owner_online(c.owner))
+            {
+                removed.push(c.clone());
+                return false;
+            }
+            if confirmed.is_some() {
+                c.removed_at = None;
+            }
+            true
+        });
+        self.dirty |= !removed.is_empty();
+        removed
+    }
+
+    /// The owner's `forget [label]`: drop the chamber a `pull` with the same
+    /// label would pick. Only ever the sender's own.
+    pub fn forget(&mut self, owner: Uuid, label: Option<&str>, from: BlockPos) -> Option<Chamber> {
+        let trapdoor = self.choose(owner, label, from)?.trapdoor;
+        self.remove_trapdoor(trapdoor)
+    }
+
+    /// Pick the owner's nearest chamber, among those with that label if a
+    /// label is given.
+    pub fn choose(&self, owner: Uuid, label: Option<&str>, from: BlockPos) -> Option<&Chamber> {
+        let label_ok = |c: &&Chamber| {
+            label.is_none_or(|want| {
+                c.label
+                    .as_deref()
+                    .is_some_and(|l| l.eq_ignore_ascii_case(want))
+            })
+        };
+        self.chambers
+            .iter()
+            .filter(|c| c.owner == owner)
+            .filter(label_ok)
+            .min_by_key(|c| dist2(c.trapdoor, from))
+    }
+
+    /// Label the owner's newest chamber. Returns false if they have none.
+    pub fn set_label(&mut self, owner: Uuid, label: &str) -> bool {
+        let newest = self
+            .chambers
+            .iter_mut()
+            .filter(|c| c.owner == owner)
+            .max_by_key(|c| c.seen_at);
+        let Some(c) = newest else { return false };
+        c.label = Some(label.to_owned());
+        self.dirty = true;
+        true
+    }
+}
+
+fn dist2(a: BlockPos, b: BlockPos) -> i64 {
+    let d = |a: i32, b: i32| (i64::from(a) - i64::from(b)).pow(2);
+    d(a.x, b.x) + d(a.y, b.y) + d(a.z, b.z)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chamber(x: i32, owner: u128, pearl: u128) -> Chamber {
+        Chamber {
+            pos: BlockPos::new(x, 64, 0),
+            trapdoor: BlockPos::new(x, 65, 0),
+            owner: Uuid::from_u128(owner),
+            pearl_uuid: Uuid::from_u128(pearl),
+            label: None,
+            seen_at: x as u64,
+            removed_at: None,
+        }
+    }
+
+    fn registry(name: &str) -> Registry {
+        let dir =
+            std::env::temp_dir().join(format!("pearl_puller_test_{}_{name}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("chambers.json");
+        let _ = fs::remove_file(&path);
+        Registry::load(path).unwrap()
+    }
+
+    #[test]
+    fn corrupt_file_refuses_to_load() {
+        let r = registry("corrupt");
+        fs::write(&r.path, b"[{\"pos\": oops").unwrap();
+        assert!(Registry::load(r.path.clone()).is_err());
+        // and it is left alone
+        assert_eq!(fs::read(&r.path).unwrap(), b"[{\"pos\": oops");
+    }
+
+    #[test]
+    fn persists_only_on_change() {
+        let mut r = registry("persist");
+        r.upsert(chamber(0, 1, 100));
+        r.save_if_dirty().unwrap();
+        let written = fs::metadata(&r.path).unwrap().modified().unwrap();
+        // the same pearl seen again is not a change
+        r.upsert(chamber(0, 1, 100));
+        assert!(!r.dirty);
+        let loaded = Registry::load(r.path.clone()).unwrap();
+        assert_eq!(loaded.chambers, r.chambers);
+        assert_eq!(fs::metadata(&r.path).unwrap().modified().unwrap(), written);
+        assert!(!r.path.with_extension("json.tmp").exists());
+    }
+
+    #[test]
+    fn new_pearl_same_owner_keeps_label() {
+        let mut r = registry("label");
+        r.upsert(chamber(0, 1, 100));
+        assert!(r.set_label(Uuid::from_u128(1), "base"));
+        r.upsert(chamber(0, 1, 101));
+        assert_eq!(r.chambers[0].label.as_deref(), Some("base"));
+        r.upsert(chamber(0, 2, 102));
+        assert_eq!(r.chambers[0].label, None);
+    }
+
+    #[test]
+    fn choose_by_label_else_nearest() {
+        let mut r = registry("choose");
+        let me = Uuid::from_u128(1);
+        r.upsert(chamber(1, 2, 101)); // someone else's, nearest
+        r.upsert(chamber(20, 1, 102));
+        r.upsert(chamber(40, 1, 103));
+        r.set_label(me, "far");
+        let origin = BlockPos::new(0, 64, 0);
+        assert_eq!(r.choose(me, None, origin).unwrap().trapdoor.x, 20);
+        assert_eq!(r.choose(me, Some("FAR"), origin).unwrap().trapdoor.x, 40);
+        assert!(r.choose(me, Some("nope"), origin).is_none());
+        assert!(r.choose(Uuid::from_u128(9), None, origin).is_none());
+    }
+
+    #[test]
+    fn broken_trapdoor_removed_unloaded_kept() {
+        let mut r = registry("trapdoor");
+        r.upsert(chamber(0, 1, 100));
+        r.upsert(chamber(5, 1, 101));
+        let removed = r.sweep(0, |p| if p.x == 0 { Some(false) } else { None }, |_| true);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(r.chambers.len(), 1);
+        assert!(r.remove_trapdoor(BlockPos::new(5, 65, 0)).is_some());
+    }
+
+    #[test]
+    fn missing_pearl_alone_keeps_the_chamber() {
+        // a pull that found no pearl changes nothing here
+        let mut r = registry("missing");
+        r.upsert(chamber(0, 1, 100));
+        assert!(r.sweep(1000, |_| Some(true), |_| true).is_empty());
+        assert_eq!(r.chambers.len(), 1);
+    }
+
+    #[test]
+    fn pearl_removal_near_with_owner_online_drops_the_chamber() {
+        let mut r = registry("removal");
+        r.upsert(chamber(0, 1, 100)); // removed near us, owner stays
+        r.upsert(chamber(5, 2, 101)); // removed near us, owner logged out
+        r.upsert(chamber(9, 3, 102)); // removed while we were far away
+        r.pearl_removed(Uuid::from_u128(100), 10, |_| true);
+        r.pearl_removed(Uuid::from_u128(101), 10, |_| true);
+        r.pearl_removed(Uuid::from_u128(102), 10, |_| false);
+        let online = |u: Uuid| u != Uuid::from_u128(2);
+        let ok = |_| Some(true);
+        assert!(
+            r.sweep(10 + REMOVAL_CONFIRM_TICKS - 1, ok, online)
+                .is_empty()
+        );
+        let removed = r.sweep(10 + REMOVAL_CONFIRM_TICKS, ok, online);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].owner, Uuid::from_u128(1));
+        // the logout removal is forgotten, not acted on later
+        assert_eq!(r.chambers.len(), 2);
+        assert!(r.chambers.iter().all(|c| c.removed_at.is_none()));
+        assert!(r.sweep(1000, ok, |_| true).is_empty());
+    }
+
+    #[test]
+    fn forget_only_drops_your_own() {
+        let mut r = registry("forget");
+        let (me, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        r.upsert(chamber(0, 2, 100));
+        r.upsert(chamber(5, 1, 101));
+        r.upsert(chamber(9, 1, 102));
+        r.set_label(me, "far");
+        let origin = BlockPos::new(0, 64, 0);
+        assert!(r.forget(Uuid::from_u128(3), None, origin).is_none());
+        assert!(r.forget(other, Some("far"), origin).is_none());
+        assert_eq!(r.forget(me, Some("far"), origin).unwrap().trapdoor.x, 9);
+        assert_eq!(r.forget(me, None, origin).unwrap().trapdoor.x, 5);
+        assert!(r.forget(me, None, origin).is_none());
+        assert_eq!(r.chambers.len(), 1);
+        assert_eq!(r.chambers[0].owner, other);
+    }
+}

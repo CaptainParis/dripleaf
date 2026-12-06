@@ -51,6 +51,8 @@ eyre.workspace = true
 parking_lot = { workspace = true, features = ["deadlock_detection"] }
 rand.workspace = true
 bevy_log.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
 
 [features]
 default = ["log", "serde", "packet-event", "online-mode", "multi_threaded"]
@@ -70,6 +72,10 @@ name = "testbot"
 # setting this to true for one example makes it work for all of them.
 # see https://doc.rust-lang.org/nightly/cargo/reference/unstable.html#scrape-examples
 doc-scrape-examples = true
+
+[[example]]
+name = "pearl_puller"
+path = "examples/pearl_puller/main.rs"
 
 [[bench]]
 name = "pathfinder"

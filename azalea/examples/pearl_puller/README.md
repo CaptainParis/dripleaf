@@ -1,0 +1,106 @@
+# pearl_puller
+
+A bot that waits next to your stasis chambers and pulls your ender pearl
+when you ask, so you teleport back to it from anywhere.
+
+```sh
+cargo run --example pearl_puller -- config.json
+```
+
+## Using it
+
+Whisper the bot (`/msg`); it ignores public chat, where nickname plugins
+can make anyone look like anyone:
+
+- `pull` pulls your nearest chamber.
+- `pull <label>` pulls your nearest chamber with that label.
+- `label <name>` names your newest chamber.
+- `forget [label]` drops your nearest chamber (with that label).
+
+It replies at most once per `cooldown_s` per player, and not at all to
+players who aren't in the tab list or on the whitelist.
+
+The bot walks to the chamber, flips the trapdoor, waits for the pearl to go,
+whispers you the result and walks back home. It runs one pull at a time and
+queues the rest.
+
+## Setting up a chamber
+
+1. Build a normal stasis chamber: a water (or bubble) column that holds a
+   thrown pearl, with a wooden or copper trapdoor in the same column within
+   5 blocks of where the pearl floats. Iron trapdoors are ignored, the bot
+   can't open them by hand.
+2. Stand where the bot can see you and throw your pearl into it. The bot
+   reads who threw it from the spawn packet; it never guesses the owner from
+   who is standing nearby. If it can't see the thrower within about 2
+   seconds, that pearl is never pullable.
+3. After about 5 seconds the chamber is registered to you. A trapdoor with
+   pearls from more than one person (or an unknown thrower) is ignored.
+
+Chambers are saved to `chambers.json`; the bot won't start if that file is
+corrupt. A chamber is forgotten when its trapdoor is no longer a wooden or
+copper trapdoor, after it was pulled, when the server removes its pearl
+while the bot is within 16 blocks and you stay online, or when you whisper
+`forget [label]` (your own chambers only). A pearl removed because you
+logged out doesn't count: since 1.21.2 your pearl leaves the world while
+you're offline and comes back when you log in.
+
+If the pearl isn't there when the bot arrives, it waits up to 40 server
+ticks for it, then tells you it's missing and keeps the chamber. Use
+`forget` to drop a chamber you know is empty.
+
+A pull counts as done only when the server removes the pearl entity and
+you're still online about 20 server ticks later; if you logged out instead,
+the pearl went with you, so the bot reports that and keeps the chamber. If the
+bot is kicked, respawns or changes dimension during a job, the job fails.
+One job (walk there, clicking, walk back) takes at most 90 seconds, and the
+bot skips the walk home when someone else is waiting.
+
+## Config
+
+A JSON file, every field optional:
+
+```json
+{
+  "server": "localhost",
+  "account": "pearl_puller",
+  "home": [100, 64, -20],
+  "reach": 4.0,
+  "whitelist": ["069a79f4-44e9-4726-a5be-fca90e38aaf5"],
+  "verify_ticks": 40,
+  "max_clicks": 4,
+  "cooldown_s": 30,
+  "queue_cap": 8,
+  "chambers_file": "chambers.json"
+}
+```
+
+- `home`: where the bot waits; defaults to where it spawns.
+- `whitelist`: player UUIDs. If not empty, only these players may use the
+  bot. Everyone can only ever pull their own chambers.
+- `cooldown_s`: per-player time between requests.
+- `max_clicks` (1 to 4, default 4): clicks per pull. The bot clicks again
+  only after the server has acked the last click and the trapdoor it
+  reports still hasn't moved 10 server ticks later, so a lagging server
+  never gets a second click that would shut the trapdoor again. Server time
+  only arrives every 20 ticks and counting starts at the first update after
+  the ack, so a retry really comes 20 to 40 server ticks after the ack.
+- `verify_ticks`: server ticks to wait for the pearl once the trapdoor
+  flipped. Time is counted from the server's time updates, not the bot's
+  clock. After 30 seconds the bot gives up and tells you it's stuck.
+
+## Combat hooks
+
+`combat.rs` has a `Combat` trait the bot asks before walking, before each
+click, every tick during a job, and when the server says the bot was hit.
+It answers `Go`, `Pause` or `Abort`. The example ships `NoCombat`, which
+always says go; put your own in `State::combat`. Paused time still counts
+toward the 30 second click limit and the job deadline, and an abort fails
+the pull.
+
+The example uses an offline-mode account; see the other examples for
+Microsoft accounts.
+
+## Credits
+
+Design inspired by ShaysBot's auto pearl (MIT) and PearlPlus.

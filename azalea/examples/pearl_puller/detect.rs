@@ -1,0 +1,285 @@
+//! Spotting stasis chambers. Pure logic: the caller feeds it entity ids,
+//! ticks and world lookups, so it tests without a server.
+
+use std::collections::HashMap;
+
+use azalea::{
+    BlockPos,
+    registry::{builtin::BlockKind, tags::blocks::TRAPDOORS},
+};
+use uuid::Uuid;
+
+/// A pearl counts as parked only after it has existed this long (~5 s).
+pub const SETTLE_TICKS: u64 = 100;
+/// How long to keep looking for a pearl's thrower before giving up (~2 s).
+pub const OWNER_LOOKUP_TICKS: u64 = 40;
+/// Hard cap on tracked pearls, so a pearl farm can't grow memory forever.
+pub const MAX_TRACKED: usize = 256;
+/// How far above or below the pearl a trapdoor may be.
+pub const COLUMN_RANGE: i32 = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Owner {
+    /// The thrower's entity id from the add-entity `data` field, not yet
+    /// matched to a visible player.
+    Pending(i32),
+    Known(Uuid),
+    /// No thrower, or the thrower was never seen. Never pullable.
+    Unknown,
+}
+
+#[derive(Clone, Debug)]
+pub struct Pearl {
+    pub uuid: Uuid,
+    pub owner: Owner,
+    pub first_seen: u64,
+    pub trapdoor: Option<BlockPos>,
+    settled: bool,
+}
+
+#[derive(Default)]
+pub struct Tracker {
+    pearls: HashMap<i32, Pearl>,
+}
+
+impl Tracker {
+    /// A pearl entity appeared. `thrower` is the add-entity `data` field and
+    /// `lookup` maps an entity id to the UUID of a player we can see. `known`
+    /// is the owner already on file for this pearl UUID (a pearl keeps its
+    /// UUID across its owner's logouts and our restarts). The owner is bound
+    /// here, on first sight, and never from proximity. Returns false if the
+    /// tracker is full.
+    pub fn add(
+        &mut self,
+        id: i32,
+        uuid: Uuid,
+        thrower: i32,
+        known: Option<Uuid>,
+        tick: u64,
+        lookup: impl Fn(i32) -> Option<Uuid>,
+    ) -> bool {
+        if self.pearls.len() >= MAX_TRACKED && !self.pearls.contains_key(&id) {
+            return false;
+        }
+        let owner = match (known, thrower) {
+            (Some(owner), _) => Owner::Known(owner),
+            (None, 0) => Owner::Unknown,
+            (None, t) => lookup(t).map_or(Owner::Pending(t), Owner::Known),
+        };
+        let pearl = Pearl {
+            uuid,
+            owner,
+            first_seen: tick,
+            trapdoor: None,
+            settled: false,
+        };
+        self.pearls.insert(id, pearl);
+        true
+    }
+
+    pub fn remove(&mut self, id: i32) -> Option<Pearl> {
+        self.pearls.remove(&id)
+    }
+
+    /// Our world went away (login, respawn, disconnect). Entity ids are only
+    /// unique within one world, so everything we tracked is stale.
+    pub fn clear(&mut self) {
+        self.pearls.clear();
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.pearls.len()
+    }
+
+    /// Retry owner lookups for pearls whose thrower wasn't loaded yet (entity
+    /// packets can arrive in either order). Gives up after
+    /// [`OWNER_LOOKUP_TICKS`] instead of retrying forever.
+    pub fn resolve_owners(&mut self, tick: u64, lookup: impl Fn(i32) -> Option<Uuid>) {
+        for pearl in self.pearls.values_mut() {
+            if let Owner::Pending(thrower) = pearl.owner {
+                if let Some(uuid) = lookup(thrower) {
+                    pearl.owner = Owner::Known(uuid);
+                } else if tick.saturating_sub(pearl.first_seen) >= OWNER_LOOKUP_TICKS {
+                    pearl.owner = Owner::Unknown;
+                }
+            }
+        }
+    }
+
+    /// Pearls that have now been around for [`SETTLE_TICKS`]. Each pearl is
+    /// returned once, as `(entity id, pearl uuid)`.
+    pub fn take_settled(&mut self, tick: u64) -> Vec<(i32, Uuid)> {
+        let mut out = Vec::new();
+        for (id, pearl) in &mut self.pearls {
+            let old_enough = tick.saturating_sub(pearl.first_seen) >= SETTLE_TICKS;
+            if old_enough && !pearl.settled && !matches!(pearl.owner, Owner::Pending(_)) {
+                pearl.settled = true;
+                out.push((*id, pearl.uuid));
+            }
+        }
+        out
+    }
+
+    pub fn set_trapdoor(&mut self, id: i32, trapdoor: BlockPos) {
+        if let Some(pearl) = self.pearls.get_mut(&id) {
+            pearl.trapdoor = Some(trapdoor);
+        }
+    }
+
+    /// Owners of every settled pearl sitting under/over this trapdoor.
+    pub fn owners_at(&self, trapdoor: BlockPos) -> Vec<Owner> {
+        let at = |p: &&Pearl| p.trapdoor == Some(trapdoor);
+        self.pearls.values().filter(at).map(|p| p.owner).collect()
+    }
+}
+
+/// Wooden and copper trapdoors open by hand; iron ones need redstone.
+pub fn is_pull_trapdoor(kind: BlockKind) -> bool {
+    kind != BlockKind::IronTrapdoor && TRAPDOORS.contains(&kind)
+}
+
+/// The nearest pullable trapdoor in the pearl's column, within
+/// [`COLUMN_RANGE`] blocks up or down.
+pub fn find_trapdoor(pearl: BlockPos, is_trapdoor: impl Fn(BlockPos) -> bool) -> Option<BlockPos> {
+    (0..=COLUMN_RANGE)
+        .flat_map(|d| if d == 0 { vec![0] } else { vec![d, -d] })
+        .map(|dy| pearl.up(dy))
+        .find(|&pos| is_trapdoor(pos))
+}
+
+/// The trapdoor's owner, if every pearl at it has the same known owner.
+/// Mixed or unknown owners mean nobody can pull it.
+pub fn single_owner(owners: &[Owner]) -> Option<Uuid> {
+    let mut found = None;
+    for owner in owners {
+        match (owner, found) {
+            (Owner::Known(u), None) => found = Some(*u),
+            (Owner::Known(u), Some(f)) if *u == f => {}
+            _ => return None,
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn uuid(n: u128) -> Uuid {
+        Uuid::from_u128(n)
+    }
+
+    #[test]
+    fn owner_bound_on_first_sight() {
+        let mut t = Tracker::default();
+        t.add(1, uuid(100), 7, None, 0, |id| (id == 7).then(|| uuid(1)));
+        assert_eq!(t.pearls[&1].owner, Owner::Known(uuid(1)));
+        // a later, different lookup result doesn't rebind it
+        t.resolve_owners(10, |_| Some(uuid(2)));
+        assert_eq!(t.pearls[&1].owner, Owner::Known(uuid(1)));
+    }
+
+    #[test]
+    fn known_pearl_keeps_its_owner() {
+        let mut t = Tracker::default();
+        t.add(1, uuid(100), 0, Some(uuid(5)), 0, |_| None);
+        assert_eq!(t.pearls[&1].owner, Owner::Known(uuid(5)));
+    }
+
+    #[test]
+    fn no_thrower_is_unknown() {
+        let mut t = Tracker::default();
+        t.add(1, uuid(100), 0, None, 0, |_| Some(uuid(1)));
+        assert_eq!(t.pearls[&1].owner, Owner::Unknown);
+    }
+
+    #[test]
+    fn pending_owner_resolves_late_or_gives_up() {
+        let mut t = Tracker::default();
+        t.add(1, uuid(100), 7, None, 0, |_| None);
+        t.add(2, uuid(101), 8, None, 0, |_| None);
+        t.resolve_owners(5, |id| (id == 7).then(|| uuid(1)));
+        assert_eq!(t.pearls[&1].owner, Owner::Known(uuid(1)));
+        assert_eq!(t.pearls[&2].owner, Owner::Pending(8));
+        t.resolve_owners(OWNER_LOOKUP_TICKS, |_| None);
+        assert_eq!(t.pearls[&2].owner, Owner::Unknown);
+    }
+
+    #[test]
+    fn settles_once_after_delay() {
+        let mut t = Tracker::default();
+        t.add(1, uuid(100), 7, None, 10, |_| Some(uuid(1)));
+        assert!(t.take_settled(10 + SETTLE_TICKS - 1).is_empty());
+        assert_eq!(t.take_settled(10 + SETTLE_TICKS), vec![(1, uuid(100))]);
+        assert!(t.take_settled(10 + SETTLE_TICKS + 1).is_empty());
+    }
+
+    #[test]
+    fn pending_owner_does_not_settle() {
+        let mut t = Tracker::default();
+        t.add(1, uuid(100), 7, None, 0, |_| None);
+        assert!(t.take_settled(SETTLE_TICKS).is_empty());
+    }
+
+    #[test]
+    fn capped() {
+        let mut t = Tracker::default();
+        for i in 0..MAX_TRACKED as i32 {
+            assert!(t.add(i, uuid(i as u128), 0, None, 0, |_| None));
+        }
+        assert!(!t.add(-1, uuid(9999), 0, None, 0, |_| None));
+        assert_eq!(t.len(), MAX_TRACKED);
+        // a new world frees every slot, and old ids mean nothing there
+        t.clear();
+        assert!(t.remove(1).is_none());
+        assert!(t.add(-1, uuid(9999), 0, None, 0, |_| None));
+    }
+
+    #[test]
+    fn finds_nearest_trapdoor_in_column() {
+        let pearl = BlockPos::new(0, 64, 0);
+        let found = find_trapdoor(pearl, |p| {
+            p == BlockPos::new(0, 66, 0) || p == BlockPos::new(0, 61, 0)
+        });
+        assert_eq!(found, Some(BlockPos::new(0, 66, 0)));
+        assert_eq!(
+            find_trapdoor(pearl, |p| p.y == 59),
+            Some(BlockPos::new(0, 59, 0))
+        );
+        assert_eq!(find_trapdoor(pearl, |p| p.y == 58), None);
+        // only the same column counts
+        assert_eq!(find_trapdoor(pearl, |p| p.x == 1), None);
+    }
+
+    #[test]
+    fn iron_trapdoors_are_skipped() {
+        assert!(is_pull_trapdoor(BlockKind::OakTrapdoor));
+        assert!(is_pull_trapdoor(BlockKind::CopperTrapdoor));
+        assert!(!is_pull_trapdoor(BlockKind::IronTrapdoor));
+        assert!(!is_pull_trapdoor(BlockKind::Stone));
+    }
+
+    #[test]
+    fn mixed_or_unknown_owners_reject() {
+        let (a, b) = (Owner::Known(uuid(1)), Owner::Known(uuid(2)));
+        assert_eq!(single_owner(&[a, a]), Some(uuid(1)));
+        assert_eq!(single_owner(&[a, b]), None);
+        assert_eq!(single_owner(&[a, Owner::Unknown]), None);
+        assert_eq!(single_owner(&[]), None);
+    }
+
+    #[test]
+    fn owners_at_trapdoor() {
+        let mut t = Tracker::default();
+        let td = BlockPos::new(0, 65, 0);
+        t.add(1, uuid(100), 7, None, 0, |_| Some(uuid(1)));
+        t.add(2, uuid(101), 0, None, 0, |_| None);
+        t.add(3, uuid(102), 9, None, 0, |_| Some(uuid(3)));
+        t.set_trapdoor(1, td);
+        t.set_trapdoor(2, td);
+        let mut owners = t.owners_at(td);
+        owners.sort_by_key(|o| matches!(o, Owner::Unknown));
+        assert_eq!(owners, vec![Owner::Known(uuid(1)), Owner::Unknown]);
+    }
+}

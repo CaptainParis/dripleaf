@@ -1,0 +1,935 @@
+//! Running one pull job: walk over, flip the trapdoor, confirm.
+//!
+//! Confirmation runs on what the server says, never on our own clock, our
+//! world copy or predictions: server ticks come from `SetTime` packets, a
+//! click counts as answered when its `UseItemOn` sequence is acked
+//! (`BlockChangedAck`), the trapdoor state is the last one the server sent,
+//! and the pearl is gone only when the server sends `RemoveEntities` for it.
+//! A disconnect or world change during a job fails it.
+
+use std::time::Duration;
+
+use azalea::{
+    BlockPos,
+    block::BlockState,
+    core::entity_id::MinecraftEntityId,
+    interact::BlockStatePredictionHandler,
+    pathfinder::{PathfinderOpts, goals::ReachBlockPosGoal},
+    prelude::*,
+    protocol::packets::game::ClientboundGamePacket,
+};
+use parking_lot::Mutex;
+use tokio::{
+    sync::broadcast::{Receiver, error::RecvError},
+    time::Instant,
+};
+
+use crate::{
+    combat::{Combat, Gate, Moment},
+    request::Job,
+};
+
+/// Give up on the clicking this long after it started, whatever the server
+/// says.
+pub const WALL_CAP: Duration = Duration::from_secs(30);
+/// Server ticks between an ack and a retry, counted from the first time
+/// update after the ack. The server sends time every 20 ticks, so a retry
+/// really comes 20 to 40 ticks after the ack.
+pub const RETRY_AFTER_TICKS: u64 = 10;
+/// Server ticks the owner must stay online after their pearl was removed
+/// for it to count as our pull. Same pattern as the registry's delete rule.
+pub const OWNER_CONFIRM_TICKS: u64 = crate::registry::REMOVAL_CONFIRM_TICKS;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Outcome {
+    /// The server removed the pearl entity after our click.
+    Pulled,
+    Failed(Reason),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Reason {
+    OwnerOffline,
+    Unreachable,
+    /// The pearl didn't show up at the chamber (the chamber is kept).
+    PearlMissing,
+    /// We left the world (kick, disconnect, respawn, dimension change).
+    Disconnected,
+    /// The trapdoor flipped but the pearl stayed.
+    Flipped,
+    /// Every allowed click was answered and the trapdoor never moved.
+    NoChange,
+    /// The server didn't answer in time.
+    Stuck,
+    /// The combat hook said to abort.
+    Combat,
+    /// The pearl went, but so did its owner: a logout, not our pull.
+    OwnerLeft,
+}
+
+impl Outcome {
+    pub fn message(self) -> &'static str {
+        match self {
+            Outcome::Pulled => "pulled your pearl, see you there",
+            Outcome::Failed(reason) => match reason {
+                Reason::OwnerOffline => "failed: you went offline",
+                Reason::Unreachable => "failed: couldn't reach your chamber",
+                Reason::PearlMissing => "failed: your pearl isn't in the chamber anymore",
+                Reason::Disconnected => "failed: I lost the connection, try again",
+                Reason::Flipped => "failed: flipped the trapdoor but the pearl is still there",
+                Reason::NoChange => "failed: the trapdoor didn't respond, ask an admin",
+                Reason::Stuck => "failed: stuck, the server didn't answer in time",
+                Reason::Combat => "failed: had to stop because of a fight",
+                Reason::OwnerLeft => "failed: you left the server",
+            },
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Step {
+    Wait,
+    /// Click the trapdoor now, then call [`Verify::clicked`].
+    Click,
+    Done(Outcome),
+}
+
+/// Decides when to click and when the pull is over. Feed it server events,
+/// then [`poll`](Self::poll). `S` is the trapdoor's block state, compared
+/// for equality only.
+pub struct Verify<S> {
+    before: S,
+    trapdoor: S,
+    max_clicks: u32,
+    flip_ticks: u64,
+    clicks: u32,
+    /// The prediction sequence before our last click; an ack above it
+    /// answers that click.
+    unacked_floor: Option<u32>,
+    /// The first server time received after the last click was acked.
+    acked_at: Option<u64>,
+    server_time: Option<u64>,
+    pearl_gone: bool,
+    /// The first server time received after the pearl was removed.
+    removed_at: Option<u64>,
+    owner_left: bool,
+}
+
+impl<S: PartialEq + Copy> Verify<S> {
+    /// `before` must be the server's state of the trapdoor. `flip_ticks` is
+    /// how many server ticks to wait for the pearl once the trapdoor moved.
+    pub fn new(before: S, max_clicks: u32, flip_ticks: u64) -> Self {
+        Self {
+            before,
+            trapdoor: before,
+            max_clicks,
+            flip_ticks,
+            clicks: 0,
+            unacked_floor: None,
+            acked_at: None,
+            server_time: None,
+            pearl_gone: false,
+            removed_at: None,
+            owner_left: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn clicks(&self) -> u32 {
+        self.clicks
+    }
+
+    pub fn clicked(&mut self, seq_floor: u32) {
+        self.clicks += 1;
+        self.unacked_floor = Some(seq_floor);
+        self.acked_at = None;
+    }
+
+    /// Only time that moves forward counts, so feeding the same update
+    /// twice is harmless.
+    pub fn on_server_time(&mut self, game_time: u64) {
+        if self.server_time.is_some_and(|t| game_time <= t) {
+            return;
+        }
+        self.server_time = Some(game_time);
+        if self.clicks > 0 && self.unacked_floor.is_none() && self.acked_at.is_none() {
+            self.acked_at = Some(game_time);
+        }
+        if self.pearl_gone && self.removed_at.is_none() {
+            self.removed_at = Some(game_time);
+        }
+    }
+
+    /// Whether the owner is on the tab list now. Leaving is final: since
+    /// 1.21.2 a logout also removes the pearl, so it wasn't our pull.
+    pub fn on_owner_online(&mut self, online: bool) {
+        self.owner_left |= !online;
+    }
+
+    pub fn on_ack(&mut self, seq: u32) {
+        if self.unacked_floor.is_some_and(|floor| seq > floor) {
+            self.unacked_floor = None;
+            // start counting at the next time update, not the last one
+            self.acked_at = None;
+        }
+    }
+
+    pub fn on_trapdoor(&mut self, state: S) {
+        self.trapdoor = state;
+    }
+
+    /// The server removed the pearl entity.
+    pub fn on_pearl_removed(&mut self) {
+        self.pearl_gone = true;
+    }
+
+    /// `gate` is the combat hook's answer for this tick. A pause is just
+    /// waiting, so it counts toward the wall-clock cap.
+    pub fn poll(&self, elapsed: Duration, gate: Gate) -> Step {
+        if self.pearl_gone {
+            // a pull only if the owner is still online about 20 server ticks
+            // later (counted from the first time update after the removal);
+            // nothing is clicked meanwhile
+            let confirmed = self
+                .removed_at
+                .zip(self.server_time)
+                .is_some_and(|(r, now)| now - r >= OWNER_CONFIRM_TICKS);
+            return match (self.clicks, self.owner_left) {
+                (0, _) => Step::Done(Outcome::Failed(Reason::PearlMissing)),
+                (_, true) => Step::Done(Outcome::Failed(Reason::OwnerLeft)),
+                _ if confirmed || elapsed >= WALL_CAP => Step::Done(Outcome::Pulled),
+                _ => Step::Wait,
+            };
+        }
+        if elapsed >= WALL_CAP {
+            return Step::Done(Outcome::Failed(Reason::Stuck));
+        }
+        match gate {
+            Gate::Go => {}
+            Gate::Pause => return Step::Wait,
+            Gate::Abort => return Step::Done(Outcome::Failed(Reason::Combat)),
+        }
+        if self.clicks == 0 {
+            return Step::Click;
+        }
+        // the last click is unanswered (or no server time has passed since
+        // the ack): clicking again could toggle the trapdoor back once the
+        // server catches up
+        let (None, Some(acked_at), Some(now)) =
+            (self.unacked_floor, self.acked_at, self.server_time)
+        else {
+            return Step::Wait;
+        };
+        let since = now - acked_at;
+        if self.trapdoor != self.before {
+            // it moved, never click it again; give the pearl time to go
+            return if since >= self.flip_ticks {
+                Step::Done(Outcome::Failed(Reason::Flipped))
+            } else {
+                Step::Wait
+            };
+        }
+        if since < RETRY_AFTER_TICKS {
+            Step::Wait
+        } else if self.clicks < self.max_clicks {
+            Step::Click
+        } else {
+            Step::Done(Outcome::Failed(Reason::NoChange))
+        }
+    }
+}
+
+/// Server ticks to wait for a pearl that isn't in our world when we arrive.
+pub const ARRIVAL_WAIT_TICKS: u64 = 40;
+
+/// Waits up to [`ARRIVAL_WAIT_TICKS`] of server time for the pearl, counted
+/// from the first time update received after arrival.
+pub struct ArrivalWait {
+    at_arrival: Option<u64>,
+    first_after: Option<u64>,
+}
+
+impl ArrivalWait {
+    pub fn new(time_at_arrival: Option<u64>) -> Self {
+        Self {
+            at_arrival: time_at_arrival,
+            first_after: None,
+        }
+    }
+
+    /// Feed whether the pearl is in our world and the latest server time.
+    /// Only time updates after arrival count.
+    pub fn step(&mut self, pearl_here: bool, time: Option<u64>) -> Arrival {
+        if pearl_here {
+            return Arrival::Here;
+        }
+        let Some(t) = time.filter(|&t| self.at_arrival.is_none_or(|a| t > a)) else {
+            return Arrival::Wait;
+        };
+        let first = *self.first_after.get_or_insert(t);
+        if t.saturating_sub(first) < ARRIVAL_WAIT_TICKS {
+            Arrival::Wait
+        } else {
+            Arrival::Missing
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Arrival {
+    /// Go on to click.
+    Here,
+    Wait,
+    Missing,
+}
+
+/// The trapdoor and pearl of the running job, as the server reports them.
+pub struct Watch {
+    pub trapdoor: BlockPos,
+    pub pearl: MinecraftEntityId,
+    pub state: Option<BlockState>,
+    pub pearl_removed: bool,
+}
+
+/// What the server last told us, filled in from packets by the event
+/// handler and read by the running job.
+#[derive(Default)]
+pub struct ServerView {
+    /// Bumped whenever our world goes away (login, respawn, dimension
+    /// change, disconnect); a job that sees it change fails.
+    pub generation: u64,
+    pub game_time: Option<u64>,
+    pub last_ack: Option<u32>,
+    pub watch: Option<Watch>,
+    /// The server said we took damage since the job last looked.
+    pub hit: bool,
+}
+
+impl ServerView {
+    /// Forget everything tied to the old world. The block-interaction
+    /// sequence restarts at 0 on join, so old acks must go too.
+    pub fn reset(&mut self) {
+        self.generation += 1;
+        self.game_time = None;
+        self.last_ack = None;
+        self.watch = None;
+        self.hit = false;
+    }
+
+    /// Returns true if the packet replaced our world.
+    pub fn on_packet(&mut self, packet: &ClientboundGamePacket) -> bool {
+        let watch = self.watch.as_mut();
+        match packet {
+            ClientboundGamePacket::Login(_) | ClientboundGamePacket::Respawn(_) => {
+                self.reset();
+                return true;
+            }
+            ClientboundGamePacket::SetTime(p) => self.game_time = Some(p.game_time),
+            ClientboundGamePacket::BlockChangedAck(p) => {
+                self.last_ack = Some(self.last_ack.map_or(p.seq, |a| a.max(p.seq)));
+            }
+            ClientboundGamePacket::BlockUpdate(p) => {
+                if let Some(w) = watch.filter(|w| w.trapdoor == p.pos) {
+                    w.state = Some(p.block_state);
+                }
+            }
+            ClientboundGamePacket::SectionBlocksUpdate(p) => {
+                if let Some(w) = watch {
+                    for s in p
+                        .states
+                        .iter()
+                        .filter(|s| p.section_pos + s.pos == w.trapdoor)
+                    {
+                        w.state = Some(s.state);
+                    }
+                }
+            }
+            ClientboundGamePacket::RemoveEntities(p) => {
+                if let Some(w) = watch.filter(|w| p.entity_ids.contains(&w.pearl)) {
+                    w.pearl_removed = true;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
+/// Walk somewhere within `reach` of `pos`. False if we didn't get there by
+/// the deadline.
+pub async fn goto_near(bot: &Client, pos: BlockPos, reach: f64, deadline: Instant) -> bool {
+    let Ok(world) = bot.world() else { return false };
+    let chunks = world.read().chunks.clone();
+    let goal = ReachBlockPosGoal::new_with_distance(pos, reach, chunks);
+    let opts = PathfinderOpts::new().retry_on_no_path(false);
+    if tokio::time::timeout_at(deadline, bot.goto_with_opts(goal, opts))
+        .await
+        .is_err()
+    {
+        bot.stop_pathfinding();
+        return false;
+    }
+    bot.eye_position()
+        .is_ok_and(|eye| eye.distance_to(pos.center()) <= reach + 0.5)
+}
+
+pub struct PullOpts {
+    pub reach: f64,
+    pub max_clicks: u32,
+    pub verify_ticks: u64,
+}
+
+/// Asks the combat hook about one chamber.
+struct Hooks<'a> {
+    combat: &'a dyn Combat,
+    chamber: BlockPos,
+    server: &'a Mutex<ServerView>,
+}
+
+impl Hooks<'_> {
+    fn check(&self, moment: Moment) -> Gate {
+        self.combat.check(moment, self.chamber)
+    }
+
+    /// The per-tick answer: threats near the chamber, plus a hit if the
+    /// server reported one since the last tick.
+    fn tick(&self) -> Gate {
+        let hit = std::mem::take(&mut self.server.lock().hit);
+        let gate = self.check(Moment::ThreatNearChamber);
+        if hit {
+            gate.max(self.check(Moment::Hit))
+        } else {
+            gate
+        }
+    }
+
+    /// Wait for the first tick whose answer isn't `Go`.
+    async fn until_not_go(&self, ticks: &mut Receiver<()>) -> Gate {
+        loop {
+            if let Err(RecvError::Closed) = ticks.recv().await {
+                // disconnected: the generation check reports it
+                return std::future::pending().await;
+            }
+            let gate = self.tick();
+            if gate != Gate::Go {
+                return gate;
+            }
+        }
+    }
+}
+
+/// Walk to the chamber, stopping while the combat hook says pause.
+async fn walk(
+    bot: &Client,
+    hooks: &Hooks<'_>,
+    reach: f64,
+    deadline: Instant,
+) -> Result<(), Reason> {
+    let mut ticks = bot.get_tick_broadcaster();
+    let mut gate = hooks.check(Moment::BeforeWalk).max(hooks.tick());
+    loop {
+        while gate == Gate::Pause {
+            let next = tokio::time::timeout_at(deadline, ticks.recv()).await;
+            match next {
+                Err(_) => return Err(Reason::Stuck),
+                Ok(Err(RecvError::Closed)) => return Err(Reason::Disconnected),
+                Ok(_) => gate = hooks.tick(),
+            }
+        }
+        if gate == Gate::Abort {
+            return Err(Reason::Combat);
+        }
+        tokio::select! {
+            arrived = goto_near(bot, hooks.chamber, reach, deadline) => {
+                return if arrived { Ok(()) } else { Err(Reason::Unreachable) };
+            }
+            g = hooks.until_not_go(&mut ticks) => {
+                bot.stop_pathfinding();
+                gate = g;
+            }
+        }
+    }
+}
+
+/// On arrival the pearl may not be in our world yet; wait for it.
+async fn wait_for_pearl(
+    bot: &Client,
+    job: &Job,
+    server: &Mutex<ServerView>,
+    generation: u64,
+    deadline: Instant,
+) -> Result<MinecraftEntityId, Reason> {
+    let mut ticks = bot.get_tick_broadcaster();
+    let mut wait = ArrivalWait::new(server.lock().game_time);
+    loop {
+        let time = {
+            let s = server.lock();
+            if s.generation != generation {
+                return Err(Reason::Disconnected);
+            }
+            s.game_time
+        };
+        let pearl = bot.entity_by_uuid(job.pearl_uuid);
+        let pearl = pearl.and_then(|e| e.minecraft_id().ok());
+        match (wait.step(pearl.is_some(), time), pearl) {
+            (Arrival::Here, Some(pearl)) => return Ok(pearl),
+            (Arrival::Missing, _) => return Err(Reason::PearlMissing),
+            _ => {}
+        }
+        match tokio::time::timeout_at(deadline, ticks.recv()).await {
+            Err(_) => return Err(Reason::PearlMissing),
+            Ok(Err(RecvError::Closed)) => return Err(Reason::Disconnected),
+            Ok(_) => {}
+        }
+    }
+}
+
+pub async fn run(
+    bot: &Client,
+    job: &Job,
+    opts: &PullOpts,
+    combat: &dyn Combat,
+    server: &Mutex<ServerView>,
+    deadline: Instant,
+) -> Outcome {
+    use Outcome::Failed;
+    let generation = server.lock().generation;
+    server.lock().hit = false;
+    let hooks = Hooks {
+        combat,
+        chamber: job.trapdoor,
+        server,
+    };
+    let online = |bot: &Client| bot.tab_list().is_ok_and(|t| t.contains_key(&job.uuid));
+    if !online(bot) {
+        return Failed(Reason::OwnerOffline);
+    }
+    if let Err(reason) = walk(bot, &hooks, opts.reach, deadline).await {
+        return Failed(reason);
+    }
+    let pearl = match wait_for_pearl(bot, job, server, generation, deadline).await {
+        Ok(pearl) => pearl,
+        Err(reason) => return Failed(reason),
+    };
+    if !online(bot) {
+        return Failed(Reason::OwnerOffline);
+    }
+    // Our world copy only holds server data here (chunk data and block
+    // updates): `block_interact` sends the click without predicting a new
+    // block state, so this is the server's state before our first click.
+    let before = bot
+        .world()
+        .ok()
+        .and_then(|w| w.read().get_block_state(job.trapdoor));
+    let Some(before) = before else {
+        return Failed(Reason::Unreachable);
+    };
+    {
+        let mut s = server.lock();
+        if s.generation != generation {
+            return Failed(Reason::Disconnected);
+        }
+        s.watch = Some(Watch {
+            trapdoor: job.trapdoor,
+            pearl,
+            state: None,
+            pearl_removed: false,
+        });
+    }
+    let verify = Verify::new(before, opts.max_clicks, opts.verify_ticks);
+    let outcome = click_and_confirm(bot, job, verify, &hooks, generation, deadline).await;
+    server.lock().watch = None;
+    outcome
+}
+
+async fn click_and_confirm(
+    bot: &Client,
+    job: &Job,
+    mut verify: Verify<BlockState>,
+    hooks: &Hooks<'_>,
+    generation: u64,
+    deadline: Instant,
+) -> Outcome {
+    let server = hooks.server;
+    let start = Instant::now();
+    let mut ticks = bot.get_tick_broadcaster();
+    loop {
+        {
+            let s = server.lock();
+            let Some(watch) = s.watch.as_ref().filter(|_| s.generation == generation) else {
+                return Outcome::Failed(Reason::Disconnected);
+            };
+            if let Some(t) = s.game_time {
+                verify.on_server_time(t);
+            }
+            if let Some(seq) = s.last_ack {
+                verify.on_ack(seq);
+            }
+            if let Some(state) = watch.state {
+                verify.on_trapdoor(state);
+            }
+            if watch.pearl_removed {
+                verify.on_pearl_removed();
+            }
+        }
+        verify.on_owner_online(bot.tab_list().is_ok_and(|t| t.contains_key(&job.uuid)));
+        let now = Instant::now();
+        let elapsed = if now >= deadline {
+            WALL_CAP
+        } else {
+            now - start
+        };
+        match verify.poll(elapsed, hooks.tick()) {
+            Step::Wait => {}
+            // paused: ask again next tick
+            Step::Click => match hooks.check(Moment::BeforeClick) {
+                Gate::Pause => {}
+                Gate::Abort => return Outcome::Failed(Reason::Combat),
+                Gate::Go => {
+                    let floor = bot.query_self::<&BlockStatePredictionHandler, _>(|h| h.seq());
+                    let Ok(floor) = floor else {
+                        return Outcome::Failed(Reason::Disconnected);
+                    };
+                    bot.look_at(job.trapdoor.center());
+                    bot.block_interact(job.trapdoor);
+                    verify.clicked(floor);
+                }
+            },
+            Step::Done(outcome) => return outcome,
+        }
+        // client ticks only wake us up; the timeout keeps the wall-clock
+        // cap working if they stop
+        if let Ok(Err(RecvError::Closed)) =
+            tokio::time::timeout(Duration::from_secs(1), ticks.recv()).await
+        {
+            return Outcome::Failed(Reason::Disconnected);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use azalea::protocol::packets::game::{
+        ClientboundBlockChangedAck, ClientboundRemoveEntities, ClientboundSetTime,
+    };
+
+    use super::*;
+
+    const CLOSED: u32 = 1;
+    const OPEN: u32 = 2;
+
+    fn failed(reason: Reason) -> Step {
+        Step::Done(Outcome::Failed(reason))
+    }
+
+    fn clicked_once() -> Verify<u32> {
+        let mut v = Verify::new(CLOSED, 2, 40);
+        v.on_server_time(1000);
+        assert_eq!(v.poll(Duration::ZERO, Gate::Go), Step::Click);
+        v.clicked(5);
+        v
+    }
+
+    fn secs(s: u64) -> Duration {
+        Duration::from_secs(s)
+    }
+
+    #[test]
+    fn server_freeze_never_reclicks() {
+        let v = clicked_once();
+        // no ack and no server time for 3+ seconds of our own clock
+        for s in 0..30 {
+            assert_eq!(v.poll(secs(s), Gate::Go), Step::Wait);
+        }
+    }
+
+    #[test]
+    fn server_ticks_without_ack_never_reclick() {
+        let mut v = clicked_once();
+        v.on_ack(5); // stale: from before our click
+        for t in (1000..1200).step_by(20) {
+            v.on_server_time(t);
+            assert_eq!(v.poll(secs(5), Gate::Go), Step::Wait);
+        }
+    }
+
+    #[test]
+    fn retry_waits_for_server_time_after_the_ack() {
+        let mut v = clicked_once();
+        v.on_server_time(1019);
+        // acked after the last time update: that update doesn't count
+        v.on_ack(6);
+        v.on_server_time(1019);
+        assert_eq!(v.poll(secs(1), Gate::Go), Step::Wait);
+        v.on_server_time(1020); // first update after the ack
+        assert_eq!(v.poll(secs(1), Gate::Go), Step::Wait);
+        v.on_server_time(1029);
+        assert_eq!(v.poll(secs(1), Gate::Go), Step::Wait);
+        v.on_server_time(1030);
+        assert_eq!(v.poll(secs(1), Gate::Go), Step::Click);
+    }
+
+    #[test]
+    fn acked_still_closed_retries_once() {
+        let mut v = clicked_once();
+        v.on_ack(6);
+        v.on_server_time(1020);
+        v.on_server_time(1040);
+        assert_eq!(v.poll(secs(1), Gate::Go), Step::Click);
+        v.clicked(6);
+        // the retry is unanswered: wait, however much server time passes
+        v.on_server_time(1100);
+        assert_eq!(v.poll(secs(2), Gate::Go), Step::Wait);
+        v.on_ack(7);
+        v.on_server_time(1120);
+        v.on_server_time(1140);
+        assert_eq!(v.poll(secs(3), Gate::Go), failed(Reason::NoChange));
+        assert_eq!(v.clicks(), 2);
+    }
+
+    #[test]
+    fn acked_and_opened_is_success() {
+        let mut v = clicked_once();
+        v.on_trapdoor(OPEN);
+        v.on_ack(6);
+        v.on_server_time(1020);
+        v.on_server_time(1035);
+        // opened: never clicked again
+        assert_eq!(v.poll(secs(1), Gate::Go), Step::Wait);
+        v.on_pearl_removed();
+        v.on_server_time(1040);
+        v.on_owner_online(true);
+        assert_eq!(v.poll(secs(1), Gate::Go), Step::Wait);
+        v.on_server_time(1060);
+        assert_eq!(v.poll(secs(2), Gate::Go), Step::Done(Outcome::Pulled));
+        assert_eq!(v.clicks(), 1);
+    }
+
+    /// One click, acked, then the server removes the pearl at time 1040.
+    fn removed_after_click() -> Verify<u32> {
+        let mut v = clicked_once();
+        v.on_ack(6);
+        v.on_server_time(1020);
+        v.on_pearl_removed();
+        v.on_server_time(1040); // first update after the removal
+        v
+    }
+
+    #[test]
+    fn removal_with_owner_staying_is_pulled() {
+        let mut v = removed_after_click();
+        v.on_owner_online(true);
+        v.on_server_time(1059);
+        assert_eq!(v.poll(secs(2), Gate::Go), Step::Wait);
+        v.on_server_time(1060);
+        assert_eq!(v.poll(secs(2), Gate::Go), Step::Done(Outcome::Pulled));
+    }
+
+    #[test]
+    fn removal_then_owner_leaving_is_not_a_pull() {
+        let mut v = removed_after_click();
+        v.on_owner_online(true);
+        v.on_server_time(1050);
+        assert_eq!(v.poll(secs(2), Gate::Go), Step::Wait);
+        v.on_owner_online(false);
+        assert_eq!(v.poll(secs(2), Gate::Go), failed(Reason::OwnerLeft));
+        // and rejoining doesn't undo it
+        v.on_owner_online(true);
+        v.on_server_time(1100);
+        assert_eq!(v.poll(secs(3), Gate::Go), failed(Reason::OwnerLeft));
+    }
+
+    #[test]
+    fn opened_but_pearl_stays_fails() {
+        let mut v = clicked_once();
+        v.on_trapdoor(OPEN);
+        v.on_ack(6);
+        v.on_server_time(1020);
+        v.on_server_time(1059);
+        assert_eq!(v.poll(secs(2), Gate::Go), Step::Wait);
+        v.on_server_time(1060);
+        assert_eq!(v.poll(secs(2), Gate::Go), failed(Reason::Flipped));
+    }
+
+    #[test]
+    fn wall_cap_is_stuck_and_never_clicks() {
+        let mut v = clicked_once();
+        assert_eq!(v.poll(WALL_CAP, Gate::Go), failed(Reason::Stuck));
+        // even when a retry would otherwise be due
+        v.on_ack(6);
+        v.on_server_time(1020);
+        v.on_server_time(1040);
+        assert_eq!(v.poll(secs(1), Gate::Go), Step::Click);
+        assert_eq!(v.poll(WALL_CAP, Gate::Go), failed(Reason::Stuck));
+    }
+
+    #[test]
+    fn combat_pause_holds_clicks_and_counts_toward_the_cap() {
+        let mut v = Verify::new(CLOSED, 2, 40);
+        assert_eq!(v.poll(Duration::ZERO, Gate::Pause), Step::Wait);
+        assert_eq!(v.poll(Duration::ZERO, Gate::Go), Step::Click);
+        v.clicked(5);
+        v.on_ack(6);
+        v.on_server_time(1020);
+        v.on_server_time(1040);
+        // a retry is due, but not while paused
+        assert_eq!(v.poll(secs(29), Gate::Pause), Step::Wait);
+        assert_eq!(v.poll(WALL_CAP, Gate::Pause), failed(Reason::Stuck));
+        // the pearl going still counts while paused
+        v.on_pearl_removed();
+        v.on_server_time(1060);
+        v.on_server_time(1080);
+        assert_eq!(v.poll(secs(1), Gate::Pause), Step::Done(Outcome::Pulled));
+    }
+
+    #[test]
+    fn combat_abort_fails_before_or_after_clicking() {
+        let v = Verify::new(CLOSED, 2, 40);
+        assert_eq!(v.poll(Duration::ZERO, Gate::Abort), failed(Reason::Combat));
+        let v = clicked_once();
+        assert_eq!(v.poll(secs(1), Gate::Abort), failed(Reason::Combat));
+    }
+
+    #[test]
+    fn hits_are_reported_once() {
+        struct AbortOnHit;
+        impl Combat for AbortOnHit {
+            fn check(&self, m: Moment, _: BlockPos) -> Gate {
+                if m == Moment::Hit {
+                    Gate::Abort
+                } else {
+                    Gate::Go
+                }
+            }
+        }
+        let server = Mutex::new(ServerView::default());
+        let hooks = Hooks {
+            combat: &AbortOnHit,
+            chamber: BlockPos::new(0, 65, 0),
+            server: &server,
+        };
+        assert_eq!(hooks.tick(), Gate::Go);
+        server.lock().hit = true;
+        assert_eq!(hooks.tick(), Gate::Abort);
+        assert_eq!(hooks.tick(), Gate::Go);
+        assert_eq!(hooks.check(Moment::BeforeClick), Gate::Go);
+    }
+
+    #[test]
+    fn pearl_appearing_during_the_arrival_wait_goes_on_to_click() {
+        let mut w = ArrivalWait::new(Some(1000));
+        assert_eq!(w.step(false, Some(1000)), Arrival::Wait);
+        assert_eq!(w.step(false, Some(1020)), Arrival::Wait);
+        assert_eq!(w.step(false, Some(1040)), Arrival::Wait);
+        assert_eq!(w.step(true, Some(1059)), Arrival::Here);
+    }
+
+    #[test]
+    fn pearl_never_appearing_is_missing_after_40_server_ticks() {
+        let mut w = ArrivalWait::new(Some(1000));
+        // our own clock and stale time don't count
+        for _ in 0..200 {
+            assert_eq!(w.step(false, Some(1000)), Arrival::Wait);
+        }
+        assert_eq!(w.step(false, None), Arrival::Wait);
+        assert_eq!(w.step(false, Some(1020)), Arrival::Wait); // first update
+        assert_eq!(w.step(false, Some(1059)), Arrival::Wait);
+        assert_eq!(w.step(false, Some(1060)), Arrival::Missing);
+    }
+
+    #[test]
+    fn pearl_gone_before_first_click_is_a_failure() {
+        let mut v = Verify::new(CLOSED, 2, 40);
+        v.on_pearl_removed();
+        assert_eq!(
+            v.poll(Duration::ZERO, Gate::Go),
+            failed(Reason::PearlMissing)
+        );
+        assert_eq!(v.clicks(), 0);
+    }
+
+    /// Plays a server that acks every click right away, sends time every
+    /// tick and never moves the trapdoor; the pearl goes once `gone_after`
+    /// clicks were sent.
+    fn simulate(max_clicks: u32, gone_after: u32) -> (Outcome, u32) {
+        let mut v = Verify::new(CLOSED, max_clicks, 40);
+        let mut seq = 0;
+        for tick in 0..1000u64 {
+            v.on_server_time(tick);
+            v.on_ack(seq);
+            if v.clicks() >= gone_after {
+                v.on_pearl_removed();
+            }
+            match v.poll(Duration::from_millis(tick * 50), Gate::Go) {
+                Step::Wait => {}
+                Step::Click => {
+                    v.clicked(seq);
+                    seq += 1;
+                }
+                Step::Done(outcome) => return (outcome, v.clicks()),
+            }
+        }
+        panic!("never finished");
+    }
+
+    #[test]
+    fn max_clicks_4_pearl_gone_after_click_3() {
+        assert_eq!(simulate(4, 3), (Outcome::Pulled, 3));
+    }
+
+    #[test]
+    fn max_clicks_is_respected() {
+        assert_eq!(simulate(1, 99), (Outcome::Failed(Reason::NoChange), 1));
+        assert_eq!(simulate(4, 99), (Outcome::Failed(Reason::NoChange), 4));
+    }
+
+    fn watching() -> ServerView {
+        let mut s = ServerView::default();
+        s.watch = Some(Watch {
+            trapdoor: BlockPos::new(0, 65, 0),
+            pearl: MinecraftEntityId(42),
+            state: None,
+            pearl_removed: false,
+        });
+        s
+    }
+
+    fn remove(ids: &[i32]) -> ClientboundGamePacket {
+        ClientboundGamePacket::RemoveEntities(ClientboundRemoveEntities {
+            entity_ids: ids.iter().map(|&i| MinecraftEntityId(i)).collect(),
+        })
+    }
+
+    #[test]
+    fn only_a_remove_packet_for_our_pearl_counts() {
+        let mut s = watching();
+        s.on_packet(&remove(&[1, 2]));
+        assert!(!s.watch.as_ref().unwrap().pearl_removed);
+        s.on_packet(&remove(&[7, 42]));
+        assert!(s.watch.as_ref().unwrap().pearl_removed);
+    }
+
+    #[test]
+    fn reset_forgets_acks_time_and_the_job() {
+        let mut s = watching();
+        s.on_packet(&ClientboundGamePacket::BlockChangedAck(
+            ClientboundBlockChangedAck { seq: 900 },
+        ));
+        s.on_packet(&ClientboundGamePacket::SetTime(ClientboundSetTime {
+            game_time: 5_000_000,
+            day_time: 0,
+            tick_day_time: true,
+        }));
+        assert_eq!(s.last_ack, Some(900));
+        let generation = s.generation;
+        s.reset();
+        assert_eq!((s.last_ack, s.game_time), (None, None));
+        assert!(s.watch.is_none());
+        assert_ne!(s.generation, generation);
+        // a new session's low sequence numbers count again
+        s.on_packet(&ClientboundGamePacket::BlockChangedAck(
+            ClientboundBlockChangedAck { seq: 1 },
+        ));
+        assert_eq!(s.last_ack, Some(1));
+    }
+}
