@@ -245,6 +245,7 @@ dependencies = [
  "azalea-protocol",
  "azalea-registry",
  "azalea-world",
+ "base64",
  "bevy_app",
  "bevy_ecs",
  "bevy_log",

@@ -8,6 +8,8 @@ use std::{
 use azalea::BlockPos;
 use uuid::Uuid;
 
+use crate::registry::Registry;
+
 #[derive(Debug, PartialEq)]
 pub enum Command {
     /// `pull [label]`
@@ -54,6 +56,58 @@ impl fmt::Display for Deny {
             Deny::QueueFull => write!(f, "the queue is full, try again later"),
         }
     }
+}
+
+/// Why a pull request (whisper or API) wasn't queued.
+#[derive(Debug, PartialEq)]
+pub enum Refusal {
+    NotOnline,
+    NoChamber,
+    Denied(Deny),
+}
+
+impl Refusal {
+    /// The HTTP status the API answers with.
+    pub fn status(&self) -> u16 {
+        match self {
+            Refusal::NotOnline | Refusal::Denied(Deny::AlreadyQueued) => 409,
+            Refusal::NoChamber => 404,
+            Refusal::Denied(Deny::Cooldown(_)) => 429,
+            Refusal::Denied(Deny::QueueFull) => 503,
+        }
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Refusal::NotOnline => write!(f, "you have to be online"),
+            Refusal::NoChamber => write!(f, "I don't know a chamber of yours with that name"),
+            Refusal::Denied(deny) => deny.fmt(f),
+        }
+    }
+}
+
+/// Queue a pull of `player`'s chamber (the one `pull [label]` picks). The
+/// one path for whispers and the API. Returns the queue position.
+pub fn request_pull(
+    registry: &Registry,
+    queue: &mut Queue,
+    (player, name): (Uuid, String),
+    label: Option<&str>,
+    from: BlockPos,
+    tick: u64,
+) -> Result<usize, Refusal> {
+    let c = registry
+        .choose(player, label, from)
+        .ok_or(Refusal::NoChamber)?;
+    let job = Job {
+        player: name,
+        uuid: player,
+        trapdoor: c.trapdoor,
+        pearl_uuid: c.pearl_uuid,
+    };
+    queue.push(job, tick).map_err(Refusal::Denied)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -108,6 +162,14 @@ impl Queue {
 
     pub fn is_empty(&self) -> bool {
         self.jobs.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.jobs.len()
+    }
+
+    pub fn contains(&self, player: Uuid) -> bool {
+        self.jobs.iter().any(|j| j.uuid == player)
     }
 }
 
@@ -210,5 +272,40 @@ mod tests {
         assert!(!r.may_reply(a, 1199));
         assert!(r.may_reply(b, 1001));
         assert!(r.may_reply(a, 1200));
+    }
+
+    #[test]
+    fn request_pull_checks_ownership_and_queue() {
+        use crate::registry::Chamber;
+        let (me, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut registry = Registry::default();
+        registry.upsert(Chamber {
+            pos: BlockPos::new(0, 64, 0),
+            trapdoor: BlockPos::new(0, 65, 0),
+            owner: me,
+            pearl_uuid: Uuid::from_u128(100),
+            label: None,
+            seen_at: 0,
+            removed_at: None,
+        });
+        let mut q = Queue::new(1, 200);
+        let from = BlockPos::new(0, 64, 0);
+        let other_req = (other, "other".to_owned());
+        let me_req = (me, "me".to_owned());
+        let r = request_pull(&registry, &mut q, other_req.clone(), None, from, 0);
+        assert_eq!(r, Err(Refusal::NoChamber));
+        assert_eq!(r.unwrap_err().status(), 404);
+        assert_eq!(
+            request_pull(&registry, &mut q, me_req.clone(), None, from, 0),
+            Ok(1)
+        );
+        assert!(q.contains(me) && q.len() == 1);
+        let again = request_pull(&registry, &mut q, me_req.clone(), None, from, 1);
+        assert_eq!(again.unwrap_err().status(), 409);
+        q.pop();
+        let cooling = request_pull(&registry, &mut q, me_req, None, from, 2);
+        assert_eq!(cooling.unwrap_err().status(), 429);
+        assert_eq!(Refusal::Denied(Deny::QueueFull).status(), 503);
+        assert_eq!(Refusal::NotOnline.status(), 409);
     }
 }

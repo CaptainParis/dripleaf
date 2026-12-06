@@ -3,6 +3,7 @@
 //!
 //! Run with `cargo run --example pearl_puller -- [config.json]`.
 
+mod api;
 mod combat;
 mod config;
 mod detect;
@@ -11,6 +12,7 @@ mod registry;
 mod request;
 
 use std::{
+    collections::HashMap,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -29,8 +31,9 @@ use detect::{Tracker, find_trapdoor, is_pull_trapdoor, single_owner};
 use parking_lot::Mutex;
 use pull::Outcome;
 use registry::{Chamber, NEAR_DISTANCE, Registry};
-use request::{Command, Job, Queue, Replies, whitelisted};
-use tokio::time::Instant;
+use request::{Command, Job, Queue, Refusal, Replies, request_pull, whitelisted};
+use serde_json::{Value, json};
+use tokio::{sync::oneshot, time::Instant};
 use uuid::Uuid;
 
 /// The longest one job may take, walking there and back included.
@@ -44,7 +47,13 @@ struct Inner {
     queue: Queue,
     replies: Replies,
     busy: bool,
+    /// Whose job is running.
+    running: Option<Uuid>,
     home: Option<BlockPos>,
+    /// API callers waiting for their job's outcome.
+    waiters: HashMap<Uuid, oneshot::Sender<Outcome>>,
+    last_failure: HashMap<Uuid, &'static str>,
+    api_started: bool,
 }
 
 #[derive(Clone, Component)]
@@ -99,6 +108,7 @@ async fn main() -> AppExit {
 
 async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
     match event {
+        Event::Init => start_api(&bot, &state),
         Event::Spawn => {
             let mut inner = state.inner.lock();
             if inner.home.is_none() {
@@ -199,6 +209,7 @@ fn on_tick(bot: &Client, state: &State) {
         && let Some(job) = inner.queue.pop()
     {
         inner.busy = true;
+        inner.running = Some(job.uuid);
         tokio::spawn(run_job(bot.clone(), state.clone(), job));
     }
 }
@@ -283,23 +294,22 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
             Some(c) => format!("forgot your chamber at {}", c.trapdoor),
             None => "I don't know a chamber of yours with that name".to_owned(),
         },
-        Command::Pull(label) => match inner.registry.choose(uuid, label.as_deref(), from) {
-            None => "I don't know a chamber of yours with that name".to_owned(),
-            Some(c) => {
-                let job = Job {
-                    player: name.clone(),
-                    uuid,
-                    trapdoor: c.trapdoor,
-                    pearl_uuid: c.pearl_uuid,
-                };
-                let busy = inner.busy;
-                match inner.queue.push(job, tick) {
-                    Ok(1) if !busy => "on my way".to_owned(),
-                    Ok(n) => format!("queued, you're number {n}"),
-                    Err(deny) => deny.to_string(),
-                }
+        Command::Pull(label) => {
+            let inner = &mut *inner;
+            let player = (uuid, name.clone());
+            match request_pull(
+                &inner.registry,
+                &mut inner.queue,
+                player,
+                label.as_deref(),
+                from,
+                tick,
+            ) {
+                Ok(1) if !inner.busy => "on my way".to_owned(),
+                Ok(n) => format!("queued, you're number {n}"),
+                Err(refusal) => refusal.to_string(),
             }
-        },
+        }
     };
     if inner.replies.may_reply(uuid, tick) {
         bot.chat(format!("/msg {name} {answer}"));
@@ -316,12 +326,105 @@ fn record_outcome(registry: &mut Registry, trapdoor: BlockPos, outcome: Outcome)
     }
 }
 
-/// Clears `busy` however the job ends, panics included.
+/// Start the HTTP API once, if it's enabled.
+fn start_api(bot: &Client, state: &State) {
+    let api = &state.cfg.api;
+    if !api.enabled || std::mem::replace(&mut state.inner.lock().api_started, true) {
+        return;
+    }
+    let auth = Arc::new(api::Auth {
+        users: api.users.clone(),
+        whitelist: state.cfg.whitelist.clone(),
+        lockout: Default::default(),
+    });
+    let timeouts = Arc::new(api::Timeouts {
+        read: Duration::from_secs(10),
+        per_job: JOB_DEADLINE,
+    });
+    let backend = Arc::new(BotApi {
+        bot: bot.clone(),
+        state: state.clone(),
+    });
+    let bind = api.bind.clone();
+    tokio::spawn(async move {
+        if let Err(e) = api::serve(&bind, auth, backend, timeouts).await {
+            eprintln!("the API stopped: {e}");
+        }
+    });
+}
+
+/// The API's view of the bot: the same queue and checks as a whisper.
+struct BotApi {
+    bot: Client,
+    state: State,
+}
+
+impl api::Backend for BotApi {
+    fn uuid_of(&self, name: &str) -> Option<Uuid> {
+        self.bot.player_uuid_by_username(name).ok().flatten()
+    }
+
+    fn status(&self, player: Uuid) -> Value {
+        let inner = self.state.inner.lock();
+        json!({
+            "connected": self.bot.logged_in(),
+            "in_queue": inner.queue.contains(player) || inner.running == Some(player),
+            "queue_len": inner.queue.len(),
+            "last_failure": inner.last_failure.get(&player),
+        })
+    }
+
+    fn chambers(&self, player: Uuid) -> Value {
+        let inner = self.state.inner.lock();
+        let mine: Vec<_> = inner
+            .registry
+            .chambers
+            .iter()
+            .filter(|c| c.owner == player)
+            .collect();
+        json!(mine)
+    }
+
+    fn pull(
+        &self,
+        player: Uuid,
+        label: Option<String>,
+    ) -> Result<(usize, oneshot::Receiver<Outcome>), Refusal> {
+        let tab_list = self.bot.tab_list().unwrap_or_default();
+        let name = tab_list
+            .get(&player)
+            .ok_or(Refusal::NotOnline)?
+            .profile
+            .name
+            .clone();
+        let from = self.bot.position().map(BlockPos::from).unwrap_or_default();
+        let mut inner = self.state.inner.lock();
+        let inner = &mut *inner;
+        let place = request_pull(
+            &inner.registry,
+            &mut inner.queue,
+            (player, name),
+            label.as_deref(),
+            from,
+            inner.tick,
+        )?;
+        let (tx, rx) = oneshot::channel();
+        inner.waiters.insert(player, tx);
+        Ok((place + usize::from(inner.busy), rx))
+    }
+}
+
+/// Clears `busy` however the job ends, panics included (an API caller still
+/// waiting then gets an error instead of hanging).
 struct BusyGuard(Arc<Mutex<Inner>>);
 
 impl Drop for BusyGuard {
     fn drop(&mut self) {
-        self.0.lock().busy = false;
+        let mut inner = self.0.lock();
+        inner.busy = false;
+        if let Some(player) = inner.running.take() {
+            inner.waiters.remove(&player);
+        }
     }
 }
 
@@ -339,7 +442,17 @@ async fn run_job(bot: Client, state: State, job: Job) {
     let outcome = pull::run(&bot, &job, &opts, combat, &state.server, deadline).await;
     println!("pull for {}: {outcome:?}", job.player);
     bot.chat(format!("/msg {} {}", job.player, outcome.message()));
-    record_outcome(&mut state.inner.lock().registry, job.trapdoor, outcome);
+    {
+        let mut inner = state.inner.lock();
+        record_outcome(&mut inner.registry, job.trapdoor, outcome);
+        match outcome {
+            Outcome::Pulled => inner.last_failure.remove(&job.uuid),
+            Outcome::Failed(_) => inner.last_failure.insert(job.uuid, outcome.message()),
+        };
+        if let Some(waiter) = inner.waiters.remove(&job.uuid) {
+            let _ = waiter.send(outcome);
+        }
+    }
     let (home, more_jobs) = {
         let inner = state.inner.lock();
         (inner.home, !inner.queue.is_empty())

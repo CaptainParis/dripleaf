@@ -71,7 +71,12 @@ A JSON file, every field optional:
   "max_clicks": 4,
   "cooldown_s": 30,
   "queue_cap": 8,
-  "chambers_file": "chambers.json"
+  "chambers_file": "chambers.json",
+  "api": {
+    "enabled": false,
+    "bind": "127.0.0.1:8095",
+    "users": { "069a79f4-44e9-4726-a5be-fca90e38aaf5": "a long random password" }
+  }
 }
 ```
 
@@ -88,6 +93,35 @@ A JSON file, every field optional:
 - `verify_ticks`: server ticks to wait for the pearl once the trapdoor
   flipped. Time is counted from the server's time updates, not the bot's
   clock. After 30 seconds the bot gives up and tells you it's stuck.
+
+## HTTP API
+
+Off by default. With `api.enabled` the bot listens on `api.bind` (localhost
+by default) and refuses to start without users or with an empty password.
+Log in with HTTP Basic auth: your UUID (or your name while you're in the tab
+list) and the password from `api.users`. The whitelist still applies. The
+API is just another way to queue a pull: same ownership checks, cooldown,
+queue and safety rules as a whisper.
+
+```sh
+# pull (optionally by label); waits for the result
+curl -u Notch:password -X POST 'http://127.0.0.1:8095/pull?label=base'
+# {"result":"pulled"} or {"result":"failed","reason":"..."}
+curl -u Notch:password http://127.0.0.1:8095/status
+# {"connected":true,"in_queue":false,"queue_len":0,"last_failure":null}
+curl -u Notch:password http://127.0.0.1:8095/chambers   # your chambers only
+```
+
+Errors: 401 bad or missing login, 403 not whitelisted, 404 no such chamber,
+409 already queued or not online, 429 cooldown or too many failed logins
+(5 in a row lock that IP out for 30 s), 503 queue full, 504 the job
+didn't report back in time. Requests are capped (8 KiB of headers, 1 KiB of
+body, 10 s to send them, 16 connections at a time).
+
+**Basic auth sends the password in plaintext.** Keep the API on localhost,
+or put a TLS reverse proxy in front of it if it must be reachable from
+anywhere else. Behind a reverse proxy every client shares the proxy's IP, so
+the failed-login lockout locks them all out together.
 
 ## Combat hooks
 

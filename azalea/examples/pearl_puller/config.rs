@@ -1,12 +1,17 @@
 //! Settings, read from a JSON file. Every field is optional.
 
-use std::{collections::HashSet, fs, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::PathBuf,
+};
 
 use azalea::BlockPos;
 use serde::Deserialize;
 use uuid::Uuid;
 
-#[derive(Debug, Deserialize)]
+// no Debug: it would print API passwords
+#[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub server: String,
@@ -27,6 +32,27 @@ pub struct Config {
     pub cooldown_s: u64,
     pub queue_cap: usize,
     pub chambers_file: PathBuf,
+    pub api: ApiConfig,
+}
+
+/// The optional HTTP API. Off, and only on localhost, by default.
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ApiConfig {
+    pub enabled: bool,
+    pub bind: String,
+    /// Player UUID -> API password.
+    pub users: HashMap<Uuid, String>,
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: "127.0.0.1:8095".to_owned(),
+            users: HashMap::new(),
+        }
+    }
 }
 
 impl Default for Config {
@@ -42,6 +68,7 @@ impl Default for Config {
             cooldown_s: 30,
             queue_cap: 8,
             chambers_file: "chambers.json".into(),
+            api: ApiConfig::default(),
         }
     }
 }
@@ -58,6 +85,10 @@ impl Config {
         let config: Self = serde_json::from_str(json)?;
         if !(1..=4).contains(&config.max_clicks) {
             eyre::bail!("max_clicks must be 1 to 4, not {}", config.max_clicks);
+        }
+        let api = &config.api;
+        if api.enabled && (api.users.is_empty() || api.users.values().any(String::is_empty)) {
+            eyre::bail!("the API is enabled but has no users or an empty password");
         }
         Ok(config)
     }
@@ -78,6 +109,8 @@ mod tests {
         assert!(c.whitelist.contains(&Uuid::from_u128(1)));
         assert_eq!(c.verify_ticks, 40);
         assert_eq!(c.max_clicks, 4);
+        assert!(!c.api.enabled);
+        assert_eq!(c.api.bind, "127.0.0.1:8095");
         assert!(Config::parse(r#"{"typo": 1}"#).is_err());
         // public chat is gone: whispers only
         assert!(Config::parse(r#"{"public_chat": true}"#).is_err());
@@ -88,5 +121,18 @@ mod tests {
         assert!(Config::parse(r#"{"max_clicks": 0}"#).is_err());
         assert_eq!(Config::parse(r#"{"max_clicks": 4}"#).unwrap().max_clicks, 4);
         assert!(Config::parse(r#"{"max_clicks": 5}"#).is_err());
+    }
+
+    #[test]
+    fn enabled_api_needs_users_with_passwords() {
+        let user = "00000000-0000-0000-0000-000000000001";
+        assert!(Config::parse(r#"{"api": {"enabled": true}}"#).is_err());
+        let empty = format!(r#"{{"api": {{"enabled": true, "users": {{"{user}": ""}}}}}}"#);
+        assert!(Config::parse(&empty).is_err());
+        let ok = format!(r#"{{"api": {{"enabled": true, "users": {{"{user}": "pw"}}}}}}"#);
+        let c = Config::parse(&ok).unwrap();
+        assert_eq!(c.api.users[&Uuid::from_u128(1)], "pw");
+        // disabled with no users is fine
+        assert!(Config::parse(r#"{"api": {"enabled": false}}"#).is_ok());
     }
 }
