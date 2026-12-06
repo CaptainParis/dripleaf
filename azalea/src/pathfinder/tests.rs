@@ -263,7 +263,8 @@ fn test_jumps_with_more_sideways_momentum() {
             BlockPos::new(0, 71, 3),
             BlockPos::new(0, 72, 6),
             BlockPos::new(0, 73, 9),
-            // this is the point where the bot might fall if it has too much momentum
+            // this is the point where the bot might fall if it has too much
+            // momentum
             BlockPos::new(2, 73, 9),
             BlockPos::new(4, 73, 9),
         ],
@@ -282,8 +283,8 @@ fn test_mine_through_non_colliding_block() {
         &[
             (BlockPos::new(0, 71, 0), BlockKind::SculkVein.into()),
             (BlockPos::new(0, 70, 0), BlockKind::GrassBlock.into()),
-            // this is an extra check to make sure that we don't accidentally break the block
-            // below (since tnt will break instantly)
+            // this is an extra check to make sure that we don't accidentally
+            // break the block below (since tnt will break instantly)
             (BlockPos::new(0, 69, 0), BlockKind::Tnt.into()),
         ],
     );
@@ -297,4 +298,120 @@ fn test_mine_through_non_colliding_block() {
     });
 
     assert_simulation_reaches(&mut simulation, 200, BlockPos::new(0, 70, 0));
+}
+
+/// A straight floor from z=0 to z=40 and a goto to its end (the chunks
+/// live as long as `partial_chunks`).
+fn long_walk(partial_chunks: &mut PartialChunkStorage) -> Simulation {
+    let floor: Vec<BlockPos> = (0..=40).map(|z| BlockPos::new(0, 70, z)).collect();
+    setup_blockposgoal_simulation(
+        partial_chunks,
+        BlockPos::new(0, 71, 0),
+        BlockPos::new(0, 71, 40),
+        &floor,
+    )
+}
+
+fn stop(simulation: &mut Simulation, force: bool) {
+    simulation
+        .app
+        .world_mut()
+        .write_message(super::StopPathfindingEvent {
+            entity: simulation.entity,
+            force,
+        });
+}
+
+/// A stop while the bot can't move (an attach freezes it) used to keep the
+/// path: the frozen bot timed out on its node, the timeout patch dropped the
+/// pending stop (the empty queued path) and re-planned along the old path,
+/// and once unfrozen the bot walked on to the old goal.
+#[test]
+fn a_stop_while_frozen_survives_no_timeout_patch() {
+    let mut chunks = PartialChunkStorage::default();
+    let mut simulation = long_walk(&mut chunks);
+    wait_until_bot_starts_moving(&mut simulation);
+    for _ in 0..5 {
+        simulation.tick();
+    }
+    simulation
+        .app
+        .world_mut()
+        .entity_mut(simulation.entity)
+        .insert(azalea_entity::Frozen);
+    stop(&mut simulation, false);
+    // well past the 2 s node timeout
+    for _ in 0..120 {
+        simulation.tick();
+    }
+    let at = simulation.position();
+    simulation
+        .app
+        .world_mut()
+        .entity_mut(simulation.entity)
+        .remove::<azalea_entity::Frozen>();
+    for _ in 0..80 {
+        simulation.tick();
+    }
+    let moved = simulation.position().distance_to(at);
+    assert!(moved < 2., "walked on {moved} blocks after the stop");
+    let p = simulation.component::<super::Pathfinder>();
+    assert!(p.goal.is_none() && p.opts.is_none() && !p.is_calculating);
+}
+
+/// A stop while the first path is still being computed (no
+/// `ExecutingPath` yet) cleared nothing: the goal stayed, `is_calculating`
+/// stayed true with its task gone, and the client never counted the goto as
+/// over.
+#[test]
+fn a_stop_while_calculating_clears_the_goal() {
+    let mut chunks = PartialChunkStorage::default();
+    let mut simulation = long_walk(&mut chunks);
+    // the goto and the stop in the same update
+    stop(&mut simulation, false);
+    simulation.tick();
+    for _ in 0..40 {
+        simulation.tick();
+    }
+    let p = simulation.component::<super::Pathfinder>();
+    assert!(p.goal.is_none(), "goal kept");
+    assert!(!p.is_calculating, "still calculating");
+    assert!(simulation.get_component::<super::ExecutingPath>().is_none());
+    assert!(
+        simulation
+            .position()
+            .distance_to(BlockPos::new(0, 71, 0).center_bottom())
+            < 0.5,
+        "walked"
+    );
+}
+
+/// `force_stop`, for a caller with the world in hand (the attach at its
+/// handover): no goal, path, queued path or path task left, and the walk
+/// keys up.
+#[test]
+fn force_stop_clears_everything_at_once() {
+    let mut chunks = PartialChunkStorage::default();
+    let mut simulation = long_walk(&mut chunks);
+    wait_until_bot_starts_moving(&mut simulation);
+    let entity = simulation.entity;
+    assert!(super::force_stop(simulation.app.world_mut(), entity));
+    let p = simulation.component::<super::Pathfinder>();
+    assert!(p.goal.is_none() && p.opts.is_none() && !p.is_calculating);
+    assert!(simulation.get_component::<super::ExecutingPath>().is_none());
+    assert_eq!(
+        simulation
+            .component::<azalea_physics::client_movement::ClientMovementState>()
+            .move_direction,
+        crate::WalkDirection::None
+    );
+    let at = simulation.position();
+    for _ in 0..80 {
+        simulation.tick();
+    }
+    assert!(simulation.position().distance_to(at) < 1.5);
+    assert!(
+        !super::force_stop(simulation.app.world_mut(), entity),
+        "idle"
+    );
 }

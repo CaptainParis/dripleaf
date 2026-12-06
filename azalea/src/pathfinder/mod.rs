@@ -44,6 +44,7 @@ use azalea_core::{
     tick::GameTick,
 };
 use azalea_entity::{LocalEntity, Position, inventory::Inventory, metadata::Player};
+use azalea_physics::client_movement::ClientMovementState;
 use azalea_world::{WorldName, Worlds};
 use bevy_app::{PreUpdate, Update};
 use bevy_ecs::prelude::*;
@@ -778,18 +779,27 @@ pub struct StopPathfindingEvent {
 
 pub fn handle_stop_pathfinding_event(
     mut events: MessageReader<StopPathfindingEvent>,
-    mut query: Query<(&mut Pathfinder, &mut ExecutingPath)>,
+    mut query: Query<(&mut Pathfinder, Option<&mut ExecutingPath>)>,
     mut walk_events: MessageWriter<StartWalkEvent>,
+    mut movement: Query<&mut ClientMovementState>,
     mut commands: Commands,
 ) {
     for event in events.read() {
         // stop computing any path that's being computed
         commands.entity(event.entity).remove::<ComputePath>();
 
-        let Ok((mut pathfinder, mut executing_path)) = query.get_mut(event.entity) else {
+        let Ok((mut pathfinder, executing_path)) = query.get_mut(event.entity) else {
             continue;
         };
-        pathfinder.goal = None;
+        // no goal and no options, so nothing (a timeout patch, a
+        // recalculation) plans toward the old goal again, and a path still
+        // being computed is thrown away when it arrives
+        clear_goal(&mut pathfinder);
+        let Some(mut executing_path) = executing_path else {
+            // stopped while the first path was being computed
+            release_walk(event.entity, &mut movement, &mut walk_events);
+            continue;
+        };
         if event.force {
             executing_path.path.clear();
             executing_path.queued_path = None;
@@ -801,13 +811,72 @@ pub fn handle_stop_pathfinding_event(
         }
 
         if executing_path.path.is_empty() {
-            walk_events.write(StartWalkEvent {
-                entity: event.entity,
-                direction: WalkDirection::None,
-            });
+            release_walk(event.entity, &mut movement, &mut walk_events);
             commands.entity(event.entity).remove::<ExecutingPath>();
         }
     }
+}
+
+/// Release the walk key the pathfinder holds. Set on the component as well
+/// as sent: a frozen player's walk events are dropped (the attach freezes
+/// the bot while a person drives it), and a stop whose release was dropped
+/// left the bot walking once unfrozen.
+pub(crate) fn release_walk(
+    entity: Entity,
+    movement: &mut Query<&mut ClientMovementState>,
+    walk_events: &mut MessageWriter<StartWalkEvent>,
+) {
+    if let Ok(mut m) = movement.get_mut(entity) {
+        m.move_direction = WalkDirection::None;
+    }
+    walk_events.write(StartWalkEvent {
+        entity,
+        direction: WalkDirection::None,
+    });
+}
+
+/// No goal, no options, not calculating, and any path still being computed
+/// outdated.
+fn clear_goal(pathfinder: &mut Pathfinder) {
+    pathfinder.goal = None;
+    pathfinder.opts = None;
+    pathfinder.is_calculating = false;
+    pathfinder.goto_id.fetch_add(1, atomic::Ordering::SeqCst);
+}
+
+/// Stop pathfinding now, with the world in hand (an exclusive system, or a
+/// caller that takes the bot's movement over): the goal, the path, the
+/// queued path and any path being computed are dropped, and the walk,
+/// sprint and jump keys the pathfinder holds are released. Unlike a forced
+/// [`StopPathfindingEvent`] nothing waits for the next update. Returns
+/// whether the pathfinder had anything to stop.
+pub fn force_stop(world: &mut bevy_ecs::world::World, entity: Entity) -> bool {
+    let Ok(mut e) = world.get_entity_mut(entity) else {
+        return false;
+    };
+    let mut active = e.take::<ExecutingPath>().is_some();
+    active |= e.take::<ComputePath>().is_some();
+    if let Some(mut p) = e.get_mut::<Pathfinder>() {
+        active |= p.goal.is_some() || p.is_calculating;
+        clear_goal(&mut p);
+    }
+    if active {
+        if let Some(mut m) = e.get_mut::<ClientMovementState>() {
+            m.move_direction = WalkDirection::None;
+            m.trying_to_sprint = false;
+        }
+        if let Some(mut j) = e.get_mut::<azalea_entity::Jumping>() {
+            j.0 = false;
+        }
+        // after any walk the path sent that isn't handled yet
+        if world.contains_resource::<bevy_ecs::message::Messages<StartWalkEvent>>() {
+            world.write_message(StartWalkEvent {
+                entity,
+                direction: WalkDirection::None,
+            });
+        }
+    }
+    active
 }
 
 pub fn stop_pathfinding_on_world_change(

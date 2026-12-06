@@ -11,7 +11,9 @@ use azalea_client::{
 };
 use azalea_core::{position::Vec3, tick::GameTick};
 use azalea_entity::{Physics, Position, inventory::Inventory};
-use azalea_physics::{PhysicsSystems, get_block_pos_below_that_affects_movement};
+use azalea_physics::{
+    PhysicsSystems, client_movement::ClientMovementState, get_block_pos_below_that_affects_movement,
+};
 use azalea_world::{WorldName, Worlds};
 use bevy_app::{App, Plugin};
 use bevy_ecs::prelude::*;
@@ -32,7 +34,7 @@ use crate::{
         debug::debug_render_path_with_particles,
         execute::simulation::SimulatingPathState,
         moves::{ExecuteCtx, IsReachedCtx},
-        player_pos_to_block_pos,
+        player_pos_to_block_pos, release_walk,
     },
 };
 
@@ -267,6 +269,9 @@ pub fn timeout_movement(
         Option<&mut SimulatingPathState>,
     )>,
     worlds: Res<Worlds>,
+    mut walk_events: MessageWriter<StartWalkEvent>,
+    mut movement: Query<&mut ClientMovementState>,
+    mut commands: Commands,
 ) {
     for (
         entity,
@@ -280,6 +285,20 @@ pub fn timeout_movement(
         simulating_path_state,
     ) in &mut query
     {
+        // with no goal (a stop waiting for the current move to end, or the
+        // goal reached) there is nothing to patch toward: a move that times
+        // out or goes off the path ends the path here. Patching used to
+        // drop the stop's empty queued path and plan along the old path,
+        // so a bot that couldn't move when it was stopped (frozen) walked
+        // on afterwards.
+        let stopping = pathfinder.goal.is_none() || pathfinder.opts.is_none();
+        let mut give_up = |executing_path: &mut ExecutingPath| {
+            debug!("pathfinder timeout with no goal, ending the path");
+            executing_path.path.clear();
+            executing_path.queued_path = None;
+            release_walk(entity, &mut movement, &mut walk_events);
+            commands.entity(entity).remove::<ExecutingPath>();
+        };
         if !executing_path.path.is_empty() {
             let (start, end) = if let Some(s) = &simulating_path_state
                 && let SimulatingPathState::Simulated(simulating_path_state) = &**s
@@ -313,6 +332,10 @@ pub fn timeout_movement(
                 if let Some(mut simulating_path_state) = simulating_path_state {
                     // don't keep executing the simulation
                     *simulating_path_state = SimulatingPathState::Fail;
+                }
+                if stopping {
+                    give_up(&mut executing_path);
+                    continue;
                 }
 
                 patch_path_from_timeout(
@@ -352,6 +375,10 @@ pub fn timeout_movement(
             && !pathfinder.is_calculating
             && !executing_path.path.is_empty()
         {
+            if stopping {
+                give_up(&mut executing_path);
+                continue;
+            }
             warn!("pathfinder timeout, trying to patch path");
 
             patch_path_from_timeout(
