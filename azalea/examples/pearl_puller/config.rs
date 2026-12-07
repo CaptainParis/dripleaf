@@ -12,7 +12,7 @@ use azalea_attach::{AttachPlugin, ClientAuth, RefreshMode, RefreshSettings};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::webhook::WebhookConfig;
+use crate::{supplies::SuppliesConfig, webhook::WebhookConfig};
 
 // no Debug: it would print API passwords
 #[derive(Deserialize)]
@@ -41,6 +41,14 @@ pub struct Config {
     pub attach: Option<AttachConfig>,
     /// URLs to POST events to. None by default.
     pub webhooks: Vec<WebhookConfig>,
+    /// Whispered to a player when their pearl is saved in a chamber. Empty
+    /// sends nothing.
+    pub saved_message: String,
+    /// Pearls the bot drops to a player after pulling their pearl, so they
+    /// can stash a new one. 0 drops none.
+    pub drop_pearls: u32,
+    /// Pearls and food: a barrel to restock from, and when to eat.
+    pub supplies: SuppliesConfig,
 }
 
 /// Where a vanilla 1.21.4 client can attach to the bot and take it over.
@@ -114,6 +122,9 @@ impl Default for Config {
             api: ApiConfig::default(),
             attach: None,
             webhooks: Vec::new(),
+            saved_message: "your pearl is saved".to_owned(),
+            drop_pearls: 1,
+            supplies: SuppliesConfig::default(),
         }
     }
 }
@@ -189,6 +200,24 @@ mod tests {
         assert_eq!(c.api.users[&Uuid::from_u128(1)], "pw");
         // disabled with no users is fine
         assert!(Config::parse(r#"{"api": {"enabled": false}}"#).is_ok());
+    }
+
+    #[test]
+    fn messages_drops_and_supplies() {
+        let c = Config::parse("{}").unwrap();
+        assert_eq!(c.saved_message, "your pearl is saved");
+        assert_eq!(c.drop_pearls, 1);
+        assert_eq!(c.supplies.barrel, None);
+        let c = Config::parse(
+            r#"{"saved_message": "", "drop_pearls": 0,
+                "supplies": {"barrel": [5, -49, 3], "keep_pearls": 8, "eat_below": 0}}"#,
+        )
+        .unwrap();
+        assert!(c.saved_message.is_empty());
+        assert_eq!(c.drop_pearls, 0);
+        assert_eq!(c.supplies.barrel, Some(BlockPos::new(5, -49, 3)));
+        assert_eq!((c.supplies.keep_pearls, c.supplies.eat_below), (8, 0));
+        assert!(Config::parse(r#"{"supplies": {"barell": [0, 0, 0]}}"#).is_err());
     }
 
     #[test]

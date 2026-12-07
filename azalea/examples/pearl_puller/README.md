@@ -41,7 +41,7 @@ queues the rest.
    who is standing nearby. If it can't see the thrower within about 2
    seconds, that pearl is never pullable.
 3. After about 5 seconds the chamber is registered to you and the bot
-   whispers `your pearl is saved at x y z`. A trapdoor with
+   whispers `saved_message` (`your pearl is saved` by default). A trapdoor with
    pearls from more than one person (or an unknown thrower) is ignored.
 
 Chambers are saved to `chambers.json`; the bot won't start if that file is
@@ -79,6 +79,15 @@ A JSON file, every field optional:
   "cooldown_s": 30,
   "queue_cap": 8,
   "chambers_file": "chambers.json",
+  "saved_message": "your pearl is saved",
+  "drop_pearls": 1,
+  "supplies": {
+    "barrel": [104, 64, -20],
+    "keep_pearls": 16,
+    "keep_food": 16,
+    "eat_below": 14,
+    "restock_every_s": 60
+  },
   "api": {
     "enabled": false,
     "bind": "127.0.0.1:8095",
@@ -98,6 +107,11 @@ A JSON file, every field optional:
   never gets a second click that would shut the trapdoor again. Server time
   only arrives every 20 ticks and counting starts at the first update after
   the ack, so a retry really comes 20 to 40 server ticks after the ack.
+- `saved_message`: whispered to a player when their pearl is saved in a
+  chamber; `""` sends nothing.
+- `drop_pearls`: pearls the bot drops to you after a pull, so you can
+  stash a new one right away; 0 drops none.
+- `supplies`: see [Supplies](#supplies).
 - `verify_ticks`: server ticks to wait for the pearl once the trapdoor
   flipped. Time is counted from the server's time updates, not the bot's
   clock. After 30 seconds the bot gives up and tells you it's stuck.
@@ -167,6 +181,25 @@ fails with `attached`, and new requests (whispers and `POST /pull`) get
 so whisper replies from that time (`busy`, `failed: attached`) are held, at
 most 8, and sent after the detach, one a second. `POST /detach` (any API
 user) disconnects the attached client and gives the bot back.
+
+## Supplies
+
+The bot carries pearls to drop after pulls and food to eat. With
+`supplies.barrel` set to a barrel (or chest) it can reach, it restocks when
+idle:
+
+- it walks to the barrel when it has fewer than `keep_pearls` pearls (only
+  if `drop_pearls` is above 0) or fewer than `keep_food` food items, takes
+  whole stacks until it has enough, and walks home. At most one trip every
+  `restock_every_s` seconds, so an empty barrel isn't visited over and over.
+- it eats when its food bar (0 to 20) is below `eat_below` (0 never eats).
+  It eats anything with food value except chorus fruit (it teleports),
+  rotten flesh, spider eyes, poisonous potatoes, pufferfish, suspicious stew
+  and golden apples.
+
+Restocking and eating only happen while no pull is queued or running and
+nobody is attached; an attach stops a trip where it is. Without a barrel
+the bot still drops and eats what it carries.
 
 ## Webhooks
 

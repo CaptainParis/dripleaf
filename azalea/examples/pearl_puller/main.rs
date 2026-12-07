@@ -10,6 +10,7 @@ mod detect;
 mod pull;
 mod registry;
 mod request;
+mod supplies;
 mod webhook;
 
 use std::{
@@ -64,6 +65,8 @@ struct Inner {
     was_attached: bool,
     /// Whispers held while a person is attached.
     outbox: Outbox,
+    /// No restock trip before this (an empty barrel isn't visited each tick).
+    next_restock: Option<std::time::Instant>,
 }
 
 /// Whisper `line` to `player` now, or after the detach if a person is
@@ -319,6 +322,62 @@ fn on_tick(bot: &Client, state: &State) {
         inner.busy = true;
         inner.running = Some(job.uuid);
         tokio::spawn(run_job(bot.clone(), state.clone(), job));
+    } else if !inner.busy && !active && inner.queue.is_empty() && tick.is_multiple_of(20) {
+        let cfg = &state.cfg.supplies;
+        let now = std::time::Instant::now();
+        if supplies::wants_to_eat(bot, cfg) {
+            inner.busy = true;
+            tokio::spawn(eat(bot.clone(), state.clone()));
+        } else if inner.next_restock.is_none_or(|t| now >= t)
+            && supplies::wants_restock(bot, cfg, state.cfg.drop_pearls)
+        {
+            inner.next_restock = Some(now + Duration::from_secs(cfg.restock_every_s));
+            inner.busy = true;
+            tokio::spawn(restock(bot.clone(), state.clone()));
+        }
+    }
+}
+
+async fn eat(bot: Client, state: State) {
+    let _busy = BusyGuard(state.inner.clone());
+    let ate = pull::before_attach(
+        supplies::eat(&bot),
+        attach_started(bot.clone(), state.clone()),
+    );
+    if ate.await == Some(false) {
+        println!("tried to eat, but the food bar didn't go up");
+    }
+}
+
+/// A trip to the supply barrel and back home, cut short by an attach.
+async fn restock(bot: Client, state: State) {
+    let _busy = BusyGuard(state.inner.clone());
+    let deadline = Instant::now() + JOB_DEADLINE;
+    let cfg = &state.cfg;
+    let want_pearls = if cfg.drop_pearls > 0 {
+        cfg.supplies.keep_pearls
+    } else {
+        0
+    };
+    let trip = async {
+        let got = supplies::restock(&bot, &cfg.supplies, want_pearls, cfg.reach, deadline).await;
+        match got {
+            Ok((pearls, food)) => println!("restocked: {pearls} pearls, {food} food"),
+            Err(why) => println!("restock failed: {why}"),
+        }
+        let home = state.inner.lock().home;
+        if let Some(home) = home
+            && !pull::goto_near(&bot, home, 1.5, deadline).await
+        {
+            println!("couldn't get back home to {home}");
+        }
+    };
+    if pull::before_attach(trip, attach_started(bot.clone(), state.clone()))
+        .await
+        .is_none()
+    {
+        bot.stop_pathfinding();
+        println!("a client attached: restock stopped");
     }
 }
 
@@ -361,18 +420,13 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
                     .tab_list()
                     .ok()
                     .and_then(|t| t.get(&owner).map(|p| p.profile.name.clone()));
+                println!("a pearl of {owner} is saved at {trapdoor}");
+                let message = &state.cfg.saved_message;
                 if let Some(name) = &owner_name
+                    && !message.is_empty()
                     && whitelisted(&state.cfg.whitelist, owner)
                 {
-                    let at = format!("{} {} {}", trapdoor.x, trapdoor.y, trapdoor.z);
-                    println!("{name}'s pearl is saved at {at}");
-                    whisper(
-                        bot,
-                        inner,
-                        attach_active(bot, state),
-                        name,
-                        &format!("your pearl is saved at {at}"),
-                    );
+                    whisper(bot, inner, attach_active(bot, state), name, message);
                 }
                 state.hooks.send(Hook::ChamberAdded {
                     owner,
@@ -645,6 +699,23 @@ async fn run_job(bot: Client, state: State, job: Job) {
         };
         if let Some(waiter) = inner.waiters.remove(&job.uuid) {
             let _ = waiter.send(outcome);
+        }
+    }
+    if outcome == Outcome::Pulled && state.cfg.drop_pearls > 0 {
+        // the owner arrives at the chamber, next to the bot
+        let drop = async {
+            bot.wait_ticks(20).await;
+            supplies::drop_pearls(&bot, job.uuid, state.cfg.drop_pearls).await
+        };
+        match pull::before_attach(drop, attach_started(bot.clone(), state.clone())).await {
+            Some(n) if n < state.cfg.drop_pearls => {
+                println!(
+                    "out of pearls: dropped {n} of {} for {}",
+                    state.cfg.drop_pearls, job.player
+                );
+            }
+            Some(n) => println!("dropped {n} pearls for {}", job.player),
+            None => {}
         }
     }
     let (home, more_jobs) = {
