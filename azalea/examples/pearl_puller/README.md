@@ -391,6 +391,139 @@ Sending never holds up the bot. Each URL gets its own queue of 64 events
 A 429 is retried after its `Retry-After` (at most 30 s), a 5xx or network
 error after 2 s, three tries in all; any other answer is final.
 
+## Installing on a VPS
+
+`vps/` has a setup program that turns the ZenithProxy pearl bots on a
+Linux VPS into Dripleaf pearl pullers (or adds new ones), and `dripleaf`,
+a small admin screen to watch and control them. One command, as root:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/CaptainParis/dripleaf/main/azalea/examples/pearl_puller/vps/install.sh | sudo sh
+```
+
+It asks a few questions (Enter takes the suggestion) and then, per bot:
+
+1. **Finds ZenithProxy** in `/root`, `/home`, `/opt`, `/srv` and Docker
+   containers of `ghcr.io/rfresh2/zenithproxy` (`--search DIR` for other
+   places): any folder whose `config.json` is ZenithProxy's. It shows how
+   each one runs: systemd, Docker, pm2, tmux, screen or a plain terminal,
+   and any `@reboot` cron line.
+2. **Takes over** from ZenithProxy's `config.json`:
+   - the account: `authentication.accountType` `offline` stays offline
+     (`authentication.username`), every other type becomes `"auth":
+     "microsoft"`;
+   - the server (`client.server.address` and `port`);
+   - the whitelist (`server.extra.whitelist.whitelist[].uuid`, if enabled;
+     it asks first);
+   - the pearl loader's pearls (`client.extra.pearlLoader.pearls`, each
+     `{id, x, y, z}`): `id` is looked up as a player name (ZenithProxy's own
+     player lists, the offline-mode UUID for offline accounts, else
+     Mojang), `Name-label` becomes that player's chamber with that label.
+     They're written to `chambers.json` as imported chambers (see [Setting
+     up a chamber](#setting-up-a-chamber)) that the bot claims when it sees
+     the pearl. ZenithProxy stores the block it clicks, so a pearl behind a
+     lever or button is dropped once the bot sees it isn't a trapdoor;
+   - any Discord webhook URL anywhere in the config or the container's
+     environment (ZenithProxy itself has none, so it asks for one), as
+     `{"format": "discord"}` webhooks;
+   - the home: ZenithProxy saves none, so it offers a waypoint called home,
+     stash, base or similar, or else where the bot logs in.
+   Every generated config has `chat.public_commands: false` and whispers
+   all answers (`reply_to` and `notify_to` `"whisper"`), the API on
+   `127.0.0.1` from port 8095 up with a random `admin_password`.
+3. **Backs up** ZenithProxy's settings (everything but its program, logs and
+   replays) to `/opt/dripleaf/backups/`, once.
+4. **Signs in** a Microsoft account (`pearl_puller --login`): it shows a link
+   and waits while you sign in on any device. This happens before
+   ZenithProxy stops, so the account is offline for seconds only.
+5. **Stops ZenithProxy and keeps it stopped**: `systemctl disable --now`,
+   `docker update --restart=no` and `docker stop`, `pm2 stop` and `pm2 save`,
+   the `@reboot` cron line commented out (the crontab is backed up first),
+   and SIGTERM (then SIGKILL after 30 s) to ZenithProxy's own processes. It
+   never closes tmux or screen sessions, SSH logins or shells, and never
+   deletes or edits anything in ZenithProxy's folder.
+6. **Starts the bot** as `dripleaf-NAME.service` (user `dripleaf`,
+   `Restart=always`, its folder the only writable one), and checks it gets
+   online.
+
+The program comes from the latest GitHub release
+(`pearl_puller-ARCH-linux.tar.gz` with a `.sha256`, built by
+`.github/workflows/pearl-puller-release.yml` on a `pearl-puller-v*` tag).
+Without one it installs Rust (rustup, in `/opt/dripleaf/rust`) and builds
+it, with temporary swap space on servers under 4 GB. Everything lives in
+`/opt/dripleaf`: `bin/`, `bots/NAME/` (config, chambers, Microsoft token),
+`backups/`, `state.json`.
+
+It's safe to stop and run again: each step checks what's done (backups have
+a `.complete` marker, existing configs are kept, imported chambers aren't
+added twice) and an interrupted run carries on with the same bot names. A
+ZenithProxy that's running again after the move is offered to be stopped.
+
+```sh
+sudo dripleaf-setup                # find ZenithProxy bots and move them
+sudo dripleaf-setup --add          # a new bot, from a few questions
+sudo dripleaf-setup --login NAME   # sign a bot in to Microsoft again
+sudo dripleaf-setup --update       # the newest program (asks to restart bots)
+dripleaf-setup --dry-run --yes     # show everything it would do, change nothing
+```
+
+Going back: stop the bot (`sudo dripleaf`, then `x`) and start ZenithProxy
+the way you did before; its folder is as it was.
+
+To try it without a VPS, `vps/tests/fake_zenith.py DIR` makes a fake server
+with two ZenithProxy installs (one offline with a whitelist, pearls, a
+waypoint and an `@reboot` line; one Microsoft with a webhook and a systemd
+unit), and `--root DIR` runs the setup inside it: files go under `DIR`, and
+system commands (`systemctl`, `kill`, `docker`, `useradd`) are only
+printed.
+
+```sh
+python3 vps/tests/fake_zenith.py /tmp/fakevps
+python3 vps/dripleaf_setup.py --root /tmp/fakevps --dry-run --yes --no-network
+python3 vps/dripleaf_setup.py --root /tmp/fakevps --yes --no-network --binary path/to/pearl_puller
+```
+
+## The admin screen
+
+```text
+ dripleaf 2/3 online                                          21:31:10
+──────────────────────────────────────────────────────────────────────
+   BOT            STATE     QUEUE CHMBR PEARLS  FOOD  LAST PULL
+   stevebot       ○ stopped     -     -      -     -
+ > zenbot         ● online      0     1     16    16  pulled Alice 2m ago
+   testworld      ● online      0     0      -     -  no pulls yet (limited view)
+──────────────────────────────────────────────────────────────────────
+ s start  x stop  r restart  l logs  e edit  t texts  m sign in  a add bot  q quit
+```
+
+`sudo dripleaf` shows every bot in `/opt/dripleaf/bots`, refreshed every 2
+seconds: its state (online, joining, starting, stopped, crashed, attached,
+or sign-in when a Microsoft login needs renewing), queue, chambers, pearls
+and food it carries, and the last pull or failure. The numbers come from the
+bot's API with the admin login (`GET /status`, `GET /chambers`); a bot
+without `admin_password` is read with its first player login (fewer
+numbers). The state comes from systemd.
+
+Keys, all shown at the bottom: arrows (or `j`/`k`, or `1`-`9`) pick a bot;
+`s` start, `x` stop (asks first), `r` restart; `l` its log (`journalctl -f`,
+Ctrl+C goes back); `e` its config in your editor (`$EDITOR`, else nano),
+checked with `pearl_puller --check` before it's saved, then it offers a
+restart; `t` everything the bot says (`chat.messages`), one line at a
+time; `m` Microsoft sign-in; `a` add a bot; `q` quit.
+
+Narrower than 72 columns, each bot takes two lines (`q0 c1 p16 f16`) and the
+keys wrap, so it fits a phone in Termux (40 columns). `dripleaf --once`
+prints the same as plain text.
+
+**Why Python and curses:** both programs are Python 3.8+ with only the
+standard library. Python 3 is already on nearly every VPS image (the
+installer adds it if not) and in Termux (`pkg install python`), and curses
+comes with it, so there's nothing to compile, no pip and no packages to
+keep in sync: the install is two files. A Rust or Go TUI would need a
+build or a download per architecture for something that only draws text,
+and a shell script couldn't parse ZenithProxy's JSON or draw a live screen
+reliably.
+
 ## Combat hooks
 
 `combat.rs` has a `Combat` trait the bot asks before walking, before each

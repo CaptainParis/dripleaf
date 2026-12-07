@@ -1,0 +1,1445 @@
+#!/usr/bin/env python3
+"""Dripleaf pearl puller setup.
+
+Turns the ZenithProxy pearl bots on this server into Dripleaf pearl pullers,
+or adds a new pearl puller. Safe to run again: it picks up where it stopped
+and never deletes anything of ZenithProxy's.
+
+    sudo dripleaf-setup              find ZenithProxy bots and move them over
+    sudo dripleaf-setup --add        add a new bot
+    sudo dripleaf-setup --login NAME sign a bot in to Microsoft again
+    sudo dripleaf-setup --update     get the newest pearl puller program
+    dripleaf-setup --dry-run         only show what would happen
+
+Python 3.8+, standard library only.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+VERSION = "1"
+NIL_UUID = "00000000-0000-0000-0000-000000000000"
+FIRST_API_PORT = 8095
+RESERVED_PORTS = set(range(25600, 25608))
+SHELLS = {"bash", "sh", "dash", "zsh", "fish", "ksh", "tcsh", "csh", "ash"}
+# never stopped, even when working in a ZenithProxy folder: closing these
+# would close other people's terminals and sessions
+KEEP = ("tmux", "screen", "SCREEN", "sshd", "systemd", "login", "su", "sudo", "PM2",
+        "containerd", "dockerd", "docker", "cron", "crond", "init", "mosh-server")
+DISCORD_HOOK = re.compile(
+    r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_\-]+")
+MC_NAME = re.compile(r"^[A-Za-z0-9_]{1,16}$")
+WEBHOOK_EVENTS = ["connected", "disconnected", "pull_done", "pull_failed",
+                  "chamber_added", "chamber_forgotten"]
+
+# ------------------------------------------------------------------ output
+
+COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+
+def _c(code, text):
+    return "\033[%sm%s\033[0m" % (code, text) if COLOR else text
+
+
+def say(text=""):
+    print(text, flush=True)
+
+
+def step(text):
+    say("")
+    say(_c("1;36", "== " + text))
+
+
+def good(text):
+    say(_c("32", "  ok  ") + text)
+
+
+def note(text):
+    say(_c("33", "  !   ") + text)
+
+
+def info(text):
+    say("      " + text)
+
+
+class Stop(Exception):
+    """A problem the admin has to fix: what went wrong and what to do."""
+
+    def __init__(self, problem, fix):
+        super().__init__(problem)
+        self.problem, self.fix = problem, fix
+
+
+# ------------------------------------------------------------------ context
+
+
+class Ctx:
+    """Where things go and whether we may change them.
+
+    `root` puts every path under a test folder and turns every system
+    command into a printed line (test mode). `dry` changes nothing at all.
+    """
+
+    def __init__(self, args):
+        self.root = os.path.abspath(args.root) if args.root else ""
+        self.dry = args.dry_run
+        self.yes = args.yes
+        self.network = not args.no_network
+        self.search = [os.path.realpath(d) for d in args.search]
+        self.repo = args.repo
+        self.ref = args.ref
+        self.opt = self.p("/opt/dripleaf")
+        self.state_file = os.path.join(self.opt, "state.json")
+        self.state = load_json(self.state_file, {"bots": {}, "zenith": {}})
+        self.self_pids = ancestors(os.getpid())
+
+    def p(self, path):
+        return self.root + path if self.root else path
+
+    @property
+    def test(self):
+        return bool(self.root)
+
+    def real(self, path):
+        """A path as the system sees it (without the test folder)."""
+        return path[len(self.root):] if self.root and inside(path, self.root) else path
+
+    def bot_dir(self, name):
+        return os.path.join(self.opt, "bots", name)
+
+    def save_state(self):
+        if not self.dry:
+            write_json(self.state_file, self.state, mode=0o600)
+
+    def change(self, cmd, **kw):
+        """Run a command that changes the system (printed only in a test or
+        dry run). Returns the CompletedProcess or None."""
+        if self.dry or self.test:
+            info(_c("2", "(%s) would run: %s" % ("dry run" if self.dry else "test mode",
+                                                  " ".join(shlex.quote(c) for c in cmd))))
+            return None
+        return subprocess.run(cmd, **kw)
+
+    def look(self, cmd):
+        """Run a read-only command; its output, or None if it isn't there or
+        failed. Not run in test mode (it would look at the real system)."""
+        if self.test or not shutil.which(cmd[0]):
+            return None
+        try:
+            r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               universal_newlines=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return r.stdout if r.returncode == 0 else None
+
+
+# ------------------------------------------------------------------ files
+
+
+def load_json(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, data, mode=0o644):
+    write_text(path, json.dumps(data, indent=2) + "\n", mode)
+
+
+def write_text(path, text, mode=0o644):
+    """Write atomically: a crash leaves the old file or the new one."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def slug(text):
+    s = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return s[:32] or "bot"
+
+
+# ------------------------------------------------------------------ questions
+
+
+def ask(ctx, question, default=""):
+    if ctx.yes:
+        return default
+    hint = " [%s]" % default if default else ""
+    try:
+        answer = input(_c("1", "  ?   ") + question + hint + " ").strip()
+    except EOFError:
+        raise Stop("I couldn't read your answer (no keyboard input).",
+                   "run this in a normal terminal, or add --yes to take every "
+                   "suggested answer.") from None
+    return answer or default
+
+
+def ask_yes(ctx, question, default=True):
+    while True:
+        a = ask(ctx, question + (" (Y/n)" if default else " (y/N)"), "").lower()
+        if not a:
+            return default
+        if a in ("y", "yes"):
+            return True
+        if a in ("n", "no"):
+            return False
+        info("Please type y for yes or n for no.")
+
+
+def ask_pos(ctx, question, default=None):
+    d = " ".join(str(v) for v in default) if default else ""
+    while True:
+        a = ask(ctx, question, d)
+        if not a or a.lower() in ("none", "spawn"):
+            return None
+        nums = re.findall(r"-?\d+", a)
+        if len(nums) == 3:
+            return [int(n) for n in nums]
+        info("Please type three numbers like: 100 64 -20 (or just press Enter).")
+
+
+# ------------------------------------------------------------------ processes
+
+
+def proc_info(pid):
+    try:
+        with open("/proc/%s/stat" % pid) as f:
+            stat = f.read()
+        comm = stat[stat.index("(") + 1:stat.rindex(")")]
+        ppid = int(stat[stat.rindex(")") + 2:].split()[1])
+        with open("/proc/%s/cmdline" % pid, "rb") as f:
+            cmd = [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+        try:
+            cwd = os.readlink("/proc/%s/cwd" % pid)
+        except OSError:
+            cwd = ""
+        try:
+            with open("/proc/%s/cgroup" % pid) as f:
+                cgroup = f.read()
+        except OSError:
+            cgroup = ""
+        return {"pid": int(pid), "ppid": ppid, "comm": comm, "cmd": cmd, "cwd": cwd,
+                "cgroup": cgroup}
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def all_procs():
+    out = {}
+    for pid in os.listdir("/proc"):
+        if pid.isdigit():
+            p = proc_info(pid)
+            if p:
+                out[p["pid"]] = p
+    return out
+
+
+def ancestors(pid, procs=None):
+    seen = []
+    while pid and pid not in seen and len(seen) < 64:
+        seen.append(pid)
+        p = (procs or {}).get(pid) or proc_info(pid)
+        if not p:
+            break
+        pid = p["ppid"]
+    return seen
+
+
+def inside(path, folder):
+    return path == folder or path.startswith(folder.rstrip("/") + "/")
+
+
+def zenith_procs(folder, procs, skip):
+    """Processes that belong to the ZenithProxy in `folder`: anything working
+    in it or started from it. An interactive shell that's only sitting in
+    the folder isn't one (closing it would just close someone's terminal)."""
+    found = []
+    for p in procs.values():
+        if p["pid"] in skip or p["comm"].startswith(KEEP):
+            continue
+        mine = inside(p["cwd"], folder) or any(inside(a, folder) for a in p["cmd"])
+        if not mine:
+            continue
+        if p["comm"] in SHELLS and not any(
+                not a.startswith("-") for a in p["cmd"][1:]):
+            continue
+        found.append(p)
+    return found
+
+
+def manager_of(p, procs):
+    """How a process was started: systemd, docker, pm2, tmux, screen, or a
+    plain terminal / nohup."""
+    m = re.search(r"/([^/\n]+)\.service", p["cgroup"])
+    if m and not m.group(1).startswith(("user@", "session-")):
+        return ("systemd", m.group(1) + ".service")
+    for pid in ancestors(p["pid"], procs)[1:]:
+        a = procs.get(pid)
+        if not a:
+            continue
+        cmd = " ".join(a["cmd"])
+        if a["comm"].startswith("tmux"):
+            return ("tmux", "")
+        if a["comm"].lower().startswith("screen"):
+            m = re.search(r"-S\s*(\S+)", cmd)
+            return ("screen", m.group(1) if m else "")
+        if "PM2" in cmd or "pm2" in a["comm"].lower():
+            return ("pm2", "")
+        if a["comm"].startswith("containerd-shim"):
+            return ("docker", "")
+    return ("terminal", "")
+
+
+# ------------------------------------------------------------------ zenith
+
+
+def is_zenith(folder):
+    cfg = load_json(os.path.join(folder, "config.json"))
+    if not isinstance(cfg, dict):
+        return False
+    markers = ("launch_config.json", "launcher", "launch", "launcher-py.zip", "launch.sh",
+               "mc_auth_cache.json")
+    has_marker = any(os.path.exists(os.path.join(folder, m)) for m in markers)
+    has_shape = "authentication" in cfg or ("client" in cfg and "server" in cfg)
+    return has_shape and (has_marker or "authentication" in cfg)
+
+
+def find_zenith_folders(ctx):
+    roots = [ctx.p(r) for r in ("/root", "/home", "/opt", "/srv", "/var/lib/docker/volumes")]
+    found = []
+    for top in roots:
+        if not os.path.isdir(top):
+            continue
+        base_depth = top.rstrip("/").count("/")
+        for dirpath, dirnames, filenames in os.walk(top):
+            if inside(dirpath, ctx.opt):
+                dirnames[:] = []
+                continue
+            depth = dirpath.count("/") - base_depth
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")
+                           and d not in ("node_modules", "log", "logs", "replays", "maps",
+                                         "plugins", "launcher", "proc", "sys")]
+            if depth >= 4:
+                dirnames[:] = []
+            if "config.json" in filenames and is_zenith(dirpath):
+                found.append(os.path.realpath(dirpath))
+                dirnames[:] = []
+    found += [d for d in ctx.search if os.path.isdir(d) and is_zenith(d)]
+    return sorted(set(found))
+
+
+def docker_zeniths(ctx):
+    """ZenithProxy containers: {host folder: container info}."""
+    out = {}
+    listing = ctx.look(["docker", "ps", "-a", "--format", "{{.ID}}\t{{.Image}}\t{{.Names}}"])
+    for line in (listing or "").splitlines():
+        parts = line.split("\t")
+        if len(parts) != 3 or "zenith" not in parts[1].lower():
+            continue
+        raw = ctx.look(["docker", "inspect", parts[0]])
+        try:
+            data = json.loads(raw)[0]
+        except (TypeError, ValueError, IndexError):
+            continue
+        source = None
+        for m in data.get("Mounts", []):
+            if m.get("Destination", "").rstrip("/") == "/opt/ZenithProxy":
+                source = m.get("Source")
+        if not source:
+            continue
+        out[os.path.realpath(source)] = {
+            "container": parts[2],
+            "running": data.get("State", {}).get("Running", False),
+            "restart": data.get("HostConfig", {}).get("RestartPolicy", {}).get("Name", ""),
+            "env": data.get("Config", {}).get("Env", []) or [],
+        }
+    return out
+
+
+def unit_files_for(ctx, folder):
+    """systemd units that start the ZenithProxy in `folder`."""
+    out = []
+    for d in ("/etc/systemd/system", "/lib/systemd/system", "/usr/lib/systemd/system"):
+        d = ctx.p(d)
+        if not os.path.isdir(d):
+            continue
+        for name in sorted(os.listdir(d)):
+            path = os.path.join(d, name)
+            if not name.endswith(".service") or name.startswith("dripleaf-") \
+                    or not os.path.isfile(path):
+                continue
+            try:
+                text = open(path).read()
+            except OSError:
+                continue
+            for line in text.splitlines():
+                key, _, value = line.partition("=")
+                if key.strip() in ("WorkingDirectory", "ExecStart") and \
+                        any(inside(w, ctx.real(folder)) for w in value.split()):
+                    out.append(name)
+                    break
+    return sorted(set(out))
+
+
+def cron_files(ctx):
+    files = [ctx.p("/etc/crontab")]
+    for d in ("/etc/cron.d", "/var/spool/cron/crontabs", "/var/spool/cron"):
+        d = ctx.p(d)
+        if os.path.isdir(d):
+            files += [os.path.join(d, f) for f in sorted(os.listdir(d))
+                      if os.path.isfile(os.path.join(d, f))]
+    return files
+
+
+def cron_lines_for(ctx, folder):
+    """(file, line) for every active cron line that mentions the folder."""
+    out = []
+    for path in cron_files(ctx):
+        try:
+            lines = open(path).read().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            if not line.lstrip().startswith("#") and ctx.real(folder) in line:
+                out.append((path, line))
+    return out
+
+
+def player_entries(node, out):
+    """Every {username, uuid} pair anywhere in ZenithProxy's config
+    (whitelist, friends, spectators...): name -> UUID."""
+    if isinstance(node, dict):
+        name, u = node.get("username"), node.get("uuid")
+        if isinstance(name, str) and isinstance(u, str):
+            out.setdefault(name.lower(), u)
+        for v in node.values():
+            player_entries(v, out)
+    elif isinstance(node, list):
+        for v in node:
+            player_entries(v, out)
+    return out
+
+
+def dig(cfg, *keys, default=None):
+    for k in keys:
+        if not isinstance(cfg, dict) or k not in cfg:
+            return default
+        cfg = cfg[k]
+    return cfg
+
+
+def read_zenith(folder, docker=None):
+    """What we take over from one ZenithProxy install."""
+    cfg = load_json(os.path.join(folder, "config.json"), {})
+    auth = cfg.get("authentication", {}) if isinstance(cfg.get("authentication"), dict) else {}
+    kind = str(auth.get("accountType", "device_code")).lower()
+    username = auth.get("username") or "Unknown"
+    email = auth.get("email") or ""
+    address = dig(cfg, "client", "server", "address", default="2b2t.org")
+    port = dig(cfg, "client", "server", "port", default=25565)
+    server = address if int(port or 25565) == 25565 else "%s:%s" % (address, port)
+    wl = dig(cfg, "server", "extra", "whitelist", default={}) or {}
+    whitelist = []
+    if wl.get("enable", True):
+        for e in wl.get("whitelist", []) or []:
+            if isinstance(e, dict) and e.get("uuid"):
+                whitelist.append({"name": e.get("username", "?"), "uuid": e["uuid"]})
+    pearls = []
+    for p in dig(cfg, "client", "extra", "pearlLoader", "pearls", default=[]) or []:
+        if isinstance(p, dict) and all(isinstance(p.get(k), int) for k in "xyz"):
+            pearls.append({"id": str(p.get("id", "")), "pos": [p["x"], p["y"], p["z"]]})
+    waypoints = [w for w in dig(cfg, "client", "extra", "waypoints", "waypoints", default=[]) or []
+                 if isinstance(w, dict)]
+    hooks = set(DISCORD_HOOK.findall(json.dumps(cfg)))
+    for e in (docker or {}).get("env", []):
+        hooks.update(DISCORD_HOOK.findall(e))
+    return {
+        "folder": folder,
+        "offline": kind == "offline",
+        "kind": kind,
+        "username": username,
+        "email": email if email and email != "not@set.com" else "",
+        "server": server,
+        "whitelist": whitelist,
+        "names": player_entries(cfg, {}),
+        "pearls": pearls,
+        "waypoints": waypoints,
+        "webhooks": sorted(hooks),
+        "discord_bot": bool(dig(cfg, "discord", "enable", default=False)),
+    }
+
+
+def offline_uuid(name):
+    """The UUID an offline-mode server gives a name (Java's
+    UUID.nameUUIDFromBytes("OfflinePlayer:" + name))."""
+    digest = bytearray(hashlib.md5(("OfflinePlayer:" + name).encode()).digest())
+    digest[6] = (digest[6] & 0x0F) | 0x30
+    digest[8] = (digest[8] & 0x3F) | 0x80
+    return str(uuid.UUID(bytes=bytes(digest)))
+
+
+def mojang_uuid(ctx, name):
+    if not ctx.network or not MC_NAME.match(name):
+        return None
+    url = "https://api.mojang.com/users/profiles/minecraft/" + name
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "dripleaf-setup"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            data = json.loads(r.read().decode())
+        return str(uuid.UUID(data["id"]))
+    except (urllib.error.URLError, ValueError, KeyError, OSError):
+        return None
+
+
+def resolve_player(ctx, name, names, offline):
+    """A player name to a UUID: from ZenithProxy's own lists, then the
+    offline-mode formula (offline servers) or Mojang."""
+    if name.lower() in names:
+        return names[name.lower()]
+    if not MC_NAME.match(name):
+        return None
+    if offline:
+        return offline_uuid(name)
+    return mojang_uuid(ctx, name)
+
+
+def import_pearls(ctx, z):
+    """ZenithProxy pearl loader entries to imported chambers. Returns
+    (chambers, skipped ids)."""
+    chambers, skipped = [], []
+    for p in z["pearls"]:
+        pid = p["id"].strip()
+        owner, label = resolve_player(ctx, pid, z["names"], z["offline"]), None
+        if not owner:
+            # "Steve-base", "Steve base": a name and a label
+            m = re.match(r"^([A-Za-z0-9_]{1,16})[\s\-:/.]+([A-Za-z0-9_\-]{1,32})$", pid)
+            if m:
+                owner = resolve_player(ctx, m.group(1), z["names"], z["offline"])
+                label = m.group(2) if owner else None
+        if not owner:
+            skipped.append(pid)
+            continue
+        chambers.append({
+            "pos": p["pos"], "trapdoor": p["pos"], "owner": owner, "pearl_uuid": NIL_UUID,
+            "label": label, "seen_at": int(time.time()),
+        })
+    return chambers, skipped
+
+
+# ------------------------------------------------------------------ configs
+
+
+def used_ports(ctx):
+    ports = set(RESERVED_PORTS)
+    bots = os.path.join(ctx.opt, "bots")
+    if os.path.isdir(bots):
+        for name in os.listdir(bots):
+            bind = dig(load_json(os.path.join(bots, name, "config.json"), {}), "api", "bind")
+            if isinstance(bind, str) and ":" in bind:
+                ports.add(int(bind.rsplit(":", 1)[1]))
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            for line in open(table).read().splitlines()[1:]:
+                f = line.split()
+                if f[3] == "0A":  # listening
+                    ports.add(int(f[1].rsplit(":", 1)[1], 16))
+        except (OSError, IndexError, ValueError):
+            pass
+    return ports
+
+
+def next_port(ctx, taken):
+    port = FIRST_API_PORT
+    while port in taken:
+        port += 1
+    taken.add(port)
+    return port
+
+
+def make_config(plan, port):
+    cfg = {
+        "server": plan["server"],
+        "account": plan["account"],
+        "auth": "offline" if plan["offline"] else "microsoft",
+        "auth_cache": "azalea-auth.json",
+    }
+    if plan.get("home"):
+        cfg["home"] = plan["home"]
+    cfg["whitelist"] = plan.get("whitelist", [])
+    cfg["chambers_file"] = "chambers.json"
+    cfg["api"] = {
+        "enabled": True,
+        "bind": "127.0.0.1:%d" % port,
+        "users": {},
+        "admin_password": secrets.token_urlsafe(24),
+    }
+    cfg["webhooks"] = [{"url": u, "format": "discord", "events": WEBHOOK_EVENTS}
+                       for u in plan.get("webhooks", [])]
+    # live servers: commands by whisper only, answers by whisper only
+    cfg["chat"] = {"public_commands": False, "reply_to": "whisper", "notify_to": "whisper"}
+    return cfg
+
+
+def masked(cfg):
+    c = json.loads(json.dumps(cfg))
+    if c.get("api", {}).get("admin_password"):
+        c["api"]["admin_password"] = "(random, hidden)"
+    for h in c.get("webhooks", []):
+        h["url"] = h["url"][:48] + "...(hidden)"
+    return c
+
+
+def unit_text(ctx, name):
+    d = "/opt/dripleaf"
+    return """[Unit]
+Description=Dripleaf pearl puller ({name})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=dripleaf
+Group=dripleaf
+WorkingDirectory={d}/bots/{name}
+ExecStart={d}/bin/pearl_puller config.json
+Environment=RUST_LOG=warn
+Restart=always
+RestartSec=15
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths={d}/bots/{name}
+
+[Install]
+WantedBy=multi-user.target
+""".format(name=name, d=d)
+
+
+# ------------------------------------------------------------------ program
+
+
+def arch():
+    m = platform.machine().lower()
+    return {"amd64": "x86_64", "arm64": "aarch64"}.get(m, m)
+
+
+def binary(ctx):
+    return os.path.join(ctx.opt, "bin", "pearl_puller")
+
+
+def check_config(ctx, folder):
+    """Ask the program itself whether the config is right."""
+    if ctx.dry or not os.path.exists(binary(ctx)):
+        return True
+    r = subprocess.run([binary(ctx), "config.json", "--check"], cwd=folder,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       universal_newlines=True)
+    if r.returncode != 0:
+        raise Stop("the settings for %s aren't valid: %s" % (os.path.basename(folder),
+                                                             r.stdout.strip()),
+                   "fix %s/config.json (or delete it to have it made again), "
+                   "then run sudo dripleaf-setup again." % folder)
+    return True
+
+
+def download_release(ctx):
+    """The ready-made program from the GitHub release, or None."""
+    name = "pearl_puller-%s-linux.tar.gz" % arch()
+    url = "https://github.com/%s/releases/latest/download/%s" % (ctx.repo, name)
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "dripleaf-setup"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            data = r.read()
+        req = urllib.request.Request(url + ".sha256", headers={"User-Agent": "dripleaf-setup"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            want = r.read().decode().split()[0].lower()
+    except (urllib.error.URLError, OSError, IndexError):
+        return None
+    if hashlib.sha256(data).hexdigest() != want:
+        note("The download didn't match its checksum; building it here instead.")
+        return None
+    tmp = tempfile.mkdtemp(dir=ctx.opt)
+    archive = os.path.join(tmp, name)
+    with open(archive, "wb") as f:
+        f.write(data)
+    with tarfile.open(archive) as t:
+        member = next((m for m in t.getmembers()
+                       if m.isfile() and os.path.basename(m.name) == "pearl_puller"), None)
+        if member is None:
+            return None
+        member.name = "pearl_puller"
+        t.extract(member, tmp)
+    return os.path.join(tmp, "pearl_puller")
+
+
+def meminfo():
+    out = {}
+    try:
+        for line in open("/proc/meminfo"):
+            k, v = line.split(":")
+            out[k] = int(v.split()[0]) // 1024  # MiB
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def install_build_tools(ctx):
+    need = [t for t in ("git", "cc", "curl") if not shutil.which(t)]
+    if not need:
+        return
+    if not ask_yes(ctx, "I need to install a few build tools (%s). OK?" % ", ".join(need)):
+        raise Stop("the build tools aren't installed.",
+                   "install git, gcc and curl yourself, then run sudo dripleaf-setup again.")
+    if shutil.which("apt-get"):
+        env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+        cmds = [["apt-get", "update", "-qq"],
+                ["apt-get", "install", "-y", "-qq", "build-essential", "git", "curl",
+                 "pkg-config"]]
+    elif shutil.which("dnf"):
+        env, cmds = None, [["dnf", "install", "-y", "-q", "gcc", "make", "git", "curl"]]
+    elif shutil.which("yum"):
+        env, cmds = None, [["yum", "install", "-y", "-q", "gcc", "make", "git", "curl"]]
+    elif shutil.which("pacman"):
+        env, cmds = None, [["pacman", "-Sy", "--noconfirm", "base-devel", "git", "curl"]]
+    elif shutil.which("apk"):
+        env, cmds = None, [["apk", "add", "-q", "build-base", "git", "curl"]]
+    else:
+        raise Stop("I don't know how to install software on this system.",
+                   "install git, gcc and curl yourself, then run sudo dripleaf-setup again.")
+    for cmd in cmds:
+        r = ctx.change(cmd, env=env)
+        if r is not None and r.returncode != 0:
+            raise Stop("installing the build tools failed (%s)." % " ".join(cmd),
+                       "check your internet connection and that the system's package "
+                       "manager works, then run sudo dripleaf-setup again.")
+
+
+def build_from_source(ctx):
+    """rustup + cargo build, all inside /opt/dripleaf. Returns the program."""
+    install_build_tools(ctx)
+    rust = os.path.join(ctx.opt, "rust")
+    env = dict(os.environ, RUSTUP_HOME=os.path.join(rust, "rustup"),
+               CARGO_HOME=os.path.join(rust, "cargo"))
+    env.pop("RUSTUP_TOOLCHAIN", None)
+    env["PATH"] = os.path.join(rust, "cargo", "bin") + ":" + env.get("PATH", "")
+    logs = os.path.join(ctx.opt, "logs")
+    os.makedirs(logs, exist_ok=True)
+    log_path = os.path.join(logs, "build.log")
+    log = open(log_path, "a")
+
+    def run(cmd, what, cwd=None):
+        log.write("\n$ %s\n" % " ".join(cmd))
+        log.flush()
+        r = subprocess.run(cmd, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT)
+        if r.returncode != 0:
+            log.flush()
+            tail = open(log_path).read().splitlines()[-15:]
+            say("\n".join("      | " + line for line in tail))
+            raise Stop("%s failed." % what,
+                       "the last lines of the build log are above (full log: %s). "
+                       "Check the internet connection and free disk space (df -h), "
+                       "then run sudo dripleaf-setup again." % log_path)
+
+    if not os.path.exists(os.path.join(rust, "cargo", "bin", "cargo")):
+        info("Installing Rust (the language the pearl puller is written in)...")
+        script = os.path.join(rust, "rustup-init.sh")
+        os.makedirs(rust, exist_ok=True)
+        urllib.request.urlretrieve("https://sh.rustup.rs", script)
+        run(["sh", script, "-y", "--no-modify-path", "--profile", "minimal",
+             "--default-toolchain", "none"], "installing Rust")
+    src = os.path.join(ctx.opt, "src")
+    url = "https://github.com/%s.git" % ctx.repo
+    if os.path.isdir(os.path.join(src, ".git")):
+        info("Getting the newest source code...")
+        run(["git", "fetch", "--depth", "1", url, ctx.ref], "downloading the source code", src)
+        run(["git", "reset", "--hard", "FETCH_HEAD"], "updating the source code", src)
+    else:
+        info("Downloading the source code...")
+        run(["git", "clone", "--depth", "1", "--branch", ctx.ref, url, src],
+            "downloading the source code")
+    mem = meminfo()
+    total = mem.get("MemTotal", 0) + mem.get("SwapTotal", 0)
+    swap = None
+    if total and total < 4096:
+        note("This server has little memory (%d MB); building may run out of it." % total)
+        if ask_yes(ctx, "Add 4 GB of temporary swap space for the build (removed after)?"):
+            swap = os.path.join(ctx.opt, "build.swap")
+            for cmd in (["fallocate", "-l", "4G", swap], ["chmod", "600", swap],
+                        ["mkswap", swap], ["swapon", swap]):
+                if subprocess.run(cmd, stdout=log, stderr=log).returncode != 0:
+                    note("Couldn't add swap space; trying without it.")
+                    swap = None
+                    break
+    jobs = max(1, min(os.cpu_count() or 1, (mem.get("MemTotal", 2048) + 1023) // 2048))
+    env.update(CARGO_TARGET_DIR=os.path.join(ctx.opt, "build"),
+               CARGO_PROFILE_RELEASE_DEBUG="0", CARGO_PROFILE_RELEASE_STRIP="true")
+    info("Building the pearl puller. This takes 10 to 40 minutes on a small server;")
+    info("you can watch it with: tail -f %s" % log_path)
+    try:
+        run(["cargo", "build", "--release", "-j", str(jobs), "-p", "azalea",
+             "--example", "pearl_puller"], "building the pearl puller", src)
+    finally:
+        if swap:
+            subprocess.run(["swapoff", swap], stdout=log, stderr=log)
+            os.unlink(swap)
+    return os.path.join(ctx.opt, "build", "release", "examples", "pearl_puller")
+
+
+def ensure_program(ctx, args):
+    """Put the pearl puller program in /opt/dripleaf/bin. True if it changed."""
+    target = binary(ctx)
+    have = os.path.exists(target)
+    if have and not args.update and not args.binary:
+        good("The pearl puller program is installed (%s)." % ctx.state.get("program", "?"))
+        return False
+    step("Installing the pearl puller program")
+    if ctx.dry:
+        info("(dry run) would %s" % ("copy " + args.binary if args.binary else
+                                      "download it, or build it if there's no download"))
+        return False
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    source, label = None, None
+    if args.binary:
+        source, label = os.path.abspath(args.binary), "local file"
+    if not source and not args.from_source and ctx.network:
+        info("Downloading the ready-made program for %s..." % arch())
+        source = download_release(ctx)
+        label = "release download" if source else None
+        if not source:
+            info("There's no ready-made download for this server; building it here instead.")
+    if not source:
+        if ctx.test:
+            raise Stop("test mode can't build the program.",
+                       "pass --binary PATH with a built pearl_puller.")
+        source, label = build_from_source(ctx), "built from %s@%s" % (ctx.repo, ctx.ref)
+    shutil.copyfile(source, target + ".new")
+    os.chmod(target + ".new", 0o755)
+    os.replace(target + ".new", target)
+    ctx.state["program"] = label
+    ctx.save_state()
+    good("Installed the pearl puller program (%s)." % label)
+    return True
+
+
+def install_tools(ctx):
+    """dripleaf (the admin screen) and dripleaf-setup on the PATH."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    bindir = os.path.join(ctx.opt, "bin")
+    if ctx.dry:
+        return
+    os.makedirs(bindir, exist_ok=True)
+    for f in ("dripleaf_setup.py", "dripleaf_tui.py"):
+        src, dst = os.path.join(here, f), os.path.join(bindir, f)
+        if os.path.exists(src) and os.path.realpath(src) != os.path.realpath(dst):
+            shutil.copyfile(src, dst + ".new")
+            os.chmod(dst + ".new", 0o755)
+            os.replace(dst + ".new", dst)
+    links = ctx.p("/usr/local/bin")
+    os.makedirs(links, exist_ok=True)
+    for name, f in (("dripleaf", "dripleaf_tui.py"), ("dripleaf-setup", "dripleaf_setup.py")):
+        link = os.path.join(links, name)
+        target = os.path.join("/opt/dripleaf/bin", f) if not ctx.test else os.path.join(bindir, f)
+        if os.path.islink(link) or not os.path.exists(link):
+            if os.path.islink(link):
+                os.unlink(link)
+            os.symlink(target, link)
+
+
+def ensure_user(ctx):
+    if ctx.test or ctx.dry:
+        ctx.change(["useradd", "--system", "dripleaf"])
+        return
+    try:
+        import pwd
+        pwd.getpwnam("dripleaf")
+        return
+    except KeyError:
+        pass
+    nologin = shutil.which("nologin") or "/usr/sbin/nologin"
+    if shutil.which("useradd"):
+        cmd = ["useradd", "--system", "--user-group", "--home-dir", "/opt/dripleaf",
+               "--no-create-home", "--shell", nologin, "dripleaf"]
+    else:
+        subprocess.run(["addgroup", "-S", "dripleaf"])
+        cmd = ["adduser", "-S", "-D", "-H", "-h", "/opt/dripleaf", "-s", nologin,
+               "-G", "dripleaf", "dripleaf"]
+    if subprocess.run(cmd).returncode != 0:
+        raise Stop("I couldn't make the system user 'dripleaf' the bots run as.",
+                   "create it yourself (useradd --system dripleaf), then run this again.")
+
+
+def own(ctx, path):
+    if ctx.dry or ctx.test:
+        return
+    subprocess.run(["chown", "-R", "dripleaf:dripleaf", path])
+
+
+def systemctl(ctx, *args):
+    return ctx.change(["systemctl"] + list(args), stdout=subprocess.DEVNULL,
+                      stderr=subprocess.PIPE, universal_newlines=True)
+
+
+def service_active(ctx, name):
+    return (ctx.look(["systemctl", "is-active", "dripleaf-%s" % name]) or "").strip() == "active"
+
+
+# ------------------------------------------------------------------ steps
+
+
+def back_up(ctx, z, name):
+    """Copy ZenithProxy's settings (not its program, logs or replays) to
+    /opt/dripleaf/backups. Done once per install; the original stays."""
+    rec = ctx.state["zenith"].setdefault(z["folder"], {})
+    if rec.get("backup") and os.path.exists(os.path.join(rec["backup"], ".complete")):
+        good("Backup already made: %s" % rec["backup"])
+        return
+    dest = os.path.join(ctx.opt, "backups", "zenith-%s-%s" % (name, time.strftime("%Y%m%d-%H%M%S")))
+    if ctx.dry:
+        info("(dry run) would copy ZenithProxy's settings from %s to %s" % (z["folder"], dest))
+        return
+    skip = {"log", "logs", "replays", "maps", "launcher", "launch", "launcher-py.zip", ".lock"}
+    os.makedirs(dest, mode=0o700)
+    for entry in sorted(os.listdir(z["folder"])):
+        if entry in skip:
+            continue
+        src = os.path.join(z["folder"], entry)
+        if os.path.isdir(src) and not os.path.islink(src):
+            shutil.copytree(src, os.path.join(dest, entry), symlinks=True)
+        elif os.path.isfile(src):
+            shutil.copy2(src, os.path.join(dest, entry))
+    write_text(os.path.join(dest, "FROM.txt"),
+               "Copied from %s on %s.\nThe original folder was not changed.\n"
+               % (z["folder"], time.ctime()))
+    os.chmod(dest, 0o700)
+    open(os.path.join(dest, ".complete"), "w").close()
+    rec["backup"] = dest
+    ctx.save_state()
+    good("Backed up ZenithProxy's settings to %s" % dest)
+
+
+def stop_zenith(ctx, z, name, docker):
+    """Stop the ZenithProxy and keep it from starting again by itself.
+    Nothing is deleted; every file we edit is backed up first."""
+    rec = ctx.state["zenith"].setdefault(z["folder"], {})
+    folder = z["folder"]
+    backup = rec.get("backup") or os.path.join(ctx.opt, "backups")
+    if docker:
+        c = docker["container"]
+        ctx.change(["docker", "update", "--restart=no", c], stdout=subprocess.DEVNULL)
+        if docker["running"]:
+            info("Stopping the ZenithProxy container %s..." % c)
+            ctx.change(["docker", "stop", "-t", "30", c], stdout=subprocess.DEVNULL)
+    for unit in unit_files_for(ctx, folder):
+        info("Stopping and disabling the service %s..." % unit)
+        systemctl(ctx, "disable", "--now", unit)
+    for path, line in cron_lines_for(ctx, folder):
+        info("Turning off the automatic start in %s: %s" % (path, line.strip()))
+        if ctx.dry:
+            continue
+        saved = os.path.join(backup, "cron-" + ctx.real(path).strip("/").replace("/", "_"))
+        if not os.path.exists(saved):
+            shutil.copy2(path, saved)
+        text = open(path).read()
+        text = text.replace(line, "# turned off by dripleaf-setup: " + line, 1)
+        if ctx.test or not inside(path, "/var/spool/cron"):
+            write_text(path, text, mode=os.stat(path).st_mode & 0o777)
+        else:
+            user = os.path.basename(path)
+            subprocess.run(["crontab", "-u", user, "-"], input=text, universal_newlines=True)
+    procs = all_procs()
+    mine = zenith_procs(folder, procs, ctx.self_pids)
+    pm2 = [p for p in mine if manager_of(p, procs)[0] == "pm2"]
+    if pm2:
+        # pm2 would start it again: stop it in pm2 and save that
+        note("ZenithProxy in %s runs under pm2; stopping it there too." % folder)
+        try:
+            apps = json.loads(ctx.look(["pm2", "jlist"]) or "[]")
+        except ValueError:
+            apps = []
+        for app in apps:
+            if inside(app.get("pm2_env", {}).get("pm_cwd", ""), folder):
+                ctx.change(["pm2", "stop", str(app["name"])], stdout=subprocess.DEVNULL)
+                ctx.change(["pm2", "save"], stdout=subprocess.DEVNULL)
+    if mine:
+        info("Stopping ZenithProxy (%s)..." % ", ".join(
+            "%s %d" % (p["comm"], p["pid"]) for p in mine))
+        for p in mine:
+            ctx.change(["kill", "-TERM", str(p["pid"])])
+        if not ctx.dry and not ctx.test:
+            for _ in range(60):
+                if not zenith_procs(folder, all_procs(), ctx.self_pids):
+                    break
+                time.sleep(0.5)
+            left = zenith_procs(folder, all_procs(), ctx.self_pids)
+            for p in left:
+                os.kill(p["pid"], signal.SIGKILL)
+            time.sleep(1)
+            if zenith_procs(folder, all_procs(), ctx.self_pids):
+                raise Stop("ZenithProxy in %s keeps running." % folder,
+                           "stop it yourself (close its tmux/screen window or its service), "
+                           "then run sudo dripleaf-setup again.")
+    rec["stopped"] = True
+    ctx.save_state()
+    good("ZenithProxy in %s is stopped (its files are untouched)." % folder)
+
+
+def ms_login(ctx, name, expect=None):
+    """Sign a bot in to Microsoft: show the link and code, wait for it."""
+    folder = ctx.bot_dir(name)
+    if ctx.dry or ctx.test:
+        info("(%s) would ask you to sign in to Microsoft for %s"
+             % ("dry run" if ctx.dry else "test mode", name))
+        return
+    while True:
+        say("")
+        say(_c("1", "  Sign in for the bot '%s'%s:" % (
+            name, " (ZenithProxy used the account %s)" % expect if expect else "")))
+        proc = subprocess.Popen([binary(ctx), "config.json", "--login"], cwd=folder,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                universal_newlines=True, bufsize=1)
+        account = None
+        for raw in proc.stdout:
+            line = re.sub(r"\x1b\[[0-9;]*m", "", raw).strip()
+            m = re.search(r"Go to (\S+)", line)
+            if m:
+                say("    1. On your phone or computer, open this link:")
+                say("         " + _c("1;4", m.group(1)))
+                say("    2. Sign in with the Microsoft account that owns this bot's Minecraft.")
+                say("    Waiting for you (the link works for about 15 minutes)...")
+                continue
+            m = re.match(r"logged in as (\S+)", line)
+            if m:
+                account = m.group(1)
+            elif line:
+                info(line)
+        proc.wait()
+        own(ctx, folder)
+        if proc.returncode == 0 and account:
+            if expect and expect != "Unknown" and account.lower() != expect.lower():
+                note("You signed in as %s, but ZenithProxy used %s." % (account, expect))
+                if not ask_yes(ctx, "Use %s for this bot anyway?" % account, default=False):
+                    os.unlink(os.path.join(folder, "azalea-auth.json"))
+                    continue
+            good("Signed in as %s." % account)
+            return account
+        if not ask_yes(ctx, "Signing in didn't work. Try again?"):
+            raise Stop("the bot '%s' isn't signed in." % name,
+                       "run sudo dripleaf-setup --login %s when you're ready." % name)
+
+
+def logged_in(ctx, name, cfg):
+    if cfg.get("auth") != "microsoft":
+        return True
+    cache = load_json(os.path.join(ctx.bot_dir(name), cfg.get("auth_cache", "azalea-auth.json")))
+    return isinstance(cache, list) and any(
+        isinstance(e, dict) and e.get("cache_key") == cfg.get("account") for e in cache)
+
+
+def write_bot(ctx, name, plan, chambers, taken):
+    """The bot's folder, config and chambers. An existing config is kept
+    (it may have been edited); imported chambers are only added."""
+    folder = ctx.bot_dir(name)
+    cfg_path = os.path.join(folder, "config.json")
+    cfg = load_json(cfg_path)
+    added = 0
+    if cfg is not None:
+        good("Keeping the existing settings of %s (%s)." % (name, cfg_path))
+    else:
+        cfg = make_config(plan, next_port(ctx, taken))
+        if ctx.dry:
+            info("(dry run) would write %s:" % cfg_path)
+            for line in json.dumps(masked(cfg), indent=2).splitlines():
+                info("  " + line)
+        else:
+            write_json(cfg_path, cfg, mode=0o600)
+            good("Wrote the settings of %s." % name)
+    if chambers:
+        path = os.path.join(folder, cfg.get("chambers_file", "chambers.json"))
+        have = load_json(path, [])
+        if not isinstance(have, list):
+            raise Stop("%s is damaged." % path,
+                       "move it away (it holds the saved chambers) and run this again.")
+        known = {tuple(c.get("trapdoor", [])) for c in have}
+        new = [c for c in chambers if tuple(c["trapdoor"]) not in known]
+        if new:
+            if ctx.dry:
+                info("(dry run) would add %d imported chambers to %s" % (len(new), path))
+            else:
+                write_json(path, have + new, mode=0o600)
+                good("Imported %d saved pearls from ZenithProxy." % len(new))
+            added = len(new)
+    if not ctx.dry:
+        own(ctx, folder)
+        os.chmod(folder, 0o750)
+        check_config(ctx, folder)
+    return cfg, added
+
+
+def start_bot(ctx, name):
+    unit = ctx.p("/etc/systemd/system/dripleaf-%s.service" % name)
+    if ctx.dry:
+        info("(dry run) would write %s and start it" % unit)
+        return
+    write_text(unit, unit_text(ctx, name))
+    systemctl(ctx, "daemon-reload")
+    r = systemctl(ctx, "enable", "--now", "dripleaf-%s" % name)
+    if r is not None and r.returncode != 0:
+        raise Stop("the bot '%s' didn't start: %s" % (name, (r.stderr or "").strip()),
+                   "look at its log with: journalctl -u dripleaf-%s -n 50" % name)
+    good("The bot '%s' runs as the service dripleaf-%s and starts with the server." % (name, name))
+
+
+def wait_online(ctx, name, cfg, seconds=45):
+    if ctx.dry or ctx.test:
+        return
+    import base64
+    bind = cfg["api"]["bind"]
+    token = base64.b64encode(("admin:" + cfg["api"]["admin_password"]).encode()).decode()
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        try:
+            req = urllib.request.Request("http://%s/status" % bind,
+                                         headers={"Authorization": "Basic " + token})
+            with urllib.request.urlopen(req, timeout=3) as r:
+                if json.loads(r.read().decode()).get("connected"):
+                    good("The bot '%s' is online on %s." % (name, cfg["server"]))
+                    return
+        except (urllib.error.URLError, OSError, ValueError):
+            pass
+        time.sleep(2)
+    note("The bot '%s' started but isn't online yet; it keeps trying by itself." % name)
+    info("To see why: sudo dripleaf, then press L for its log.")
+
+
+# ------------------------------------------------------------------ flows
+
+
+def plan_zenith(ctx, z, names):
+    """Ask the questions for one ZenithProxy bot. Returns the plan."""
+    base = z["username"] if z["username"] != "Unknown" else os.path.basename(z["folder"])
+    name = slug(base)
+    n = 2
+    while name in names:
+        name, n = "%s-%d" % (slug(base), n), n + 1
+    say("")
+    say(_c("1", "  Bot '%s'  (from %s)" % (name, z["folder"])))
+    if z["offline"]:
+        account = z["username"]
+        info("Account: %s (offline, no sign-in needed)" % account)
+    else:
+        account = z["email"] or (z["username"] if z["username"] != "Unknown" else name)
+        info("Account: %s (Microsoft; you'll sign in once with a link)" % (
+            z["username"] if z["username"] != "Unknown" else "not known yet"))
+    info("Server: %s" % z["server"])
+    home = None
+    homes = [w for w in z["waypoints"] if re.search(r"home|stash|pearl|stasis|base|bot",
+                                                    str(w.get("id", "")), re.I)
+             and "overworld" in str(w.get("dimension", "overworld")).lower()]
+    default = [homes[0]["x"], homes[0]["y"], homes[0]["z"]] if homes else None
+    home = ask_pos(ctx, "Where should it stand between pulls? Type x y z, or press Enter "
+                        "for the spot where it logs in:", default)
+    whitelist = []
+    if z["whitelist"]:
+        shown = ", ".join(e["name"] for e in z["whitelist"][:8])
+        more = "" if len(z["whitelist"]) <= 8 else " and %d more" % (len(z["whitelist"]) - 8)
+        if ask_yes(ctx, "Only let ZenithProxy's whitelisted players use it (%s%s)?"
+                        % (shown, more)):
+            whitelist = sorted({e["uuid"] for e in z["whitelist"]})
+    else:
+        info("Everyone may use it (ZenithProxy had no whitelist); each player only "
+             "ever pulls their own pearls.")
+    webhooks = list(z["webhooks"])
+    if webhooks:
+        info("Discord notices: found %d Discord webhook link(s) in its settings; "
+             "they'll be used." % len(webhooks))
+    else:
+        hook = ask(ctx, "Paste a Discord webhook link to get notices in Discord "
+                        "(or press Enter to skip):", "")
+        while hook and not DISCORD_HOOK.fullmatch(hook):
+            info("That doesn't look like a Discord webhook link "
+                 "(https://discord.com/api/webhooks/...).")
+            hook = ask(ctx, "Paste it again, or press Enter to skip:", "")
+        if hook:
+            webhooks.append(hook)
+    chambers, skipped = import_pearls(ctx, z)
+    if z["pearls"]:
+        info("Saved pearls: %d of %d can be taken over." % (len(chambers), len(z["pearls"])))
+        if skipped:
+            note("Not taken over (not a player name I could look up): %s"
+                 % ", ".join(skipped[:10]))
+    return {"name": name, "folder": z["folder"], "offline": z["offline"], "account": account,
+            "expect": z["username"], "server": z["server"], "home": home,
+            "whitelist": whitelist, "webhooks": webhooks, "chambers": chambers}
+
+
+def convert(ctx, args):
+    step("Looking for ZenithProxy bots")
+    docker = docker_zeniths(ctx)
+    folders = sorted(set(find_zenith_folders(ctx)) | set(docker))
+    procs = all_procs()
+    done = {f: r for f, r in ctx.state["zenith"].items() if r.get("bot")}
+    if not folders:
+        say("")
+        info("I didn't find any ZenithProxy installs (I looked in /root, /home, /opt, /srv")
+        info("and in Docker). If yours is somewhere else, run:")
+        info("  sudo dripleaf-setup --search /path/to/the/folder")
+        info("To set up a new bot instead: sudo dripleaf-setup --add")
+        return
+    todo = []
+    for f in folders:
+        z = read_zenith(f, docker.get(f))
+        running = zenith_procs(f, procs, ctx.self_pids)
+        how = sorted({manager_of(p, procs)[0] for p in running})
+        if f in docker:
+            how = ["docker"] if docker[f]["running"] else []
+        units = unit_files_for(ctx, f)
+        state = ("running (%s)" % ", ".join(how)) if how else "not running"
+        if units:
+            state += "; service %s" % ", ".join(units)
+        if f in done:
+            bot = done[f]["bot"]
+            if how:
+                note("%s was moved to the Dripleaf bot '%s', but ZenithProxy is running "
+                     "again there." % (f, bot))
+                if ask_yes(ctx, "Stop that ZenithProxy again?"):
+                    stop_zenith(ctx, z, bot, docker.get(f))
+            else:
+                good("%s is already the Dripleaf bot '%s'." % (f, bot))
+            continue
+        info("- %s: account %s, server %s, %d saved pearls, %s"
+             % (f, z["username"], z["server"], len(z["pearls"]), state))
+        todo.append(z)
+    if not todo:
+        return
+    if not ask_yes(ctx, "Move %s to Dripleaf? ZenithProxy is stopped, never deleted."
+                        % ("this bot" if len(todo) == 1 else "these %d bots" % len(todo))):
+        if len(todo) > 1 and ask_yes(ctx, "Pick them one by one instead?"):
+            todo = [z for z in todo if ask_yes(ctx, "Move %s?" % z["folder"])]
+        else:
+            todo = []
+    if not todo:
+        info("Nothing moved.")
+        return
+
+    step("A few questions per bot (press Enter to take the suggestion)")
+    names = set(os.listdir(os.path.join(ctx.opt, "bots"))) \
+        if os.path.isdir(os.path.join(ctx.opt, "bots")) else set()
+    plans = []
+    for z in todo:
+        rec = ctx.state["zenith"].get(z["folder"], {})
+        plan = plan_zenith(ctx, z, names - {rec.get("name")})
+        if rec.get("name"):
+            plan["name"] = rec["name"]  # a run that stopped halfway keeps its name
+        names.add(plan["name"])
+        ctx.state["zenith"].setdefault(z["folder"], {})["name"] = plan["name"]
+        plans.append((z, plan))
+    ctx.save_state()
+
+    prepare(ctx, args)
+    taken = used_ports(ctx)
+    for z, plan in plans:
+        name = plan["name"]
+        step("Moving '%s' over" % name)
+        back_up(ctx, z, name)
+        cfg, imported = write_bot(ctx, name, plan, plan["chambers"], taken)
+        # sign in before stopping ZenithProxy, so the bot is down only briefly
+        if not logged_in(ctx, name, cfg):
+            ms_login(ctx, name, plan["expect"])
+        stop_zenith(ctx, z, name, docker.get(z["folder"]))
+        start_bot(ctx, name)
+        ctx.state["zenith"][z["folder"]]["bot"] = name
+        ctx.state["bots"][name] = {"from": z["folder"]}
+        ctx.save_state()
+        wait_online(ctx, name, cfg)
+        if imported:
+            info("Imported pearls become pullable once the bot sees them in their chambers;")
+            info("pearls behind levers or buttons can't be pulled (only trapdoors), so")
+            info("their owners should throw a new pearl into a trapdoor chamber.")
+    finish(ctx)
+
+
+def add_bot(ctx, args):
+    step("Adding a new pearl puller bot")
+    names = set(os.listdir(os.path.join(ctx.opt, "bots"))) \
+        if os.path.isdir(os.path.join(ctx.opt, "bots")) else set()
+    while True:
+        name = slug(ask(ctx, "A short name for the bot (letters, numbers, dashes):",
+                        "pearls" if "pearls" not in names else "pearls-%d" % (len(names) + 1)))
+        if name not in names:
+            break
+        info("There's already a bot called %s." % name)
+    server = ask(ctx, "Server address (like play.example.com):", "")
+    while not server:
+        server = ask(ctx, "The server address is needed:", "")
+    offline = not ask_yes(ctx, "Does the bot use a Microsoft (paid Minecraft) account?")
+    if offline:
+        account = ask(ctx, "The bot's player name:", name)
+    else:
+        account = ask(ctx, "The account's email (only used to tell sign-ins apart):", name)
+    home = ask_pos(ctx, "Where should it stand between pulls? Type x y z, or press Enter "
+                        "for the spot where it logs in:")
+    whitelist = []
+    players = ask(ctx, "Players allowed to use it, separated by commas "
+                       "(or press Enter to let everyone):", "")
+    for p in [x.strip() for x in players.split(",") if x.strip()]:
+        u = resolve_player(ctx, p, {}, offline)
+        if u:
+            whitelist.append(u)
+        else:
+            note("Couldn't look up %s; leaving them out (fix it later with E in dripleaf)." % p)
+    hook = ask(ctx, "Paste a Discord webhook link for notices (or press Enter to skip):", "")
+    if hook and not DISCORD_HOOK.fullmatch(hook):
+        note("That isn't a Discord webhook link; skipping it.")
+        hook = ""
+    plan = {"server": server, "offline": offline, "account": account, "home": home,
+            "whitelist": sorted(set(whitelist)), "webhooks": [hook] if hook else []}
+    prepare(ctx, args)
+    cfg, _ = write_bot(ctx, name, plan, [], used_ports(ctx))
+    if not logged_in(ctx, name, cfg):
+        ms_login(ctx, name)
+    start_bot(ctx, name)
+    ctx.state["bots"][name] = {"from": None}
+    ctx.save_state()
+    wait_online(ctx, name, cfg)
+    finish(ctx)
+
+
+def relogin(ctx, name):
+    cfg = load_json(os.path.join(ctx.bot_dir(name), "config.json"))
+    if cfg is None:
+        raise Stop("there's no bot called %s." % name,
+                   "see the names with: ls /opt/dripleaf/bots")
+    if cfg.get("auth") != "microsoft":
+        good("%s uses an offline account; there's nothing to sign in to." % name)
+        return
+    was_running = service_active(ctx, name)
+    if was_running:
+        systemctl(ctx, "stop", "dripleaf-%s" % name)
+    cache = os.path.join(ctx.bot_dir(name), cfg.get("auth_cache", "azalea-auth.json"))
+    if os.path.exists(cache) and not ctx.dry:
+        os.replace(cache, cache + ".old")
+    try:
+        ms_login(ctx, name)
+    finally:
+        if was_running:
+            systemctl(ctx, "start", "dripleaf-%s" % name)
+    if not was_running and ask_yes(ctx, "Start the bot '%s' now?" % name):
+        systemctl(ctx, "start", "dripleaf-%s" % name)
+
+
+def prepare(ctx, args):
+    step("Getting the pearl puller ready")
+    ensure_user(ctx)
+    if not ctx.dry:
+        os.makedirs(os.path.join(ctx.opt, "bots"), exist_ok=True)
+        os.makedirs(os.path.join(ctx.opt, "backups"), mode=0o700, exist_ok=True)
+    changed = ensure_program(ctx, args)
+    install_tools(ctx)
+    if changed and ctx.state["bots"]:
+        running = [n for n in ctx.state["bots"] if service_active(ctx, n)]
+        if running and ask_yes(ctx, "Restart the running bots (%s) to use the new program?"
+                                    % ", ".join(running)):
+            for n in running:
+                systemctl(ctx, "restart", "dripleaf-%s" % n)
+
+
+def finish(ctx):
+    step("Done")
+    if ctx.dry:
+        info("That was a dry run: nothing was changed.")
+        return
+    info("See and control your bots with:  " + _c("1", "sudo dripleaf"))
+    info("Add another bot with:            sudo dripleaf-setup --add")
+    info("ZenithProxy's files are untouched; copies of its settings are in %s/backups."
+         % ctx.opt)
+    info("To go back to ZenithProxy: stop the bot in sudo dripleaf (S), then start")
+    info("ZenithProxy the way you did before.")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="dripleaf-setup",
+        description="Set up Dripleaf pearl puller bots, or move ZenithProxy bots over.")
+    ap.add_argument("--add", action="store_true", help="add a new bot")
+    ap.add_argument("--login", metavar="NAME", help="sign a bot in to Microsoft again")
+    ap.add_argument("--update", action="store_true", help="get the newest program")
+    ap.add_argument("--dry-run", action="store_true", help="only show what would happen")
+    ap.add_argument("--yes", action="store_true", help="take every suggested answer")
+    ap.add_argument("--search", action="append", default=[], metavar="DIR",
+                    help="also look for ZenithProxy here")
+    ap.add_argument("--binary", metavar="PATH", help="install this pearl_puller program")
+    ap.add_argument("--from-source", action="store_true", help="always build the program")
+    ap.add_argument("--no-network", action="store_true",
+                    help="don't look up player names or download anything")
+    ap.add_argument("--root", metavar="DIR", help=argparse.SUPPRESS)  # test mode
+    ap.add_argument("--repo", default=os.environ.get("DRIPLEAF_REPO", "CaptainParis/dripleaf"),
+                    help=argparse.SUPPRESS)
+    ap.add_argument("--ref", default=os.environ.get("DRIPLEAF_REF", "main"),
+                    help=argparse.SUPPRESS)
+    args = ap.parse_args(argv)
+    ctx = Ctx(args)
+    say(_c("1;32", "Dripleaf pearl puller setup") +
+        (_c("33", "  (dry run: nothing will be changed)") if ctx.dry else "") +
+        (_c("33", "  (test mode in %s)" % ctx.root) if ctx.test else ""))
+    try:
+        if os.name != "posix" or not os.path.isdir("/proc"):
+            raise Stop("this only works on a Linux server.", "run it on your VPS.")
+        if not ctx.test and not ctx.dry and os.geteuid() != 0:
+            raise Stop("this needs to run as the administrator (root).",
+                       "run it again with sudo in front: sudo dripleaf-setup")
+        if not ctx.test and not shutil.which("systemctl"):
+            raise Stop("this server doesn't use systemd, which keeps the bots running.",
+                       "use a VPS with a common Linux (Ubuntu, Debian, Fedora...).")
+        if args.login:
+            relogin(ctx, slug(args.login))
+        elif args.add:
+            add_bot(ctx, args)
+        elif args.update:
+            prepare(ctx, args)
+        else:
+            convert(ctx, args)
+    except Stop as e:
+        say("")
+        say(_c("1;31", "Problem: ") + e.problem)
+        say(_c("1", "What to do: ") + e.fix)
+        say("It's safe to run sudo dripleaf-setup again: it continues where it stopped.")
+        return 1
+    except KeyboardInterrupt:
+        say("")
+        say("Stopped. It's safe to run sudo dripleaf-setup again: it continues where it stopped.")
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

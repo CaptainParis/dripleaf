@@ -1,0 +1,696 @@
+#!/usr/bin/env python3
+"""dripleaf: the admin screen for Dripleaf pearl puller bots.
+
+    sudo dripleaf
+
+Shows every bot in /opt/dripleaf/bots: online or not, queue, chambers,
+pearls and food, and the last pull. Single keys, shown at the bottom.
+Python 3.8+, standard library only (curses), so it runs anywhere Python
+does: a VPS over SSH, Termux on a phone, a tiny terminal.
+
+Options (for testing, or bots outside /opt/dripleaf):
+    --home DIR            look for bots in DIR/bots (default /opt/dripleaf)
+    --bot NAME=CONFIG[:LOG]  also show the bot with this config (and log file)
+"""
+
+import argparse
+import base64
+import curses
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+
+POLL_S = 2.0
+# `--user` (testing): user units instead of system ones
+SYSTEMCTL = ["systemctl"]
+JOURNAL = ["journalctl", "-u"]
+
+MESSAGES = [
+    ("saved", "your pearl is saved"),
+    ("limit_reached", "you have {limit} pearls saved already, that one isn't"),
+    ("on_my_way", "on my way, {left}"),
+    ("queued", "queued, you're number {place}, {left}"),
+    ("pearls_none_left", "this was your last pearl!"),
+    ("pearls_one_left", "you have one more pearl"),
+    ("pearls_left", "you have {count} more pearls"),
+    ("labelled", "your newest chamber is now called {label}"),
+    ("no_chamber", "you don't have a chamber here"),
+    ("forgot", "forgot your chamber at {pos}"),
+    ("unknown_chamber", "I don't know a chamber of yours with that name"),
+    ("not_online", "you have to be online"),
+    ("busy", "busy"),
+    ("pull_cooldown", "wait {seconds}s before pulling again"),
+    ("already_queued", "you're already in the queue"),
+    ("queue_full", "the queue is full, try again later"),
+    ("reply_cooldown", "cooldown {seconds}s"),
+    ("pulled", "pulled your pearl, see you there"),
+    ("failed", "failed: {reason}"),
+    ("reasons.owner_offline", "you went offline"),
+    ("reasons.unreachable", "couldn't reach your chamber"),
+    ("reasons.pearl_missing", "your pearl isn't in the chamber anymore"),
+    ("reasons.disconnected", "I lost the connection, try again"),
+    ("reasons.flipped", "flipped the trapdoor but the pearl is still there"),
+    ("reasons.no_change", "the trapdoor didn't respond, ask an admin"),
+    ("reasons.stuck", "stuck, the server didn't answer in time"),
+    ("reasons.combat", "had to stop because of a fight"),
+    ("reasons.owner_left", "you left the server"),
+    ("reasons.attached", "attached"),
+]
+
+
+def ago(t):
+    if not t:
+        return ""
+    d = max(0, int(time.time() - t))
+    for size, unit in ((86400, "d"), (3600, "h"), (60, "m")):
+        if d >= size:
+            return "%d%s ago" % (d // size, unit)
+    return "%ds ago" % d
+
+
+def load_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+# ------------------------------------------------------------------ bots
+
+
+class Bot:
+    def __init__(self, name, config, log=None, unit=None):
+        self.name = name
+        self.config = config
+        self.folder = os.path.dirname(os.path.abspath(config))
+        self.log = log
+        self.unit = unit
+        self.lock = threading.Lock()
+        self.service = None   # systemd ActiveState, or None without systemd
+        self.status = None    # GET /status
+        self.chambers = None  # GET /chambers
+        self.api_error = ""
+        self.limited = False  # logged in as a player, not the admin
+        self.needs_login = False
+
+    def cfg(self):
+        return load_json(self.config) or {}
+
+    def credentials(self):
+        """The admin login, or else the first player login in the config."""
+        api = self.cfg().get("api") or {}
+        if not api.get("enabled"):
+            return None, None, False
+        if api.get("admin_password"):
+            return api.get("bind", "127.0.0.1:8095"), ("admin", api["admin_password"]), False
+        users = api.get("users") or {}
+        for user, password in users.items():
+            return api.get("bind", "127.0.0.1:8095"), (user, password), True
+        return None, None, False
+
+    def get(self, bind, login, path):
+        token = base64.b64encode(("%s:%s" % login).encode()).decode()
+        req = urllib.request.Request("http://%s%s" % (bind, path),
+                                     headers={"Authorization": "Basic " + token})
+        with urllib.request.urlopen(req, timeout=2) as r:
+            return json.loads(r.read().decode())
+
+    def poll(self):
+        service = None
+        if self.unit and shutil.which("systemctl"):
+            try:
+                out = subprocess.run(SYSTEMCTL + ["show", self.unit, "-p", "ActiveState",
+                                      "-p", "LoadState"], stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, universal_newlines=True,
+                                     timeout=3).stdout
+                props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+                if props.get("LoadState") == "loaded":
+                    service = props.get("ActiveState")
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        bind, login, limited = self.credentials()
+        status = chambers = None
+        error = ""
+        if bind:
+            try:
+                status = self.get(bind, login, "/status")
+                chambers = self.get(bind, login, "/chambers")
+            except urllib.error.HTTPError as e:
+                error = {401: "API login refused", 403: "API login not whitelisted"}.get(
+                    e.code, "API error %d" % e.code)
+            except (urllib.error.URLError, OSError, ValueError):
+                error = "no answer from its API"
+        else:
+            error = "API is off in its settings"
+        needs_login = False
+        if service in ("active", "activating") and not (status or {}).get("connected"):
+            needs_login = "microsoft.com/link" in self.recent_log(40)
+        with self.lock:
+            self.service, self.status, self.chambers = service, status, chambers
+            self.api_error, self.limited, self.needs_login = error, limited, needs_login
+
+    def recent_log(self, lines):
+        try:
+            if self.unit and shutil.which("journalctl"):
+                return subprocess.run(JOURNAL + [self.unit, "-n", str(lines),
+                                       "--no-pager", "-o", "cat"], stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL, universal_newlines=True,
+                                      timeout=3).stdout
+            if self.log:
+                with open(self.log, errors="replace") as f:
+                    return "".join(f.readlines()[-lines:])
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return ""
+
+    def view(self):
+        """What the screen shows: (state word, color, fields, last line)."""
+        with self.lock:
+            s, svc = self.status or {}, self.service
+            connected = s.get("connected")
+            if svc in ("inactive", "deactivating"):
+                state, color = "stopped", "dim"
+            elif svc == "failed":
+                state, color = "crashed", "red"
+            elif svc == "activating":
+                state, color = "starting", "yellow"
+            elif self.needs_login:
+                state, color = "sign-in", "red"
+            elif connected:
+                state, color = "online", "green"
+            elif self.status is not None:
+                state, color = "joining", "yellow"
+            elif svc == "active":
+                state, color = "starting", "yellow"
+            else:
+                state, color = "offline", "red"
+            if s.get("attached"):
+                state, color = "attached", "magenta"
+            queue = s.get("queue_len")
+            if s.get("running"):
+                queue = "%s+1" % queue if queue else "1"
+            chambers = s.get("chambers")
+            if chambers is None and isinstance(self.chambers, list):
+                chambers = len(self.chambers)
+            fields = {
+                "queue": "-" if queue is None else str(queue),
+                "chambers": "-" if chambers is None else str(chambers),
+                "pearls": "-" if s.get("pearls") is None else str(s["pearls"]),
+                "food": "-" if s.get("food") is None else str(s["food"]),
+            }
+            last = s.get("last_pull")
+            if self.needs_login:
+                line, lcolor = "needs a Microsoft sign-in: press m", "red"
+            elif s.get("running"):
+                line, lcolor = "pulling for %s now" % s["running"], "yellow"
+            elif last:
+                if last.get("result") == "pulled":
+                    line, lcolor = "pulled %s %s" % (last.get("player"), ago(last.get("time"))), \
+                        "green"
+                else:
+                    line, lcolor = "failed %s: %s %s" % (last.get("player"), last.get("reason"),
+                                                         ago(last.get("time"))), "red"
+            elif s.get("last_failure"):
+                line, lcolor = "last failure: %s" % s["last_failure"], "red"
+            elif self.status is None and svc not in ("inactive", "failed"):
+                line, lcolor = self.api_error, "dim"
+            elif self.status is not None:
+                line, lcolor = "no pulls yet" + (" (limited view)" if self.limited else ""), \
+                    "dim"
+            else:
+                line, lcolor = "", "dim"
+            return state, color, fields, line, lcolor
+
+
+def find_bots(home, extra):
+    bots = []
+    folder = os.path.join(home, "bots")
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        names = []
+    for name in names:
+        cfg = os.path.join(folder, name, "config.json")
+        if os.path.exists(cfg):
+            bots.append(Bot(name, cfg, unit="dripleaf-%s.service" % name))
+    for spec in extra:
+        name, _, rest = spec.partition("=")
+        cfg, _, log = rest.partition(":")
+        bots.append(Bot(name, cfg, log=log or None))
+    return bots
+
+
+# ------------------------------------------------------------------ actions
+
+
+def setup_program():
+    here = os.path.dirname(os.path.realpath(__file__))
+    path = os.path.join(here, "dripleaf_setup.py")
+    return [sys.executable, path] if os.path.exists(path) else ["dripleaf-setup"]
+
+
+def program(bot):
+    for p in (os.path.join(os.path.dirname(bot.folder), os.pardir, "bin", "pearl_puller"),
+              os.path.join(bot.folder, "pearl_puller")):
+        if os.path.exists(p):
+            return os.path.abspath(p)
+    return shutil.which("pearl_puller")
+
+
+def pause(text="Press Enter to go back."):
+    try:
+        input("\n" + text)
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+
+def run_outside(stdscr, fn):
+    """Leave the screen, run fn in the normal terminal, come back."""
+    curses.def_prog_mode()
+    curses.endwin()
+    old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        fn()
+    finally:
+        signal.signal(signal.SIGINT, old)
+        curses.reset_prog_mode()
+        stdscr.clear()
+        stdscr.refresh()
+
+
+def show_log(bot):
+    print("\033[1mLog of %s\033[0m (newest at the bottom). Press Ctrl+C to go back.\n" % bot.name)
+    if bot.unit and shutil.which("journalctl"):
+        cmd = JOURNAL + [bot.unit, "-n", "60", "-f", "--no-pager", "-o", "short"]
+    elif bot.log:
+        cmd = ["tail", "-n", "60", "-f", bot.log]
+    else:
+        print("This bot has no log I can find.")
+        pause()
+        return
+    # Ctrl+C stops the log viewer only
+    proc = subprocess.Popen(cmd, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+    proc.wait()
+
+
+def ask_yes(text):
+    try:
+        return input(text + " (y/n) ").strip().lower() in ("y", "yes")
+    except (EOFError, KeyboardInterrupt):
+        return False
+
+
+def check(bot, path):
+    exe = program(bot)
+    if not exe:
+        return True, ""
+    r = subprocess.run([exe, path, "--check"], cwd=bot.folder, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, universal_newlines=True)
+    return r.returncode == 0, r.stdout.strip()
+
+
+def save_config(bot, text):
+    """Check a new config with the program, then put it in place."""
+    fd, tmp = tempfile.mkstemp(dir=bot.folder, prefix=".config-", suffix=".json")
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    ok, why = check(bot, tmp)
+    if not ok:
+        os.unlink(tmp)
+        return why
+    st = os.stat(bot.config)
+    os.chmod(tmp, st.st_mode & 0o777)
+    try:
+        os.chown(tmp, st.st_uid, st.st_gid)
+    except OSError:
+        pass
+    os.replace(tmp, bot.config)
+    return None
+
+
+def edit_config(bot):
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or \
+        next((e for e in ("nano", "vi") if shutil.which(e)), None)
+    if not editor:
+        print("No text editor found. Install nano (apt install nano) and try again.")
+        pause()
+        return
+    original = open(bot.config).read()
+    text = original
+    while True:
+        fd, tmp = tempfile.mkstemp(prefix="dripleaf-%s-" % bot.name, suffix=".json")
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.chmod(tmp, 0o600)
+        subprocess.run(editor.split() + [tmp])
+        text = open(tmp).read()
+        os.unlink(tmp)
+        if text == original:
+            print("No changes.")
+            time.sleep(0.8)
+            return
+        error = save_config(bot, text)
+        if not error:
+            print("Saved.")
+            restart_prompt(bot)
+            return
+        print("\n\033[31mThose settings don't work:\033[0m %s" % error)
+        if not ask_yes("Fix them? (n throws your changes away)"):
+            return
+
+
+def restart_prompt(bot):
+    if bot.service is not None and ask_yes("Restart %s now so it uses the new settings?" % bot.name):
+        subprocess.run(SYSTEMCTL + ["restart", bot.unit])
+
+
+def run_setup(args):
+    subprocess.run(setup_program() + args)
+    pause()
+
+
+# ------------------------------------------------------------------ screen
+
+COLORS = {}
+
+
+def init_colors():
+    if not curses.has_colors():
+        for k in ("green", "red", "yellow", "cyan", "magenta", "dim", "title"):
+            COLORS[k] = curses.A_BOLD if k in ("red", "title") else curses.A_NORMAL
+        COLORS["dim"] = curses.A_DIM
+        return
+    curses.start_color()
+    try:
+        curses.use_default_colors()
+        bg = -1
+    except curses.error:
+        bg = curses.COLOR_BLACK
+    for i, (k, c) in enumerate((("green", curses.COLOR_GREEN), ("red", curses.COLOR_RED),
+                                ("yellow", curses.COLOR_YELLOW), ("cyan", curses.COLOR_CYAN),
+                                ("magenta", curses.COLOR_MAGENTA)), 1):
+        curses.init_pair(i, c, bg)
+        COLORS[k] = curses.color_pair(i)
+    COLORS["dim"] = curses.A_DIM
+    COLORS["title"] = COLORS["green"] | curses.A_BOLD
+
+
+def put(win, y, x, text, attr=0):
+    h, w = win.getmaxyx()
+    if y < 0 or y >= h or x >= w:
+        return
+    text = text[:max(0, w - x - (1 if y == h - 1 else 0))]
+    try:
+        win.addstr(y, x, text, attr)
+    except curses.error:
+        pass
+
+
+KEYS = [("s", "start"), ("x", "stop"), ("r", "restart"), ("l", "logs"), ("e", "edit"),
+        ("t", "texts"), ("m", "sign in"), ("a", "add bot"), ("q", "quit")]
+
+
+def footer(win, y, w):
+    x = 1
+    for key, word in KEYS:
+        chunk = len(key) + len(word) + 3
+        if x + chunk > w:
+            y += 1
+            x = 1
+        put(win, y, x, key, COLORS["cyan"] | curses.A_BOLD)
+        put(win, y, x + len(key) + 1, word, COLORS["dim"])
+        x += chunk
+    return y
+
+
+def footer_rows(w):
+    rows, x = 1, 1
+    for key, word in KEYS:
+        chunk = len(key) + len(word) + 3
+        if x + chunk > w:
+            rows, x = rows + 1, 1
+        x += chunk
+    return rows
+
+
+def draw(win, bots, sel, message):
+    win.erase()
+    h, w = win.getmaxyx()
+    if h < 7 or w < 30:
+        put(win, 0, 0, "Make this window", COLORS["yellow"])
+        put(win, 1, 0, "a bit bigger.", COLORS["yellow"])
+        win.refresh()
+        return
+    put(win, 0, 1, "dripleaf", COLORS["title"])
+    online = sum(1 for b in bots if b.view()[0] == "online")
+    put(win, 0, 10, "%d/%d online" % (online, len(bots)), COLORS["dim"])
+    clock = time.strftime("%H:%M:%S")
+    put(win, 0, w - len(clock) - 1, clock, COLORS["dim"])
+    put(win, 1, 0, "─" * w, COLORS["dim"])
+    frows = footer_rows(w)
+    body_end = h - frows - 2  # line above the footer separator
+    wide = w >= 72
+    y = 2
+    if not bots:
+        put(win, y, 1, "No bots yet. Press a to add one.", COLORS["yellow"])
+    if wide:
+        put(win, y, 3, "%-14s %-9s %5s %5s %6s %5s  %s" % (
+            "BOT", "STATE", "QUEUE", "CHMBR", "PEARLS", "FOOD", "LAST PULL"), COLORS["dim"])
+        y += 1
+    per = 1 if wide else 2
+    visible = max(1, (body_end - y + 1) // per)
+    top = min(max(0, sel - visible + 1), max(0, len(bots) - visible))
+    for i in range(top, min(len(bots), top + visible)):
+        b = bots[i]
+        state, color, f, last, lcolor = b.view()
+        mark = ">" if i == sel else " "
+        hl = curses.A_BOLD if i == sel else 0
+        put(win, y, 1, mark, COLORS["cyan"] | curses.A_BOLD)
+        if wide:
+            put(win, y, 3, "%-14s" % b.name[:14], hl)
+            put(win, y, 18, "● " if state == "online" else "○ ", COLORS[color])
+            put(win, y, 20, "%-7s" % state, COLORS[color] | hl)
+            put(win, y, 28, "%5s %5s %6s %5s" % (f["queue"], f["chambers"], f["pearls"],
+                                                 f["food"]), hl)
+            put(win, y, 54, last, COLORS[lcolor])
+            y += 1
+        else:
+            put(win, y, 3, b.name[:max(4, w - 30)], hl)
+            x = 4 + min(len(b.name), max(4, w - 30))
+            put(win, y, x, "● " if state == "online" else "○ ", COLORS[color])
+            put(win, y, x + 2, state, COLORS[color] | hl)
+            put(win, y + 1, 3, "q%s c%s p%s f%s " % (f["queue"], f["chambers"], f["pearls"],
+                                                    f["food"]), COLORS["dim"])
+            put(win, y + 1, 3 + len("q%s c%s p%s f%s " % (f["queue"], f["chambers"],
+                                                         f["pearls"], f["food"])),
+                last, COLORS[lcolor])
+            y += 2
+    if not wide and bots:
+        legend = "q queue c chambers p pearls f food"
+        if y <= body_end:
+            put(win, body_end, 3, legend[:w - 4], COLORS["dim"])
+    put(win, h - frows - 1, 0, "─" * w, COLORS["dim"])
+    if message:
+        put(win, h - frows - 1, 2, " %s " % message[:w - 6], COLORS["yellow"] | curses.A_BOLD)
+    footer(win, h - frows, w)
+    win.refresh()
+
+
+def edit_texts(stdscr, bot):
+    """Pick one of the bot's chat lines and type a new one."""
+    cfg = bot.cfg()
+    msgs = (cfg.get("chat") or {}).get("messages") or {}
+
+    def current(key):
+        if key.startswith("reasons."):
+            return (msgs.get("reasons") or {}).get(key[8:])
+        return msgs.get(key)
+
+    sel = 0
+    while True:
+        stdscr.erase()
+        h, w = stdscr.getmaxyx()
+        put(stdscr, 0, 1, "What %s says" % bot.name, COLORS["title"])
+        put(stdscr, 1, 1, "Enter: change   d: back to default   q: done", COLORS["dim"])
+        visible = max(1, h - 4)
+        top = min(max(0, sel - visible + 1), max(0, len(MESSAGES) - visible))
+        for row, i in enumerate(range(top, min(len(MESSAGES), top + visible))):
+            key, default = MESSAGES[i]
+            value = current(key)
+            shown = default if value is None else (value or "(off)")
+            attr = curses.A_REVERSE if i == sel else 0
+            put(stdscr, 3 + row, 1, "%-22s" % key[:22], attr | COLORS["cyan"])
+            put(stdscr, 3 + row, 24, shown, attr | (COLORS["dim"] if value is None else 0))
+        stdscr.refresh()
+        k = stdscr.getch()
+        if k in (ord("q"), 27):
+            return
+        if k in (curses.KEY_UP, ord("k")):
+            sel = max(0, sel - 1)
+        elif k in (curses.KEY_DOWN, ord("j")):
+            sel = min(len(MESSAGES) - 1, sel + 1)
+        elif k in (10, 13, curses.KEY_ENTER, ord("d")):
+            key, default = MESSAGES[sel]
+            if k == ord("d"):
+                new = None
+            else:
+                put(stdscr, h - 1, 0, " " * (w - 1))
+                put(stdscr, h - 1, 1, "New text (empty turns it off): ", COLORS["yellow"])
+                curses.echo()
+                curses.curs_set(1)
+                try:
+                    raw = stdscr.getstr(h - 1, 32, 200)
+                finally:
+                    curses.noecho()
+                    curses.curs_set(0)
+                new = raw.decode(errors="replace").strip()
+            cfg = bot.cfg()
+            chat = cfg.setdefault("chat", {})
+            m = chat.setdefault("messages", {})
+            target, name = (m.setdefault("reasons", {}), key[8:]) \
+                if key.startswith("reasons.") else (m, key)
+            if new is None:
+                target.pop(name, None)
+            else:
+                target[name] = new
+            if not m.get("reasons"):
+                m.pop("reasons", None)
+            if not m:
+                chat.pop("messages", None)
+            error = save_config(bot, json.dumps(cfg, indent=2) + "\n")
+            if error:
+                put(stdscr, h - 1, 0, " " * (w - 1))
+                put(stdscr, h - 1, 1, ("Not saved: " + error)[:w - 2], COLORS["red"])
+                stdscr.getch()
+            else:
+                msgs = (cfg.get("chat") or {}).get("messages") or {}
+                bot.texts_changed = True
+
+
+def main_loop(stdscr, bots):
+    curses.curs_set(0)
+    init_colors()
+    stdscr.timeout(500)
+    stdscr.keypad(True)
+    stop = threading.Event()
+
+    def poller():
+        while not stop.is_set():
+            for b in list(bots):
+                b.poll()
+            stop.wait(POLL_S)
+
+    threading.Thread(target=poller, daemon=True).start()
+    sel, message, message_until = 0, "", 0
+    try:
+        while True:
+            if time.time() > message_until:
+                message = ""
+            draw(stdscr, bots, sel, message)
+            k = stdscr.getch()
+            if k == -1:
+                continue
+            ch = chr(k).lower() if 0 <= k < 256 else ""
+            bot = bots[sel] if bots else None
+
+            def say(text):
+                nonlocal message, message_until
+                message, message_until = text, time.time() + 4
+
+            if ch == "q" or k == 27:
+                return
+            if k in (curses.KEY_UP,) or ch == "k":
+                sel = max(0, sel - 1)
+            elif k in (curses.KEY_DOWN,) or ch == "j":
+                sel = min(len(bots) - 1, sel + 1) if bots else 0
+            elif ch.isdigit() and ch != "0" and int(ch) <= len(bots):
+                sel = int(ch) - 1
+            elif ch == "a":
+                run_outside(stdscr, lambda: run_setup(["--add"]))
+                bots[:] = find_bots(ARGS.home, ARGS.bot)
+            elif not bot:
+                continue
+            elif ch in "sxr" and ch:
+                if bot.service is None:
+                    say("%s isn't a system service here" % bot.name)
+                    continue
+                verb = {"s": "start", "x": "stop", "r": "restart"}[ch]
+                if ch == "x":
+                    say("stop %s? press y" % bot.name)
+                    draw(stdscr, bots, sel, message)
+                    stdscr.timeout(-1)
+                    sure = stdscr.getch()
+                    stdscr.timeout(500)
+                    if sure not in (ord("y"), ord("Y")):
+                        say("not stopped")
+                        continue
+                r = subprocess.run(SYSTEMCTL + [verb, bot.unit], stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, universal_newlines=True)
+                if r.returncode != 0:
+                    hint = " (run with sudo)" if os.geteuid() != 0 else ""
+                    say("couldn't %s %s%s" % (verb, bot.name, hint))
+                else:
+                    done = {"start": "started", "stop": "stopped", "restart": "restarted"}
+                    say("%s %s" % (done[verb], bot.name))
+                threading.Thread(target=bot.poll, daemon=True).start()
+            elif ch == "l":
+                run_outside(stdscr, lambda b=bot: show_log(b))
+            elif ch == "e":
+                run_outside(stdscr, lambda b=bot: edit_config(b))
+            elif ch == "t":
+                bot.texts_changed = False
+                edit_texts(stdscr, bot)
+                if bot.texts_changed:
+                    run_outside(stdscr, lambda b=bot: restart_prompt(b))
+            elif ch == "m":
+                if bot.cfg().get("auth") != "microsoft":
+                    say("%s uses an offline account: no sign-in" % bot.name)
+                else:
+                    run_outside(stdscr, lambda b=bot: run_setup(["--login", b.name]))
+    finally:
+        stop.set()
+
+
+ARGS = None
+
+
+def main(argv=None):
+    global ARGS
+    ap = argparse.ArgumentParser(prog="dripleaf", description="Watch and control pearl bots.")
+    ap.add_argument("--home", default=os.environ.get("DRIPLEAF_HOME", "/opt/dripleaf"))
+    ap.add_argument("--bot", action="append", default=[], metavar="NAME=CONFIG[:LOG]")
+    ap.add_argument("--user", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--once", action="store_true",
+                    help="print the bots once, as text, and exit")
+    ARGS = ap.parse_args(argv)
+    if ARGS.user:
+        SYSTEMCTL[:] = ["systemctl", "--user"]
+        JOURNAL[:] = ["journalctl", "--user-unit"]
+    bots = find_bots(ARGS.home, ARGS.bot)
+    unreadable = [b for b in bots if not os.access(b.config, os.R_OK)]
+    if unreadable:
+        print("I can't read the bots' settings. Run it as the administrator: sudo dripleaf")
+        return 1
+    if ARGS.once:
+        for b in bots:
+            b.poll()
+            state, _, f, last, _ = b.view()
+            print("%-14s %-8s queue %s  chambers %s  pearls %s  food %s  %s" % (
+                b.name, state, f["queue"], f["chambers"], f["pearls"], f["food"], last))
+        return 0
+    os.environ.setdefault("ESCDELAY", "25")
+    curses.wrapper(main_loop, bots)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

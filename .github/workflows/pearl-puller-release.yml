@@ -1,0 +1,41 @@
+# Builds the pearl_puller example for Linux (x86_64, aarch64) when a
+# pearl-puller-v* tag is pushed, and attaches it to the GitHub release.
+# vps/dripleaf_setup.py downloads these (pearl_puller-ARCH-linux.tar.gz and
+# its .sha256) instead of building on the VPS.
+name: pearl_puller release
+
+on:
+  push:
+    tags: ["pearl-puller-v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_PROFILE_RELEASE_STRIP: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: cargo build --release -p azalea --example pearl_puller
+      - name: Package
+        run: |
+          name=pearl_puller-${{ matrix.arch }}-linux.tar.gz
+          tar -C target/release/examples -czf "$name" pearl_puller
+          sha256sum "$name" | cut -d' ' -f1 > "$name.sha256"
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes "pearl_puller for Linux"
+          gh release upload "$GITHUB_REF_NAME" pearl_puller-${{ matrix.arch }}-linux.tar.gz* --clobber
