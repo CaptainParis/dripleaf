@@ -51,6 +51,9 @@ const ETA_WINDOW: Duration = Duration::from_secs(20 * 60);
 pub struct Session {
     connected_at: Option<Instant>,
     queue: Option<Queue>,
+    /// The server made this bot wait in a queue since the program started:
+    /// a restart costs the wait again (2b2t without priority).
+    had_queue: bool,
 }
 
 #[derive(Debug)]
@@ -80,7 +83,15 @@ impl Session {
     }
 
     pub fn disconnected(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            had_queue: self.had_queue,
+            ..Self::default()
+        };
+    }
+
+    /// Whether the server has queued this bot since the program started.
+    pub fn had_queue(&self) -> bool {
+        self.had_queue
     }
 
     /// A chat line or tab list header: queue positions in it count, and
@@ -88,6 +99,7 @@ impl Session {
     pub fn on_text(&mut self, text: &str, now: Instant) {
         if let Some(position) = queue_position(text) {
             self.connected(now);
+            self.had_queue = true;
             let q = self.queue.get_or_insert_with(|| Queue {
                 since: now,
                 position,
@@ -402,6 +414,7 @@ mod tests {
         let mut s = Session::default();
         assert!(matches!(s.phase(t), Phase::Offline));
         s.connected(t);
+        assert!(!s.had_queue());
         assert!(matches!(s.phase(t), Phase::Game { .. }));
         s.on_text("Position in queue: 100", t);
         s.on_text("Position in queue: 90", t + Duration::from_secs(60));
@@ -431,6 +444,8 @@ mod tests {
         ));
         s.disconnected();
         assert!(matches!(s.phase(t), Phase::Offline));
+        // a reconnect queues again, so the next restart would cost a wait
+        assert!(s.had_queue());
     }
 
     #[test]

@@ -852,7 +852,20 @@ impl api::Backend for BotApi {
         let bot = &self.bot;
         let connected = bot.logged_in();
         let attached = attach_active(bot, &self.state);
-        let inner = self.state.inner.lock();
+        let mut inner = self.state.inner.lock();
+        let server_queue = match inner.session.phase(std::time::Instant::now()) {
+            server_list::Phase::Queue {
+                position,
+                eta,
+                queued,
+                ..
+            } => json!({
+                "position": position,
+                "eta_s": eta.map(|d| d.as_secs()),
+                "queued_s": queued.as_secs(),
+            }),
+            _ => Value::Null,
+        };
         let running = inner.running.map(|uuid| {
             let name = bot
                 .tab_list()
@@ -883,6 +896,8 @@ impl api::Backend for BotApi {
             "busy": inner.busy,
             "running": running,
             "queue_len": inner.queue.len(),
+            "server_queue": server_queue,
+            "queue_server": inner.session.had_queue(),
             "chambers": inner.registry.chambers.len(),
             "pearls": connected.then(|| supplies::pearls(bot)),
             "food": connected.then(|| supplies::food(bot)),

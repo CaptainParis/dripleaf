@@ -1131,6 +1131,7 @@ def ensure_program(ctx, args):
     finally:
         if tmp:
             shutil.rmtree(tmp, ignore_errors=True)
+    ctx.program_changed = True
     ctx.state["program"] = label
     ctx.state["version"] = version
     ctx.save_state()
@@ -1205,13 +1206,12 @@ def update_tools(ctx, args):
     return "dripleaf_setup.py" in new
 
 
-def bot_busy(ctx, name):
-    """The bot is pulling, has players waiting, or someone is attached.
-    False when it can't be asked (stopped, no API): a restart harms nothing."""
+def bot_status(ctx, name):
+    """The bot's admin GET /status, or None (stopped, no API, no admin)."""
     import base64
     api = (load_json(os.path.join(ctx.bot_dir(name), "config.json"), {}) or {}).get("api") or {}
     if not api.get("enabled") or not api.get("bind") or not api.get("admin_password"):
-        return False
+        return None
     token = base64.b64encode(("admin:" + api["admin_password"]).encode()).decode()
     try:
         req = urllib.request.Request("http://%s/status" % api["bind"],
@@ -1219,31 +1219,80 @@ def bot_busy(ctx, name):
         with urllib.request.urlopen(req, timeout=5) as r:
             st = json.loads(r.read().decode())
     except (urllib.error.URLError, OSError, ValueError):
+        return None
+    return st if isinstance(st, dict) else None
+
+
+def busy_reason(st):
+    """Why the bot shouldn't restart right now, or None."""
+    if not st:
+        return None  # can't be asked: a restart harms nothing it could tell
+    if st.get("busy") or st.get("running"):
+        return "it's pulling"
+    if st.get("queue_len"):
+        return "players are waiting for a pull"
+    if st.get("attached"):
+        return "someone is attached"
+    return None
+
+
+def runs_old_program(ctx, name):
+    """The bot's process started before the installed program was: it
+    restarts to use the new one."""
+    if ctx.test:
+        return getattr(ctx, "program_changed", False) or \
+            name in ctx.state.get("restart_pending", [])
+    pid = (ctx.look(["systemctl", "show", "-p", "MainPID", "--value",
+                     "dripleaf-%s" % name]) or "0").strip()
+    try:
+        return pid != "0" and os.stat("/proc/%s" % pid).st_mtime < \
+            os.stat(binary(ctx)).st_mtime
+    except (OSError, ValueError):
         return False
-    return bool(st.get("busy") or st.get("attached") or st.get("queue_len"))
 
 
 def restart_when_idle(ctx, names, wait_s=600):
-    """Restart each bot once it's not busy, waiting up to `wait_s`. Bots
-    still busy are remembered and restarted by the next update run."""
-    pending = list(names)
+    """Restart each bot on the new program once it isn't busy, waiting up
+    to `wait_s`. A bot that waited in the server's queue to get in (2b2t
+    without priority) would wait again, so it's only restarted when asked
+    (never by the automatic update). Returns the bots left running the old
+    program."""
+    pending, held = list(names), []
     deadline = time.time() + wait_s
     while pending:
         for n in list(pending):
-            if not bot_busy(ctx, n):
-                systemctl(ctx, "restart", "dripleaf-%s" % n)
-                good("Restarted %s with the new program." % n)
-                pending.remove(n)
+            st = bot_status(ctx, n) or {}
+            if st.get("server_queue") or st.get("queue_server"):
+                pending.remove(n)  # a queue can take hours: not waited for
+                held.append(n)
+                continue
+            if busy_reason(st):
+                continue
+            pending.remove(n)
+            systemctl(ctx, "restart", "dripleaf-%s" % n)
+            good("Restarted %s with the new program." % n)
         if not pending or time.time() > deadline or ctx.dry or ctx.test:
             break
-        info("Waiting for %s to finish pulling..." % ", ".join(pending))
+        info("Waiting for %s (%s)..." % (", ".join(pending), "; ".join(
+            "%s: %s" % (n, busy_reason(bot_status(ctx, n)) or "ready") for n in pending)))
         time.sleep(15)
-    ctx.state["restart_pending"] = pending
+    if held and not ctx.auto:
+        note("%s waited in the server's queue to get in; a restart puts %s at the "
+             "back of it." % (", ".join(held), "it" if len(held) == 1 else "them"))
+        if ask_yes(ctx, "Restart %s anyway?" % ", ".join(held), default=False):
+            for n in held:
+                systemctl(ctx, "restart", "dripleaf-%s" % n)
+                good("Restarted %s with the new program." % n)
+            held = []
+    left = pending + held
+    ctx.state["restart_pending"] = left
     ctx.save_state()
-    if pending:
-        note("%s %s busy; the next update run restarts %s."
-             % (", ".join(pending), "is" if len(pending) == 1 else "are",
-                "it" if len(pending) == 1 else "them"))
+    if left:
+        note("%s still %s the old program until %s restarted: r in sudo dripleaf when it "
+             "suits (bots that queued are never restarted by the automatic update)."
+             % (", ".join(left), "runs" if len(left) == 1 else "run",
+                "it's" if len(left) == 1 else "they're"))
+    return left
 
 
 def update(ctx, args):
@@ -1261,12 +1310,9 @@ def update(ctx, args):
         argv = [a for a in (args.argv or []) if a != "--tools-updated"]
         os.execv(sys.executable, [sys.executable, new] + argv + ["--tools-updated"])
     ensure_user(ctx)
-    changed = ensure_program(ctx, args)
+    ensure_program(ctx, args)
     install_tools(ctx)
-    bots = sorted(ctx.state["bots"])
-    pending = [n for n in ctx.state.get("restart_pending", []) if n in bots]
-    if changed:
-        pending = sorted(set(pending) | {n for n in bots if service_active(ctx, n)})
+    pending = [n for n in sorted(ctx.state["bots"]) if runs_old_program(ctx, n)]
     if pending:
         if ctx.auto or ask_yes(ctx, "Restart the running bots (%s) to use the new program? "
                                     "Each waits until it isn't pulling." % ", ".join(pending)):
@@ -1314,6 +1360,7 @@ def check_update(ctx, args):
         "version": ctx.state.get("version"),
         "newest": newest[0] if newest else None,
         "auto_update": bool(ctx.state.get("auto_update")),
+        "restart_pending": [n for n in sorted(ctx.state["bots"]) if runs_old_program(ctx, n)],
         "checked": tools is not None or newest is not None,
     }))
 
@@ -1899,11 +1946,11 @@ def prepare(ctx, args):
     changed = ensure_program(ctx, args)
     install_tools(ctx)
     if changed and ctx.state["bots"]:
-        running = [n for n in ctx.state["bots"] if service_active(ctx, n)]
-        if running and ask_yes(ctx, "Restart the running bots (%s) to use the new program?"
-                                    % ", ".join(running)):
-            for n in running:
-                systemctl(ctx, "restart", "dripleaf-%s" % n)
+        # only the bots already running; a bot being added starts on its own
+        running = [n for n in sorted(ctx.state["bots"]) if runs_old_program(ctx, n)]
+        if running and ask_yes(ctx, "Restart the running bots (%s) to use the new program? "
+                                    "Each waits until it isn't pulling." % ", ".join(running)):
+            restart_when_idle(ctx, running)
 
 
 def finish(ctx):

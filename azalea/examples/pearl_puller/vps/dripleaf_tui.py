@@ -66,6 +66,14 @@ MESSAGES = [
 ]
 
 
+def span(d):
+    """3h12m, 4m, 20s."""
+    d = max(0, int(d))
+    if d >= 3600:
+        return "%dh%02dm" % (d // 3600, d % 3600 // 60)
+    return "%dm" % (d // 60) if d >= 60 else "%ds" % d
+
+
 def ago(t):
     if not t:
         return ""
@@ -185,6 +193,8 @@ class Bot:
                 state, color = "starting", "yellow"
             elif self.needs_login:
                 state, color = "sign-in", "red"
+            elif connected and s.get("server_queue"):
+                state, color = "in queue", "yellow"
             elif connected:
                 state, color = "online", "green"
             elif self.status is not None:
@@ -212,6 +222,12 @@ class Bot:
                 line, lcolor = "needs a Microsoft sign-in: press m", "red"
             elif s.get("running"):
                 line, lcolor = "pulling for %s now" % s["running"], "yellow"
+            elif connected and s.get("server_queue"):
+                q = s["server_queue"]
+                eta = q.get("eta_s")
+                line, lcolor = "server queue %s%s, waited %s" % (
+                    q.get("position"), ", ETA %s" % span(eta) if eta else "",
+                    span(q.get("queued_s") or 0)), "yellow"
             elif last:
                 if last.get("result") == "pulled":
                     line, lcolor = "pulled %s %s" % (last.get("player"), ago(last.get("time"))), \
@@ -382,7 +398,7 @@ def run_setup(args):
 # ------------------------------------------------------------------ updates
 
 # what the header says about updates; filled by check_updates()
-UPDATE = {"ready": False, "auto": False, "what": ""}
+UPDATE = {"ready": False, "auto": False, "what": "", "restart": []}
 RELAUNCH = []  # set when this screen's own file was updated
 
 
@@ -406,7 +422,8 @@ def check_updates():
     if info.get("program"):
         what.append("pearl puller %s" % (info.get("newest") or ""))
     UPDATE.update(ready=bool(what), what=" + ".join(what).strip(),
-                  auto=bool(info.get("auto_update")))
+                  auto=bool(info.get("auto_update")),
+                  restart=[str(n) for n in info.get("restart_pending") or []])
 
 
 def update_menu(stdscr, say_now):
@@ -514,6 +531,11 @@ def draw(win, bots, sel, message):
     if UPDATE["ready"]:
         note = "update: %s (u)" % UPDATE["what"] if w >= 60 else "u: new"
         put(win, 0, 23, note[:max(0, w - 34)], COLORS["yellow"] | curses.A_BOLD)
+    elif UPDATE["restart"]:
+        # bots still on the old program (left alone, mostly because they queued)
+        note = "new program after restart (r): %s" % ", ".join(UPDATE["restart"]) \
+            if w >= 60 else "r: new prog"
+        put(win, 0, 23, note[:max(0, w - 34)], COLORS["yellow"])
     elif UPDATE["auto"] and w >= 48:
         put(win, 0, 23, "auto-update on", COLORS["dim"])
     clock = time.strftime("%H:%M:%S")
@@ -714,14 +736,23 @@ def main_loop(stdscr, bots):
                     say("%s isn't a system service here" % bot.name)
                     continue
                 verb = {"s": "start", "x": "stop", "r": "restart"}[ch]
-                if ch == "x":
+                st = bot.status or {}
+                # 2b2t without priority: a stop or restart starts the wait over
+                queued = ch in "xr" and bool(st.get("server_queue") or st.get("queue_server"))
+                if queued:
+                    pos = (st.get("server_queue") or {}).get("position")
+                    say("%s %s? it %s; it waits in the queue again. press y" % (
+                        verb, bot.name, "is at %s in the queue" % pos if pos
+                        else "waited in the server's queue"))
+                elif ch == "x":
                     say("stop %s? press y" % bot.name)
+                if ch == "x" or queued:
                     draw(stdscr, bots, sel, message)
                     stdscr.timeout(-1)
                     sure = stdscr.getch()
                     stdscr.timeout(500)
                     if sure not in (ord("y"), ord("Y")):
-                        say("not stopped")
+                        say("not %s" % {"stop": "stopped", "restart": "restarted"}[verb])
                         continue
                 r = subprocess.run(SYSTEMCTL + [verb, bot.unit], stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, universal_newlines=True)
@@ -729,6 +760,8 @@ def main_loop(stdscr, bots):
                     hint = " (run with sudo)" if os.geteuid() != 0 else ""
                     say("couldn't %s %s%s" % (verb, bot.name, hint))
                 else:
+                    if bot.name in UPDATE["restart"]:  # it starts on the new program
+                        UPDATE["restart"].remove(bot.name)
                     done = {"start": "started", "stop": "stopped", "restart": "restarted"}
                     say("%s %s" % (done[verb], bot.name))
                 threading.Thread(target=bot.poll, daemon=True).start()

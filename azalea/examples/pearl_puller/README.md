@@ -260,12 +260,18 @@ whole bot and never pulls (403):
 ```sh
 curl -u admin:password http://127.0.0.1:8095/status
 # {"admin":true,"connected":true,"online_since":1796615000,"username":"PearlBot",
-#  "attached":false,"busy":false,"running":null,"queue_len":0,"chambers":3,
+#  "attached":false,"busy":false,"running":null,"queue_len":0,
+#  "server_queue":null,"queue_server":false,"chambers":3,
 #  "pearls":16,"food":16,"health":20.0,"hunger":20,"position":[11,-49,3],
 #  "home":[11,-49,3],"pulls_done":4,"pulls_failed":1,
 #  "last_pull":{"player":"Notch","result":"failed","reason":"your pearl isn't there","time":1796615074}}
 curl -u admin:password http://127.0.0.1:8095/chambers   # every chamber
 ```
+
+`server_queue` is `{"position":42,"eta_s":3600,"queued_s":900}` while the
+server holds the bot in a queue (2b2t's "Position in queue"), else `null`;
+`queue_server` says the server queued it at some point since the program
+started, so a restart would cost the wait again.
 
 The API may run with only an admin and no `users`. A player named `admin`
 logs in with their UUID.
@@ -519,9 +525,17 @@ dripleaf-setup --dry-run --yes     # show everything it would do, change nothing
    in `state.json`). A system the download doesn't run on builds the
    release's source instead. Installed from a branch, it follows the
    branch's newest commit and builds it.
-4. Restarts the running bots on the new program, each only once it isn't
-   pulling, has no one waiting and no one attached (up to 10 minutes; a
-   bot still busy is restarted by the next update run).
+4. Restarts the bots still running the old program, each only once it
+   isn't pulling, has no one waiting and no one attached (up to 10 minutes;
+   a bot still busy is restarted by the next update run). A bot the server
+   made wait in a queue (2b2t without priority) would wait again, so the
+   automatic update never restarts it and `--update` asks first (default
+   no); the admin screen's top line names such bots until you restart them
+   with `r` when it suits.
+
+Each bot is its own process (`dripleaf-NAME.service`), so adding an account
+(`a` in the admin screen, or `--add`) starts only the new one: the others
+keep their place in the queue.
 
 `--auto-update on` adds `dripleaf-update.timer`, which runs
 `dripleaf-setup --update --auto` once a day (at a random time within two
@@ -579,7 +593,8 @@ without `admin_password` is read with its first player login (fewer
 numbers). The state comes from systemd.
 
 Keys, all shown at the bottom: arrows (or `j`/`k`, or `1`-`9`) pick a bot;
-`s` start, `x` stop (asks first), `r` restart; `l` its log (`journalctl -f`,
+`s` start, `x` stop (asks first), `r` restart (asks first if the bot
+queued to get in, since it would queue again); `l` its log (`journalctl -f`,
 Ctrl+C goes back); `e` its config in your editor (`$EDITOR`, else nano),
 checked with `pearl_puller --check` before it's saved, then it offers a
 restart; `t` everything the bot says (`chat.messages`), one line at a
