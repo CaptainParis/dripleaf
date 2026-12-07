@@ -130,6 +130,26 @@ pub struct ApiConfig {
     /// bot (`GET /status`, all chambers) and may detach, but never pulls.
     /// Empty turns it off.
     pub admin_password: String,
+    /// A second listener for the `peer` login only (a hub acting for
+    /// players, labels and states only). Must be a Tailscale address
+    /// (100.64.0.0/10 or fd7a:115c:a1e0::/48). Empty turns it off.
+    pub peer_bind: String,
+    /// Password of the `peer` login. Needed with `peer_bind`.
+    pub peer_password: String,
+}
+
+/// Whether `ip` is in Tailscale's address ranges.
+pub fn tailscale_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            a == 100 && (64..128).contains(&b)
+        }
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
+        }
+    }
 }
 
 impl Default for ApiConfig {
@@ -139,6 +159,8 @@ impl Default for ApiConfig {
             bind: "127.0.0.1:8095".to_owned(),
             users: HashMap::new(),
             admin_password: String::new(),
+            peer_bind: String::new(),
+            peer_password: String::new(),
         }
     }
 }
@@ -188,10 +210,22 @@ impl Config {
         }
         let api = &config.api;
         if api.enabled
-            && ((api.users.is_empty() && api.admin_password.is_empty())
+            && ((api.users.is_empty() && api.admin_password.is_empty() && api.peer_password.is_empty())
                 || api.users.values().any(String::is_empty))
         {
             eyre::bail!("the API is enabled but has no users or an empty password");
+        }
+        if !api.peer_bind.is_empty() {
+            let addr: std::net::SocketAddr = api
+                .peer_bind
+                .parse()
+                .map_err(|_| eyre::eyre!("api.peer_bind: not an address:port"))?;
+            if !tailscale_ip(addr.ip()) {
+                eyre::bail!("api.peer_bind must be a Tailscale address (100.64.0.0/10)");
+            }
+            if api.peer_password.len() < 16 {
+                eyre::bail!("api.peer_password must be at least 16 characters");
+            }
         }
         if let Some(attach) = &config.attach {
             attach
@@ -347,5 +381,21 @@ mod tests {
                 .unwrap();
         assert!(e.to_string().contains("offline needs a loopback"), "{e}");
         assert!(Config::parse(r#"{"attach": {"bind": "127.0.0.1:1", "typo": 1}}"#).is_err());
+    }
+
+    #[test]
+    fn peer_bind_is_tailscale_only() {
+        let with = |bind: &str, pw: &str| {
+            Config::parse(&format!(
+                r#"{{"api": {{"enabled": true, "peer_bind": "{bind}", "peer_password": "{pw}"}}}}"#
+            ))
+        };
+        let pw = "0123456789abcdef";
+        assert!(with("100.101.102.103:8097", pw).is_ok());
+        assert!(with("[fd7a:115c:a1e0::1]:8097", pw).is_ok());
+        assert!(with("0.0.0.0:8097", pw).is_err());
+        assert!(with("192.168.1.2:8097", pw).is_err());
+        assert!(with("100.128.0.1:8097", pw).is_err());
+        assert!(with("100.101.102.103:8097", "short").is_err());
     }
 }

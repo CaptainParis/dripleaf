@@ -49,6 +49,44 @@ use webhook::{Event as Hook, Webhooks};
 
 /// The longest one job may take, walking there and back included.
 const JOB_DEADLINE: Duration = Duration::from_secs(90);
+/// How long an armed pull waits for its owner, counted from the request.
+const ARM_WINDOW: Duration = Duration::from_secs(120);
+/// Armed pulls queued or running at once (each can hold the bot for
+/// [`ARM_WINDOW`]).
+const MAX_ARMED: usize = 2;
+/// Players whose last pull's state is kept for the API.
+const MAX_PULL_STATES: usize = 512;
+
+/// A player's latest pull or arm, for the API. Labels and states only,
+/// never coordinates.
+#[derive(Clone, Debug)]
+struct PullState {
+    armed: bool,
+    label: Option<String>,
+    /// `queued`, `walking`, `ready`, `pulling`, `pulled`, `failed` or
+    /// `expired`.
+    state: &'static str,
+    reason: Option<&'static str>,
+    expires: Option<std::time::Instant>,
+    updated: u64,
+}
+
+impl PullState {
+    fn json(&self) -> Value {
+        let now = std::time::Instant::now();
+        json!({
+            "kind": if self.armed { "arm" } else { "pull" },
+            "label": self.label,
+            "state": self.state,
+            "reason": self.reason,
+            "expires_in": self
+                .expires
+                .filter(|_| matches!(self.state, "queued" | "walking" | "ready"))
+                .map(|e| e.saturating_duration_since(now).as_secs()),
+            "updated": self.updated,
+        })
+    }
+}
 
 #[derive(Default)]
 struct Inner {
@@ -60,6 +98,8 @@ struct Inner {
     busy: bool,
     /// Whose job is running.
     running: Option<Uuid>,
+    /// The running job is an armed pull.
+    running_armed: bool,
     home: Option<BlockPos>,
     /// API callers waiting for their job's outcome.
     waiters: HashMap<Uuid, oneshot::Sender<Outcome>>,
@@ -92,6 +132,8 @@ struct Inner {
     chat_seq: u64,
     /// The server list icon was asked for (once per process).
     icon_requested: bool,
+    /// Each player's latest pull, for the API.
+    pull_states: HashMap<Uuid, PullState>,
 }
 
 /// Tell `player` something they didn't just ask for (pearl saved, pull
@@ -121,6 +163,41 @@ fn tell(bot: &Client, inner: &mut Inner, attached: bool, player: &str, text: &st
 }
 
 impl Inner {
+    /// Set a player's pull state (and drop the oldest past the cap).
+    fn set_pull(&mut self, player: Uuid, job: Option<&Job>, state: &'static str) {
+        let reason = None;
+        let updated = unix_now();
+        match (self.pull_states.get_mut(&player), job) {
+            (Some(p), None) => {
+                p.state = state;
+                p.updated = updated;
+            }
+            (_, job) => {
+                if !self.pull_states.contains_key(&player)
+                    && self.pull_states.len() >= MAX_PULL_STATES
+                {
+                    let oldest = self
+                        .pull_states
+                        .iter()
+                        .min_by_key(|(_, p)| p.updated)
+                        .map(|(u, _)| *u);
+                    oldest.map(|u| self.pull_states.remove(&u));
+                }
+                self.pull_states.insert(
+                    player,
+                    PullState {
+                        armed: job.is_some_and(|j| j.armed_until.is_some()),
+                        label: job.and_then(|j| j.label.clone()),
+                        state,
+                        reason,
+                        expires: job.and_then(|j| j.armed_until),
+                        updated,
+                    },
+                );
+            }
+        }
+    }
+
     /// The next job to start: none while one runs or while a person is
     /// attached (the queue keeps its jobs until they detach).
     fn next_job(&mut self, attach_active: bool) -> Option<Job> {
@@ -494,6 +571,7 @@ fn on_tick(bot: &Client, state: &State) {
     if let Some(job) = inner.next_job(active) {
         inner.busy = true;
         inner.running = Some(job.uuid);
+        inner.running_armed = job.armed_until.is_some();
         tokio::spawn(run_job(bot.clone(), state.clone(), job));
     } else if !inner.busy && !active && inner.queue.is_empty() {
         idle_tick(bot, state, &mut inner, tick);
@@ -719,13 +797,14 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
         },
         Command::Forget(label) => match inner.registry.forget(uuid, label.as_deref(), from) {
             Some(c) => {
+                let label = c.label.clone().unwrap_or_default();
                 state.hooks.send(Hook::ChamberForgotten {
                     owner: uuid,
                     trapdoor: c.trapdoor,
                     label: c.label,
                     why: "forget",
                 });
-                messages::fill(&m.forgot, &[("pos", &c.trapdoor)])
+                messages::fill(&m.forgot, &[("label", &label), ("pos", &"")])
             }
             None => m.unknown_chamber.clone(),
         },
@@ -740,9 +819,12 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
                     label.as_deref(),
                     from,
                     now,
+                    None,
                 )
             });
             if let Ok(n) = queued {
+                let job = inner.queue.last().cloned();
+                inner.set_pull(uuid, job.as_ref(), "queued");
                 state.hooks.send(Hook::PullQueued {
                     player: name.clone(),
                     uuid,
@@ -809,23 +891,31 @@ fn start_api(bot: &Client, state: &State) {
     let auth = Arc::new(api::Auth {
         users: api.users.clone(),
         admin_password: api.admin_password.clone(),
+        peer_password: api.peer_password.clone(),
         whitelist: state.cfg.whitelist.clone(),
         lockout: Default::default(),
     });
     let timeouts = Arc::new(api::Timeouts {
         read: Duration::from_secs(10),
-        per_job: JOB_DEADLINE,
+        per_job: JOB_DEADLINE + ARM_WINDOW,
     });
     let backend = Arc::new(BotApi {
         bot: bot.clone(),
         state: state.clone(),
     });
-    let bind = api.bind.clone();
-    tokio::spawn(async move {
-        if let Err(e) = api::serve(&bind, auth, backend, timeouts).await {
-            eprintln!("the API stopped: {e}");
-        }
-    });
+    let backend: Arc<dyn api::Backend> = backend;
+    let listeners = [
+        (api.bind.clone(), api::Listener::Local),
+        (api.peer_bind.clone(), api::Listener::Peer),
+    ];
+    for (bind, listener) in listeners.into_iter().filter(|(b, _)| !b.is_empty()) {
+        let (auth, backend, timeouts) = (auth.clone(), backend.clone(), timeouts.clone());
+        tokio::spawn(async move {
+            if let Err(e) = api::serve(&bind, auth, backend, timeouts, listener).await {
+                eprintln!("the API on {bind} stopped: {e}");
+            }
+        });
+    }
 }
 
 /// The API's view of the bot: the same queue and checks as a whisper.
@@ -847,9 +937,12 @@ impl api::Backend for BotApi {
             "in_queue": inner.queue.contains(player) || inner.running == Some(player),
             "queue_len": inner.queue.len(),
             "last_failure": inner.last_failure.get(&player),
+            "pull": inner.pull_states.get(&player).map(PullState::json),
         })
     }
 
+    /// Labels and age only: a player's coordinates never leave the bot
+    /// through a player or peer login.
     fn chambers(&self, player: Uuid) -> Value {
         let inner = self.state.inner.lock();
         let mine: Vec<_> = inner
@@ -857,8 +950,23 @@ impl api::Backend for BotApi {
             .chambers
             .iter()
             .filter(|c| c.owner == player)
+            .map(|c| json!({"label": c.label, "seen_at": c.seen_at}))
             .collect();
         json!(mine)
+    }
+
+    fn info(&self) -> Value {
+        let bot = &self.bot;
+        let connected = bot.logged_in();
+        let inner = self.state.inner.lock();
+        json!({
+            "bot": connected.then(|| bot.username()),
+            "server": self.state.cfg.server,
+            "connected": connected,
+            "attached": attach_active(bot, &self.state),
+            "busy": inner.busy,
+            "queue_len": inner.queue.len(),
+        })
     }
 
     fn admin_status(&self) -> Value {
@@ -931,27 +1039,42 @@ impl api::Backend for BotApi {
     fn pull(
         &self,
         player: Uuid,
+        name: Option<String>,
         label: Option<String>,
+        arm: bool,
     ) -> Result<(usize, oneshot::Receiver<Outcome>), Refusal> {
-        let tab_list = self.bot.tab_list().unwrap_or_default();
-        let name = tab_list
-            .get(&player)
-            .ok_or(Refusal::NotOnline)?
-            .profile
-            .name
-            .clone();
+        let online = self
+            .bot
+            .tab_list()
+            .ok()
+            .and_then(|t| t.get(&player).map(|p| p.profile.name.clone()));
+        let name = match (online, arm) {
+            (Some(name), _) => name,
+            (None, false) => return Err(Refusal::NotOnline),
+            (None, true) => name.unwrap_or_else(|| player.to_string()),
+        };
+        if !self.bot.logged_in() {
+            return Err(Refusal::Busy);
+        }
         not_attached(attach_active(&self.bot, &self.state))?;
         let from = self.bot.position().map(BlockPos::from).unwrap_or_default();
         let mut inner = self.state.inner.lock();
         let inner = &mut *inner;
+        let now = std::time::Instant::now();
+        if arm && inner.queue.armed() + usize::from(inner.running_armed) >= MAX_ARMED {
+            return Err(Refusal::Denied(request::Deny::QueueFull));
+        }
         let place = request_pull(
             &inner.registry,
             &mut inner.queue,
             (player, name.clone()),
             label.as_deref(),
             from,
-            std::time::Instant::now(),
+            now,
+            arm.then(|| now + ARM_WINDOW),
         )?;
+        let job = inner.queue.last().cloned();
+        inner.set_pull(player, job.as_ref(), "queued");
         let (tx, rx) = oneshot::channel();
         inner.waiters.insert(player, tx);
         let place = place + usize::from(inner.busy);
@@ -997,6 +1120,7 @@ impl Drop for BusyGuard {
     fn drop(&mut self) {
         let mut inner = self.0.lock();
         inner.busy = false;
+        inner.running_armed = false;
         if let Some(player) = inner.running.take() {
             inner.waiters.remove(&player);
         }
@@ -1005,9 +1129,15 @@ impl Drop for BusyGuard {
 
 async fn run_job(bot: Client, state: State, job: Job) {
     let _busy = BusyGuard(state.inner.clone());
-    // one deadline for the walk there, the clicking and the walk home
-    let deadline = Instant::now() + JOB_DEADLINE;
-    println!("pulling for {} at {}", job.player, job.trapdoor);
+    // one deadline for the walk there, the wait for an armed pull's owner,
+    // the clicking and the walk home
+    let arm_left = job
+        .armed_until
+        .map(|until| until.saturating_duration_since(std::time::Instant::now()));
+    let deadline = Instant::now() + JOB_DEADLINE + arm_left.unwrap_or_default();
+    let kind = if job.armed_until.is_some() { "armed pull" } else { "pulling" };
+    println!("{kind} for {} at {}", job.player, job.trapdoor);
+    let phase = |p: pull::Phase| state.inner.lock().set_pull(job.uuid, None, p.key());
     let opts = pull::PullOpts {
         reach: state.cfg.reach,
         max_clicks: state.cfg.max_clicks,
@@ -1015,7 +1145,7 @@ async fn run_job(bot: Client, state: State, job: Job) {
     };
     let combat = &*state.combat;
     let outcome = pull::unless_attached(
-        pull::run(&bot, &job, &opts, combat, &state.server, deadline),
+        pull::run(&bot, &job, &opts, combat, &state.server, deadline, &phase),
         attach_started(bot.clone(), state.clone()),
     )
     .await;
@@ -1048,6 +1178,15 @@ async fn run_job(bot: Client, state: State, job: Job) {
             Outcome::Failed(_) => inner.last_failure.insert(job.uuid, outcome.message()),
         };
         inner.last_pull = Some((job.player.clone(), outcome, unix_now()));
+        let (done, reason) = match outcome {
+            Outcome::Pulled => ("pulled", None),
+            Outcome::Failed(pull::Reason::Expired) => ("expired", Some("expired")),
+            Outcome::Failed(r) => ("failed", Some(r.key())),
+        };
+        inner.set_pull(job.uuid, None, done);
+        if let Some(p) = inner.pull_states.get_mut(&job.uuid) {
+            p.reason = reason;
+        }
         match outcome {
             Outcome::Pulled => inner.pulls.0 += 1,
             Outcome::Failed(_) => inner.pulls.1 += 1,
@@ -1211,6 +1350,8 @@ mod tests {
             player: format!("p{n}"),
             trapdoor: BlockPos::new(0, 65, 0),
             pearl_uuid: Uuid::from_u128(100 + n),
+            label: None,
+            armed_until: None,
         }
     }
 

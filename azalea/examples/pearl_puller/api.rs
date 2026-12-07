@@ -1,7 +1,9 @@
 //! A small HTTP/1.1 API, another way to ask for a pull (inspired by
 //! ShaysBot's api_server). One request per connection, HTTP Basic auth,
-//! JSON answers. Plaintext: put a TLS reverse proxy in front of it if it's
-//! reachable from anywhere but localhost.
+//! JSON answers. Plaintext: keep it on localhost, or on a Tailscale address
+//! (WireGuard encrypts it) for the `peer` login a hub uses.
+//!
+//! Players and peers never get coordinates: chambers are labels only.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -32,18 +34,24 @@ pub trait Backend: Send + Sync {
     /// A name from the tab list, for logging in by name.
     fn uuid_of(&self, name: &str) -> Option<Uuid>;
     fn status(&self, player: Uuid) -> Value;
-    /// The player's own chambers.
+    /// The player's own chambers: labels, no coordinates.
     fn chambers(&self, player: Uuid) -> Value;
+    /// The bot's name, server and state, for a hub.
+    fn info(&self) -> Value;
     /// The whole bot, for the `admin` login.
     fn admin_status(&self) -> Value;
     /// Every chamber, for the `admin` login.
     fn all_chambers(&self) -> Value;
     /// Queue a pull exactly like a whisper would. Returns how many jobs run
     /// before (and including) this one, and where its outcome arrives.
+    /// `arm`: the player may be offline (`name` is theirs then); the bot
+    /// waits at the chamber and pulls on the first tick they're back.
     fn pull(
         &self,
         player: Uuid,
+        name: Option<String>,
         label: Option<String>,
+        arm: bool,
     ) -> Result<(usize, oneshot::Receiver<Outcome>), Refusal>;
     /// Detach the client attached to the bot. `None` if attach is off,
     /// else whether a client was attached.
@@ -66,6 +74,9 @@ pub struct Auth {
     pub users: HashMap<Uuid, String>,
     /// Password of the `admin` login; empty turns it off.
     pub admin_password: String,
+    /// Password of the `peer` login (a hub acting for players); empty
+    /// turns it off.
+    pub peer_password: String,
     pub whitelist: HashSet<Uuid>,
     pub lockout: Mutex<Lockout>,
 }
@@ -138,11 +149,22 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// Who is asking: a player, or the admin (the management TUI).
+/// Who is asking: a player, the admin (the management TUI), or a peer (a
+/// hub that checked the player itself and names them in the query).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Login {
     Player(Uuid),
     Admin,
+    Peer,
+}
+
+/// Which logins a listener takes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Listener {
+    /// Players and the admin (localhost).
+    Local,
+    /// The peer login only (the Tailscale address).
+    Peer,
 }
 
 /// The authenticated player or admin, or 401 (no, malformed or wrong
@@ -165,6 +187,13 @@ pub fn authenticate(
     if user == "admin" && !auth.admin_password.is_empty() {
         return if same(auth.admin_password.as_bytes(), password.as_bytes()) {
             Ok(Login::Admin)
+        } else {
+            Err(401)
+        };
+    }
+    if user == "peer" && !auth.peer_password.is_empty() {
+        return if same(auth.peer_password.as_bytes(), password.as_bytes()) {
+            Ok(Login::Peer)
         } else {
             Err(401)
         };
@@ -236,12 +265,28 @@ pub async fn read_request<R: AsyncBufRead + Unpin>(r: &mut R) -> Result<Request,
 }
 
 /// Answer an authenticated or unauthenticated request: status and JSON body.
+/// The value of `key` in a query string.
+fn param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
+}
+
+fn valid_label(l: &str) -> bool {
+    (1..=32).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+}
+
+fn valid_name(n: &str) -> bool {
+    (1..=16).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 pub async fn route(
     req: &Request,
     peer: Option<IpAddr>,
     auth: &Auth,
     backend: &dyn Backend,
     t: &Timeouts,
+    listener: Listener,
 ) -> (u16, String) {
     let now = Instant::now();
     if peer.is_some_and(|ip| auth.lockout.lock().locked(ip, now)) {
@@ -257,13 +302,29 @@ pub async fn route(
         Ok(login) => login,
         Err(status) => return (status, String::new()),
     };
+    // the peer login works on the peer listener only, and nothing else does
+    if (login == Login::Peer) != (listener == Listener::Peer) {
+        return (403, String::new());
+    }
     let (path, query) = req.target.split_once('?').unwrap_or((&req.target, ""));
     let player = match (login, req.method.as_str(), path) {
         (Login::Player(player), ..) => player,
+        (Login::Peer, "GET", "/info") => return (200, backend.info().to_string()),
+        (Login::Peer, ..) => {
+            let Some(player) = param(query, "player").and_then(|p| p.parse::<Uuid>().ok()) else {
+                return (400, failed("player=UUID"));
+            };
+            if !crate::request::whitelisted(&auth.whitelist, player) {
+                return (403, failed("not on the whitelist"));
+            }
+            player
+        }
         (Login::Admin, "GET", "/status") => return (200, backend.admin_status().to_string()),
         (Login::Admin, "GET", "/chambers") => return (200, backend.all_chambers().to_string()),
         // the admin has no pearls; detach is handled below
-        (Login::Admin, "POST", "/pull") => return (403, failed("the admin can't pull")),
+        (Login::Admin, "POST", "/pull" | "/arm") => {
+            return (403, failed("the admin can't pull"));
+        }
         (Login::Admin, "GET", "/chat") => {
             let after = query
                 .split('&')
@@ -283,27 +344,33 @@ pub async fn route(
         }
         (Login::Admin, ..) => Uuid::nil(),
     };
+    // a peer's requests always return at once; the hub polls /status
+    let peer_login = login == Login::Peer;
     match (req.method.as_str(), path) {
         ("GET", "/status") => (200, backend.status(player).to_string()),
         ("GET", "/chambers") => (200, backend.chambers(player).to_string()),
-        ("POST", "/pull") => {
-            let label = query.split('&').find_map(|kv| kv.strip_prefix("label="));
-            let valid = |l: &str| {
-                !l.is_empty()
-                    && l.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-            };
-            if label.is_some_and(|l| !valid(l)) {
+        ("POST", "/pull" | "/arm") => {
+            let label = param(query, "label");
+            if label.is_some_and(|l| !valid_label(l)) {
                 return (400, failed("bad label"));
             }
-            pull(backend, player, label.map(str::to_owned), t.per_job).await
+            // only a peer names an offline player (a player logs in as themselves)
+            let name = param(query, "name").filter(|_| peer_login);
+            if name.is_some_and(|n| !valid_name(n)) {
+                return (400, failed("bad name"));
+            }
+            let arm = path == "/arm";
+            let wait = !peer_login && !arm && param(query, "wait") != Some("0");
+            let label = label.map(str::to_owned);
+            let name = name.map(str::to_owned);
+            pull(backend, (player, name), label, arm, wait.then_some(t.per_job)).await
         }
-        ("POST", "/detach") => match backend.detach() {
+        ("POST", "/detach") if !peer_login => match backend.detach() {
             Some(true) => (200, json!({"result": "detached"}).to_string()),
             Some(false) => (409, failed("nobody is attached")),
             None => (404, failed("attach is off")),
         },
-        (_, "/status" | "/chambers" | "/pull" | "/detach") => (405, String::new()),
+        (_, "/status" | "/chambers" | "/pull" | "/arm" | "/detach") => (405, String::new()),
         _ => (404, String::new()),
     }
 }
@@ -312,15 +379,22 @@ fn failed(reason: &str) -> String {
     json!({"result": "failed", "reason": reason}).to_string()
 }
 
+/// Queue a pull or arm. With `wait`, answer with its outcome; without,
+/// answer 202 at once (the state is in `GET /status`).
 async fn pull(
     backend: &dyn Backend,
-    player: Uuid,
+    (player, name): (Uuid, Option<String>),
     label: Option<String>,
-    per_job: Duration,
+    arm: bool,
+    wait: Option<Duration>,
 ) -> (u16, String) {
-    let (jobs, outcome) = match backend.pull(player, label) {
+    let (jobs, outcome) = match backend.pull(player, name, label, arm) {
         Ok(queued) => queued,
         Err(refusal) => return (refusal.status(), failed(&refusal.to_string())),
+    };
+    let Some(per_job) = wait else {
+        let result = if arm { "armed" } else { "queued" };
+        return (202, json!({"result": result, "place": jobs}).to_string());
     };
     match timeout(per_job * jobs as u32, outcome).await {
         Ok(Ok(Outcome::Pulled)) => (200, json!({"result": "pulled"}).to_string()),
@@ -340,16 +414,18 @@ pub async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
     auth: &Auth,
     backend: &dyn Backend,
     t: &Timeouts,
+    listener: Listener,
 ) -> std::io::Result<()> {
     let (r, mut w) = tokio::io::split(stream);
     let mut r = tokio::io::BufReader::new(r);
     let (status, body) = match timeout(t.read, read_request(&mut r)).await {
         Err(_) => (408, String::new()),
         Ok(Err(status)) => (status, String::new()),
-        Ok(Ok(req)) => route(&req, peer, auth, backend, t).await,
+        Ok(Ok(req)) => route(&req, peer, auth, backend, t, listener).await,
     };
     let reason = match status {
         200 => "OK",
+        202 => "Accepted",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
@@ -363,7 +439,7 @@ pub async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
         ""
     };
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{challenge}\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n{challenge}\r\n",
         body.len()
     );
     w.write_all(head.as_bytes()).await?;
@@ -378,6 +454,7 @@ pub async fn serve(
     auth: Arc<Auth>,
     backend: Arc<dyn Backend>,
     t: Arc<Timeouts>,
+    kind: Listener,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(bind).await?;
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -389,7 +466,7 @@ pub async fn serve(
         let (auth, backend, t) = (auth.clone(), backend.clone(), t.clone());
         tokio::spawn(async move {
             let _slot = slot;
-            let _ = connection(stream, Some(peer.ip()), &auth, &*backend, &t).await;
+            let _ = connection(stream, Some(peer.ip()), &auth, &*backend, &t, kind).await;
         });
     }
 }
@@ -411,6 +488,8 @@ mod tests {
         attached: Mutex<Option<bool>>,
         next: Mutex<Option<Result<Outcome, Refusal>>>,
         labels: Mutex<Vec<Option<String>>>,
+        /// (player, name, arm) of each pull.
+        asked: Mutex<Vec<(Uuid, Option<String>, bool)>>,
         pending: Mutex<Vec<oneshot::Sender<Outcome>>>,
         said: Mutex<Vec<String>>,
     }
@@ -431,12 +510,18 @@ mod tests {
         fn all_chambers(&self) -> Value {
             json!([{"owner": "everyone"}])
         }
+        fn info(&self) -> Value {
+            json!({"bot": "puller"})
+        }
         fn pull(
             &self,
-            _: Uuid,
+            player: Uuid,
+            name: Option<String>,
             label: Option<String>,
+            arm: bool,
         ) -> Result<(usize, oneshot::Receiver<Outcome>), Refusal> {
             self.labels.lock().push(label);
+            self.asked.lock().push((player, name, arm));
             let (tx, rx) = oneshot::channel();
             match self.next.lock().take() {
                 Some(Err(refusal)) => return Err(refusal),
@@ -466,6 +551,7 @@ mod tests {
         Auth {
             users: HashMap::from([(ALICE, "pw".to_owned()), (BOB, "bobpw".to_owned())]),
             admin_password: "adminpw".to_owned(),
+            peer_password: "peerpw-0123456789".to_owned(),
             whitelist: HashSet::from([ALICE]),
             lockout: Mutex::default(),
         }
@@ -491,6 +577,16 @@ mod tests {
         auth: &Auth,
         backend: &Fake,
     ) -> (u16, String) {
+        exchange_on(raw, peer, auth, backend, Listener::Local).await
+    }
+
+    async fn exchange_on(
+        raw: &[u8],
+        peer: Option<IpAddr>,
+        auth: &Auth,
+        backend: &Fake,
+        listener: Listener,
+    ) -> (u16, String) {
         let (mut client, server) = tokio::io::duplex(64 * 1024);
         let t = Timeouts {
             read: Duration::from_millis(100),
@@ -502,7 +598,7 @@ mod tests {
             client.read_to_string(&mut response).await.unwrap();
             response
         };
-        let (served, response) = tokio::join!(connection(server, peer, auth, backend, &t), talk);
+        let (served, response) = tokio::join!(connection(server, peer, auth, backend, &t, listener), talk);
         served.unwrap();
         let status = response[9..12].parse().unwrap();
         let body = response.split_once("\r\n\r\n").unwrap().1.to_owned();
@@ -799,5 +895,76 @@ mod tests {
             call("GET", "/chat", Some(basic("alice", "pw")), &b).await.0,
             404
         );
+    }
+
+    async fn call_peer(method: &str, target: &str, auth: Option<String>, b: &Fake) -> (u16, String) {
+        let auth = auth
+            .map(|a| format!("Authorization: {a}\r\n"))
+            .unwrap_or_default();
+        let raw = format!("{method} {target} HTTP/1.1\r\nHost: x\r\n{auth}\r\n");
+        exchange_on(raw.as_bytes(), None, &super::tests::auth(), b, Listener::Peer).await
+    }
+
+    #[tokio::test]
+    async fn the_peer_login_works_on_the_peer_listener_only() {
+        let b = Fake::default();
+        let peer = Some(basic("peer", "peerpw-0123456789"));
+        // not on the local listener
+        let (status, _) = call("GET", "/info", peer.clone(), &b).await;
+        assert_eq!(status, 403);
+        // and players and the admin not on the peer listener
+        let (status, _) = call_peer("GET", "/status", Some(basic("alice", "pw")), &b).await;
+        assert_eq!(status, 403);
+        let (status, _) = call_peer("GET", "/status", Some(basic("admin", "adminpw")), &b).await;
+        assert_eq!(status, 403);
+        let (status, _) = call_peer("GET", "/info", Some(basic("peer", "nope")), &b).await;
+        assert_eq!(status, 401);
+        let (status, body) = call_peer("GET", "/info", peer, &b).await;
+        assert_eq!((status, body.as_str()), (200, r#"{"bot":"puller"}"#));
+    }
+
+    #[tokio::test]
+    async fn a_peer_acts_for_a_whitelisted_player_and_never_waits() {
+        let b = Fake::default();
+        let peer = || Some(basic("peer", "peerpw-0123456789"));
+        let (status, _) = call_peer("GET", "/status", peer(), &b).await;
+        assert_eq!(status, 400, "no player");
+        let target = format!("/status?player={BOB}");
+        let (status, _) = call_peer("GET", &target, peer(), &b).await;
+        assert_eq!(status, 403, "bob isn't whitelisted");
+        let target = format!("/status?player={ALICE}");
+        let (status, body) = call_peer("GET", &target, peer(), &b).await;
+        assert_eq!(status, 200);
+        assert!(body.contains(&ALICE.to_string()));
+        // an arm for an offline player, by name; pending forever, answered at once
+        let target = format!("/arm?player={ALICE}&name=alice_1&label=base");
+        let (status, body) = call_peer("POST", &target, peer(), &b).await;
+        assert_eq!((status, body.as_str()), (202, r#"{"place":1,"result":"armed"}"#));
+        let target = format!("/pull?player={ALICE}");
+        let (status, body) = call_peer("POST", &target, peer(), &b).await;
+        assert_eq!((status, body.as_str()), (202, r#"{"place":1,"result":"queued"}"#));
+        assert_eq!(
+            *b.asked.lock(),
+            [(ALICE, Some("alice_1".to_owned()), true), (ALICE, None, false)]
+        );
+        let target = format!("/arm?player={ALICE}&name=bad%20name");
+        let (status, _) = call_peer("POST", &target, peer(), &b).await;
+        assert_eq!(status, 400);
+        let target = format!("/detach?player={ALICE}");
+        let (status, _) = call_peer("POST", &target, peer(), &b).await;
+        assert_eq!(status, 405);
+    }
+
+    #[tokio::test]
+    async fn a_player_arms_and_pulls_without_waiting() {
+        let b = Fake::default();
+        // a player can't name someone else
+        let (status, body) = call("POST", "/arm?name=bob", Some(basic("alice", "pw")), &b).await;
+        assert_eq!((status, body.as_str()), (202, r#"{"place":1,"result":"armed"}"#));
+        let (status, _) = call("POST", "/pull?wait=0", Some(basic("alice", "pw")), &b).await;
+        assert_eq!(status, 202);
+        assert_eq!(*b.asked.lock(), [(ALICE, None, true), (ALICE, None, false)]);
+        let (status, _) = call("POST", "/arm", Some(basic("admin", "adminpw")), &b).await;
+        assert_eq!(status, 403);
     }
 }

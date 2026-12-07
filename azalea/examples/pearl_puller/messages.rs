@@ -27,7 +27,7 @@ pub struct Messages {
     pub labelled: String,
     /// `label` from someone with no chamber.
     pub no_chamber: String,
-    /// Answer to `forget`. `{pos}`.
+    /// Answer to `forget`. `{label}` (empty if it had none). Never coordinates.
     pub forgot: String,
     /// `pull`/`forget` named a chamber the player doesn't have.
     pub unknown_chamber: String,
@@ -59,6 +59,7 @@ pub struct Reasons {
     pub combat: String,
     pub owner_left: String,
     pub attached: String,
+    pub expired: String,
 }
 
 fn s(x: &str) -> String {
@@ -77,7 +78,7 @@ impl Default for Messages {
             pearls_left: s("you have {count} more pearls"),
             labelled: s("your newest chamber is now called {label}"),
             no_chamber: s("you don't have a chamber here"),
-            forgot: s("forgot your chamber at {pos}"),
+            forgot: s("forgot your chamber {label}"),
             unknown_chamber: s("I don't know a chamber of yours with that name"),
             not_online: s("you have to be online"),
             busy: s("busy"),
@@ -105,6 +106,7 @@ impl Default for Reasons {
             combat: s("had to stop because of a fight"),
             owner_left: s("you left the server"),
             attached: s("attached"),
+            expired: s("you didn't join in time"),
         }
     }
 }
@@ -152,6 +154,7 @@ impl Messages {
                 Reason::Combat => &r.combat,
                 Reason::OwnerLeft => &r.owner_left,
                 Reason::Attached => &r.attached,
+                Reason::Expired => &r.expired,
             },
         };
         fill(&self.failed, &[("reason", reason)])
@@ -178,6 +181,7 @@ mod tests {
             Reason::Combat,
             Reason::OwnerLeft,
             Reason::Attached,
+            Reason::Expired,
         ];
         for o in all
             .map(Outcome::Failed)

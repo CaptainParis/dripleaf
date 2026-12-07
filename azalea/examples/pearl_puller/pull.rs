@@ -67,6 +67,48 @@ pub enum Reason {
     OwnerLeft,
     /// A person attached to the bot and took control.
     Attached,
+    /// An armed pull: the owner didn't join (or their pearl didn't show up)
+    /// before the arm ran out.
+    Expired,
+}
+
+/// Where a running job is, for the API's status.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Phase {
+    Walking,
+    /// At the chamber. An armed pull waits here for the owner to join.
+    Ready,
+    /// Clicking the trapdoor.
+    Pulling,
+}
+
+impl Phase {
+    pub fn key(self) -> &'static str {
+        match self {
+            Phase::Walking => "walking",
+            Phase::Ready => "ready",
+            Phase::Pulling => "pulling",
+        }
+    }
+}
+
+impl Reason {
+    /// Stable name for the API.
+    pub fn key(self) -> &'static str {
+        match self {
+            Reason::OwnerOffline => "owner_offline",
+            Reason::Unreachable => "unreachable",
+            Reason::PearlMissing => "pearl_missing",
+            Reason::Disconnected => "disconnected",
+            Reason::Flipped => "flipped",
+            Reason::NoChange => "no_change",
+            Reason::Stuck => "stuck",
+            Reason::Combat => "combat",
+            Reason::OwnerLeft => "owner_left",
+            Reason::Attached => "attached",
+            Reason::Expired => "expired",
+        }
+    }
 }
 
 impl Outcome {
@@ -84,6 +126,7 @@ impl Outcome {
                 Reason::Combat => "failed: had to stop because of a fight",
                 Reason::OwnerLeft => "failed: you left the server",
                 Reason::Attached => "failed: attached",
+                Reason::Expired => "failed: you didn't join in time",
             },
         }
     }
@@ -519,6 +562,37 @@ async fn wait_for_pearl(
     }
 }
 
+/// An armed pull at its chamber: wait for the owner to join and their
+/// pearl to come back, and return it on the first client tick both are
+/// seen. Fails `Expired` at `until`.
+async fn wait_for_owner(
+    bot: &Client,
+    job: &Job,
+    server: &Mutex<ServerView>,
+    generation: u64,
+    until: Instant,
+) -> Result<MinecraftEntityId, Reason> {
+    let mut ticks = bot.get_tick_broadcaster();
+    loop {
+        if server.lock().generation != generation {
+            return Err(Reason::Disconnected);
+        }
+        let online = bot.tab_list().is_ok_and(|t| t.contains_key(&job.uuid));
+        let pearl = online
+            .then(|| bot.entity_by_uuid(job.pearl_uuid))
+            .flatten()
+            .and_then(|e| e.minecraft_id().ok());
+        if let Some(pearl) = pearl {
+            return Ok(pearl);
+        }
+        match tokio::time::timeout_at(until, ticks.recv()).await {
+            Err(_) => return Err(Reason::Expired),
+            Ok(Err(RecvError::Closed)) => return Err(Reason::Disconnected),
+            Ok(_) => {}
+        }
+    }
+}
+
 /// Run a job unless `attached` resolves first: then the job is dropped
 /// where it is and ends as `Failed(Attached)` (the client has control; the
 /// bot must not walk or click).
@@ -544,6 +618,10 @@ pub async fn before_attach<T>(
     }
 }
 
+/// Run one job. An armed job (`job.armed_until`) may start with the owner
+/// offline: it walks over and holds at the chamber until they join, then
+/// clicks on the first tick their pearl is seen. `phase` hears each step.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     bot: &Client,
     job: &Job,
@@ -551,6 +629,7 @@ pub async fn run(
     combat: &dyn Combat,
     server: &Mutex<ServerView>,
     deadline: Instant,
+    phase: &(dyn Fn(Phase) + Sync),
 ) -> Outcome {
     use Outcome::Failed;
     let generation = server.lock().generation;
@@ -561,13 +640,28 @@ pub async fn run(
         server,
     };
     let online = |bot: &Client| bot.tab_list().is_ok_and(|t| t.contains_key(&job.uuid));
-    if !online(bot) {
+    let armed_until = job.armed_until.map(Instant::from_std);
+    if armed_until.is_some_and(|until| Instant::now() >= until) {
+        return Failed(Reason::Expired);
+    }
+    if armed_until.is_none() && !online(bot) {
         return Failed(Reason::OwnerOffline);
     }
-    if let Err(reason) = walk(bot, &hooks, opts.reach, deadline).await {
+    phase(Phase::Walking);
+    let walk_until = armed_until.map_or(deadline, |until| until.min(deadline));
+    if let Err(reason) = walk(bot, &hooks, opts.reach, walk_until).await {
+        let expired = reason == Reason::Stuck || reason == Reason::Unreachable;
+        if expired && armed_until.is_some_and(|until| Instant::now() >= until) {
+            return Failed(Reason::Expired);
+        }
         return Failed(reason);
     }
-    let pearl = match wait_for_pearl(bot, job, server, generation, deadline).await {
+    phase(Phase::Ready);
+    let pearl = match armed_until {
+        Some(until) => wait_for_owner(bot, job, server, generation, until).await,
+        None => wait_for_pearl(bot, job, server, generation, deadline).await,
+    };
+    let pearl = match pearl {
         Ok(pearl) => pearl,
         Err(reason) => return Failed(reason),
     };
@@ -596,6 +690,7 @@ pub async fn run(
             pearl_removed: false,
         });
     }
+    phase(Phase::Pulling);
     let verify = Verify::new(before, opts.max_clicks, opts.verify_ticks);
     let outcome = click_and_confirm(bot, job, verify, &hooks, generation, deadline).await;
     server.lock().watch = None;

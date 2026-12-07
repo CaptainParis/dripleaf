@@ -59,6 +59,10 @@ pub struct WebhookConfig {
     pub format: Format,
     #[serde(default)]
     pub events: Vec<Kind>,
+    /// Send chamber coordinates. Off by default: a webhook (a Discord
+    /// channel) is easy to leak.
+    #[serde(default)]
+    pub coords: bool,
 }
 
 impl WebhookConfig {
@@ -151,53 +155,73 @@ impl Event {
         }
     }
 
-    /// The body for this format. `time` is Unix seconds.
-    pub fn body(&self, format: Format, time: u64) -> Value {
+    /// The body for this format. `time` is Unix seconds. Without `coords`
+    /// the trapdoor is left out.
+    pub fn body(&self, format: Format, time: u64, coords: bool) -> Value {
         match format {
             Format::Json => {
                 let mut v = serde_json::to_value(self).unwrap_or_default();
                 v["time"] = json!(time);
+                if !coords && let Some(o) = v.as_object_mut() {
+                    o.remove("trapdoor");
+                }
                 v
             }
             // `parse: []` stops every @mention, labels and names included
             Format::Discord => json!({
-                "content": discord_escape(&self.to_string()),
+                "content": discord_escape(&Text(self, coords).to_string()),
                 "allowed_mentions": { "parse": [] },
             }),
         }
     }
 }
 
+/// An event as one line of text, with or without coordinates.
+struct Text<'a>(&'a Event, bool);
+
 impl fmt::Display for Event {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let at = |p: &BlockPos| format!("{} {} {}", p.x, p.y, p.z);
-        match self {
-            Self::Connected { bot } => write!(f, "{bot} connected"),
-            Self::Disconnected { bot, reason } => match reason {
+        Text(self, true).fmt(f)
+    }
+}
+
+impl fmt::Display for Text<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let coords = self.1;
+        let at = |p: &BlockPos| {
+            if coords {
+                format!(" at {} {} {}", p.x, p.y, p.z)
+            } else {
+                String::new()
+            }
+        };
+        match self.0 {
+            Event::Connected { bot } => write!(f, "{bot} connected"),
+            Event::Disconnected { bot, reason } => match reason {
                 Some(r) => write!(f, "{bot} disconnected: {r}"),
                 None => write!(f, "{bot} disconnected"),
             },
-            Self::PullQueued {
+            Event::PullQueued {
                 player, place, via, ..
             } => write!(f, "pull for {player} queued ({via}), number {place}"),
-            Self::PullDone {
+            Event::PullDone {
                 player, trapdoor, ..
-            } => write!(f, "pulled {player}'s pearl at {}", at(trapdoor)),
-            Self::PullFailed {
+            } => write!(f, "pulled {player}'s pearl{}", at(trapdoor)),
+            Event::PullFailed {
                 player,
                 trapdoor,
                 reason,
                 ..
-            } => write!(f, "pull for {player} at {} {reason}", at(trapdoor)),
-            Self::ChamberAdded {
+            } => write!(f, "pull for {player}{} {reason}", at(trapdoor)),
+            Event::ChamberAdded {
                 owner,
                 owner_name,
                 trapdoor,
             } => {
                 let who = owner_name.clone().unwrap_or_else(|| owner.to_string());
-                write!(f, "new chamber for {who} at {}", at(trapdoor))
+                write!(f, "new chamber for {who}{}", at(trapdoor))
             }
-            Self::ChamberForgotten {
+            Event::ChamberForgotten {
                 owner,
                 trapdoor,
                 label,
@@ -209,12 +233,12 @@ impl fmt::Display for Event {
                     .unwrap_or_default();
                 write!(
                     f,
-                    "forgot chamber{label} of {owner} at {}: {why}",
+                    "forgot chamber{label} of {owner}{}: {why}",
                     at(trapdoor)
                 )
             }
-            Self::Attached { player, .. } => write!(f, "{player} attached to the bot"),
-            Self::Detached => write!(f, "the attached client left"),
+            Event::Attached { player, .. } => write!(f, "{player} attached to the bot"),
+            Event::Detached => write!(f, "the attached client left"),
         }
     }
 }
@@ -286,7 +310,7 @@ async fn deliver(
     mut rx: mpsc::Receiver<(Event, u64)>,
 ) {
     while let Some((event, time)) = rx.recv().await {
-        let body = event.body(cfg.format, time);
+        let body = event.body(cfg.format, time, cfg.coords);
         for attempt in 1..=TRIES {
             let wait = match client.post(&cfg.url).json(&body).send().await {
                 Ok(res) if res.status().is_success() => break,
@@ -343,6 +367,7 @@ mod tests {
             url: url.to_owned(),
             format: Format::Json,
             events: vec![],
+            coords: false,
         }
     }
 
@@ -374,12 +399,17 @@ mod tests {
             uuid: Uuid::from_u128(1),
             trapdoor: BlockPos::new(1, 64, -2),
         };
-        let v = e.body(Format::Json, 1234);
+        let v = e.body(Format::Json, 1234, true);
         assert_eq!(v["event"], "pull_done");
         assert_eq!(v["player"], "Notch");
         assert_eq!(v["time"], 1234);
         assert_eq!(v["trapdoor"], json!([1, 64, -2]));
         assert_eq!(e.kind(), Kind::PullDone);
+        // coordinates only when asked for
+        let v = e.body(Format::Json, 1234, false);
+        assert!(v.get("trapdoor").is_none());
+        let d = e.body(Format::Discord, 0, false);
+        assert!(!d["content"].as_str().unwrap().contains("64"), "{d}");
     }
 
     #[test]
@@ -390,7 +420,7 @@ mod tests {
             label: Some("@everyone **hi**".into()),
             why: "forget",
         };
-        let v = e.body(Format::Discord, 0);
+        let v = e.body(Format::Discord, 0, true);
         assert_eq!(v["allowed_mentions"]["parse"], json!([]));
         let content = v["content"].as_str().unwrap();
         assert!(content.contains(r"\*\*hi\*\*"), "{content}");

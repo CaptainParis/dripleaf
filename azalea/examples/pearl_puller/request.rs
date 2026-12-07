@@ -112,6 +112,7 @@ pub fn request_pull(
     label: Option<&str>,
     from: BlockPos,
     now: Instant,
+    armed_until: Option<Instant>,
 ) -> Result<usize, Refusal> {
     let c = registry
         .choose(player, label, from)
@@ -121,6 +122,8 @@ pub fn request_pull(
         uuid: player,
         trapdoor: c.trapdoor,
         pearl_uuid: c.pearl_uuid,
+        label: c.label.clone(),
+        armed_until,
     };
     queue.push(job, now).map_err(Refusal::Denied)
 }
@@ -131,6 +134,10 @@ pub struct Job {
     pub uuid: Uuid,
     pub trapdoor: BlockPos,
     pub pearl_uuid: Uuid,
+    pub label: Option<String>,
+    /// An armed pull: it may start with the owner offline and waits at the
+    /// chamber for them until then.
+    pub armed_until: Option<Instant>,
 }
 
 /// Whole seconds left of `d`, rounded up.
@@ -187,6 +194,16 @@ impl Queue {
 
     pub fn len(&self) -> usize {
         self.jobs.len()
+    }
+
+    /// The newest job.
+    pub fn last(&self) -> Option<&Job> {
+        self.jobs.back()
+    }
+
+    /// Armed pulls waiting.
+    pub fn armed(&self) -> usize {
+        self.jobs.iter().filter(|j| j.armed_until.is_some()).count()
     }
 
     pub fn contains(&self, player: Uuid) -> bool {
@@ -340,6 +357,8 @@ mod tests {
             uuid: Uuid::from_u128(n),
             trapdoor: BlockPos::new(0, 0, 0),
             pearl_uuid: Uuid::from_u128(n + 100),
+            label: None,
+            armed_until: None,
         }
     }
 
@@ -471,18 +490,18 @@ mod tests {
         let from = BlockPos::new(0, 64, 0);
         let other_req = (other, "other".to_owned());
         let me_req = (me, "me".to_owned());
-        let r = request_pull(&registry, &mut q, other_req.clone(), None, from, t0);
+        let r = request_pull(&registry, &mut q, other_req.clone(), None, from, t0, None);
         assert_eq!(r, Err(Refusal::NoChamber));
         assert_eq!(r.unwrap_err().status(), 404);
         assert_eq!(
-            request_pull(&registry, &mut q, me_req.clone(), None, from, t0),
+            request_pull(&registry, &mut q, me_req.clone(), None, from, t0, None),
             Ok(1)
         );
         assert!(q.contains(me) && q.len() == 1);
-        let again = request_pull(&registry, &mut q, me_req.clone(), None, from, t0);
+        let again = request_pull(&registry, &mut q, me_req.clone(), None, from, t0, None);
         assert_eq!(again.unwrap_err().status(), 409);
         q.pop();
-        let cooling = request_pull(&registry, &mut q, me_req, None, from, t0 + secs(1.));
+        let cooling = request_pull(&registry, &mut q, me_req, None, from, t0 + secs(1.), None);
         assert_eq!(cooling.unwrap_err().status(), 429);
         assert_eq!(Refusal::Denied(Deny::QueueFull).status(), 503);
         assert_eq!(Refusal::NotOnline.status(), 409);
