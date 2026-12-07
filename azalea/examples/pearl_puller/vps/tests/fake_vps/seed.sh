@@ -8,6 +8,9 @@
 # - /opt/zw: a unit that runs a wrapper script outside the folder,
 #   Restart=always;
 # - /opt/zloop: a screen running `while true; do ./launch; done`;
+# - /srv/farm: started by hand with nohup, its server address a port that
+#   nothing listens on (the setup notices the bot can't get on and offers
+#   to fix the address);
 # - a sibling /root/ZenithProxy-old cron line that must stay on, and a
 #   `cd ~/zrel` cron line that can only be warned about.
 # discord.com points at 127.0.0.1, so the fake webhook goes nowhere.
@@ -58,4 +61,11 @@ p="/opt/zloop/config.json"; c=json.load(open(p)); c["authentication"]["username"
 json.dump(c,open(p,"w"),indent=2)
 P
 cd /opt/zloop && screen -dmS loop sh -c "while true; do ./launch; sleep 2; done"
+mkdir -p /srv/farm && cp -r /opt/zw/. /srv/farm/
+python3 - <<'P'
+import json
+p="/srv/farm/config.json"; c=json.load(open(p)); c["authentication"]["username"]="FarmBot"
+c["client"]["server"]["port"]=25566; json.dump(c,open(p,"w"),indent=2)
+P
+cd /srv/farm && nohup ./launch >/dev/null 2>&1 &
 echo 127.0.0.1 discord.com discordapp.com >> /etc/hosts

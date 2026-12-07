@@ -429,7 +429,15 @@ a small admin screen to watch and control them. One command, as root:
 curl -fsSL https://raw.githubusercontent.com/CaptainParis/dripleaf/main/azalea/examples/pearl_puller/vps/install.sh | sudo sh
 ```
 
-It asks a few questions (Enter takes the suggestion) and then, per bot:
+It asks a few questions per bot (Enter takes the suggestion): its name,
+where it stands, who may use it, a Discord webhook. A wrong answer is asked
+again with what's wrong (coordinates that aren't three numbers or a height
+outside -64..320, a server address that isn't one, a link that isn't a
+Discord webhook, a player name Mojang doesn't know, a name already taken).
+Each bot's answers are then shown together with "Is this right?"; no goes
+through them again with the earlier answers as suggestions. Before
+anything changes, it lists every bot ("Go ahead?"); no lets you type a
+bot's name to change it, or stop with nothing done. Then, per bot:
 
 1. **Finds ZenithProxy** in `/root`, `/home`, `/opt`, `/srv` and Docker
    containers of `ghcr.io/rfresh2/zenithproxy` (`--search DIR` for other
@@ -480,7 +488,15 @@ It asks a few questions (Enter takes the suggestion) and then, per bot:
    shells. Nothing in ZenithProxy's folder is deleted or edited.
 6. **Starts the bot** as `dripleaf-NAME.service` (user `dripleaf`,
    `Restart=always`, its folder the only writable one), and checks it gets
-   online.
+   online. If it doesn't within 45 s, it shows the lines of the bot's log
+   that matter and what they likely mean (an address that doesn't exist,
+   nothing answering on that port, a ban, a whitelist, a sign-in that isn't
+   accepted, the account playing elsewhere) and offers to change the server
+   address, then restarts the bot and checks again.
+
+At the end it checks every bot (also any time with `sudo dripleaf-setup
+--verify`): running, starting at boot, on its server (or in its queue), its
+old ZenithProxy still stopped, and says what to do for any that isn't.
 
 The program comes from the newest `pearl-puller-v*` GitHub release
 (`pearl_puller-ARCH-linux.tar.gz` with a `.sha256`, built by
