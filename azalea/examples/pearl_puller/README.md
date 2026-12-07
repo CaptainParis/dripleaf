@@ -266,6 +266,8 @@ curl -u admin:password http://127.0.0.1:8095/status
 #  "home":[11,-49,3],"pulls_done":4,"pulls_failed":1,
 #  "last_pull":{"player":"Notch","result":"failed","reason":"your pearl isn't there","time":1796615074}}
 curl -u admin:password http://127.0.0.1:8095/chambers   # every chamber
+curl -u admin:password 'http://127.0.0.1:8095/chat?after=0'   # chat seen, {"lines":[{seq,time,text}],"last":N}
+curl -u admin:password --data-binary '/msg Alice hi' http://127.0.0.1:8095/chat   # say it as the bot
 ```
 
 `server_queue` is `{"position":42,"eta_s":3600,"queued_s":900}` while the
@@ -608,17 +610,27 @@ bot's API with the admin login (`GET /status`, `GET /chambers`); a bot
 without `admin_password` is read with its first player login (fewer
 numbers). The state comes from systemd.
 
-Keys, all shown at the bottom: arrows (or `j`/`k`, or `1`-`9`) pick a bot;
-`s` start, `x` stop (asks first), `r` restart (asks first if the bot
-queued to get in, since it would queue again); `l` its log (`journalctl -f`,
-Ctrl+C goes back); `e` its config in your editor (`$EDITOR`, else nano),
-checked with `pearl_puller --check` before it's saved, then it offers a
-restart; `t` everything the bot says (`chat.messages`), one line at a
-time (Enter alone keeps a line, `off` turns it off, `d` puts the default
-back); `m` Microsoft sign-in; `a` add a bot; `u` update (then `u` to
-update now, or `a` to turn the daily automatic update on or off); `q` quit.
-The top line says `update: ... (u)` when something newer is out (checked
-when the screen opens) or `auto-update on`.
+Keys (shown at the bottom): arrows, `j`/`k` or `1`-`9` pick a bot.
+
+- `Enter` (or `i`): info. State, player and position, account, server, API
+  address and port, admin login (`p` shows the password), attach address,
+  home, whitelist, chat mode, webhooks, chambers, pulls, systemd unit (PID,
+  start time, boot, restarts), program version, folder, config path,
+  source ZenithProxy. From there: `c` `l` `e` `t` `r`, `Esc` back.
+- `c`: console. Live chat the bot sees (last 300 lines) and an input line:
+  Enter sends it as the bot, `/cmd` runs a command (`/msg Name hi`). Needs
+  the admin login. `Esc` back.
+- `s` start, `x` stop (asks), `r` restart (asks if the bot queued).
+- `l` log (`journalctl -f`, Ctrl+C back).
+- `e` config in `$EDITOR` (nano), checked with `pearl_puller --check`
+  before saving, then offers a restart.
+- `t` chat texts (`chat.messages`): Enter alone keeps, `off` disables,
+  `d` default.
+- `m` Microsoft login, `a` add bot, `u` update (`u` now, `a` auto-update
+  on/off), `q` quit.
+
+Top line: `update: ... (u)` when newer tools or program exist, names of bots
+still on the old program, or `auto-update on`.
 
 Narrower than 72 columns, each bot takes two lines (`q0 c1 p16 f16`) and the
 keys wrap, so it fits a phone in Termux (40 columns). `dripleaf --once`

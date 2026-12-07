@@ -132,6 +132,29 @@ class Bot:
         with urllib.request.urlopen(req, timeout=2) as r:
             return json.loads(r.read().decode())
 
+    def post(self, bind, login, path, body):
+        token = base64.b64encode(("%s:%s" % login).encode()).decode()
+        req = urllib.request.Request("http://%s%s" % (bind, path), data=body.encode(),
+                                     method="POST",
+                                     headers={"Authorization": "Basic " + token,
+                                              "Content-Type": "text/plain"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return json.loads(r.read().decode())
+
+    def unit_props(self):
+        """MainPID, since when it runs, whether it starts at boot."""
+        if not self.unit or not shutil.which("systemctl"):
+            return {}
+        try:
+            out = subprocess.run(SYSTEMCTL + ["show", self.unit, "-p", "MainPID", "-p",
+                                              "ActiveEnterTimestamp", "-p", "UnitFileState",
+                                              "-p", "NRestarts"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 universal_newlines=True, timeout=3).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return {}
+        return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
     def poll(self):
         service = None
         if self.unit and shutil.which("systemctl"):
@@ -304,13 +327,13 @@ def run_outside(stdscr, fn):
 
 
 def show_log(bot):
-    print("\033[1mLog of %s\033[0m (newest at the bottom). Press Ctrl+C to go back.\n" % bot.name)
+    print("\033[1mLog: %s\033[0m  (Ctrl+C = back)\n" % bot.name)
     if bot.unit and shutil.which("journalctl"):
         cmd = JOURNAL + [bot.unit, "-n", "60", "-f", "--no-pager", "-o", "short"]
     elif bot.log:
         cmd = ["tail", "-n", "60", "-f", bot.log]
     else:
-        print("This bot has no log I can find.")
+        print("No log found.")
         pause()
         return
     # Ctrl+C stops the log viewer only
@@ -357,7 +380,7 @@ def edit_config(bot):
     editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or \
         next((e for e in ("nano", "vi") if shutil.which(e)), None)
     if not editor:
-        print("No text editor found. Install nano (apt install nano) and try again.")
+        print("No editor. Install nano: apt install nano")
         pause()
         return
     original = open(bot.config).read()
@@ -379,14 +402,14 @@ def edit_config(bot):
             print("Saved.")
             restart_prompt(bot)
             return
-        print("\n\033[31mThose settings don't work:\033[0m %s" % error)
-        if not ask_yes("Fix them? (n throws your changes away)"):
+        print("\n\033[31mInvalid config:\033[0m %s" % error)
+        if not ask_yes("Fix it? (n = discard changes)"):
             return
 
 
 def restart_prompt(bot):
     if bot.service is not None and \
-            ask_yes("Restart %s now so it uses the new settings?" % bot.name):
+            ask_yes("Restart %s to apply?" % bot.name):
         subprocess.run(SYSTEMCTL + ["restart", bot.unit])
 
 
@@ -420,7 +443,7 @@ def check_updates():
     if info.get("tools"):
         what.append("dripleaf")
     if info.get("program"):
-        what.append("pearl puller %s" % (info.get("newest") or ""))
+        what.append("program %s" % (info.get("newest") or "").replace("pearl-puller-", ""))
     UPDATE.update(ready=bool(what), what=" + ".join(what).strip(),
                   auto=bool(info.get("auto_update")),
                   restart=[str(n) for n in info.get("restart_pending") or []])
@@ -490,13 +513,14 @@ def put(win, y, x, text, attr=0):
         pass
 
 
-KEYS = [("s", "start"), ("x", "stop"), ("r", "restart"), ("l", "logs"), ("e", "edit"),
-        ("t", "texts"), ("m", "sign in"), ("a", "add bot"), ("u", "update"), ("q", "quit")]
+KEYS = [("⏎", "info"), ("c", "console"), ("s", "start"), ("x", "stop"), ("r", "restart"),
+        ("l", "log"), ("e", "config"), ("t", "texts"), ("m", "login"), ("a", "add"),
+        ("u", "update"), ("q", "quit")]
 
 
-def footer(win, y, w):
+def footer(win, y, w, keys=None):
     x = 1
-    for key, word in KEYS:
+    for key, word in keys or KEYS:
         chunk = len(key) + len(word) + 3
         if x + chunk > w:
             y += 1
@@ -507,9 +531,9 @@ def footer(win, y, w):
     return y
 
 
-def footer_rows(w):
+def footer_rows(w, keys=None):
     rows, x = 1, 1
-    for key, word in KEYS:
+    for key, word in keys or KEYS:
         chunk = len(key) + len(word) + 3
         if x + chunk > w:
             rows, x = rows + 1, 1
@@ -546,7 +570,7 @@ def draw(win, bots, sel, message):
     wide = w >= 72
     y = 2
     if not bots:
-        put(win, y, 1, "No bots yet. Press a to add one.", COLORS["yellow"])
+        put(win, y, 1, "No bots. a = add.", COLORS["yellow"])
     if wide:
         put(win, y, 3, "%-14s %-9s %5s %5s %6s %5s  %s" % (
             "BOT", "STATE", "QUEUE", "CHMBR", "PEARLS", "FOOD", "LAST PULL"), COLORS["dim"])
@@ -596,9 +620,9 @@ def edit_texts(stdscr, bot):
     if not isinstance(cfg, dict):
         # never write a fresh {"chat": ...} over settings that only have a typo
         stdscr.erase()
-        put(stdscr, 0, 1, "The settings of %s can't be read (missing or a typo)." % bot.name,
+        put(stdscr, 0, 1, "%s config unreadable (missing or typo)." % bot.name,
             COLORS["red"])
-        put(stdscr, 1, 1, "Fix them with e first. Press a key.", COLORS["dim"])
+        put(stdscr, 1, 1, "Fix with e first. Any key.", COLORS["dim"])
         stdscr.refresh()
         stdscr.getch()
         return
@@ -614,7 +638,7 @@ def edit_texts(stdscr, bot):
         stdscr.erase()
         h, w = stdscr.getmaxyx()
         put(stdscr, 0, 1, "What %s says" % bot.name, COLORS["title"])
-        put(stdscr, 1, 1, "Enter: change   d: back to default   q: done", COLORS["dim"])
+        put(stdscr, 1, 1, "Enter: change   d: default   q: done", COLORS["dim"])
         visible = max(1, h - 4)
         top = min(max(0, sel - visible + 1), max(0, len(MESSAGES) - visible))
         for row, i in enumerate(range(top, min(len(MESSAGES), top + visible))):
@@ -639,7 +663,7 @@ def edit_texts(stdscr, bot):
             else:
                 # the label on its own line, typing on the last one: works at any width
                 put(stdscr, h - 2, 0, " " * (w - 1))
-                put(stdscr, h - 2, 1, "New text (Enter alone: keep it; off: no message):"[:w - 2],
+                put(stdscr, h - 2, 1, "New text (Enter = keep, off = none):"[:w - 2],
                     COLORS["yellow"])
                 put(stdscr, h - 1, 0, " " * (w - 1))
                 curses.echo()
@@ -681,6 +705,207 @@ def edit_texts(stdscr, bot):
                 bot.texts_changed = True
 
 
+def info_rows(bot, reveal):
+    """(label, value, color) rows for the info screen."""
+    cfg = bot.cfg()
+    api = cfg.get("api") or {}
+    att = cfg.get("attach") or {}
+    st = bot.status or {}
+    state = load_json(os.path.join(ARGS.home, "state.json")) or {}
+    rec = (state.get("bots") or {}).get(bot.name) or {}
+    u = bot.unit_props()
+    q = st.get("server_queue") or {}
+    word, color = bot.view()[:2]
+    rows = [("state", word + ("  (pos %s, ETA %s)" % (q.get("position"), span(q["eta_s"])
+                                                           if q.get("eta_s") else "?")
+                             if q else ""), color)]
+    if st.get("username"):
+        rows.append(("player", "%s at %s" % (st["username"], " ".join(
+            map(str, st.get("position") or [])) or "?"), None))
+    rows += [
+        ("account", "%s (%s)" % (cfg.get("account", "?"), cfg.get("auth", "offline")), None),
+        ("server", str(cfg.get("server", "?")), None),
+        ("api", "http://%s" % api.get("bind") if api.get("enabled") else "off", None),
+        ("login", "admin / %s" % (api.get("admin_password") if reveal else
+                                        "******** (p = show)")
+         if api.get("admin_password") else "none", None),
+        ("attach", "%s  (%s)" % (att.get("bind"), ", ".join(att.get("allow") or []) or
+                                 "nobody allowed") if att else "off", None),
+        ("home", " ".join(map(str, cfg.get("home") or [])) or "where it logs in", None),
+        ("players", "%d on the whitelist" % len(cfg.get("whitelist") or [])
+         if cfg.get("whitelist") else "everyone", None),
+        ("chat", "whisper only" if not (cfg.get("chat") or {}).get("public_commands")
+         else "public commands on", None),
+        ("webhooks", str(len(cfg.get("webhooks") or [])), None),
+        ("chambers", "%s   pearls %s   food %s" % (st.get("chambers", "-"),
+                                                   st.get("pearls", "-"), st.get("food", "-")),
+         None),
+        ("pulls", "%s done, %s failed" % (st.get("pulls_done", "-"), st.get("pulls_failed", "-")),
+         None),
+    ]
+    if u:
+        since = u.get("ActiveEnterTimestamp") or ""
+        rows.append(("service", "%s  pid %s  %s  since %s  restarts %s" % (
+            bot.unit, u.get("MainPID", "?"),
+            "starts at boot" if u.get("UnitFileState") == "enabled" else "NOT at boot",
+            since.split(" ", 1)[-1] if since else "-", u.get("NRestarts", "0")), None))
+    rows += [
+        ("program", str(state.get("program", "?")), None),
+        ("folder", bot.folder, None),
+        ("config", bot.config, None),
+    ]
+    if rec.get("from"):
+        rows.append(("from", "ZenithProxy in %s" % rec["from"], None))
+    if bot.api_error:
+        rows.append(("problem", bot.api_error, "red"))
+    return rows
+
+
+INFO_KEYS = [("c", "console"), ("l", "log"), ("e", "config"), ("t", "texts"),
+             ("r", "restart"), ("p", "password"), ("esc", "back")]
+
+
+def bot_info(stdscr, bot):
+    """Everything about one bot. Returns an action key for the main screen,
+    or None."""
+    reveal = False
+    stdscr.timeout(1000)
+    try:
+        while True:
+            stdscr.erase()
+            h, w = stdscr.getmaxyx()
+            put(stdscr, 0, 1, bot.name, COLORS["title"])
+            put(stdscr, 0, len(bot.name) + 3, "info", COLORS["dim"])
+            put(stdscr, 1, 0, "─" * w, COLORS["dim"])
+            frows = footer_rows(w, INFO_KEYS)
+            last = h - frows - 2  # last row for info
+            col = 11
+            y = 2
+            for label, value, color in info_rows(bot, reveal):
+                for n, part in enumerate(wrap(value, max(10, w - col - 1))):
+                    if y > last:
+                        break
+                    if n == 0:
+                        put(stdscr, y, 1, label, COLORS["dim"])
+                    put(stdscr, y, col, part.strip() if n else part,
+                        COLORS[color] if color else 0)
+                    y += 1
+            put(stdscr, h - frows - 1, 0, "─" * w, COLORS["dim"])
+            footer(stdscr, h - frows, w, INFO_KEYS)
+            stdscr.refresh()
+            k = stdscr.getch()
+            if k == -1:
+                threading.Thread(target=bot.poll, daemon=True).start()
+                continue
+            ch = chr(k).lower() if 0 <= k < 256 else ""
+            if k == 27 or ch in ("q", "i"):
+                return None
+            if ch == "p":
+                reveal = not reveal
+            elif ch in ("c", "l", "e", "t", "r"):
+                return ch
+    finally:
+        stdscr.timeout(500)
+
+
+def wrap(text, width):
+    out = []
+    for line in text.splitlines() or [""]:
+        while len(line) > width:
+            out.append(line[:width])
+            line = "  " + line[width:]
+        out.append(line)
+    return out
+
+
+def console(stdscr, bot):
+    """The bot's chat, live, and a line to say things as the bot."""
+    bind, login, limited = bot.credentials()
+    if not bind or limited:
+        return "console needs api.admin_password"
+    lines, last, typed, history, hpos, error = [], 0, "", [], 0, ""
+    next_poll = 0
+    curses.curs_set(1)
+    stdscr.timeout(200)
+    try:
+        while True:
+            if time.time() >= next_poll:
+                next_poll = time.time() + 1
+                try:
+                    got = bot.get(bind, login, "/chat?after=%d" % last)
+                    for x in got.get("lines") or []:
+                        lines.append("%s %s" % (time.strftime("%H:%M", time.localtime(
+                            x.get("time", 0))), x.get("text", "")))
+                    last = got.get("last", last)
+                    del lines[:-500]
+                    if error.startswith("no answer"):
+                        error = ""
+                except urllib.error.HTTPError as e:
+                    error = "API error %d (old program? u = update)" % e.code
+                except (urllib.error.URLError, OSError, ValueError):
+                    error = "no answer from API"
+            stdscr.erase()
+            h, w = stdscr.getmaxyx()
+            put(stdscr, 0, 1, bot.name, COLORS["title"])
+            put(stdscr, 0, len(bot.name) + 3,
+                "console  Enter = send as bot, /cmd = command, Esc = back",
+                COLORS["dim"])
+            put(stdscr, 1, 0, "─" * w, COLORS["dim"])
+            rows = []
+            for line in lines:
+                rows += wrap(line, w - 2)
+            room = h - 5
+            for i, line in enumerate(rows[-room:] if room > 0 else []):
+                put(stdscr, 2 + i, 1, line)
+            put(stdscr, h - 3, 0, "─" * w, COLORS["dim"])
+            if error:
+                put(stdscr, h - 3, 2, " %s " % error, COLORS["red"])
+            put(stdscr, h - 2, 1, "> ", COLORS["cyan"] | curses.A_BOLD)
+            shown = typed[-(w - 5):]
+            put(stdscr, h - 2, 3, shown)
+            put(stdscr, h - 1, 1, "%d/256" % len(typed), COLORS["dim"])
+            try:
+                stdscr.move(h - 2, min(w - 1, 3 + len(shown)))
+            except curses.error:
+                pass
+            stdscr.refresh()
+            try:
+                k = stdscr.get_wch()  # a str for typed characters, an int for keys
+            except curses.error:
+                continue  # nothing typed
+            if k in ("\x1b", 27):
+                return None
+            if k in ("\n", "\r", curses.KEY_ENTER):
+                text = typed.strip()
+                if not text:
+                    continue
+                try:
+                    bot.post(bind, login, "/chat", text)
+                    history.append(text)
+                    typed, hpos, error = "", len(history), ""
+                    next_poll = 0
+                except urllib.error.HTTPError as e:
+                    try:
+                        error = json.loads(e.read().decode()).get("reason") or str(e.code)
+                    except ValueError:
+                        error = "API error %d" % e.code
+                except (urllib.error.URLError, OSError) as e:
+                    error = "not sent: %s" % e
+            elif k in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+                typed = typed[:-1]
+            elif k == curses.KEY_UP and history:
+                hpos = max(0, hpos - 1)
+                typed = history[hpos]
+            elif k == curses.KEY_DOWN and history:
+                hpos = min(len(history), hpos + 1)
+                typed = history[hpos] if hpos < len(history) else ""
+            elif isinstance(k, str) and k.isprintable() and len(typed) < 256:
+                typed += k
+    finally:
+        curses.curs_set(0)
+        stdscr.timeout(500)
+
+
 def main_loop(stdscr, bots):
     curses.curs_set(0)
     init_colors()
@@ -697,12 +922,13 @@ def main_loop(stdscr, bots):
     threading.Thread(target=poller, daemon=True).start()
     threading.Thread(target=check_updates, daemon=True).start()
     sel, message, message_until = 0, "", 0
+    pending = None  # an action picked on the info screen
     try:
         while True:
             if time.time() > message_until:
                 message = ""
             draw(stdscr, bots, sel, message)
-            k = stdscr.getch()
+            k, pending = (pending, None) if pending else (stdscr.getch(), None)
             if k == -1:
                 continue
             ch = chr(k).lower() if 0 <= k < 256 else ""
@@ -733,7 +959,7 @@ def main_loop(stdscr, bots):
                 continue
             elif ch in "sxr" and ch:
                 if bot.service is None:
-                    say("%s isn't a system service here" % bot.name)
+                    say("%s: no systemd service" % bot.name)
                     continue
                 verb = {"s": "start", "x": "stop", "r": "restart"}[ch]
                 st = bot.status or {}
@@ -741,11 +967,10 @@ def main_loop(stdscr, bots):
                 queued = ch in "xr" and bool(st.get("server_queue") or st.get("queue_server"))
                 if queued:
                     pos = (st.get("server_queue") or {}).get("position")
-                    say("%s %s? it %s; it waits in the queue again. press y" % (
-                        verb, bot.name, "is at %s in the queue" % pos if pos
-                        else "waited in the server's queue"))
+                    say("%s %s? %s: it requeues. y = yes" % (
+                        verb, bot.name, "queue pos %s" % pos if pos else "queued before"))
                 elif ch == "x":
-                    say("stop %s? press y" % bot.name)
+                    say("stop %s? y = yes" % bot.name)
                 if ch == "x" or queued:
                     draw(stdscr, bots, sel, message)
                     stdscr.timeout(-1)
@@ -765,6 +990,13 @@ def main_loop(stdscr, bots):
                     done = {"start": "started", "stop": "stopped", "restart": "restarted"}
                     say("%s %s" % (done[verb], bot.name))
                 threading.Thread(target=bot.poll, daemon=True).start()
+            elif ch == "i" or k in (10, 13, curses.KEY_ENTER):
+                act = bot_info(stdscr, bot)
+                pending = ord(act) if act else None
+            elif ch == "c":
+                why = console(stdscr, bot)
+                if why:
+                    say(why)
             elif ch == "l":
                 run_outside(stdscr, lambda b=bot: show_log(b))
             elif ch == "e":
@@ -776,7 +1008,7 @@ def main_loop(stdscr, bots):
                     run_outside(stdscr, lambda b=bot: restart_prompt(b))
             elif ch == "m":
                 if bot.cfg().get("auth") != "microsoft":
-                    say("%s uses an offline account: no sign-in" % bot.name)
+                    say("%s: offline account, no sign-in" % bot.name)
                 else:
                     run_outside(stdscr, lambda b=bot: run_setup(["--login", b.name]))
     finally:
@@ -801,7 +1033,7 @@ def main(argv=None):
     bots = find_bots(ARGS.home, ARGS.bot)
     unreadable = [b for b in bots if not os.access(b.config, os.R_OK)]
     if unreadable:
-        print("I can't read the bots' settings. Run it as the administrator: sudo dripleaf")
+        print("Can't read bot configs. Run: sudo dripleaf")
         return 1
     if ARGS.once:
         for b in bots:

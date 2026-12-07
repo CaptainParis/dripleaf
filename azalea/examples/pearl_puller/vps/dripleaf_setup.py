@@ -210,8 +210,7 @@ def ask(ctx, question, default=""):
         answer = input(_c("1", "  ?   ") + question + hint + " ").strip()
     except EOFError:
         raise Stop("I couldn't read your answer (no keyboard input).",
-                   "run this in a normal terminal, or add --yes to take every "
-                   "suggested answer.") from None
+                   "use a normal terminal, or --yes.") from None
     return answer or default
 
 
@@ -224,7 +223,7 @@ def ask_yes(ctx, question, default=True):
             return True
         if a in ("n", "no"):
             return False
-        info("Please type y for yes or n for no.")
+        info("Type y or n.")
 
 
 def ask_pos(ctx, question, default=None):
@@ -235,11 +234,9 @@ def ask_pos(ctx, question, default=None):
             return None
         nums = re.findall(r"-?\d+", a)
         if len(nums) != 3:
-            info("Please type three numbers like: 100 64 -20 (or type none for the spot "
-                 "where it logs in).")
+            info("Need 3 numbers, e.g. 100 64 -20 (none = login spot).")
         elif not -64 <= int(nums[1]) <= 320:
-            info("The height (the middle number, y) has to be between -64 and 320; "
-                 "you typed %s." % nums[1])
+            info("y must be -64..320, got %s." % nums[1])
         else:
             return [int(n) for n in nums]
         if ctx.yes:
@@ -249,17 +246,17 @@ def ask_pos(ctx, question, default=None):
 def ask_name(ctx, default, taken):
     """A bot name not in `taken`."""
     while True:
-        raw = ask(ctx, "Name for this bot (letters, numbers, dashes):", default)
+        raw = ask(ctx, "Bot name:", default)
         name = slug(raw)
         if name in taken:
             if ctx.yes:
                 raise Stop("there's already a bot called %s." % name,
                            "run it again without --yes and pick another name.")
-            info("There's already a bot called %s; pick another name." % name)
+            info("Name %s taken." % name)
             default = ""
             continue
         if name != raw.strip():
-            info("It'll be called %s." % name)
+            info("Name: %s" % name)
         return name
 
 
@@ -270,29 +267,28 @@ def server_ok(text):
 
 def ask_server(ctx, default=""):
     while True:
-        s = ask(ctx, "Server address (like play.example.com, or 1.2.3.4:25565):", default)
+        s = ask(ctx, "Server (host or host:port):", default)
         s = re.sub(r"^[a-z]+://", "", s.strip(), flags=re.I).rstrip("/").replace(" ", "")
         if server_ok(s):
             return s
         if ctx.yes:
             raise Stop("a bot needs a server address, and --yes can't make one up.",
                        "run it again without --yes.")
-        info("That isn't a server address. It looks like play.example.com, or an IP with "
-             "a port like 1.2.3.4:25565." if s else "The server address is needed.")
+        info("Bad address. Use host or host:port, e.g. play.example.com" if s
+             else "Server needed.")
         default = ""
 
 
 def ask_hook(ctx, default=""):
     """A Discord webhook link, or "" for none."""
-    q = "Paste a Discord webhook link for notices (or press Enter to skip):" if not default \
-        else "Discord webhook link (Enter keeps it, none removes it):"
+    q = "Discord webhook URL (Enter = none):" if not default \
+        else "Discord webhook URL (Enter = keep, none = remove):"
     hook = ask(ctx, q, default).strip()
     while hook and not DISCORD_HOOK.fullmatch(hook):
         if hook.lower() in ("none", "no", "skip", "-"):
             return ""
-        info("That doesn't look like a Discord webhook link "
-             "(https://discord.com/api/webhooks/...).")
-        hook = ask(ctx, "Paste it again, or press Enter to skip:", "").strip()
+        info("Not a webhook URL (https://discord.com/api/webhooks/...).")
+        hook = ask(ctx, "Webhook URL (Enter = none):", "").strip()
     return hook
 
 
@@ -300,18 +296,14 @@ def ask_players(ctx, offline, default=()):
     """Who may use the bot: (names, UUIDs); both empty for everyone."""
     d = ", ".join(default)
     while True:
-        text = ask(ctx, "Players allowed to use it, separated by commas "
-                        "(or press Enter to let everyone; everyone only pulls their own "
-                        "pearls):" if not d else
-                        "Players allowed to use it (Enter keeps them, everyone lets "
-                        "everyone):", d)
+        text = ask(ctx, "Allowed players, comma list (Enter = everyone):" if not d else
+                   "Allowed players (Enter = keep, everyone = all):", d)
         if text.strip().lower() in ("", "everyone", "all", "none", "-"):
             return [], []
         names = [x.strip() for x in re.split(r"[,\s]+", text) if x.strip()]
         bad = [n for n in names if not MC_NAME.match(n)]
         if bad:
-            info("%s %s a Minecraft name (letters, numbers and _, at most 16)."
-                 % (", ".join(bad), "isn't" if len(bad) == 1 else "aren't"))
+            info("Bad name: %s (letters, numbers, _, max 16)." % ", ".join(bad))
             if ctx.yes:
                 return [], []
             continue
@@ -320,12 +312,11 @@ def ask_players(ctx, offline, default=()):
             u = resolve_player(ctx, n, {}, offline)
             (found if u else missing).append((n, u))
         if missing:
-            note("I couldn't find %s on Mojang (a typo, or a changed name?)."
-                 % ", ".join(n for n, _ in missing))
-            if not ctx.yes and ask_yes(ctx, "Type the list again?"):
+            note("Not found on Mojang: %s" % ", ".join(n for n, _ in missing))
+            if not ctx.yes and ask_yes(ctx, "Retype list?"):
                 d = ", ".join(n for n, _ in found)
                 continue
-            info("Leaving them out; add them later with E in sudo dripleaf.")
+            info("Skipped. Add later: e in sudo dripleaf.")
         return [n for n, _ in found], sorted({u for _, u in found})
 
 
@@ -362,7 +353,7 @@ def settle(ctx, make):
         show_plan(plan)
         if ask_yes(ctx, "Is this right?"):
             return plan
-        info("Let's go through it again; press Enter to keep an answer.")
+        info("Again. Enter keeps an answer.")
         plan = make(plan)
 
 
@@ -791,8 +782,7 @@ def import_pearls(ctx, z):
             for who, lab in tries:
                 if not MC_NAME.match(who):
                     continue
-                if not ask_yes(ctx, "The saved pearl '%s' isn't from a player ZenithProxy "
-                                    "knows. Give it to the player %s?" % (pid, who),
+                if not ask_yes(ctx, "Pearl '%s': owner unknown. Assign to player %s?" % (pid, who),
                                default=False):
                     continue
                 owner = resolve_player(ctx, who, {}, z["offline"])
@@ -921,8 +911,7 @@ def check_config(ctx, folder):
     if r.returncode != 0:
         raise Stop("the settings for %s aren't valid: %s" % (os.path.basename(folder),
                                                              r.stdout.strip()),
-                   "fix %s/config.json (or delete it to have it made again), "
-                   "then run sudo dripleaf-setup again." % folder)
+                   "fix or delete %s/config.json." % folder)
     return True
 
 
@@ -1043,7 +1032,7 @@ def install_build_tools(ctx):
         return
     if not ask_yes(ctx, "I need to install a few build tools (%s). OK?" % ", ".join(need)):
         raise Stop("the build tools aren't installed.",
-                   "install git, gcc and curl yourself, then run sudo dripleaf-setup again.")
+                   "install git, gcc, curl.")
     if shutil.which("apt-get"):
         env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
         cmds = [["apt-get", "update", "-qq"],
@@ -1059,13 +1048,12 @@ def install_build_tools(ctx):
         env, cmds = None, [["apk", "add", "-q", "build-base", "git", "curl"]]
     else:
         raise Stop("I don't know how to install software on this system.",
-                   "install git, gcc and curl yourself, then run sudo dripleaf-setup again.")
+                   "install git, gcc, curl.")
     for cmd in cmds:
         r = ctx.change(cmd, env=env)
         if r is not None and r.returncode != 0:
             raise Stop("installing the build tools failed (%s)." % " ".join(cmd),
-                       "check your internet connection and that the system's package "
-                       "manager works, then run sudo dripleaf-setup again.")
+                       "check network and package manager.")
 
 
 def build_from_source(ctx, ref):
@@ -1093,9 +1081,7 @@ def build_from_source(ctx, ref):
             tail = open(log_path).read().splitlines()[-15:]
             say("\n".join("      | " + line for line in tail))
             raise Stop("%s failed." % what,
-                       "the last lines of the build log are above (full log: %s). "
-                       "Check the internet connection and free disk space (df -h), "
-                       "then run sudo dripleaf-setup again." % log_path)
+                       "log above (full: %s). Check network and disk space (df -h)." % log_path)
 
     if not os.path.exists(os.path.join(rust, "cargo", "bin", "cargo")):
         info("Installing Rust (the language the pearl puller is written in)...")
@@ -1105,8 +1091,7 @@ def build_from_source(ctx, ref):
             urllib.request.urlretrieve("https://sh.rustup.rs", script)
         except (urllib.error.URLError, OSError) as e:
             raise Stop("downloading Rust failed (%s)." % e,
-                       "check the internet connection, then run sudo dripleaf-setup "
-                       "again.") from None
+                       "check network.") from None
         run(["sh", script, "-y", "--no-modify-path", "--profile", "minimal",
              "--default-toolchain", "none"], "installing Rust")
     src = os.path.join(ctx.opt, "src")
@@ -1191,10 +1176,8 @@ def ensure_program(ctx, args):
         return False
     newest = newest_program(ctx, args)
     if not have and not newest and ctx.network:
-        raise Stop("I couldn't ask GitHub which pearl puller release is the newest.",
-                   "check that this server can reach github.com (try: curl -I "
-                   "https://api.github.com), wait a few minutes, then run sudo "
-                   "dripleaf-setup again.")
+        raise Stop("GitHub release lookup failed.",
+                   "check: curl -I https://api.github.com. Retry in a few minutes.")
     if have and not newest:
         note("I couldn't check for a newer program (no answer from GitHub); "
              "keeping this one.")
@@ -1316,10 +1299,10 @@ def update_tools(ctx, args):
     True if the setup program itself changed (the caller runs it again)."""
     new = fetch_tools(ctx, args)
     if new is None:
-        note("I couldn't download the newest dripleaf tools; keeping these.")
+        note("Tools: download failed, kept current.")
         return False
     if not new:
-        good("dripleaf (the admin screen and this setup) is the newest.")
+        good("Tools: up to date.")
         return False
     if ctx.dry:
         info("(dry run) would update %s" % ", ".join(sorted(new)))
@@ -1399,28 +1382,26 @@ def restart_when_idle(ctx, names, wait_s=600):
                 continue
             pending.remove(n)
             systemctl(ctx, "restart", "dripleaf-%s" % n)
-            good("Restarted %s with the new program." % n)
+            good("Restarted %s (new program)." % n)
         if not pending or time.time() > deadline or ctx.dry or ctx.test:
             break
-        info("Waiting for %s (%s)..." % (", ".join(pending), "; ".join(
+        info("Waiting: %s (%s)..." % (", ".join(pending), "; ".join(
             "%s: %s" % (n, busy_reason(bot_status(ctx, n)) or "ready") for n in pending)))
         time.sleep(15)
     if held and not ctx.auto:
-        note("%s waited in the server's queue to get in; a restart puts %s at the "
-             "back of it." % (", ".join(held), "it" if len(held) == 1 else "them"))
+        note("%s queued to get in: a restart puts them at the back of the queue."
+             % ", ".join(held))
         if ask_yes(ctx, "Restart %s anyway?" % ", ".join(held), default=False):
             for n in held:
                 systemctl(ctx, "restart", "dripleaf-%s" % n)
-                good("Restarted %s with the new program." % n)
+                good("Restarted %s (new program)." % n)
             held = []
     left = pending + held
     ctx.state["restart_pending"] = left
     ctx.save_state()
     if left:
-        note("%s still %s the old program until %s restarted: r in sudo dripleaf when it "
-             "suits (bots that queued are never restarted by the automatic update)."
-             % (", ".join(left), "runs" if len(left) == 1 else "run",
-                "it's" if len(left) == 1 else "they're"))
+        note("Still on old program: %s. Restart with r in sudo dripleaf when it suits "
+             "(auto-update never restarts queued bots)." % ", ".join(left))
     return left
 
 
@@ -1428,13 +1409,13 @@ def update(ctx, args):
     """--update: the newest tools and program, then the bots restarted on it.
     With --auto (the daily timer) nothing is asked and bots are only
     restarted while they aren't pulling."""
-    step("Updating dripleaf")
+    step("Update")
     ch = channel(ctx, args)
     info("From %s, %s" % (ctx.repo, "no answer from GitHub" if ch is None and ctx.network
                           else "offline (--no-network)" if ch is None else
                           "release %s" % ch[1] if ch[0] == "release" else "branch %s" % ch[1]))
     if not args.tools_updated and update_tools(ctx, args):
-        info("Running the new setup program...")
+        info("Restarting setup (new version)...")
         new = os.path.join(ctx.opt, "bin", "dripleaf_setup.py")
         argv = [a for a in (args.argv or []) if a != "--tools-updated"]
         os.execv(sys.executable, [sys.executable, new] + argv + ["--tools-updated"])
@@ -1443,11 +1424,11 @@ def update(ctx, args):
     install_tools(ctx)
     pending = [n for n in sorted(ctx.state["bots"]) if runs_old_program(ctx, n)]
     if pending:
-        if ctx.auto or ask_yes(ctx, "Restart the running bots (%s) to use the new program? "
-                                    "Each waits until it isn't pulling." % ", ".join(pending)):
+        if ctx.auto or ask_yes(ctx, "Restart %s for new program? (waits until idle)"
+                                    % ", ".join(pending)):
             restart_when_idle(ctx, pending)
         else:
-            info("They use the new program after their next restart.")
+            info("New program used after next restart.")
     ctx.state["last_update"] = int(time.time())
     ctx.save_state()
 
@@ -1470,11 +1451,11 @@ def set_auto_update(ctx, on):
                 "[Install]\nWantedBy=timers.target\n"))
         systemctl(ctx, "daemon-reload")
         systemctl(ctx, "enable", "--now", "dripleaf-update.timer")
-        good("Automatic updates are on: once a day, bots restart only when idle.")
-        info("Its log: journalctl -u dripleaf-update")
+        good("Auto-update on: daily, bots restart only when idle.")
+        info("Log: journalctl -u dripleaf-update")
     else:
         systemctl(ctx, "disable", "--now", "dripleaf-update.timer")
-        good("Automatic updates are off. Update by hand with: sudo dripleaf-setup --update")
+        good("Auto-update off. Manual: sudo dripleaf-setup --update")
     ctx.state["auto_update"] = bool(on)
     ctx.save_state()
 
@@ -1538,7 +1519,7 @@ def ensure_user(ctx):
                "-G", "dripleaf", "dripleaf"]
     if subprocess.run(cmd).returncode != 0:
         raise Stop("I couldn't make the system user 'dripleaf' the bots run as.",
-                   "create it yourself (useradd --system dripleaf), then run this again.")
+                   "run: useradd --system dripleaf")
 
 
 def own(ctx, path):
@@ -1564,7 +1545,7 @@ def back_up(ctx, z, name):
     /opt/dripleaf/backups. Done once per install; the original stays."""
     rec = ctx.state["zenith"].setdefault(z["folder"], {})
     if rec.get("backup") and os.path.exists(os.path.join(rec["backup"], ".complete")):
-        good("Backup already made: %s" % rec["backup"])
+        good("Backup exists: %s" % rec["backup"])
         return
     dest = os.path.join(ctx.opt, "backups", "zenith-%s-%s" % (name, time.strftime("%Y%m%d-%H%M%S")))
     if ctx.dry:
@@ -1587,8 +1568,7 @@ def back_up(ctx, z, name):
                                 dirs_exist_ok=True)
     except (OSError, shutil.Error) as e:
         raise Stop("I couldn't back up ZenithProxy's settings in %s (%s)." % (z["folder"], e),
-                   "check the free disk space (df -h), then run sudo dripleaf-setup "
-                   "again.") from None
+                   "check disk space (df -h).") from None
     write_text(os.path.join(dest, "FROM.txt"),
                "Copied from %s on %s.\nThe original folder was not changed.\n"
                % (z["folder"], time.ctime()))
@@ -1596,7 +1576,7 @@ def back_up(ctx, z, name):
     open(os.path.join(dest, ".complete"), "w").close()
     rec["backup"] = dest
     ctx.save_state()
-    good("Backed up ZenithProxy's settings to %s" % dest)
+    good("Backup: %s" % dest)
 
 
 def signal_all(ctx, procs, sig):
@@ -1620,13 +1600,13 @@ def stop_zenith(ctx, z, name, docker):
         c = docker["container"]
         ctx.change(["docker", "update", "--restart=no", c], stdout=subprocess.DEVNULL)
         if docker["running"]:
-            info("Stopping the ZenithProxy container %s..." % c)
+            info("Stopping container %s..." % c)
             ctx.change(["docker", "stop", "-t", "30", c], stdout=subprocess.DEVNULL)
     for unit in unit_files_for(ctx, folder):
-        info("Stopping and disabling the service %s..." % unit)
+        info("Disabling service %s..." % unit)
         systemctl(ctx, "disable", "--now", unit)
     for path, line in cron_lines_for(ctx, folder):
-        info("Turning off the automatic start in %s: %s" % (path, line.strip()))
+        info("Disabling autostart in %s: %s" % (path, line.strip()))
         if ctx.dry:
             continue
         saved = os.path.join(backup, "cron-" + ctx.real(path).strip("/").replace("/", "_"))
@@ -1645,11 +1625,11 @@ def stop_zenith(ctx, z, name, docker):
     # a service that runs it through a script of its own (not found above)
     for kind, unit in sorted(managers):
         if kind == "systemd" and unit not in unit_files_for(ctx, folder):
-            info("Stopping and disabling the service %s (it runs this ZenithProxy)..." % unit)
+            info("Disabling service %s (runs this ZenithProxy)..." % unit)
             systemctl(ctx, "disable", "--now", unit)
     for user in sorted({u for kind, u in managers if kind == "pm2"}):
         # pm2 would start it again: stop it in pm2 (as the user who runs pm2) and save
-        note("ZenithProxy in %s runs under pm2; stopping it there too." % folder)
+        note("%s runs under pm2: stopping it there too." % folder)
         as_user = [] if user in ("", "root") else ["runuser", "-u", user, "--"]
         try:
             apps = json.loads(ctx.look(as_user + ["pm2", "jlist"]) or "[]")
@@ -1674,7 +1654,7 @@ def stop_zenith(ctx, z, name, docker):
         signal_all(ctx, running(), signal.SIGKILL)
         # something (a loop script, a service, pm2) may start it again: watch a while
         if mine:
-            info("Making sure it stays stopped (15 seconds)...")
+            info("Checking it stays stopped (15 s)...")
             for _ in range(15):
                 time.sleep(1)
                 if running():
@@ -1684,11 +1664,10 @@ def stop_zenith(ctx, z, name, docker):
             how = sorted({manager_of(p, all_procs())[0] for p in left})
             raise Stop("ZenithProxy in %s keeps running (started again by: %s)."
                        % (folder, ", ".join(how)),
-                       "stop it yourself (close its tmux/screen window, its service or "
-                       "the script that restarts it), then run sudo dripleaf-setup again.")
+                       "stop it yourself (tmux/screen window, service, or restart script).")
     rec["stopped"] = True
     ctx.save_state()
-    good("ZenithProxy in %s is stopped (its files are untouched)." % folder)
+    good("ZenithProxy %s stopped (files untouched)." % folder)
 
 
 def ms_login(ctx, name, expect=None):
@@ -1710,10 +1689,10 @@ def ms_login(ctx, name, expect=None):
             line = re.sub(r"\x1b\[[0-9;]*m", "", raw).strip()
             m = re.search(r"Go to (\S+)", line)
             if m:
-                say("    1. On your phone or computer, open this link:")
+                say("    1. Open this link on any device:")
                 say("         " + _c("1;4", m.group(1)))
-                say("    2. Sign in with the Microsoft account that owns this bot's Minecraft.")
-                say("    Waiting for you (the link works for about 15 minutes)...")
+                say("    2. Sign in with the Microsoft account that owns the bot's Minecraft.")
+                say("    Waiting (link valid ~15 min)...")
                 continue
             m = re.match(r"logged in as (\S+)", line)
             if m:
@@ -1753,10 +1732,9 @@ def write_bot(ctx, name, plan, chambers, taken):
     if cfg is None and os.path.exists(cfg_path):
         raise Stop("the settings of %s (%s) can't be read; they may have a typo."
                    % (name, cfg_path),
-                   "fix the file (sudo dripleaf, E), or move it away to have new settings "
-                   "made, then run sudo dripleaf-setup again.")
+                   "fix it (e in sudo dripleaf) or move it away.")
     if cfg is not None:
-        good("Keeping the existing settings of %s (%s)." % (name, cfg_path))
+        good("Config exists, kept: %s (%s)." % (name, cfg_path))
     else:
         cfg = make_config(plan, next_port(ctx, taken))
         if ctx.dry:
@@ -1765,13 +1743,13 @@ def write_bot(ctx, name, plan, chambers, taken):
                 info("  " + line)
         else:
             write_json(cfg_path, cfg, mode=0o600)
-            good("Wrote the settings of %s." % name)
+            good("Config written: %s." % name)
     if chambers:
         path = os.path.join(folder, cfg.get("chambers_file", "chambers.json"))
         have = load_json(path, [])
         if not isinstance(have, list):
             raise Stop("%s is damaged." % path,
-                       "move it away (it holds the saved chambers) and run this again.")
+                       "move it away (holds saved chambers).")
         known = {tuple(c.get("trapdoor", [])) for c in have}
         new = [c for c in chambers if tuple(c["trapdoor"]) not in known]
         if new:
@@ -1779,7 +1757,7 @@ def write_bot(ctx, name, plan, chambers, taken):
                 info("(dry run) would add %d imported chambers to %s" % (len(new), path))
             else:
                 write_json(path, have + new, mode=0o600)
-                good("Imported %d saved pearl%s from ZenithProxy."
+                good("Imported %d pearl%s from ZenithProxy."
                      % (len(new), "" if len(new) == 1 else "s"))
             added = len(new)
     if not ctx.dry:
@@ -1800,7 +1778,7 @@ def start_bot(ctx, name):
     if r is not None and r.returncode != 0:
         raise Stop("the bot '%s' didn't start: %s" % (name, (r.stderr or "").strip()),
                    "look at its log with: journalctl -u dripleaf-%s -n 50" % name)
-    good("The bot '%s' runs as the service dripleaf-%s and starts with the server." % (name, name))
+    good("Service dripleaf-%s started, enabled at boot." % name)
 
 
 def wait_online(ctx, name, cfg, seconds=45):
@@ -1812,7 +1790,7 @@ def wait_online(ctx, name, cfg, seconds=45):
     api = cfg.get("api") or {}
     bind, password = api.get("bind"), api.get("admin_password")
     if not api.get("enabled", True) or not bind or not password:
-        info("The bot '%s' is started; see it with: sudo dripleaf" % name)
+        info("%s started; check it in sudo dripleaf." % name)
         return None
     token = base64.b64encode(("admin:" + password).encode()).decode()
     deadline = time.time() + seconds
@@ -1824,7 +1802,7 @@ def wait_online(ctx, name, cfg, seconds=45):
                 st = json.loads(r.read().decode())
             if st.get("connected"):
                 q = st.get("server_queue") or {}
-                good("The bot '%s' is online on %s%s." % (
+                good("%s online on %s%s." % (
                     name, cfg["server"], ", in its queue at %s" % q["position"]
                     if q.get("position") else ""))
                 return True
@@ -1837,19 +1815,16 @@ def wait_online(ctx, name, cfg, seconds=45):
 # what a bot's log says when it can't get on, and what to do about it
 LOG_HINTS = [
     (r"failed to lookup|name or service not known|no such host|resolve|dns",
-     "the server address doesn't exist; maybe a typo.", True),
-    (r"connection refused", "nothing answers at that address: a wrong port, or the "
-     "server is down.", True),
-    (r"timed out|timeout", "the server doesn't answer: a wrong address, or a firewall.", True),
-    (r"banned", "this account is banned on the server.", False),
-    (r"not white-?listed|whitelist", "the server's whitelist doesn't include the bot.", False),
-    (r"logged in from another location|duplicate_login", "the account is playing "
-     "somewhere else at the same time (another ZenithProxy or a game?).", False),
+     "host doesn't exist (typo?).", True),
+    (r"connection refused", "wrong port, or server down.", True),
+    (r"timed out|timeout", "no answer: wrong address or firewall.", True),
+    (r"banned", "account banned on this server.", False),
+    (r"not white-?listed|whitelist", "bot not on the server's whitelist.", False),
+    (r"logged in from another location|duplicate_login",
+     "account in use elsewhere (ZenithProxy or a game?).", False),
     (r"invalid session|unauthori[sz]ed|authenticat|\b401\b|token",
-     "the Microsoft sign-in isn't accepted; sign in again with "
-     "sudo dripleaf-setup --login NAME.", False),
-    (r"outdated|incompatible|version", "the server runs a Minecraft version the bot "
-     "doesn't speak.", False),
+     "Microsoft sign-in rejected: sudo dripleaf-setup --login NAME", False),
+    (r"outdated|incompatible|version", "server version not supported.", False),
 ]
 
 
@@ -1888,19 +1863,18 @@ def bring_online(ctx, name, cfg):
     the address (the usual mistake)."""
     while wait_online(ctx, name, cfg) is False:
         lines, hint, address = diagnose(ctx, name)
-        note("The bot '%s' started but isn't on %s yet." % (name, cfg["server"]))
+        note("%s not on %s after 45 s." % (name, cfg["server"]))
         for x in lines:
             info(_c("2", "log: " + x[:95]))
         if hint:
             info("Likely: " + hint)
-        if ctx.yes or not ask_yes(ctx, "Change the server address of %s (now %s)?"
+        if ctx.yes or not ask_yes(ctx, "Change server of %s (now %s)?"
                                        % (name, cfg["server"]), default=address):
-            info("It keeps trying by itself. To look at it: sudo dripleaf, then L for its "
-                 "log; E changes its settings.")
+            info("It keeps retrying. Check: sudo dripleaf (l log, e config).")
             return
         cfg = set_server(ctx, name, ask_server(ctx, cfg["server"]))
         systemctl(ctx, "restart", "dripleaf-%s" % name)
-        info("Restarted %s with the new address; checking again..." % name)
+        info("Restarted %s, checking again..." % name)
 
 
 # ------------------------------------------------------------------ flows
@@ -1919,14 +1893,14 @@ def plan_zenith(ctx, z, names, prev=None):
         say("")
         say(_c("1", "  ZenithProxy in %s" % z["folder"]))
         if z["offline"]:
-            info("Account: %s (offline, no sign-in needed)" % z["username"])
+            info("Account: %s (offline)" % z["username"])
         else:
-            info("Account: %s (Microsoft; you'll sign in once with a link)" % (
+            info("Account: %s (Microsoft, sign-in link later)" % (
                 z["username"] if z["username"] != "Unknown" else "not known yet"))
         info("Server: %s" % z["server"])
     if rec.get("name") and os.path.isdir(ctx.bot_dir(rec["name"])):
         name = rec["name"]  # a run that stopped halfway made its folder already
-        info("Name: %s (from the earlier run)" % name)
+        info("Name: %s (from earlier run)" % name)
     else:
         name = ask_name(ctx, prev["name"] if prev else rec.get("name") or name, names)
     if z["offline"]:
@@ -1938,25 +1912,22 @@ def plan_zenith(ctx, z, names, prev=None):
              and "overworld" in str(w.get("dimension", "overworld")).lower()]
     default = prev["home"] if prev else \
         [homes[0]["x"], homes[0]["y"], homes[0]["z"]] if homes else None
-    home = ask_pos(ctx, "Where should it stand between pulls? Type x y z, or press Enter "
-                        "for %s:" % ("the suggestion" if default else
-                                     "the spot where it logs in"), default)
+    home = ask_pos(ctx, "Home x y z (Enter = %s):" % ("suggestion" if default else
+                                                       "login spot"), default)
     whitelist, players = [], []
     if z["whitelist"]:
         shown = ", ".join(e["name"] for e in z["whitelist"][:8])
         more = "" if len(z["whitelist"]) <= 8 else " and %d more" % (len(z["whitelist"]) - 8)
-        if ask_yes(ctx, "Only let ZenithProxy's whitelisted players use it (%s%s)?"
+        if ask_yes(ctx, "Whitelist only (%s%s)?"
                         % (shown, more), default=bool(prev["whitelist"]) if prev else True):
             whitelist = sorted({e["uuid"] for e in z["whitelist"]})
             players = [e["name"] for e in z["whitelist"]]
     elif prev is None:
-        info("Everyone may use it (ZenithProxy had no whitelist); each player only "
-             "ever pulls their own pearls.")
+        info("Players: everyone (no whitelist in ZenithProxy).")
     webhooks = list(z["webhooks"])
     if webhooks:
         if prev is None:
-            info("Discord notices: found %d Discord webhook link(s) in its settings; "
-                 "they'll be used." % len(webhooks))
+            info("Discord: %d webhook(s) found, used." % len(webhooks))
     else:
         hook = ask_hook(ctx, prev["webhooks"][0] if prev and prev["webhooks"] else "")
         webhooks = [hook] if hook else []
@@ -1971,17 +1942,16 @@ def plan_zenith(ctx, z, names, prev=None):
 
 
 def convert(ctx, args):
-    step("Looking for ZenithProxy bots")
+    step("Find ZenithProxy")
     docker = docker_zeniths(ctx)
     folders = sorted(set(find_zenith_folders(ctx)) | set(docker))
     procs = all_procs()
     done = {f: r for f, r in ctx.state["zenith"].items() if r.get("bot")}
     if not folders:
         say("")
-        info("I didn't find any ZenithProxy installs (I looked in /root, /home, /opt, /srv")
-        info("and in Docker). If yours is somewhere else, run:")
-        info("  sudo dripleaf-setup --search /path/to/the/folder")
-        info("To set up a new bot instead: sudo dripleaf-setup --add")
+        info("No ZenithProxy found (/root, /home, /opt, /srv, Docker).")
+        info("Other folder: sudo dripleaf-setup --search /path")
+        info("New bot:      sudo dripleaf-setup --add")
         return
     todo = []
     for f in folders:
@@ -2010,12 +1980,11 @@ def convert(ctx, args):
         todo.append(z)
     if not todo:
         say("")
-        info("Nothing to move. See and control your bots with: sudo dripleaf")
-        info("Add another bot with: sudo dripleaf-setup --add")
+        info("Nothing to move. Bots: sudo dripleaf. New bot: sudo dripleaf-setup --add")
         return
-    if not ask_yes(ctx, "Move %s to Dripleaf? ZenithProxy is stopped, never deleted."
+    if not ask_yes(ctx, "Move %s to Dripleaf? (ZenithProxy stopped, not deleted)"
                         % ("this bot" if len(todo) == 1 else "these %d bots" % len(todo))):
-        if len(todo) > 1 and ask_yes(ctx, "Pick them one by one instead?"):
+        if len(todo) > 1 and ask_yes(ctx, "Pick one by one?"):
             todo = [z for z in todo if ask_yes(ctx, "Move %s?" % z["folder"])]
         else:
             todo = []
@@ -2023,7 +1992,7 @@ def convert(ctx, args):
         info("Nothing moved.")
         return
 
-    step("A few questions per bot (press Enter to take the suggestion)")
+    step("Questions per bot (Enter = suggestion)")
     names = set(os.listdir(os.path.join(ctx.opt, "bots"))) \
         if os.path.isdir(os.path.join(ctx.opt, "bots")) else set()
     plans = []
@@ -2031,23 +2000,22 @@ def convert(ctx, args):
         others = names | {p["name"] for _, p in plans}
         plans.append((z, settle(ctx, lambda prev, z=z, o=others: plan_zenith(ctx, z, o, prev))))
     while True:  # one last look at everything before anything changes
-        step("Ready to move %d bot%s" % (len(plans), "" if len(plans) == 1 else "s"))
+        step("Plan: move %d bot%s" % (len(plans), "" if len(plans) == 1 else "s"))
         for _, p in plans:
             info("%-14s %s on %s  (from %s)" % (p["name"], p["account"], p["server"],
                                                 p["folder"]))
-        info("For each: its ZenithProxy settings are backed up, the bot gets its settings,")
-        info("that ZenithProxy is stopped (never deleted) and the bot starts in its place.")
+        info("Each: back up ZenithProxy config, write bot config, stop ZenithProxy (not deleted),")
+        info("start bot.")
         if ask_yes(ctx, "Go ahead?"):
             break
-        raw = ask(ctx, "Type a bot's name to change its answers, or press Enter to "
-                       "stop here without changing anything:", "").strip()
+        raw = ask(ctx, "Bot to change (Enter = quit, nothing changed):", "").strip()
         if not raw:
-            info("Nothing changed. Run sudo dripleaf-setup again whenever you're ready.")
+            info("Nothing changed.")
             return
         which = slug(raw)
         hit = [i for i, (_, p) in enumerate(plans) if p["name"] == which]
         if not hit:
-            info("There's no bot called %s here (they're: %s)."
+            info("No bot %s (have: %s)."
                  % (which, ", ".join(p["name"] for _, p in plans)))
             continue
         i = hit[0]
@@ -2064,7 +2032,7 @@ def convert(ctx, args):
     taken = used_ports(ctx)
     for z, plan in plans:
         name = plan["name"]
-        step("Moving '%s' over" % name)
+        step("Move '%s'" % name)
         back_up(ctx, z, name)
         cfg, imported = write_bot(ctx, name, plan, plan["chambers"], taken)
         # sign in before stopping ZenithProxy, so the bot is down only briefly
@@ -2077,15 +2045,11 @@ def convert(ctx, args):
         ctx.save_state()
         bring_online(ctx, name, cfg)
         if imported:
-            info("Imported pearls become pullable once the bot sees them in their chambers;")
-            info("pearls behind levers or buttons can't be pulled (only trapdoors), so")
-            info("their owners should throw a new pearl into a trapdoor chamber.")
+            info("Imported pearls: pullable once the bot sees them. Trapdoor chambers only.")
     left = other_autostarts(ctx, folders)
     if left:
         say("")
-        note("These lines look like they start a ZenithProxy when the server boots, but")
-        note("don't name its folder, so I left them alone. Check them, and put a # in")
-        note("front of any that would start a ZenithProxy you moved:")
+        note("Possible ZenithProxy autostart, folder unknown, not changed. Comment out if needed:")
         for path, line in left:
             info("%s: %s" % (ctx.real(path), line.strip()[:100]))
     finish(ctx)
@@ -2106,13 +2070,12 @@ def plan_new(ctx, names, prev=None):
             if ctx.yes:
                 raise Stop("%s isn't a Minecraft name." % account,
                            "run it again without --yes.")
-            info("A player name is letters, numbers and _, at most 16.")
+            info("Player name: letters, numbers, _, max 16.")
             account = ask(ctx, "The bot's player name:", "")
     else:
         account = ask(ctx, "The account's email (only used to tell sign-ins apart):",
                       p.get("account") or name)
-    home = ask_pos(ctx, "Where should it stand between pulls? Type x y z, or press Enter "
-                        "for the spot where it logs in:", p.get("home"))
+    home = ask_pos(ctx, "Home x y z (Enter = login spot):", p.get("home"))
     players, whitelist = ask_players(ctx, offline, p.get("players") or ())
     hook = ask_hook(ctx, p["webhooks"][0] if p.get("webhooks") else "")
     return {"name": name, "server": server, "offline": offline, "account": account,
@@ -2121,7 +2084,7 @@ def plan_new(ctx, names, prev=None):
 
 
 def add_bot(ctx, args):
-    step("Adding a new pearl puller bot")
+    step("Add bot")
     names = set(os.listdir(os.path.join(ctx.opt, "bots"))) \
         if os.path.isdir(os.path.join(ctx.opt, "bots")) else set()
     plan = settle(ctx, lambda prev: plan_new(ctx, names, prev))
@@ -2143,7 +2106,7 @@ def relogin(ctx, name):
         raise Stop("there's no bot called %s." % name,
                    "see the names with: ls /opt/dripleaf/bots")
     if cfg.get("auth") != "microsoft":
-        good("%s uses an offline account; there's nothing to sign in to." % name)
+        good("%s is offline: no sign-in." % name)
         return
     was_running = service_active(ctx, name)
     if was_running:
@@ -2167,7 +2130,7 @@ def relogin(ctx, name):
 
 
 def prepare(ctx, args):
-    step("Getting the pearl puller ready")
+    step("Prepare")
     if not ctx.dry and (args.repo or args.ref):
         ctx.state["repo"], ctx.state["ref"] = ctx.repo, ctx.ref
     ensure_user(ctx)
@@ -2179,30 +2142,30 @@ def prepare(ctx, args):
     if changed and ctx.state["bots"]:
         # only the bots already running; a bot being added starts on its own
         running = [n for n in sorted(ctx.state["bots"]) if runs_old_program(ctx, n)]
-        if running and ask_yes(ctx, "Restart the running bots (%s) to use the new program? "
-                                    "Each waits until it isn't pulling." % ", ".join(running)):
+        if running and ask_yes(ctx, "Restart %s for new program? (waits until idle)"
+                                    % ", ".join(running)):
             restart_when_idle(ctx, running)
 
 
 def verify(ctx):
     """Check every bot is set up right: running, starting at boot, on its
     server, and its old ZenithProxy stopped. True when all are."""
-    step("Checking every bot")
+    step("Check")
     if ctx.dry or ctx.test:
         info("(%s) would check each bot" % ("dry run" if ctx.dry else "test mode"))
         return True
     names = sorted(ctx.state["bots"])
     if not names:
-        info("There are no bots yet. Add one with: sudo dripleaf-setup --add")
+        info("No bots. Add: sudo dripleaf-setup --add")
         return True
     procs, bad = all_procs(), 0
     for name in names:
         unit = "dripleaf-%s" % name
         problems, facts = [], []
         if not service_active(ctx, name):
-            problems.append("not running (start it: s in sudo dripleaf)")
+            problems.append("not running (s in sudo dripleaf)")
         if (ctx.look(["systemctl", "is-enabled", unit]) or "").strip() != "enabled":
-            problems.append("doesn't start with the server (sudo systemctl enable %s)" % unit)
+            problems.append("not enabled at boot (systemctl enable %s)" % unit)
         st = bot_status(ctx, name)
         if st and st.get("connected"):
             q = st.get("server_queue") or {}
@@ -2211,52 +2174,47 @@ def verify(ctx):
             facts.append("%s chamber%s" % (st.get("chambers", 0),
                                            "" if st.get("chambers") == 1 else "s"))
         elif st is not None:
-            problems.append("not on its server yet (L in sudo dripleaf shows why)")
+            problems.append("not online (l in sudo dripleaf = log)")
         else:
             facts.append("status unknown (no admin API)")
         folder = (ctx.state["bots"][name] or {}).get("from")
         if folder:
             if zenith_procs(folder, procs, ctx.self_pids):
-                problems.append("its ZenithProxy (%s) is running again; both use the same "
-                                "account (run sudo dripleaf-setup to stop it)" % folder)
+                problems.append("ZenithProxy %s running again, same account (rerun "
+                                "sudo dripleaf-setup)" % folder)
             else:
                 facts.append("Zenith stopped")
         if problems:
             bad += 1
             note("%-14s %s" % (name, "; ".join(problems)))
         else:
-            good("%-14s running, starts at boot, %s" % (name, ", ".join(facts)))
+            good("%-14s running, boot on, %s" % (name, ", ".join(facts)))
     say("")
     if bad:
-        note("%d of %d bot%s need%s a look (above)." % (bad, len(names), "" if len(names) == 1
-                                                         else "s", "s" if bad == 1 else ""))
+        note("%d of %d bot%s with problems (above)." % (bad, len(names), "" if len(names) == 1
+                                                         else "s"))
     else:
-        good(_c("1", "All %d bot%s set up right." % (len(names), " is" if len(names) == 1
-                                                      else "s are")))
+        good(_c("1", "All %d bot%s OK." % (len(names), "" if len(names) == 1 else "s")))
     return not bad
 
 
 def finish(ctx):
     if not ctx.dry and "auto_update" not in ctx.state and ctx.state["bots"]:
         say("")
-        on = ask_yes(ctx, "Update dripleaf and the bots by themselves once a day? "
-                          "(bots restart only when idle)")
+        on = ask_yes(ctx, "Auto-update daily? (bots restart only when idle)")
         set_auto_update(ctx, on)
     if ctx.dry:
         step("Done")
-        info("That was a dry run: nothing was changed.")
+        info("Dry run: nothing changed.")
         return
     verify(ctx)
     step("Done")
-    info("See and control your bots with:  " + _c("1", "sudo dripleaf"))
-    info("Add another bot with:            sudo dripleaf-setup --add")
-    info("Check them all again with:       sudo dripleaf-setup --verify")
-    info("Update now with:                 sudo dripleaf-setup --update  (or u in dripleaf)")
-    info("ZenithProxy's files are untouched; copies of its settings are in %s/backups."
-         % ctx.opt)
-    info("To go back to ZenithProxy: sudo systemctl disable --now dripleaf-NAME")
-    info("(so it doesn't come back after a restart), then start ZenithProxy the way")
-    info("you did before.")
+    info("Panel:     " + _c("1", "sudo dripleaf"))
+    info("Add bot:   sudo dripleaf-setup --add")
+    info("Check:     sudo dripleaf-setup --verify")
+    info("Update:    sudo dripleaf-setup --update")
+    info("Backups:   %s/backups (ZenithProxy files untouched)" % ctx.opt)
+    info("Undo:      sudo systemctl disable --now dripleaf-NAME, then start ZenithProxy")
 
 
 def lock_or_stop(ctx):
@@ -2337,11 +2295,11 @@ def main(argv=None):
         say("")
         say(_c("1;31", "Problem: ") + e.problem)
         say(_c("1", "What to do: ") + e.fix)
-        say("It's safe to run sudo dripleaf-setup again: it continues where it stopped.")
+        say("Safe to rerun sudo dripleaf-setup: it resumes.")
         return 1
     except KeyboardInterrupt:
         say("")
-        say("Stopped. It's safe to run sudo dripleaf-setup again: it continues where it stopped.")
+        say("Stopped. Safe to rerun sudo dripleaf-setup: it resumes.")
         return 130
     except Exception:  # a bug: keep the details, show something readable
         import traceback

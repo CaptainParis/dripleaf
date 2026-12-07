@@ -86,6 +86,10 @@ struct Inner {
     asked_public: HashMap<String, bool>,
     /// Online time and queue, for the attach listener's server list.
     session: server_list::Session,
+    /// The last chat lines (line number, unix time, text), for the admin
+    /// console.
+    chat_log: std::collections::VecDeque<(u64, u64, String)>,
+    chat_seq: u64,
     /// The server list icon was asked for (once per process).
     icon_requested: bool,
 }
@@ -180,6 +184,9 @@ async fn attach_started(bot: Client, state: State) {
         }
     }
 }
+
+/// Chat lines kept for the admin console.
+const CHAT_LOG_LINES: usize = 300;
 
 fn unix_now() -> u64 {
     SystemTime::now()
@@ -311,6 +318,12 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
             let text = chat.message().to_string();
             let mut inner = state.inner.lock();
             inner.session.on_text(&text, std::time::Instant::now());
+            inner.chat_seq += 1;
+            let seq = inner.chat_seq;
+            inner.chat_log.push_back((seq, unix_now(), text));
+            if inner.chat_log.len() > CHAT_LOG_LINES {
+                inner.chat_log.pop_front();
+            }
             drop(inner);
             on_chat(&bot, &state, &chat);
         }
@@ -953,6 +966,26 @@ impl api::Backend for BotApi {
 
     fn detach(&self) -> Option<bool> {
         self.state.attach.as_ref().map(AttachHandle::detach)
+    }
+
+    fn chat_log(&self, after: u64) -> Value {
+        let inner = self.state.inner.lock();
+        let lines: Vec<Value> = inner
+            .chat_log
+            .iter()
+            .filter(|(seq, ..)| *seq > after)
+            .map(|(seq, time, text)| json!({"seq": seq, "time": time, "text": text}))
+            .collect();
+        json!({"lines": lines, "last": inner.chat_seq})
+    }
+
+    fn send_chat(&self, text: &str) -> Result<(), &'static str> {
+        if !self.bot.logged_in() {
+            return Err("the bot isn't online");
+        }
+        println!("console: {text}");
+        self.bot.chat(text);
+        Ok(())
     }
 }
 

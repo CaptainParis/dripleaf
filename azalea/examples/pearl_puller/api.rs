@@ -48,6 +48,17 @@ pub trait Backend: Send + Sync {
     /// Detach the client attached to the bot. `None` if attach is off,
     /// else whether a client was attached.
     fn detach(&self) -> Option<bool>;
+    /// Chat lines the bot saw after line number `after` (admin console).
+    fn chat_log(&self, after: u64) -> Value;
+    /// Say something in chat as the bot (a `/command` too). Err: why not.
+    fn send_chat(&self, text: &str) -> Result<(), &'static str>;
+}
+
+/// The admin console's text: 1 to 256 characters, no control characters.
+fn chat_text(body: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(body).ok()?.trim();
+    (!text.is_empty() && text.chars().count() <= 256 && !text.chars().any(char::is_control))
+        .then_some(text)
 }
 
 pub struct Auth {
@@ -174,10 +185,11 @@ pub struct Request {
     pub method: String,
     pub target: String,
     pub authorization: Option<String>,
+    pub body: Vec<u8>,
 }
 
 /// Read one request, head capped at [`MAX_HEAD`] and body at [`MAX_BODY`]
-/// (the body is read and ignored). Errors are HTTP status codes.
+/// Errors are HTTP status codes.
 pub async fn read_request<R: AsyncBufRead + Unpin>(r: &mut R) -> Result<Request, u16> {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") && !head.ends_with(b"\n\n") {
@@ -219,6 +231,7 @@ pub async fn read_request<R: AsyncBufRead + Unpin>(r: &mut R) -> Result<Request,
         method: method.to_owned(),
         target: target.to_owned(),
         authorization,
+        body,
     })
 }
 
@@ -251,6 +264,23 @@ pub async fn route(
         (Login::Admin, "GET", "/chambers") => return (200, backend.all_chambers().to_string()),
         // the admin has no pearls; detach is handled below
         (Login::Admin, "POST", "/pull") => return (403, failed("the admin can't pull")),
+        (Login::Admin, "GET", "/chat") => {
+            let after = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("after="))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            return (200, backend.chat_log(after).to_string());
+        }
+        (Login::Admin, "POST", "/chat") => {
+            let Some(text) = chat_text(&req.body) else {
+                return (400, failed("1 to 256 characters, one line"));
+            };
+            return match backend.send_chat(text) {
+                Ok(()) => (200, json!({"result": "sent"}).to_string()),
+                Err(why) => (409, failed(why)),
+            };
+        }
         (Login::Admin, ..) => Uuid::nil(),
     };
     match (req.method.as_str(), path) {
@@ -382,6 +412,7 @@ mod tests {
         next: Mutex<Option<Result<Outcome, Refusal>>>,
         labels: Mutex<Vec<Option<String>>>,
         pending: Mutex<Vec<oneshot::Sender<Outcome>>>,
+        said: Mutex<Vec<String>>,
     }
 
     impl Backend for Fake {
@@ -421,6 +452,13 @@ mod tests {
                 *a = Some(false);
             }
             was
+        }
+        fn chat_log(&self, after: u64) -> Value {
+            json!({"after": after})
+        }
+        fn send_chat(&self, text: &str) -> Result<(), &'static str> {
+            self.said.lock().push(text.to_owned());
+            Ok(())
         }
     }
 
@@ -732,6 +770,34 @@ mod tests {
         assert_eq!(
             call("POST", "/detach", alice(), &b).await,
             (409, failed("nobody is attached"))
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_console_reads_and_says() {
+        let b = Fake::default();
+        let admin = basic("admin", "adminpw");
+        assert_eq!(
+            call("GET", "/chat?after=7", Some(admin.clone()), &b).await,
+            (200, r#"{"after":7}"#.to_owned())
+        );
+        let post = |body: &str| {
+            format!(
+                "POST /chat HTTP/1.1\r\nAuthorization: {admin}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        assert_eq!(
+            exchange(post("/msg Alice hi").as_bytes(), &b).await,
+            (200, r#"{"result":"sent"}"#.to_owned())
+        );
+        assert_eq!(exchange(post("  ").as_bytes(), &b).await.0, 400);
+        assert_eq!(exchange(post("a\nb").as_bytes(), &b).await.0, 400);
+        assert_eq!(*b.said.lock(), ["/msg Alice hi"]);
+        // players have no console
+        assert_eq!(
+            call("GET", "/chat", Some(basic("alice", "pw")), &b).await.0,
+            404
         );
     }
 }
