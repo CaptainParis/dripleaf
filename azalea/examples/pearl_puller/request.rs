@@ -218,10 +218,11 @@ pub enum Reply {
 
 impl Reply {
     /// The whisper to send for `answer`, if any.
-    pub fn text(&self, answer: &str) -> Option<String> {
+    /// `cooldown` is the template for the short notice (`{seconds}`).
+    pub fn text(&self, answer: &str, cooldown: &str) -> Option<String> {
         match self {
             Reply::Full => Some(answer.to_owned()),
-            Reply::Cooldown(s) => Some(format!("cooldown {s}s")),
+            Reply::Cooldown(s) => Some(crate::messages::fill(cooldown, &[("seconds", s)])),
             Reply::Quiet => None,
         }
     }
@@ -441,11 +442,14 @@ mod tests {
         assert_eq!(r.reply(a, t0 + secs(13.2)), Reply::Cooldown(7));
         assert_eq!(r.reply(a, t0 + secs(14.)), Reply::Quiet);
         assert_eq!(
-            Reply::Cooldown(7).text("on my way"),
+            Reply::Cooldown(7).text("on my way", "cooldown {seconds}s"),
             Some("cooldown 7s".to_owned())
         );
-        assert_eq!(Reply::Full.text("on my way"), Some("on my way".to_owned()));
-        assert_eq!(Reply::Quiet.text("on my way"), None);
+        assert_eq!(
+            Reply::Full.text("on my way", "cooldown {seconds}s"),
+            Some("on my way".to_owned())
+        );
+        assert_eq!(Reply::Quiet.text("on my way", "cooldown {seconds}s"), None);
     }
 
     #[test]

@@ -5,6 +5,8 @@
 use rand::RngExt;
 use serde::Deserialize;
 
+use crate::messages::Messages;
+
 /// The most a chat message may hold (vanilla's limit).
 pub const MAX_CHAT: usize = 256;
 
@@ -18,13 +20,41 @@ pub struct ChatConfig {
     /// What a public command must start with (e.g. `!` for `!load base`).
     /// Whispers never need it.
     pub prefix: String,
-    /// Answer public commands in public chat (formatted by `public_format`)
-    /// instead of by whisper.
-    pub reply_public: bool,
-    /// `{player}` and `{message}` are filled in.
+    /// Where answers to commands go: `"same"` (where the command came
+    /// from), `"whisper"` or `"public"`.
+    pub reply_to: Target,
+    /// Where messages the bot sends unasked go (pearl saved, pull result):
+    /// `"same"` (where the player's last command came from, else a
+    /// whisper), `"whisper"` or `"public"`.
+    pub notify_to: Target,
+    /// How a whisper is sent, e.g. `/w {player} {message}`.
+    pub whisper_format: String,
+    /// How a public answer looks. `{player}` and `{message}` are filled in.
     pub public_format: String,
     pub anti_spam: AntiSpam,
     pub commands: Commands,
+    pub messages: Messages,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Target {
+    #[default]
+    Same,
+    Whisper,
+    Public,
+}
+
+impl Target {
+    /// Whether to answer in public chat, for a player whose command (or
+    /// last command) came from public chat or not.
+    pub fn public(self, asked_in_public: bool) -> bool {
+        match self {
+            Target::Same => asked_in_public,
+            Target::Whisper => false,
+            Target::Public => true,
+        }
+    }
 }
 
 impl Default for ChatConfig {
@@ -32,10 +62,13 @@ impl Default for ChatConfig {
         Self {
             public_commands: false,
             prefix: String::new(),
-            reply_public: false,
+            reply_to: Target::Same,
+            notify_to: Target::Same,
+            whisper_format: "/msg {player} {message}".to_owned(),
             public_format: "{player}, {message}".to_owned(),
             anti_spam: AntiSpam::default(),
             commands: Commands::default(),
+            messages: Messages::default(),
         }
     }
 }
@@ -131,6 +164,15 @@ impl ChatConfig {
         if !self.public_format.contains("{message}") {
             return Err("chat.public_format must contain {message}".to_owned());
         }
+        if !self.whisper_format.starts_with('/')
+            || !self.whisper_format.contains("{player}")
+            || !self.whisper_format.contains("{message}")
+        {
+            return Err(
+                "chat.whisper_format must be a command with {player} and {message}, like \"/msg {player} {message}\""
+                    .to_owned(),
+            );
+        }
         let c = &self.commands;
         let all: Vec<&String> = c.pull.iter().chain(&c.label).chain(&c.forget).collect();
         if c.pull.is_empty() || c.label.is_empty() || c.forget.is_empty() {
@@ -175,13 +217,14 @@ impl ChatConfig {
         } else {
             String::new()
         };
-        let (head, body) = if public {
-            let filled = self.public_format.replace("{player}", player);
-            let (a, b) = filled.split_once("{message}").unwrap_or((&filled, ""));
-            (a.to_owned(), format!("{text}{b}"))
+        let format = if public {
+            &self.public_format
         } else {
-            (format!("/msg {player} "), text.to_owned())
+            &self.whisper_format
         };
+        let filled = format.replace("{player}", player);
+        let (head, tail) = filled.split_once("{message}").unwrap_or((&filled, ""));
+        let body = format!("{text}{tail}");
         let room = MAX_CHAT.saturating_sub(head.chars().count() + tag.chars().count());
         let body: String = body.chars().take(room).collect();
         format!("{head}{body}{tag}")
@@ -221,6 +264,29 @@ mod tests {
         let mut c = ChatConfig::default();
         c.public_format = "{player}".into();
         assert!(c.check().is_err());
+        let mut c = ChatConfig::default();
+        c.whisper_format = "msg {player} {message}".into();
+        assert!(c.check().is_err(), "not a command");
+        c.whisper_format = "/msg {message}".into();
+        assert!(c.check().is_err(), "no player");
+    }
+
+    #[test]
+    fn targets_and_whisper_format() {
+        assert!(Target::Same.public(true) && !Target::Same.public(false));
+        assert!(!Target::Whisper.public(true) && Target::Public.public(false));
+        let c: ChatConfig = serde_json::from_str(
+            r#"{"reply_to": "public", "notify_to": "whisper", "whisper_format": "/w {player} {message}",
+                "messages": {"saved": "saved!", "reasons": {"stuck": "lag"}}}"#,
+        )
+        .unwrap();
+        assert_eq!((c.reply_to, c.notify_to), (Target::Public, Target::Whisper));
+        assert_eq!(c.line("8th", "hi", false), "/w 8th hi");
+        assert_eq!(c.messages.saved, "saved!");
+        assert_eq!(c.messages.reasons.stuck, "lag");
+        assert_eq!(c.messages.pulled, "pulled your pearl, see you there");
+        assert!(serde_json::from_str::<ChatConfig>(r#"{"reply_to": "loud"}"#).is_err());
+        assert!(serde_json::from_str::<ChatConfig>(r#"{"messages": {"savd": ""}}"#).is_err());
     }
 
     #[test]

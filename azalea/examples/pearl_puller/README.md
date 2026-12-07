@@ -83,7 +83,6 @@ A JSON file, every field optional:
   "cooldown_s": 30,
   "queue_cap": 8,
   "chambers_file": "chambers.json",
-  "saved_message": "your pearl is saved",
   "drop_pearls": 1,
   "pearl_limit": 10,
   "anti_afk": { "enabled": true, "every_s": 60 },
@@ -105,7 +104,9 @@ A JSON file, every field optional:
   "chat": {
     "public_commands": false,
     "prefix": "",
-    "reply_public": false,
+    "reply_to": "same",
+    "notify_to": "same",
+    "whisper_format": "/msg {player} {message}",
     "public_format": "{player}, {message}",
     "anti_spam": {
       "enabled": false,
@@ -118,6 +119,12 @@ A JSON file, every field optional:
       "pull": ["pull", "load", "pearl", "tp", "teleport", "warp", "home"],
       "label": ["label", "name", "set"],
       "forget": ["forget"]
+    },
+    "messages": {
+      "saved": "your pearl is saved",
+      "on_my_way": "on my way, {left}",
+      "failed": "failed: {reason}",
+      "reasons": { "stuck": "the server is lagging, try again" }
     }
   }
 }
@@ -134,8 +141,6 @@ A JSON file, every field optional:
   never gets a second click that would shut the trapdoor again. Server time
   only arrives every 20 ticks and counting starts at the first update after
   the ack, so a retry really comes 20 to 40 server ticks after the ack.
-- `saved_message`: whispered to a player when their pearl is saved in a
-  chamber; `""` sends nothing.
 - `drop_pearls`: pearls the bot drops to you after a pull, so you can
   stash a new one right away; 0 drops none.
 - `supplies`: see [Supplies](#supplies).
@@ -158,9 +163,18 @@ A JSON file, every field optional:
   be faked.
 - `prefix`: a public command must start with this, e.g. `"!"` for
   `!load base`. Whispers never need it. No spaces.
-- `reply_public`: answer a public command in public chat (as
-  `public_format`, which must contain `{message}` and may contain
-  `{player}`); otherwise the bot whispers the answer.
+- `reply_to`: where answers to commands go. `"same"` (default) answers
+  where the command came from, `"whisper"` always whispers, `"public"`
+  always says it in public chat, even for a whispered command.
+- `notify_to`: where the messages nobody asked for right then go (pearl
+  saved, pull done or failed, pearl limit). `"same"` (default) follows
+  the player's last command, and whispers if they haven't sent one yet;
+  `"whisper"`; `"public"`.
+- `whisper_format`: how the bot whispers: a command with `{player}` and
+  `{message}`, e.g. `"/w {player} {message}"` or `"/tell {player}
+  {message}"` for servers where `/msg` is taken.
+- `public_format`: how a public answer looks; must contain `{message}`
+  and may contain `{player}`.
 - `anti_spam`: appends a random tag to every line the bot sends, so
   servers' repeated-message filters don't block it. `length` (1 to 64)
   characters picked from `chars`, put into `format` where `{}` is (exactly
@@ -168,6 +182,36 @@ A JSON file, every field optional:
   tag whispers too. Lines are cut to 256 characters, keeping the tag.
 - `commands`: the words for each command, single words without spaces, no
   word in two lists. Matching ignores case.
+- `messages`: every line the bot says. Set only the ones you want to
+  change; `""` turns that message off. Placeholders in braces are filled in:
+
+  | key | default | placeholders |
+  |---|---|---|
+  | `saved` | your pearl is saved | |
+  | `limit_reached` | you have {limit} pearls saved already, that one isn't | `{limit}` |
+  | `on_my_way` | on my way, {left} | `{left}` |
+  | `queued` | queued, you're number {place}, {left} | `{place}`, `{left}` |
+  | `pearls_none_left` | this was your last pearl! | |
+  | `pearls_one_left` | you have one more pearl | |
+  | `pearls_left` | you have {count} more pearls | `{count}` |
+  | `labelled` | your newest chamber is now called {label} | `{label}` |
+  | `no_chamber` | you don't have a chamber here | |
+  | `forgot` | forgot your chamber at {pos} | `{pos}` |
+  | `unknown_chamber` | I don't know a chamber of yours with that name | |
+  | `not_online` | you have to be online | |
+  | `busy` | busy | |
+  | `pull_cooldown` | wait {seconds}s before pulling again | `{seconds}` |
+  | `already_queued` | you're already in the queue | |
+  | `queue_full` | the queue is full, try again later | |
+  | `reply_cooldown` | cooldown {seconds}s | `{seconds}` |
+  | `pulled` | pulled your pearl, see you there | |
+  | `failed` | failed: {reason} | `{reason}` |
+
+  `{left}` is one of the three `pearls_*` lines. `{reason}` comes from
+  `messages.reasons`: `owner_offline`, `unreachable`, `pearl_missing`,
+  `disconnected`, `flipped`, `no_change`, `stuck`, `combat`, `owner_left`,
+  `attached`. The HTTP API and webhooks keep their fixed English reasons,
+  so scripts reading them don't break.
 
 ## HTTP API
 

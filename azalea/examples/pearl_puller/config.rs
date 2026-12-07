@@ -46,9 +46,6 @@ pub struct Config {
     pub attach: Option<AttachConfig>,
     /// URLs to POST events to. None by default.
     pub webhooks: Vec<WebhookConfig>,
-    /// Whispered to a player when their pearl is saved in a chamber. Empty
-    /// sends nothing.
-    pub saved_message: String,
     /// Pearls the bot drops to a player after pulling their pearl, so they
     /// can stash a new one. 0 drops none.
     pub drop_pearls: u32,
@@ -140,7 +137,6 @@ impl Default for Config {
             api: ApiConfig::default(),
             attach: None,
             webhooks: Vec::new(),
-            saved_message: "your pearl is saved".to_owned(),
             drop_pearls: 1,
             supplies: SuppliesConfig::default(),
             pearl_limit: 10,
@@ -240,15 +236,15 @@ mod tests {
     #[test]
     fn messages_drops_and_supplies() {
         let c = Config::parse("{}").unwrap();
-        assert_eq!(c.saved_message, "your pearl is saved");
+        assert_eq!(c.chat.messages.saved, "your pearl is saved");
         assert_eq!(c.drop_pearls, 1);
         assert_eq!(c.supplies.barrel, None);
         let c = Config::parse(
-            r#"{"saved_message": "", "drop_pearls": 0,
+            r#"{"chat": {"messages": {"saved": ""}}, "drop_pearls": 0,
                 "supplies": {"barrel": [5, -49, 3], "keep_pearls": 8, "eat_below": 0}}"#,
         )
         .unwrap();
-        assert!(c.saved_message.is_empty());
+        assert!(c.chat.messages.saved.is_empty());
         assert_eq!(c.drop_pearls, 0);
         assert_eq!(c.supplies.barrel, Some(BlockPos::new(5, -49, 3)));
         assert_eq!((c.supplies.keep_pearls, c.supplies.eat_below), (8, 0));

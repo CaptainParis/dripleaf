@@ -9,6 +9,7 @@ mod combat;
 mod config;
 mod detect;
 mod idle;
+mod messages;
 mod pull;
 mod registry;
 mod request;
@@ -73,17 +74,26 @@ struct Inner {
     last_swing: Option<std::time::Instant>,
     /// How replies are written (a copy of the config's).
     chat: chat::ChatConfig,
+    /// Whether each player's last command came from public chat (by name),
+    /// for `notify_to: "same"`.
+    asked_public: HashMap<String, bool>,
 }
 
-/// Whisper `text` to `player` now, or after the detach if a person is
-/// attached (the bot's own chat doesn't reach the server meanwhile).
-fn whisper(bot: &Client, inner: &mut Inner, attached: bool, player: &str, text: &str) {
-    tell(bot, inner, attached, player, text, false);
+/// Tell `player` something they didn't just ask for (pearl saved, pull
+/// result), where `chat.notify_to` says.
+fn notify(bot: &Client, inner: &mut Inner, attached: bool, player: &str, text: &str) {
+    let asked_public = inner.asked_public.get(player).copied().unwrap_or(false);
+    let public = inner.chat.notify_to.public(asked_public);
+    tell(bot, inner, attached, player, text, public);
 }
 
 /// Answer `player` by whisper or in public chat (as `chat` formats it),
-/// now or after the detach.
+/// now, or after the detach if a person is attached (the bot's own chat
+/// doesn't reach the server meanwhile). An empty `text` sends nothing.
 fn tell(bot: &Client, inner: &mut Inner, attached: bool, player: &str, text: &str, public: bool) {
+    if text.is_empty() {
+        return;
+    }
     let line = inner.chat.line(player, text, public);
     let dropped = inner.outbox.dropped();
     match inner.outbox.send(attached, line) {
@@ -453,8 +463,9 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
                 && whitelisted(&state.cfg.whitelist, owner)
             {
                 let limit = state.cfg.pearl_limit;
-                let text = format!("you have {limit} pearls saved already, that one isn't");
-                whisper(bot, inner, attach_active(bot, state), &name, &text);
+                let text =
+                    messages::fill(&state.cfg.chat.messages.limit_reached, &[("limit", &limit)]);
+                notify(bot, inner, attach_active(bot, state), &name, &text);
             }
         }
         Some(owner) => {
@@ -476,12 +487,11 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
                     .ok()
                     .and_then(|t| t.get(&owner).map(|p| p.profile.name.clone()));
                 println!("a pearl of {owner} is saved at {trapdoor}");
-                let message = &state.cfg.saved_message;
                 if let Some(name) = &owner_name
-                    && !message.is_empty()
                     && whitelisted(&state.cfg.whitelist, owner)
                 {
-                    whisper(bot, inner, attach_active(bot, state), name, message);
+                    let message = &state.cfg.chat.messages.saved;
+                    notify(bot, inner, attach_active(bot, state), name, message);
                 }
                 state.hooks.send(Hook::ChamberAdded {
                     owner,
@@ -538,15 +548,17 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
     {
         return;
     }
-    let public_reply = public && state.cfg.chat.reply_public;
+    let public_reply = state.cfg.chat.reply_to.public(public);
+    let m = &state.cfg.chat.messages;
 
     let from = bot.position().map(BlockPos::from).unwrap_or_default();
     let mut inner = state.inner.lock();
     let now = std::time::Instant::now();
+    inner.asked_public.insert(name.clone(), public);
     let answer = match cmd {
         Command::Label(label) => match inner.registry.set_label(uuid, &label) {
-            true => format!("your newest chamber is now called {label}"),
-            false => "you don't have a chamber here".to_owned(),
+            true => messages::fill(&m.labelled, &[("label", &label)]),
+            false => m.no_chamber.clone(),
         },
         Command::Forget(label) => match inner.registry.forget(uuid, label.as_deref(), from) {
             Some(c) => {
@@ -556,9 +568,9 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
                     label: c.label,
                     why: "forget",
                 });
-                format!("forgot your chamber at {}", c.trapdoor)
+                messages::fill(&m.forgot, &[("pos", &c.trapdoor)])
             }
-            None => "I don't know a chamber of yours with that name".to_owned(),
+            None => m.unknown_chamber.clone(),
         },
         Command::Pull(label) => {
             let inner = &mut *inner;
@@ -578,7 +590,7 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
                     player: name.clone(),
                     uuid,
                     place: n + usize::from(inner.busy),
-                    via: "whisper",
+                    via: if public { "public_chat" } else { "whisper" },
                 });
             }
             // after this pull: the owner's other chambers
@@ -588,17 +600,21 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
                 .iter()
                 .filter(|c| c.owner == uuid)
                 .count();
-            let left = pearls_left(left.saturating_sub(1));
+            let left = m.left(left.saturating_sub(1));
             match queued {
-                Ok(1) if !inner.busy => format!("on my way, {left}"),
-                Ok(n) => format!("queued, you're number {n}, {left}"),
-                Err(refusal) => refusal.to_string(),
+                Ok(1) if !inner.busy => messages::fill(&m.on_my_way, &[("left", &left)]),
+                Ok(n) => messages::fill(&m.queued, &[("place", &n), ("left", &left)]),
+                Err(refusal) => m.refusal(&refusal),
             }
         }
     };
     // one answer per cooldown; inside it one short "cooldown Ns", then
     // nothing
-    if let Some(text) = inner.replies.reply(uuid, now).text(&answer) {
+    if let Some(text) = inner
+        .replies
+        .reply(uuid, now)
+        .text(&answer, &m.reply_cooldown)
+    {
         tell(
             bot,
             &mut inner,
@@ -607,15 +623,6 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
             &text,
             public_reply,
         );
-    }
-}
-
-/// The end of a reply to `pull`, as ShaysBot words it.
-fn pearls_left(n: usize) -> String {
-    match n {
-        0 => "this was your last pearl!".to_owned(),
-        1 => "you have one more pearl".to_owned(),
-        n => format!("you have {n} more pearls"),
     }
 }
 
@@ -775,7 +782,8 @@ async fn run_job(bot: Client, state: State, job: Job) {
     {
         let attached = attach_active(&bot, &state);
         let mut inner = state.inner.lock();
-        whisper(&bot, &mut inner, attached, &job.player, outcome.message());
+        let text = state.cfg.chat.messages.outcome(outcome);
+        notify(&bot, &mut inner, attached, &job.player, &text);
         record_outcome(&mut inner.registry, job.trapdoor, outcome);
         state.hooks.send(match outcome {
             Outcome::Pulled => Hook::PullDone {
@@ -911,13 +919,6 @@ mod tests {
         record_outcome(&mut registry, trapdoor, outcome);
         registry.sweep(100, |_| Some(true), |_| owner_stays);
         (outcome, registry.chambers.len())
-    }
-
-    #[test]
-    fn replies_count_the_pearls_left() {
-        assert_eq!(pearls_left(0), "this was your last pearl!");
-        assert_eq!(pearls_left(1), "you have one more pearl");
-        assert_eq!(pearls_left(4), "you have 4 more pearls");
     }
 
     #[test]
