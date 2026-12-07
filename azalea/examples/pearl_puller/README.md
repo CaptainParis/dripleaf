@@ -7,6 +7,10 @@ when you ask, so you teleport back to it from anywhere.
 cargo run --example pearl_puller -- config.json
 ```
 
+To turn ZenithProxy pearl bots on a VPS into Dripleaf pearl pullers, see
+[Installing on a VPS](#installing-on-a-vps). To keep an eye on them, see
+[The admin screen](#the-admin-screen).
+
 ## Using it
 
 Whisper the bot (`/msg`). Public chat commands are off by default, because
@@ -45,11 +49,15 @@ queues the rest.
    who is standing nearby. If it can't see the thrower within about 2
    seconds, that pearl is never pullable.
 3. After about 5 seconds the chamber is registered to you and the bot
-   whispers `saved_message` (`your pearl is saved` by default). A trapdoor with
+   whispers `chat.messages.saved` (`your pearl is saved` by default). A trapdoor with
    pearls from more than one person (or an unknown thrower) is ignored.
 
 Chambers are saved to `chambers.json`; the bot won't start if that file is
-corrupt. A chamber is forgotten when its trapdoor is no longer a wooden or
+corrupt. A chamber in that file with the nil UUID
+(`00000000-0000-0000-0000-000000000000`) as `pearl_uuid` is an imported one
+(the installer writes them from ZenithProxy's pearl loader): the first pearl
+the bot sees settle at its trapdoor without a known thrower becomes its
+pearl. A chamber is forgotten when its trapdoor is no longer a wooden or
 copper trapdoor, after it was pulled, when the server removes its pearl
 while the bot is within 16 blocks and you stay online, or when you whisper
 `forget [label]` (your own chambers only). A pearl removed because you
@@ -75,6 +83,8 @@ A JSON file, every field optional:
 {
   "server": "localhost",
   "account": "pearl_puller",
+  "auth": "offline",
+  "auth_cache": "azalea-auth.json",
   "home": [100, 64, -20],
   "reach": 4.0,
   "whitelist": ["069a79f4-44e9-4726-a5be-fca90e38aaf5"],
@@ -99,7 +109,8 @@ A JSON file, every field optional:
   "api": {
     "enabled": false,
     "bind": "127.0.0.1:8095",
-    "users": { "069a79f4-44e9-4726-a5be-fca90e38aaf5": "a long random password" }
+    "users": { "069a79f4-44e9-4726-a5be-fca90e38aaf5": "a long random password" },
+    "admin_password": ""
   },
   "chat": {
     "public_commands": false,
@@ -130,6 +141,14 @@ A JSON file, every field optional:
 }
 ```
 
+- `auth`: `offline` (default; `account` is the name) or `microsoft`
+  (`account` is the account's email, only used to tell cached logins
+  apart). A Microsoft login is cached in `auth_cache` and refreshed by
+  itself; run `pearl_puller config.json --login` once to log in (it prints a
+  link and a code to enter at microsoft.com/link) and exit. `--check`
+  only checks the config and the chambers file. If the cached
+  login ever stops working, the bot prints the same link in its log and
+  waits.
 - `home`: where the bot waits; defaults to where it spawns.
 - `whitelist`: player UUIDs. If not empty, only these players may use the
   bot. Everyone can only ever pull their own chambers.
@@ -233,6 +252,23 @@ curl -u Notch:password http://127.0.0.1:8095/chambers   # your chambers only
 curl -u Notch:password -X POST http://127.0.0.1:8095/detach
 # {"result":"detached"}; 409 if nobody is attached, 404 if attach is off
 ```
+
+With `api.admin_password` set, the user name `admin` with that password is
+the admin login (the [admin screen](#the-admin-screen) uses it). It sees the
+whole bot and never pulls (403):
+
+```sh
+curl -u admin:password http://127.0.0.1:8095/status
+# {"admin":true,"connected":true,"online_since":1796615000,"username":"PearlBot",
+#  "attached":false,"busy":false,"running":null,"queue_len":0,"chambers":3,
+#  "pearls":16,"food":16,"health":20.0,"hunger":20,"position":[11,-49,3],
+#  "home":[11,-49,3],"pulls_done":4,"pulls_failed":1,
+#  "last_pull":{"player":"Notch","result":"failed","reason":"your pearl isn't there","time":1796615074}}
+curl -u admin:password http://127.0.0.1:8095/chambers   # every chamber
+```
+
+The API may run with only an admin and no `users`. A player named `admin`
+logs in with their UUID.
 
 Errors: 401 bad or missing login, 403 not whitelisted, 404 no such chamber,
 409 already queued or not online, 429 cooldown or too many failed logins

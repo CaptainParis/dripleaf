@@ -24,8 +24,13 @@ use crate::{
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub server: String,
-    /// Offline-mode account name.
+    /// The account name (offline) or the Microsoft account's email
+    /// (`"auth": "microsoft"`).
     pub account: String,
+    /// `offline` (default) or `microsoft`.
+    pub auth: AuthMode,
+    /// Where Microsoft login tokens are cached (`--login` writes it).
+    pub auth_cache: PathBuf,
     /// Where the bot waits. Defaults to where it first spawns.
     pub home: Option<BlockPos>,
     /// How close the bot gets to a trapdoor before clicking it.
@@ -101,6 +106,15 @@ impl AttachConfig {
     }
 }
 
+/// How the bot logs in.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthMode {
+    #[default]
+    Offline,
+    Microsoft,
+}
+
 /// The optional HTTP API. Off, and only on localhost, by default.
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -109,6 +123,10 @@ pub struct ApiConfig {
     pub bind: String,
     /// Player UUID -> API password.
     pub users: HashMap<Uuid, String>,
+    /// Password of the `admin` login (the management TUI): it sees the whole
+    /// bot (`GET /status`, all chambers) and may detach, but never pulls.
+    /// Empty turns it off.
+    pub admin_password: String,
 }
 
 impl Default for ApiConfig {
@@ -117,6 +135,7 @@ impl Default for ApiConfig {
             enabled: false,
             bind: "127.0.0.1:8095".to_owned(),
             users: HashMap::new(),
+            admin_password: String::new(),
         }
     }
 }
@@ -126,6 +145,8 @@ impl Default for Config {
         Self {
             server: "localhost".to_owned(),
             account: "pearl_puller".to_owned(),
+            auth: AuthMode::Offline,
+            auth_cache: "azalea-auth.json".into(),
             home: None,
             reach: 4.0,
             whitelist: HashSet::new(),
@@ -163,7 +184,10 @@ impl Config {
             eyre::bail!("max_clicks must be 1 to 4, not {}", config.max_clicks);
         }
         let api = &config.api;
-        if api.enabled && (api.users.is_empty() || api.users.values().any(String::is_empty)) {
+        if api.enabled
+            && ((api.users.is_empty() && api.admin_password.is_empty())
+                || api.users.values().any(String::is_empty))
+        {
             eyre::bail!("the API is enabled but has no users or an empty password");
         }
         if let Some(attach) = &config.attach {
@@ -231,6 +255,19 @@ mod tests {
         assert_eq!(c.api.users[&Uuid::from_u128(1)], "pw");
         // disabled with no users is fine
         assert!(Config::parse(r#"{"api": {"enabled": false}}"#).is_ok());
+        // an admin alone is enough
+        let c = Config::parse(r#"{"api": {"enabled": true, "admin_password": "x"}}"#).unwrap();
+        assert_eq!(c.api.admin_password, "x");
+    }
+
+    #[test]
+    fn auth_mode() {
+        let c = Config::parse("{}").unwrap();
+        assert_eq!(c.auth, AuthMode::Offline);
+        assert_eq!(c.auth_cache, PathBuf::from("azalea-auth.json"));
+        let c = Config::parse(r#"{"auth": "microsoft", "account": "a@b.c"}"#).unwrap();
+        assert_eq!(c.auth, AuthMode::Microsoft);
+        assert!(Config::parse(r#"{"auth": "mojang"}"#).is_err());
     }
 
     #[test]

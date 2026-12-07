@@ -124,6 +124,23 @@ impl Registry {
         Some(self.chambers.remove(i))
     }
 
+    /// An imported chamber (from another bot, by the installer) has no pearl
+    /// UUID yet (nil). When the only pearl seen at its trapdoor has no known
+    /// thrower, it's that chamber's pearl: record it and return the owner.
+    pub fn adopt(&mut self, trapdoor: BlockPos, pearl: Uuid, pos: BlockPos) -> Option<Uuid> {
+        if self.chambers.iter().any(|c| c.pearl_uuid == pearl) {
+            return None;
+        }
+        let c = self
+            .chambers
+            .iter_mut()
+            .find(|c| c.trapdoor == trapdoor && c.pearl_uuid.is_nil())?;
+        c.pearl_uuid = pearl;
+        c.pos = pos;
+        self.dirty = true;
+        Some(c.owner)
+    }
+
     /// The pearl is back in view, so an unconfirmed removal was not the end.
     pub fn pearl_seen(&mut self, pearl: Uuid) {
         for c in self.chambers.iter_mut().filter(|c| c.pearl_uuid == pearl) {
@@ -361,5 +378,29 @@ mod tests {
         assert!(r.forget(me, None, origin).is_none());
         assert_eq!(r.chambers.len(), 1);
         assert_eq!(r.chambers[0].owner, other);
+    }
+
+    #[test]
+    fn imported_chamber_adopts_its_pearl_once() {
+        let mut r = Registry::default();
+        let td = BlockPos::new(0, 65, 0);
+        r.chambers.push(Chamber {
+            pos: td,
+            trapdoor: td,
+            owner: Uuid::from_u128(1),
+            pearl_uuid: Uuid::nil(),
+            label: Some("base".into()),
+            seen_at: 0,
+            removed_at: None,
+        });
+        assert_eq!(r.adopt(BlockPos::new(9, 9, 9), Uuid::from_u128(100), td), None);
+        let pos = BlockPos::new(0, 64, 0);
+        assert_eq!(r.adopt(td, Uuid::from_u128(100), pos), Some(Uuid::from_u128(1)));
+        assert_eq!(r.chambers[0].pearl_uuid, Uuid::from_u128(100));
+        assert_eq!(r.chambers[0].pos, pos);
+        assert!(r.dirty);
+        // adopted: a second unknown pearl there is not taken
+        assert_eq!(r.adopt(td, Uuid::from_u128(101), pos), None);
+        assert_eq!(r.chambers[0].label.as_deref(), Some("base"));
     }
 }

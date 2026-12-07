@@ -33,7 +33,7 @@ use azalea::{
 };
 use azalea_attach::{AttachHandle, Controller};
 use combat::{Combat, NoCombat};
-use config::Config;
+use config::{AuthMode, Config};
 use detect::{Tracker, find_trapdoor, is_pull_trapdoor, single_owner};
 use parking_lot::Mutex;
 use pull::Outcome;
@@ -63,6 +63,12 @@ struct Inner {
     /// API callers waiting for their job's outcome.
     waiters: HashMap<Uuid, oneshot::Sender<Outcome>>,
     last_failure: HashMap<Uuid, &'static str>,
+    /// The last job's player, outcome and Unix time (the admin's status).
+    last_pull: Option<(String, Outcome, u64)>,
+    /// Pulls done and failed since the bot started.
+    pulls: (u64, u64),
+    /// Unix time of the last login, while connected.
+    online_since: Option<u64>,
     api_started: bool,
     /// Whether a person was attached at the last tick (for the log).
     was_attached: bool,
@@ -170,12 +176,59 @@ async fn attach_started(bot: Client, state: State) {
     }
 }
 
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The account from the config: offline, or Microsoft with the token cache
+/// in `auth_cache` (asking to log in on a web page if it has no token).
+async fn account(cfg: &Config) -> eyre::Result<Account> {
+    Ok(match cfg.auth {
+        AuthMode::Offline => Account::offline(&cfg.account),
+        AuthMode::Microsoft => {
+            let opts = azalea::account::microsoft::MicrosoftAccountOpts {
+                cache_file: Some(cfg.auth_cache.clone()),
+                ..Default::default()
+            };
+            Account::microsoft_with_opts(&cfg.account, opts).await?
+        }
+    })
+}
+
 #[tokio::main]
 async fn main() -> AppExit {
-    let cfg = Config::load(std::env::args().nth(1).as_deref()).unwrap_or_else(|e| {
+    // pearl_puller [config.json] [--check | --login]
+    let (flags, paths): (Vec<String>, Vec<String>) =
+        std::env::args().skip(1).partition(|a| a.starts_with("--"));
+    let flag = |f: &str| flags.iter().any(|x| x == f);
+    if flags.len() > 1 || flags.iter().any(|f| f != "--login" && f != "--check") {
+        eprintln!("usage: pearl_puller [config.json] [--check | --login]");
+        std::process::exit(2);
+    }
+    let cfg = Config::load(paths.first().map(String::as_str)).unwrap_or_else(|e| {
         eprintln!("bad config: {e}");
         std::process::exit(1);
     });
+    if flag("--check") {
+        // the config and the chambers file, nothing else
+        if let Err(e) = Registry::load(cfg.chambers_file.clone()) {
+            eprintln!("can't read {}: {e}", cfg.chambers_file.display());
+            std::process::exit(1);
+        }
+        println!("config ok");
+        std::process::exit(0);
+    }
+    let account = account(&cfg).await.unwrap_or_else(|e| {
+        eprintln!("can't log in as {}: {e}", cfg.account);
+        std::process::exit(1);
+    });
+    if flag("--login") {
+        // only log in (and cache the Microsoft token), then stop
+        println!("logged in as {} ({})", account.username(), account.uuid());
+        std::process::exit(0);
+    }
     let inner = Inner {
         registry: Registry::load(cfg.chambers_file.clone()).unwrap_or_else(|e| {
             eprintln!("can't read {}: {e}", cfg.chambers_file.display());
@@ -187,7 +240,7 @@ async fn main() -> AppExit {
         chat: cfg.chat.clone(),
         ..Default::default()
     };
-    let (account, server) = (Account::offline(&cfg.account), cfg.server.clone());
+    let server = cfg.server.clone();
     let attach = cfg.attach.as_ref().map(config::AttachConfig::plugin);
     let state = State {
         attach: attach.as_ref().map(azalea_attach::AttachPlugin::handle),
@@ -207,9 +260,12 @@ async fn main() -> AppExit {
 async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
     match event {
         Event::Init => start_api(&bot, &state),
-        Event::Login => state.hooks.send(Hook::Connected {
-            bot: bot.username(),
-        }),
+        Event::Login => {
+            state.inner.lock().online_since = Some(unix_now());
+            state.hooks.send(Hook::Connected {
+                bot: bot.username(),
+            });
+        }
         Event::Spawn => {
             let mut inner = state.inner.lock();
             if inner.home.is_none() {
@@ -222,7 +278,9 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
                 reason: reason.map(|r| r.to_string()),
             });
             state.server.lock().reset();
-            state.inner.lock().tracker.clear();
+            let mut inner = state.inner.lock();
+            inner.tracker.clear();
+            inner.online_since = None;
         }
         Event::Packet(packet) => on_packet(&bot, &state, &packet),
         Event::Tick => on_tick(&bot, &state),
@@ -452,7 +510,14 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
     };
     let Some(trapdoor) = trapdoor else { return };
     inner.tracker.set_trapdoor(id, trapdoor);
-    match single_owner(&inner.tracker.owners_at(trapdoor)) {
+    let owners = inner.tracker.owners_at(trapdoor);
+    if owners == [detect::Owner::Unknown]
+        && let Some(owner) = inner.registry.adopt(trapdoor, pearl_uuid, pos)
+    {
+        println!("found the imported pearl of {owner} at {trapdoor}");
+        return;
+    }
+    match single_owner(&owners) {
         Some(owner) if !under_limit(&inner.registry, owner, trapdoor, state.cfg.pearl_limit) => {
             println!("{owner} is at the pearl limit: not saving the pearl at {trapdoor}");
             let name = bot
@@ -651,6 +716,7 @@ fn start_api(bot: &Client, state: &State) {
     }
     let auth = Arc::new(api::Auth {
         users: api.users.clone(),
+        admin_password: api.admin_password.clone(),
         whitelist: state.cfg.whitelist.clone(),
         lockout: Default::default(),
     });
@@ -701,6 +767,58 @@ impl api::Backend for BotApi {
             .filter(|c| c.owner == player)
             .collect();
         json!(mine)
+    }
+
+    fn admin_status(&self) -> Value {
+        let bot = &self.bot;
+        let connected = bot.logged_in();
+        let attached = attach_active(bot, &self.state);
+        let inner = self.state.inner.lock();
+        let running = inner.running.map(|uuid| {
+            let name = bot
+                .tab_list()
+                .ok()
+                .and_then(|t| t.get(&uuid).map(|p| p.profile.name.clone()));
+            name.unwrap_or_else(|| uuid.to_string())
+        });
+        let last_pull = inner.last_pull.as_ref().map(|(player, outcome, time)| {
+            json!({
+                "player": player,
+                "result": if *outcome == Outcome::Pulled { "pulled" } else { "failed" },
+                "reason": match outcome {
+                    Outcome::Pulled => None,
+                    Outcome::Failed(_) => Some(outcome.message().trim_start_matches("failed: ")),
+                },
+                "time": time,
+            })
+        });
+        let position = connected
+            .then(|| bot.position().ok().map(BlockPos::from))
+            .flatten();
+        json!({
+            "admin": true,
+            "connected": connected,
+            "online_since": inner.online_since,
+            "username": connected.then(|| bot.username()),
+            "attached": attached,
+            "busy": inner.busy,
+            "running": running,
+            "queue_len": inner.queue.len(),
+            "chambers": inner.registry.chambers.len(),
+            "pearls": connected.then(|| supplies::pearls(bot)),
+            "food": connected.then(|| supplies::food(bot)),
+            "health": connected.then(|| bot.health().ok()).flatten(),
+            "hunger": connected.then(|| bot.hunger().ok().map(|h| h.food)).flatten(),
+            "position": position,
+            "home": inner.home,
+            "last_pull": last_pull,
+            "pulls_done": inner.pulls.0,
+            "pulls_failed": inner.pulls.1,
+        })
+    }
+
+    fn all_chambers(&self) -> Value {
+        json!(self.state.inner.lock().registry.chambers)
     }
 
     fn pull(
@@ -802,6 +920,11 @@ async fn run_job(bot: Client, state: State, job: Job) {
             Outcome::Pulled => inner.last_failure.remove(&job.uuid),
             Outcome::Failed(_) => inner.last_failure.insert(job.uuid, outcome.message()),
         };
+        inner.last_pull = Some((job.player.clone(), outcome, unix_now()));
+        match outcome {
+            Outcome::Pulled => inner.pulls.0 += 1,
+            Outcome::Failed(_) => inner.pulls.1 += 1,
+        }
         if let Some(waiter) = inner.waiters.remove(&job.uuid) {
             let _ = waiter.send(outcome);
         }

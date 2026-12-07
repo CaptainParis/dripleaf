@@ -34,6 +34,10 @@ pub trait Backend: Send + Sync {
     fn status(&self, player: Uuid) -> Value;
     /// The player's own chambers.
     fn chambers(&self, player: Uuid) -> Value;
+    /// The whole bot, for the `admin` login.
+    fn admin_status(&self) -> Value;
+    /// Every chamber, for the `admin` login.
+    fn all_chambers(&self) -> Value;
     /// Queue a pull exactly like a whisper would. Returns how many jobs run
     /// before (and including) this one, and where its outcome arrives.
     fn pull(
@@ -49,6 +53,8 @@ pub trait Backend: Send + Sync {
 pub struct Auth {
     /// Player UUID -> API password.
     pub users: HashMap<Uuid, String>,
+    /// Password of the `admin` login; empty turns it off.
+    pub admin_password: String,
     pub whitelist: HashSet<Uuid>,
     pub lockout: Mutex<Lockout>,
 }
@@ -121,13 +127,22 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// The authenticated player, or 401 (no, malformed or wrong credentials) or
-/// 403 (right password, not on the whitelist).
+/// Who is asking: a player, or the admin (the management TUI).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Login {
+    Player(Uuid),
+    Admin,
+}
+
+/// The authenticated player or admin, or 401 (no, malformed or wrong
+/// credentials) or 403 (right password, not on the whitelist). With an
+/// admin password set, the user name `admin` is always the admin (a player
+/// called admin logs in with their UUID).
 pub fn authenticate(
     header: Option<&str>,
     auth: &Auth,
     uuid_of: impl Fn(&str) -> Option<Uuid>,
-) -> Result<Uuid, u16> {
+) -> Result<Login, u16> {
     let encoded = header
         .and_then(|h| h.strip_prefix("Basic "))
         .ok_or(401u16)?;
@@ -136,6 +151,13 @@ pub fn authenticate(
         .map_err(|_| 401u16)?;
     let decoded = String::from_utf8(decoded).map_err(|_| 401u16)?;
     let (user, password) = decoded.split_once(':').ok_or(401u16)?;
+    if user == "admin" && !auth.admin_password.is_empty() {
+        return if same(auth.admin_password.as_bytes(), password.as_bytes()) {
+            Ok(Login::Admin)
+        } else {
+            Err(401)
+        };
+    }
     let player = user.parse().ok().or_else(|| uuid_of(user)).ok_or(401u16)?;
     let expected = auth.users.get(&player).ok_or(401u16)?;
     if !same(expected.as_bytes(), password.as_bytes()) {
@@ -144,7 +166,7 @@ pub fn authenticate(
     if !crate::request::whitelisted(&auth.whitelist, player) {
         return Err(403);
     }
-    Ok(player)
+    Ok(Login::Player(player))
 }
 
 #[derive(Debug, PartialEq)]
@@ -218,11 +240,19 @@ pub async fn route(
         let ok = !matches!(result, Err(401));
         auth.lockout.lock().record(ip, ok, now);
     }
-    let player = match result {
-        Ok(player) => player,
+    let login = match result {
+        Ok(login) => login,
         Err(status) => return (status, String::new()),
     };
     let (path, query) = req.target.split_once('?').unwrap_or((&req.target, ""));
+    let player = match (login, req.method.as_str(), path) {
+        (Login::Player(player), ..) => player,
+        (Login::Admin, "GET", "/status") => return (200, backend.admin_status().to_string()),
+        (Login::Admin, "GET", "/chambers") => return (200, backend.all_chambers().to_string()),
+        // the admin has no pearls; detach is handled below
+        (Login::Admin, "POST", "/pull") => return (403, failed("the admin can't pull")),
+        (Login::Admin, ..) => Uuid::nil(),
+    };
     match (req.method.as_str(), path) {
         ("GET", "/status") => (200, backend.status(player).to_string()),
         ("GET", "/chambers") => (200, backend.chambers(player).to_string()),
@@ -364,6 +394,12 @@ mod tests {
         fn chambers(&self, player: Uuid) -> Value {
             json!([{"owner": player}])
         }
+        fn admin_status(&self) -> Value {
+            json!({"admin": true})
+        }
+        fn all_chambers(&self) -> Value {
+            json!([{"owner": "everyone"}])
+        }
         fn pull(
             &self,
             _: Uuid,
@@ -391,6 +427,7 @@ mod tests {
     fn auth() -> Auth {
         Auth {
             users: HashMap::from([(ALICE, "pw".to_owned()), (BOB, "bobpw".to_owned())]),
+            admin_password: "adminpw".to_owned(),
             whitelist: HashSet::from([ALICE]),
             lockout: Mutex::default(),
         }
@@ -542,10 +579,18 @@ mod tests {
         assert_eq!(check(&basic("alice", "wrong")), Err(401));
         assert_eq!(check(&basic("alice", "pw!")), Err(401));
         assert_eq!(check(&basic("carol", "pw")), Err(401));
-        assert_eq!(check(&basic("alice", "pw")), Ok(ALICE));
-        assert_eq!(check(&basic(&ALICE.to_string(), "pw")), Ok(ALICE));
+        assert_eq!(check(&basic("alice", "pw")), Ok(Login::Player(ALICE)));
+        assert_eq!(check(&basic(&ALICE.to_string(), "pw")), Ok(Login::Player(ALICE)));
         // right password, not whitelisted
         assert_eq!(check(&basic(&BOB.to_string(), "bobpw")), Err(403));
+        // the admin login, and no admin without a password
+        assert_eq!(check(&basic("admin", "adminpw")), Ok(Login::Admin));
+        assert_eq!(check(&basic("admin", "pw")), Err(401));
+        let off = Auth {
+            admin_password: String::new(),
+            ..auth()
+        };
+        assert_eq!(authenticate(Some(&basic("admin", "")), &off, by_name), Err(401));
         assert!(same(b"abc", b"abc") && !same(b"abc", b"abd") && !same(b"abc", b"ab"));
     }
 
@@ -600,6 +645,20 @@ mod tests {
         assert_eq!(status, (200, json!({"player": ALICE}).to_string()));
         let chambers = call("GET", "/chambers", alice(), &b).await;
         assert_eq!(chambers, (200, json!([{"owner": ALICE}]).to_string()));
+    }
+
+    #[tokio::test]
+    async fn admin_sees_everything_but_never_pulls() {
+        let b = Fake::default();
+        let admin = || Some(basic("admin", "adminpw"));
+        let status = call("GET", "/status", admin(), &b).await;
+        assert_eq!(status, (200, json!({"admin": true}).to_string()));
+        let chambers = call("GET", "/chambers", admin(), &b).await;
+        assert_eq!(chambers, (200, json!([{"owner": "everyone"}]).to_string()));
+        assert_eq!(call("POST", "/pull", admin(), &b).await.0, 403);
+        assert!(b.labels.lock().is_empty());
+        assert_eq!(call("POST", "/detach", admin(), &b).await.0, 404);
+        assert_eq!(call("GET", "/nope", admin(), &b).await.0, 404);
     }
 
     #[tokio::test]
