@@ -18,3 +18,4 @@ perf.data.old
 heaptrack.*
 *.mm_profdata
 chrome_profiler.json
+__pycache__/

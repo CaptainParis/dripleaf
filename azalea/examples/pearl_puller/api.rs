@@ -106,9 +106,11 @@ impl Lockout {
             .is_some_and(|until| now < until)
     }
 
+    /// A success doesn't clear the count (one valid login would otherwise
+    /// let an IP guess another account's password forever); failures more
+    /// than [`LOCKOUT`] apart start a new count.
     pub fn record(&mut self, ip: IpAddr, ok: bool, now: Instant) {
         if ok {
-            self.ips.remove(&ip);
             return;
         }
         if !self.ips.contains_key(&ip) && self.ips.len() >= MAX_TRACKED_IPS {
@@ -124,8 +126,9 @@ impl Lockout {
             locked_until: None,
             last: now,
         });
-        if f.locked_until.is_some_and(|until| now >= until) {
-            // the lockout is over: start counting again
+        let stale = f.count > 0 && now.duration_since(f.last) >= LOCKOUT;
+        if stale || f.locked_until.is_some_and(|until| now >= until) {
+            // the lockout is over, or the last failure is old: count again
             f.count = 0;
             f.locked_until = None;
         }
@@ -636,19 +639,23 @@ mod tests {
     }
 
     #[test]
-    fn lockout_success_resets() {
+    fn a_success_doesnt_reset_but_time_does() {
         let mut l = Lockout::default();
         let t0 = Instant::now();
         for _ in 0..4 {
             l.record(ip(1), false, t0);
         }
+        // a valid login (another account) between guesses changes nothing
         l.record(ip(1), true, t0);
-        for _ in 0..4 {
-            l.record(ip(1), false, t0);
-        }
         assert!(!l.locked(ip(1), t0));
         l.record(ip(1), false, t0);
         assert!(l.locked(ip(1), t0));
+        // failures far apart start over
+        let mut l = Lockout::default();
+        for i in 0..10 {
+            l.record(ip(1), false, t0 + LOCKOUT * (i + 1));
+        }
+        assert!(!l.locked(ip(1), t0 + LOCKOUT * 10));
     }
 
     #[test]
@@ -692,13 +699,13 @@ mod tests {
         let garbage = b"GET /status HTTP/1.1\r\nAuthorization: Basic !!\r\n\r\n";
         assert_eq!(exchange_from(garbage, Some(ip(1)), &a, &b).await.0, 429);
         assert_eq!(send("alice", "pw", ip(2)).await, 200);
-        // a success resets the count
+        // a success doesn't reset the count
         for _ in 0..4 {
             assert_eq!(send("alice", "wrong", ip(3)).await, 401);
         }
         assert_eq!(send("alice", "pw", ip(3)).await, 200);
-        assert_eq!(send("alice", "wrong", ip(3)).await, 401);
-        assert_eq!(send("alice", "pw", ip(3)).await, 200);
+        assert_eq!(send("admin", "wrong", ip(3)).await, 401);
+        assert_eq!(send("alice", "pw", ip(3)).await, 429);
     }
 
     #[test]

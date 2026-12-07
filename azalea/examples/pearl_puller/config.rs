@@ -136,6 +136,9 @@ pub struct ApiConfig {
     pub peer_bind: String,
     /// Password of the `peer` login. Needed with `peer_bind`.
     pub peer_password: String,
+    /// Let `bind` be an address other than loopback or Tailscale. Basic
+    /// auth is plaintext: only behind a TLS proxy.
+    pub allow_public_bind: bool,
 }
 
 /// Whether `ip` is in Tailscale's address ranges.
@@ -161,6 +164,7 @@ impl Default for ApiConfig {
             admin_password: String::new(),
             peer_bind: String::new(),
             peer_password: String::new(),
+            allow_public_bind: false,
         }
     }
 }
@@ -214,6 +218,24 @@ impl Config {
                 || api.users.values().any(String::is_empty))
         {
             eyre::bail!("the API is enabled but has no users or an empty password");
+        }
+        if api.enabled && !api.allow_public_bind {
+            let addr: std::net::SocketAddr = api
+                .bind
+                .parse()
+                .map_err(|_| eyre::eyre!("api.bind: not an address:port"))?;
+            if !addr.ip().is_loopback() && !tailscale_ip(addr.ip()) {
+                eyre::bail!(
+                    "api.bind must be loopback or Tailscale (plaintext passwords); \
+                     set api.allow_public_bind behind a TLS proxy"
+                );
+            }
+        }
+        for (key, path) in [("auth_cache", &config.auth_cache), ("chambers_file", &config.chambers_file)] {
+            let inside = path.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+            if !inside {
+                eyre::bail!("{key} must be a file name inside the bot's folder, without ..");
+            }
         }
         if !api.peer_bind.is_empty() {
             let addr: std::net::SocketAddr = api
@@ -397,5 +419,21 @@ mod tests {
         assert!(with("192.168.1.2:8097", pw).is_err());
         assert!(with("100.128.0.1:8097", pw).is_err());
         assert!(with("100.101.102.103:8097", "short").is_err());
+    }
+
+    #[test]
+    fn local_files_and_binds_only() {
+        assert!(Config::parse(r#"{"chambers_file": "/etc/passwd"}"#).is_err());
+        assert!(Config::parse(r#"{"auth_cache": "../x.json"}"#).is_err());
+        assert!(Config::parse(r#"{"chambers_file": "data/chambers.json"}"#).is_ok());
+        let api = |bind: &str, public: bool| {
+            Config::parse(&format!(
+                r#"{{"api": {{"enabled": true, "bind": "{bind}", "admin_password": "x", "allow_public_bind": {public}}}}}"#
+            ))
+        };
+        assert!(api("127.0.0.1:8095", false).is_ok());
+        assert!(api("100.64.0.1:8095", false).is_ok());
+        assert!(api("0.0.0.0:8095", false).is_err());
+        assert!(api("0.0.0.0:8095", true).is_ok());
     }
 }

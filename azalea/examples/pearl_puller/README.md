@@ -141,6 +141,8 @@ A JSON file, every field optional:
 }
 ```
 
+- `auth_cache`, `chambers_file`: file names inside the bot's folder (no
+  absolute paths, no `..`).
 - `auth`: `offline` (default; `account` is the name) or `microsoft`
   (`account` is the account's email, only used to tell cached logins
   apart). A Microsoft login is cached in `auth_cache` and refreshed by
@@ -286,15 +288,16 @@ The API may run with only an admin and no `users`. A player named `admin`
 logs in with their UUID.
 
 Errors: 401 bad or missing login, 403 not whitelisted, 404 no such chamber,
-409 already queued or not online, 429 cooldown or too many failed logins
-(5 in a row lock that IP out for 30 s), 503 queue full or busy (someone is
-attached), 504 the job
+409 already queued or running or not online, 429 cooldown or too many failed
+logins (5 less than 30 s apart lock that IP out for 30 s; a good login
+doesn't reset the count), 503 queue full, too many armed pulls, or busy
+(someone is attached, or the bot is offline), 504 the job
 didn't report back in time. Requests are capped (8 KiB of headers, 1 KiB of
 body, 10 s to send them, 16 connections at a time).
 
-**Basic auth sends the password in plaintext.** Keep the API on localhost,
-or put a TLS reverse proxy in front of it if it must be reachable from
-anywhere else. Behind a reverse proxy every client shares the proxy's IP, so
+**Basic auth sends the password in plaintext.** `api.bind` must be loopback
+or a Tailscale address; `"allow_public_bind": true` lifts that, only for a
+TLS reverse proxy in front of it. Behind a reverse proxy every client shares the proxy's IP, so
 the failed-login lockout locks them all out together.
 
 ## Attach
@@ -404,7 +407,8 @@ takes only the `peer` login, and the `peer` login works nowhere else. It
 writes `/opt/dripleaf/hub-peers.json` (secret: copy over SSH only). On the
 VPS that runs the hub: `sudo dripleaf-setup --hub --peers other-vps.json`.
 The hub (`vps/dripleaf_hub.py`, standard library, `dripleaf-hub.service`)
-listens on 127.0.0.1:8098; give players HTTPS with `sudo tailscale funnel
+runs as its own throwaway user (`DynamicUser`, config passed by systemd, the
+bots' folder hidden), listens on 127.0.0.1:8098; give players HTTPS with `sudo tailscale funnel
 --bg 8098`.
 
 Players log in with their Minecraft account, the same check a server does:
@@ -421,7 +425,8 @@ GET  /status   # {"pulls":[{bot,kind,label,state,reason,expires_in,updated}]}
 
 The hub passes on only these fields (never coordinates), keeps only token
 hashes, logs paths without queries, rate-limits per IP (logins 10/min,
-reads 120/min) and per player (pulls 6/min), and caps connections (32).
+reads 120/min, logins 600/min in all) and per player (pulls 6/min), caps
+connections (32) and closes any request still open after 20 s.
 
 Peer API (what the hub calls, `peer` login, peer listener only):
 `GET /info`, `GET /status?player=UUID`, `GET /chambers?player=UUID`,

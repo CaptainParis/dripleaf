@@ -258,10 +258,13 @@ fn discord_escape(s: &str) -> String {
     out
 }
 
+type Hook = (WebhookConfig, mpsc::Sender<(Event, u64)>);
+
 /// The senders, one per configured URL. Cheap to clone.
 #[derive(Clone, Default)]
 pub struct Webhooks {
-    hooks: Vec<(WebhookConfig, mpsc::Sender<(Event, u64)>)>,
+    // shared: the bot's state is cloned for every event it handles
+    hooks: std::sync::Arc<[Hook]>,
 }
 
 impl Webhooks {
@@ -280,8 +283,10 @@ impl Webhooks {
                 tokio::spawn(deliver(i, cfg.clone(), client.clone(), rx));
                 (cfg.clone(), tx)
             })
-            .collect();
-        Self { hooks }
+            .collect::<Vec<_>>();
+        Self {
+            hooks: hooks.into(),
+        }
     }
 
     /// Queue `event` for every webhook that wants it. Never blocks.

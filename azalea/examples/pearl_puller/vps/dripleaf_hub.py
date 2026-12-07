@@ -23,6 +23,7 @@ import ipaddress
 import json
 import re
 import secrets
+import socket
 import sys
 import threading
 import time
@@ -40,13 +41,15 @@ MAX_CHALLENGES = 4096
 MAX_TOKENS = 16384
 MAX_CONNECTIONS = 32
 PEER_TIMEOUT = 3
-READ_TIMEOUT = 10
+READ_TIMEOUT = 5
+# a whole request, slow senders included, then the socket is closed
+REQUEST_DEADLINE = 20
 NAME = re.compile(r"[A-Za-z0-9_]{1,16}")
 LABEL = re.compile(r"[A-Za-z0-9_-]{1,32}")
 PEER_NAME = re.compile(r"[A-Za-z0-9_.-]{1,32}")
 STATES = {"queued", "walking", "ready", "pulling", "pulled", "failed", "expired"}
 # requests per window per key: (count, seconds)
-LIMITS = {"auth": (10, 60), "act": (6, 60), "read": (120, 60)}
+LIMITS = {"auth": (10, 60), "auth_all": (600, 60), "act": (6, 60), "read": (120, 60)}
 
 
 def tailnet_or_loopback(host):
@@ -85,11 +88,15 @@ class Limiter:
         self.lock = threading.Lock()
         self.hits = {}
         self.cap = cap
+        self.pruned = 0
 
     def allow(self, kind, key, now):
         count, window = LIMITS[kind]
         k = (kind, key)
         with self.lock:
+            if len(self.hits) > self.cap // 2 and now - self.pruned >= 10:
+                self.pruned = now
+                self.hits = {x: v for x, v in self.hits.items() if now - v[0] < LIMITS[x[0]][1]}
             start, n = self.hits.get(k, (now, 0))
             if now - start >= window:
                 start, n = now, 0
@@ -113,7 +120,8 @@ class Hub:
         self.challenges = {}  # server_id -> (name, expiry)
         self.tokens = {}  # sha256(token) -> (uuid, name, expiry)
         self.limiter = Limiter()
-        self.pool = ThreadPoolExecutor(max_workers=8)
+        # two calls per bot at once, so one slow bot doesn't hold up the rest
+        self.pool = ThreadPoolExecutor(max_workers=min(64, 2 * len(self.peers) + 2))
 
     # --- auth ---
 
@@ -192,9 +200,13 @@ class Hub:
             return None, None
 
     def pearls(self, uuid):
-        def one(p):
-            s1, info = self.peer(p, "GET", "/info", {})
-            s2, mine = self.peer(p, "GET", "/chambers", {"player": uuid})
+        peers = list(self.peers.values())
+        infos = [self.pool.submit(self.peer, p, "GET", "/info", {}) for p in peers]
+        mines = [self.pool.submit(self.peer, p, "GET", "/chambers", {"player": uuid}) for p in peers]
+
+        def one(p, info_f, mine_f):
+            s1, info = info_f.result()
+            s2, mine = mine_f.result()
             if s1 != 200 or s2 != 200 or not isinstance(mine, list) or not isinstance(info, dict):
                 return None
             return [{
@@ -205,7 +217,7 @@ class Hub:
                 "online": bool(info.get("connected")) and not info.get("attached"),
             } for c in mine if isinstance(c, dict)]
         out, bad = [], 0
-        for r in self.pool.map(one, self.peers.values()):
+        for r in map(one, peers, infos, mines):
             if r is None:
                 bad += 1
             else:
@@ -215,7 +227,9 @@ class Hub:
     def status(self, uuid):
         def one(p):
             s, st = self.peer(p, "GET", "/status", {"player": uuid})
-            pull = st.get("pull") if s == 200 and isinstance(st, dict) else None
+            if s != 200 or not isinstance(st, dict):
+                return False
+            pull = st.get("pull")
             if not isinstance(pull, dict) or pull.get("state") not in STATES:
                 return None
             return {
@@ -227,7 +241,8 @@ class Hub:
                 "expires_in": pull.get("expires_in") if isinstance(pull.get("expires_in"), int) else None,
                 "updated": pull.get("updated") if isinstance(pull.get("updated"), int) else None,
             }
-        return 200, {"pulls": [r for r in self.pool.map(one, self.peers.values()) if r]}
+        rs = list(self.pool.map(one, self.peers.values()))
+        return 200, {"pulls": [r for r in rs if r], "unreachable": rs.count(False)}
 
     def act(self, who, body, arm):
         bot, label = body.get("bot"), body.get("label")
@@ -250,7 +265,7 @@ class Hub:
             out["reason"] = r["reason"][:200]
         if s == 202 and arm:
             out["expires_in"] = 120
-        return (s if 200 <= s < 500 else 502), out
+        return (s if 200 <= s < 500 or s == 503 else 502), out
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -306,7 +321,7 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         ip = self.client()
         if method == "POST" and path in ("/auth/start", "/auth/finish"):
-            if not hub.limiter.allow("auth", ip, now):
+            if not hub.limiter.allow("auth", ip, now) or not hub.limiter.allow("auth_all", "*", now):
                 return self.reply(429, {"result": "failed", "reason": "slow down"})
             b = self.body()
             if b is None:
@@ -356,10 +371,22 @@ class Server(ThreadingHTTPServer):
         super().process_request(request, client_address)
 
     def process_request_thread(self, request, client_address):
+        # a client sending a byte every few seconds would keep a slot forever
+        watchdog = threading.Timer(REQUEST_DEADLINE, self._cut, (request,))
+        watchdog.daemon = True
+        watchdog.start()
         try:
             super().process_request_thread(request, client_address)
         finally:
+            watchdog.cancel()
             self.slots.release()
+
+    @staticmethod
+    def _cut(request):
+        try:
+            request.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
 
 def main():

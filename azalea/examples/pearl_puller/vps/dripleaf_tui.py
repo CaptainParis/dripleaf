@@ -104,6 +104,8 @@ class Bot:
         self.log = log
         self.unit = unit
         self.lock = threading.Lock()
+        self.polling = threading.Lock()  # one poll at a time
+        self.log_checked = 0.0
         self.service = None   # systemd ActiveState, or None without systemd
         self.status = None    # GET /status
         self.chambers = None  # GET /chambers
@@ -157,6 +159,15 @@ class Bot:
         return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
 
     def poll(self):
+        # skip if one is still running (slow systemctl or API): no pile-up
+        if not self.polling.acquire(blocking=False):
+            return
+        try:
+            self._poll()
+        finally:
+            self.polling.release()
+
+    def _poll(self):
         service = None
         if self.unit and shutil.which("systemctl"):
             try:
@@ -175,7 +186,9 @@ class Bot:
         if bind:
             try:
                 status = self.get(bind, login, "/status")
-                chambers = self.get(bind, login, "/chambers")
+                # the admin status has the count; only a player login needs the list
+                if limited:
+                    chambers = self.get(bind, login, "/chambers")
             except urllib.error.HTTPError as e:
                 error = {401: "API login refused", 403: "API login not whitelisted"}.get(
                     e.code, "API error %d" % e.code)
@@ -183,9 +196,13 @@ class Bot:
                 error = "no answer from its API"
         else:
             error = "API is off in its settings"
+        # the journal is read at most every 15 s (it's the slow part)
         needs_login = False
         if service in ("active", "activating") and not (status or {}).get("connected"):
-            needs_login = "microsoft.com/link" in self.recent_log(40)
+            needs_login = self.needs_login
+            if time.time() - self.log_checked >= 15:
+                self.log_checked = time.time()
+                needs_login = "microsoft.com/link" in self.recent_log(40)
         with self.lock:
             self.service, self.status, self.chambers = service, status, chambers
             self.api_error, self.limited, self.needs_login = error, limited, needs_login

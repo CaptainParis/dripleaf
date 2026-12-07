@@ -29,6 +29,19 @@ use crate::{
     request::Job,
 };
 
+/// Whether `player` is in the tab list, read in place (`Client::tab_list`
+/// copies the whole map).
+pub fn online(bot: &Client, player: uuid::Uuid) -> bool {
+    bot.component::<azalea::local_player::TabList>()
+        .is_ok_and(|t| t.contains_key(&player))
+}
+
+/// `player`'s name from the tab list, read in place.
+pub fn name_of(bot: &Client, player: uuid::Uuid) -> Option<String> {
+    let tab = bot.component::<azalea::local_player::TabList>().ok()?;
+    tab.get(&player).map(|p| p.profile.name.clone())
+}
+
 /// Give up on the clicking this long after it started, whatever the server
 /// says.
 pub const WALL_CAP: Duration = Duration::from_secs(30);
@@ -564,26 +577,44 @@ async fn wait_for_pearl(
 
 /// An armed pull at its chamber: wait for the owner to join and their
 /// pearl to come back, and return it on the first client tick both are
-/// seen. Fails `Expired` at `until`.
+/// seen. Fails `Expired` at `until`, `PearlMissing` if the owner is online
+/// and the pearl doesn't show up within [`ARRIVAL_WAIT_TICKS`], `Combat` if
+/// the combat hook aborts.
 async fn wait_for_owner(
     bot: &Client,
     job: &Job,
-    server: &Mutex<ServerView>,
+    hooks: &Hooks<'_>,
     generation: u64,
     until: Instant,
 ) -> Result<MinecraftEntityId, Reason> {
+    let server = hooks.server;
     let mut ticks = bot.get_tick_broadcaster();
+    // started once the owner is seen online
+    let mut arrival: Option<ArrivalWait> = None;
     loop {
-        if server.lock().generation != generation {
-            return Err(Reason::Disconnected);
+        let time = {
+            let s = server.lock();
+            if s.generation != generation {
+                return Err(Reason::Disconnected);
+            }
+            s.game_time
+        };
+        if hooks.tick() == Gate::Abort {
+            return Err(Reason::Combat);
         }
-        let online = bot.tab_list().is_ok_and(|t| t.contains_key(&job.uuid));
-        let pearl = online
-            .then(|| bot.entity_by_uuid(job.pearl_uuid))
-            .flatten()
-            .and_then(|e| e.minecraft_id().ok());
-        if let Some(pearl) = pearl {
-            return Ok(pearl);
+        if online(bot, job.uuid) {
+            let pearl = bot
+                .entity_by_uuid(job.pearl_uuid)
+                .and_then(|e| e.minecraft_id().ok());
+            let wait = arrival.get_or_insert_with(|| ArrivalWait::new(time));
+            match (wait.step(pearl.is_some(), time), pearl) {
+                (Arrival::Here, Some(pearl)) => return Ok(pearl),
+                (Arrival::Missing, _) => return Err(Reason::PearlMissing),
+                _ => {}
+            }
+        } else {
+            // left again before the pearl came back: wait for the next join
+            arrival = None;
         }
         match tokio::time::timeout_at(until, ticks.recv()).await {
             Err(_) => return Err(Reason::Expired),
@@ -639,7 +670,7 @@ pub async fn run(
         chamber: job.trapdoor,
         server,
     };
-    let online = |bot: &Client| bot.tab_list().is_ok_and(|t| t.contains_key(&job.uuid));
+    let online = |bot: &Client| online(bot, job.uuid);
     let armed_until = job.armed_until.map(Instant::from_std);
     if armed_until.is_some_and(|until| Instant::now() >= until) {
         return Failed(Reason::Expired);
@@ -658,7 +689,7 @@ pub async fn run(
     }
     phase(Phase::Ready);
     let pearl = match armed_until {
-        Some(until) => wait_for_owner(bot, job, server, generation, until).await,
+        Some(until) => wait_for_owner(bot, job, &hooks, generation, until).await,
         None => wait_for_pearl(bot, job, server, generation, deadline).await,
     };
     let pearl = match pearl {
@@ -691,6 +722,8 @@ pub async fn run(
         });
     }
     phase(Phase::Pulling);
+    // a hit from before (the walk, the wait) isn't about this click
+    server.lock().hit = false;
     let verify = Verify::new(before, opts.max_clicks, opts.verify_ticks);
     let outcome = click_and_confirm(bot, job, verify, &hooks, generation, deadline).await;
     server.lock().watch = None;
@@ -727,7 +760,7 @@ async fn click_and_confirm(
                 verify.on_pearl_removed();
             }
         }
-        verify.on_owner_online(bot.tab_list().is_ok_and(|t| t.contains_key(&job.uuid)));
+        verify.on_owner_online(online(bot, job.uuid));
         let now = Instant::now();
         let elapsed = if now >= deadline {
             WALL_CAP

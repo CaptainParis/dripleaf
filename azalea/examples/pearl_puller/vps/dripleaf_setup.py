@@ -40,6 +40,8 @@ VERSION = "1"
 NIL_UUID = "00000000-0000-0000-0000-000000000000"
 FIRST_API_PORT = 8095
 RESERVED_PORTS = set(range(25600, 25608))
+HUB_PORT = 8098
+PEER_PORT_OFFSET = 100  # a bot's peer listener: its API port + this
 SHELLS = {"bash", "sh", "dash", "zsh", "fish", "ksh", "tcsh", "csh", "ash"}
 # never stopped, even when working in a ZenithProxy folder: closing these
 # would close other people's terminals and sessions
@@ -805,13 +807,17 @@ def import_pearls(ctx, z):
 
 
 def used_ports(ctx):
-    ports = set(RESERVED_PORTS)
+    ports = set(RESERVED_PORTS) | {HUB_PORT}
     bots = os.path.join(ctx.opt, "bots")
     if os.path.isdir(bots):
         for name in os.listdir(bots):
-            bind = dig(load_json(os.path.join(bots, name, "config.json"), {}), "api", "bind")
-            if isinstance(bind, str) and bind.rsplit(":", 1)[-1].isdigit():
-                ports.add(int(bind.rsplit(":", 1)[1]))
+            api = dig(load_json(os.path.join(bots, name, "config.json"), {}), "api") or {}
+            for key in ("bind", "peer_bind"):
+                bind = api.get(key) if isinstance(api, dict) else None
+                if isinstance(bind, str) and bind.rsplit(":", 1)[-1].isdigit():
+                    port = int(bind.rsplit(":", 1)[1])
+                    # a bot's peer port is its API port + PEER_PORT_OFFSET
+                    ports |= {port, port + PEER_PORT_OFFSET} if key == "bind" else {port}
     for table in ("/proc/net/tcp", "/proc/net/tcp6"):
         try:
             for line in open(table).read().splitlines()[1:]:
@@ -902,11 +908,28 @@ def binary(ctx):
     return os.path.join(ctx.opt, "bin", "pearl_puller")
 
 
+def as_bot(ctx, cmd):
+    """`cmd` run as the bots' user, not root: the config it reads belongs
+    to that user (a changed config must not make root write files)."""
+    if ctx.test or os.geteuid() != 0:
+        return cmd
+    try:
+        import pwd
+        pwd.getpwnam("dripleaf")
+    except KeyError:
+        return cmd
+    if shutil.which("setpriv"):
+        return ["setpriv", "--reuid=dripleaf", "--regid=dripleaf", "--init-groups", "--"] + cmd
+    if shutil.which("runuser"):
+        return ["runuser", "-u", "dripleaf", "--"] + cmd
+    return cmd
+
+
 def check_config(ctx, folder):
     """Ask the program itself whether the config is right."""
     if ctx.dry or not os.path.exists(binary(ctx)):
         return True
-    r = subprocess.run([binary(ctx), "config.json", "--check"], cwd=folder,
+    r = subprocess.run(as_bot(ctx, [binary(ctx), "config.json", "--check"]), cwd=folder,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                        universal_newlines=True)
     if r.returncode != 0:
@@ -1690,7 +1713,8 @@ def ms_login(ctx, name, expect=None):
         say("")
         say(_c("1", "  Sign in for the bot '%s'%s:" % (
             name, " (ZenithProxy used the account %s)" % expect if expect else "")))
-        proc = subprocess.Popen([binary(ctx), "config.json", "--login"], cwd=folder,
+        own(ctx, folder)
+        proc = subprocess.Popen(as_bot(ctx, [binary(ctx), "config.json", "--login"]), cwd=folder,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 universal_newlines=True, bufsize=1)
         account = None
@@ -2209,9 +2233,6 @@ def verify(ctx):
 
 # ------------------------------------------------------------------ hub
 
-HUB_PORT = 8098
-PEER_PORT_OFFSET = 100
-
 
 def tailscale_ip(ctx, args):
     if getattr(args, "tailscale_ip", None):
@@ -2229,15 +2250,23 @@ After=network-online.target tailscaled.service
 Wants=network-online.target
 
 [Service]
-User=dripleaf
-Group=dripleaf
-ExecStart=/usr/bin/python3 -I /opt/dripleaf/bin/dripleaf_hub.py /opt/dripleaf/hub.json
+# its own throwaway user: it can't read the bots' passwords or tokens
+DynamicUser=yes
+LoadCredential=hub.json:/opt/dripleaf/hub.json
+ExecStart=/usr/bin/python3 -I /opt/dripleaf/bin/dripleaf_hub.py ${CREDENTIALS_DIRECTORY}/hub.json
 Restart=always
 RestartSec=5
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
+InaccessiblePaths=/opt/dripleaf/bots
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
 MemoryMax=128M
 
 [Install]
@@ -2277,6 +2306,12 @@ def hub(ctx, args):
                       "password": api["peer_password"]})
     if not peers:
         raise Stop("no bots on this VPS.", "add one first: sudo dripleaf-setup --add")
+    for name in ctx.state.get("bots", {}):
+        cfg = load_json(os.path.join(ctx.bot_dir(name), "config.json"), {}) or {}
+        bind = dig(cfg, "api", "bind")
+        if isinstance(bind, str) and bind.endswith(":%d" % HUB_PORT):
+            raise Stop("bot %s uses port %d, the hub's port." % (name, HUB_PORT),
+                       "change its api.bind port (e in sudo dripleaf), then rerun.")
     mine = os.path.join(ctx.opt, "hub-peers.json")
     if not ctx.dry:
         write_json(mine, peers, mode=0o600)
@@ -2300,7 +2335,11 @@ def hub(ctx, args):
     cfg = {"bind": "127.0.0.1:%d" % HUB_PORT,
            "peers": sorted(by_name.values(), key=lambda p: p["name"])}
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    import dripleaf_hub
+    try:
+        import dripleaf_hub
+    except ImportError:
+        raise Stop("dripleaf_hub.py is missing (older release).",
+                   "run sudo dripleaf-setup --update, then rerun.") from None
     try:
         dripleaf_hub.check_config(cfg)
     except ValueError as e:
@@ -2309,8 +2348,7 @@ def hub(ctx, args):
         info("(dry run) would write %s with %d bots, start dripleaf-hub"
              % (path, len(cfg["peers"])))
         return
-    write_json(path, cfg, mode=0o600)
-    own(ctx, path)
+    write_json(path, cfg, mode=0o600)  # root's; systemd hands it to the hub
     write_text(ctx.p("/etc/systemd/system/dripleaf-hub.service"), hub_unit())
     systemctl(ctx, "daemon-reload")
     systemctl(ctx, "enable", "dripleaf-hub")

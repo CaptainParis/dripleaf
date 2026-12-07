@@ -526,8 +526,8 @@ fn on_tick(bot: &Client, state: &State) {
             let state = world.as_ref()?.read().get_block_state(pos)?;
             Some(is_pull_trapdoor(BlockKind::from(state)))
         };
-        let online = bot.tab_list().unwrap_or_default();
-        let owner_online = |u: Uuid| online.contains_key(&u);
+        let tab = bot.component::<azalea::local_player::TabList>().ok();
+        let owner_online = |u: Uuid| tab.as_ref().is_some_and(|t| t.contains_key(&u));
         for c in inner.registry.sweep(tick, trapdoor_ok, owner_online) {
             println!("forgot chamber at {} (owner {})", c.trapdoor, c.owner);
             let why = if c.removed_at.is_some() {
@@ -585,7 +585,11 @@ fn on_tick(bot: &Client, state: &State) {
 /// look around, keep from being kicked as AFK.
 fn idle_tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
     let cfg = &state.cfg;
-    if cfg.auto_kill.enabled && idle::attack_nearest(bot, cfg.auto_kill.range) {
+    // the nearest-entity search is a full scan: 5 times a second is plenty
+    if cfg.auto_kill.enabled
+        && tick.is_multiple_of(4)
+        && idle::attack_nearest(bot, cfg.auto_kill.range)
+    {
         return;
     }
     let now = std::time::Instant::now();
@@ -597,7 +601,7 @@ fn idle_tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
         inner.last_swing = Some(now);
         idle::swing(bot);
     }
-    if cfg.auto_look.enabled && tick.is_multiple_of(5) {
+    if cfg.auto_look.enabled && tick.is_multiple_of(10) {
         idle::look_at_player(bot, cfg.auto_look.range);
     }
     if tick.is_multiple_of(20) {
@@ -690,10 +694,7 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
     match single_owner(&owners) {
         Some(owner) if !under_limit(&inner.registry, owner, trapdoor, state.cfg.pearl_limit) => {
             println!("{owner} is at the pearl limit: not saving the pearl at {trapdoor}");
-            let name = bot
-                .tab_list()
-                .ok()
-                .and_then(|t| t.get(&owner).map(|p| p.profile.name.clone()));
+            let name = pull::name_of(bot, owner);
             if let Some(name) = name
                 && whitelisted(&state.cfg.whitelist, owner)
             {
@@ -717,10 +718,7 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
                 removed_at: None,
             });
             if new {
-                let owner_name = bot
-                    .tab_list()
-                    .ok()
-                    .and_then(|t| t.get(&owner).map(|p| p.profile.name.clone()));
+                let owner_name = pull::name_of(bot, owner);
                 println!("a pearl of {owner} is saved at {trapdoor}");
                 if let Some(name) = &owner_name
                     && whitelisted(&state.cfg.whitelist, owner)
@@ -811,7 +809,11 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
         Command::Pull(label) => {
             let inner = &mut *inner;
             let player = (uuid, name.clone());
+            let running = inner.running == Some(uuid);
             let queued = not_attached(attach_active(bot, state)).and_then(|()| {
+                if running {
+                    return Err(Refusal::Denied(request::Deny::AlreadyQueued));
+                }
                 request_pull(
                     &inner.registry,
                     &mut inner.queue,
@@ -911,8 +913,15 @@ fn start_api(bot: &Client, state: &State) {
     for (bind, listener) in listeners.into_iter().filter(|(b, _)| !b.is_empty()) {
         let (auth, backend, timeouts) = (auth.clone(), backend.clone(), timeouts.clone());
         tokio::spawn(async move {
-            if let Err(e) = api::serve(&bind, auth, backend, timeouts, listener).await {
-                eprintln!("the API on {bind} stopped: {e}");
+            // the Tailscale address may come up after the bot starts: retry
+            let mut wait = Duration::from_secs(2);
+            loop {
+                let (a, b, t) = (auth.clone(), backend.clone(), timeouts.clone());
+                if let Err(e) = api::serve(&bind, a, b, t, listener).await {
+                    eprintln!("the API on {bind}: {e}; retrying in {}s", wait.as_secs());
+                }
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(60));
             }
         });
     }
@@ -988,11 +997,7 @@ impl api::Backend for BotApi {
             _ => Value::Null,
         };
         let running = inner.running.map(|uuid| {
-            let name = bot
-                .tab_list()
-                .ok()
-                .and_then(|t| t.get(&uuid).map(|p| p.profile.name.clone()));
-            name.unwrap_or_else(|| uuid.to_string())
+            pull::name_of(bot, uuid).unwrap_or_else(|| uuid.to_string())
         });
         let last_pull = inner.last_pull.as_ref().map(|(player, outcome, time)| {
             json!({
@@ -1043,11 +1048,7 @@ impl api::Backend for BotApi {
         label: Option<String>,
         arm: bool,
     ) -> Result<(usize, oneshot::Receiver<Outcome>), Refusal> {
-        let online = self
-            .bot
-            .tab_list()
-            .ok()
-            .and_then(|t| t.get(&player).map(|p| p.profile.name.clone()));
+        let online = pull::name_of(&self.bot, player);
         let name = match (online, arm) {
             (Some(name), _) => name,
             (None, false) => return Err(Refusal::NotOnline),
@@ -1061,8 +1062,11 @@ impl api::Backend for BotApi {
         let mut inner = self.state.inner.lock();
         let inner = &mut *inner;
         let now = std::time::Instant::now();
+        if inner.running == Some(player) {
+            return Err(Refusal::Denied(request::Deny::AlreadyQueued));
+        }
         if arm && inner.queue.armed() + usize::from(inner.running_armed) >= MAX_ARMED {
-            return Err(Refusal::Denied(request::Deny::QueueFull));
+            return Err(Refusal::Denied(request::Deny::TooManyArmed));
         }
         let place = request_pull(
             &inner.registry,
@@ -1158,7 +1162,11 @@ async fn run_job(bot: Client, state: State, job: Job) {
         let attached = attach_active(&bot, &state);
         let mut inner = state.inner.lock();
         let text = state.cfg.chat.messages.outcome(outcome);
-        notify(&bot, &mut inner, attached, &job.player, &text);
+        // an arm made while they were offline has no name yet; a whisper to
+        // someone offline goes nowhere
+        if let Some(name) = pull::name_of(&bot, job.uuid) {
+            notify(&bot, &mut inner, attached, &name, &text);
+        }
         record_outcome(&mut inner.registry, job.trapdoor, outcome);
         state.hooks.send(match outcome {
             Outcome::Pulled => Hook::PullDone {
@@ -1194,6 +1202,10 @@ async fn run_job(bot: Client, state: State, job: Job) {
         if let Some(waiter) = inner.waiters.remove(&job.uuid) {
             let _ = waiter.send(outcome);
         }
+        // the job is over for the player (the walk home isn't theirs): a new
+        // request may queue, and /status no longer says in_queue
+        inner.running = None;
+        inner.running_armed = false;
     }
     if outcome == Outcome::Pulled && state.cfg.drop_pearls > 0 {
         // the owner arrives at the chamber, next to the bot

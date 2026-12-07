@@ -114,6 +114,7 @@ class HubTest(unittest.TestCase):
         self.assertTrue(posted[1].startswith("/arm?player=" + ALICE + "&name=Alice&label=base"), posted)
         self.assertTrue(posted[2].startswith("Basic "))
         s, r = call(self.port, "GET", "/status", token=token)
+        self.assertEqual(r["unreachable"], 1)
         self.assertEqual(r["pulls"], [{"bot": "puller1", "kind": "arm", "label": "base", "state": "ready",
                                        "reason": None, "expires_in": 90, "updated": None}])
         self.assertNotIn("trapdoor", json.dumps(r))
@@ -151,6 +152,19 @@ class HubTest(unittest.TestCase):
                     {**ok, "peers": []}]:
             with self.assertRaises(ValueError):
                 hub.check_config(bad)
+
+    def test_slow_client_is_cut(self):
+        import socket as so
+        old = hub.REQUEST_DEADLINE
+        hub.REQUEST_DEADLINE = 0.5
+        try:
+            c = so.create_connection(("127.0.0.1", self.port))
+            c.sendall(b"POST /auth/start HTTP/1.1\r\nContent-Length: 100\r\n\r\n{")
+            c.settimeout(3)
+            self.assertEqual(c.recv(100), b"")  # closed by the hub, no answer
+            c.close()
+        finally:
+            hub.REQUEST_DEADLINE = old
 
     def test_rate_limit(self):
         lim = hub.Limiter()

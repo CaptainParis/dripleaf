@@ -135,7 +135,7 @@ impl Messages {
             Refusal::Busy => self.busy.clone(),
             Refusal::Denied(Deny::Cooldown(sec)) => fill(&self.pull_cooldown, &[("seconds", sec)]),
             Refusal::Denied(Deny::AlreadyQueued) => self.already_queued.clone(),
-            Refusal::Denied(Deny::QueueFull) => self.queue_full.clone(),
+            Refusal::Denied(Deny::QueueFull | Deny::TooManyArmed) => self.queue_full.clone(),
         }
     }
 

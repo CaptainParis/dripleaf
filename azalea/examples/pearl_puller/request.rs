@@ -49,6 +49,8 @@ pub enum Deny {
     Cooldown(u64),
     AlreadyQueued,
     QueueFull,
+    /// Too many armed pulls waiting (each can hold the bot 2 minutes).
+    TooManyArmed,
 }
 
 impl fmt::Display for Deny {
@@ -57,6 +59,7 @@ impl fmt::Display for Deny {
             Deny::Cooldown(s) => write!(f, "wait {s}s before pulling again"),
             Deny::AlreadyQueued => write!(f, "you're already in the queue"),
             Deny::QueueFull => write!(f, "the queue is full, try again later"),
+            Deny::TooManyArmed => write!(f, "too many armed pulls waiting, try again later"),
         }
     }
 }
@@ -78,7 +81,7 @@ impl Refusal {
             Refusal::NotOnline | Refusal::Denied(Deny::AlreadyQueued) => 409,
             Refusal::NoChamber => 404,
             Refusal::Denied(Deny::Cooldown(_)) => 429,
-            Refusal::Denied(Deny::QueueFull) | Refusal::Busy => 503,
+            Refusal::Denied(Deny::QueueFull | Deny::TooManyArmed) | Refusal::Busy => 503,
         }
     }
 }
