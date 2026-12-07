@@ -127,6 +127,14 @@ impl Tracker {
         }
     }
 
+    /// The owner became known some other way (an imported chamber claimed
+    /// the pearl), so later settles at its trapdoor don't count it as unknown.
+    pub fn set_owner(&mut self, id: i32, owner: Uuid) {
+        if let Some(pearl) = self.pearls.get_mut(&id) {
+            pearl.owner = Owner::Known(owner);
+        }
+    }
+
     /// Owners of every settled pearl sitting under/over this trapdoor.
     pub fn owners_at(&self, trapdoor: BlockPos) -> Vec<Owner> {
         let at = |p: &&Pearl| p.trapdoor == Some(trapdoor);
@@ -318,5 +326,17 @@ mod tests {
         let mut owners = t.owners_at(td);
         owners.sort_by_key(|o| matches!(o, Owner::Unknown));
         assert_eq!(owners, vec![Owner::Known(uuid(1)), Owner::Unknown]);
+    }
+
+    #[test]
+    fn adopted_pearl_counts_as_its_owner() {
+        let mut t = Tracker::default();
+        let td = BlockPos::new(0, 65, 0);
+        t.add(1, uuid(100), 0, None, 0, |_| None);
+        t.set_trapdoor(1, td);
+        t.set_owner(1, uuid(1));
+        t.add(2, uuid(101), 7, None, 0, |_| Some(uuid(1)));
+        t.set_trapdoor(2, td);
+        assert_eq!(single_owner(&t.owners_at(td)), Some(uuid(1)));
     }
 }

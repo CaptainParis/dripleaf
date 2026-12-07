@@ -514,6 +514,7 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
     if owners == [detect::Owner::Unknown]
         && let Some(owner) = inner.registry.adopt(trapdoor, pearl_uuid, pos)
     {
+        inner.tracker.set_owner(id, owner);
         println!("found the imported pearl of {owner} at {trapdoor}");
         return;
     }

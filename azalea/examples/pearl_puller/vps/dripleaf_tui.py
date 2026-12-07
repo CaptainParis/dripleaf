@@ -369,7 +369,8 @@ def edit_config(bot):
 
 
 def restart_prompt(bot):
-    if bot.service is not None and ask_yes("Restart %s now so it uses the new settings?" % bot.name):
+    if bot.service is not None and \
+            ask_yes("Restart %s now so it uses the new settings?" % bot.name):
         subprocess.run(SYSTEMCTL + ["restart", bot.unit])
 
 
@@ -507,7 +508,16 @@ def draw(win, bots, sel, message):
 
 def edit_texts(stdscr, bot):
     """Pick one of the bot's chat lines and type a new one."""
-    cfg = bot.cfg()
+    cfg = load_json(bot.config)
+    if not isinstance(cfg, dict):
+        # never write a fresh {"chat": ...} over settings that only have a typo
+        stdscr.erase()
+        put(stdscr, 0, 1, "The settings of %s can't be read (missing or a typo)." % bot.name,
+            COLORS["red"])
+        put(stdscr, 1, 1, "Fix them with e first. Press a key.", COLORS["dim"])
+        stdscr.refresh()
+        stdscr.getch()
+        return
     msgs = (cfg.get("chat") or {}).get("messages") or {}
 
     def current(key):
@@ -543,17 +553,28 @@ def edit_texts(stdscr, bot):
             if k == ord("d"):
                 new = None
             else:
+                # the label on its own line, typing on the last one: works at any width
+                put(stdscr, h - 2, 0, " " * (w - 1))
+                put(stdscr, h - 2, 1, "New text (Enter alone: keep it; off: no message):"[:w - 2],
+                    COLORS["yellow"])
                 put(stdscr, h - 1, 0, " " * (w - 1))
-                put(stdscr, h - 1, 1, "New text (empty turns it off): ", COLORS["yellow"])
                 curses.echo()
                 curses.curs_set(1)
                 try:
-                    raw = stdscr.getstr(h - 1, 32, 200)
+                    raw = stdscr.getstr(h - 1, 1, 200)
+                except curses.error:
+                    raw = b""
                 finally:
                     curses.noecho()
                     curses.curs_set(0)
                 new = raw.decode(errors="replace").strip()
-            cfg = bot.cfg()
+                if not new:
+                    continue
+                if new.lower() == "off":
+                    new = ""
+            cfg = load_json(bot.config)
+            if not isinstance(cfg, dict):
+                return
             chat = cfg.setdefault("chat", {})
             m = chat.setdefault("messages", {})
             target, name = (m.setdefault("reasons", {}), key[8:]) \

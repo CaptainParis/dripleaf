@@ -12,7 +12,19 @@ permissions:
   contents: write
 
 jobs:
+  # one job makes the release, so the two builds don't race to create it
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes "pearl_puller for Linux (glibc 2.35+)"
+
   build:
+    needs: release
     strategy:
       matrix:
         include:
@@ -37,5 +49,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes "pearl_puller for Linux"
           gh release upload "$GITHUB_REF_NAME" pearl_puller-${{ matrix.arch }}-linux.tar.gz* --clobber

@@ -416,9 +416,12 @@ It asks a few questions (Enter takes the suggestion) and then, per bot:
    - the whitelist (`server.extra.whitelist.whitelist[].uuid`, if enabled;
      it asks first);
    - the pearl loader's pearls (`client.extra.pearlLoader.pearls`, each
-     `{id, x, y, z}`): `id` is looked up as a player name (ZenithProxy's own
-     player lists, the offline-mode UUID for offline accounts, else
-     Mojang), `Name-label` becomes that player's chamber with that label.
+     `{id, x, y, z}`): `id` is the owner's player name, and `Name-label`
+     becomes that player's chamber with that label. Names on ZenithProxy's
+     own player lists (whitelist, friends) are taken as they are. Any other
+     name is only used after you confirm it (an id like `base` could be a
+     stranger's account; `--yes` skips them), then looked up with the
+     offline-mode UUID for offline accounts, else Mojang.
      They're written to `chambers.json` as imported chambers (see [Setting
      up a chamber](#setting-up-a-chamber)) that the bot claims when it sees
      the pearl. ZenithProxy stores the block it clicks, so a pearl behind a
@@ -431,25 +434,31 @@ It asks a few questions (Enter takes the suggestion) and then, per bot:
    Every generated config has `chat.public_commands: false` and whispers
    all answers (`reply_to` and `notify_to` `"whisper"`), the API on
    `127.0.0.1` from port 8095 up with a random `admin_password`.
-3. **Backs up** ZenithProxy's settings (everything but its program, logs and
-   replays) to `/opt/dripleaf/backups/`, once.
+3. **Backs up** ZenithProxy's settings (the files at the top of its folder,
+   up to 20 MB each, and `plugins/`; not its program, logs or replays) to
+   `/opt/dripleaf/backups/`, once.
 4. **Signs in** a Microsoft account (`pearl_puller --login`): it shows a link
    and waits while you sign in on any device. This happens before
    ZenithProxy stops, so the account is offline for seconds only.
-5. **Stops ZenithProxy and keeps it stopped**: `systemctl disable --now`,
-   `docker update --restart=no` and `docker stop`, `pm2 stop` and `pm2 save`,
-   the `@reboot` cron line commented out (the crontab is backed up first),
-   and SIGTERM (then SIGKILL after 30 s) to ZenithProxy's own processes. It
-   never closes tmux or screen sessions, SSH logins or shells, and never
-   deletes or edits anything in ZenithProxy's folder.
+5. **Stops ZenithProxy and keeps it stopped**: `systemctl disable --now`
+   (units that point at its folder, and the unit its processes actually run
+   in), `docker update --restart=no` and `docker stop`, `pm2 stop` and
+   `pm2 save` (as the user pm2 runs as), the `@reboot` cron line commented
+   out (the crontab is backed up first), and SIGTERM (then SIGKILL after
+   30 s) to ZenithProxy's own processes: its program, and java, python or a
+   shell running its launcher, plus what they started. Then it watches for
+   15 s that nothing starts it again. An editor, `less` or `tail` open in the
+   folder is left alone, and so are tmux and screen sessions, SSH logins and
+   shells. Nothing in ZenithProxy's folder is deleted or edited.
 6. **Starts the bot** as `dripleaf-NAME.service` (user `dripleaf`,
    `Restart=always`, its folder the only writable one), and checks it gets
    online.
 
-The program comes from the latest GitHub release
+The program comes from the newest `pearl-puller-v*` GitHub release
 (`pearl_puller-ARCH-linux.tar.gz` with a `.sha256`, built by
-`.github/workflows/pearl-puller-release.yml` on a `pearl-puller-v*` tag).
-Without one it installs Rust (rustup, in `/opt/dripleaf/rust`) and builds
+`.github/workflows/pearl-puller-release.yml` on such a tag); it's tried
+once before it's installed, since it needs glibc 2.35 (Ubuntu 22.04, Debian
+12) or newer. Without a release, or on an older system, it installs Rust (rustup, in `/opt/dripleaf/rust`) and builds
 it, with temporary swap space on servers under 4 GB. Everything lives in
 `/opt/dripleaf`: `bin/`, `bots/NAME/` (config, chambers, Microsoft token),
 `backups/`, `state.json`.
@@ -467,8 +476,9 @@ sudo dripleaf-setup --update       # the newest program (asks to restart bots)
 dripleaf-setup --dry-run --yes     # show everything it would do, change nothing
 ```
 
-Going back: stop the bot (`sudo dripleaf`, then `x`) and start ZenithProxy
-the way you did before; its folder is as it was.
+Going back: `sudo systemctl disable --now dripleaf-NAME` (so the bot doesn't
+start again after a reboot) and start ZenithProxy the way you did before;
+its folder is as it was.
 
 To try it without a VPS, `vps/tests/fake_zenith.py DIR` makes a fake server
 with two ZenithProxy installs (one offline with a whitelist, pearls, a
@@ -476,6 +486,15 @@ waypoint and an `@reboot` line; one Microsoft with a webhook and a systemd
 unit), and `--root DIR` runs the setup inside it: files go under `DIR`, and
 system commands (`systemctl`, `kill`, `docker`, `useradd`) are only
 printed.
+
+For a run with real systemd, `vps/tests/fake_vps/run.sh PATH/TO/pearl_puller`
+starts a throwaway Ubuntu 24.04 container (Docker, systemd inside) holding
+five running ZenithProxy installs, set up the awkward ways: tmux with a cron
+line, a systemd unit, a unit running a wrapper script, a restart loop in
+screen, an editor and `tail -f` open in a ZenithProxy folder. Then
+`docker exec -it dripleaf-vps python3 /src/dripleaf_setup.py --binary
+/root/pearl_puller` and `docker exec -it dripleaf-vps dripleaf`. The fake
+bots are offline accounts on `127.0.0.1:25565` (a local test server).
 
 ```sh
 python3 vps/tests/fake_zenith.py /tmp/fakevps
@@ -509,7 +528,8 @@ Keys, all shown at the bottom: arrows (or `j`/`k`, or `1`-`9`) pick a bot;
 Ctrl+C goes back); `e` its config in your editor (`$EDITOR`, else nano),
 checked with `pearl_puller --check` before it's saved, then it offers a
 restart; `t` everything the bot says (`chat.messages`), one line at a
-time; `m` Microsoft sign-in; `a` add a bot; `q` quit.
+time (Enter alone keeps a line, `off` turns it off, `d` puts the default
+back); `m` Microsoft sign-in; `a` add a bot; `q` quit.
 
 Narrower than 72 columns, each bot takes two lines (`q0 c1 p16 f16`) and the
 keys wrap, so it fits a phone in Termux (40 columns). `dripleaf --once`

@@ -42,6 +42,11 @@ SHELLS = {"bash", "sh", "dash", "zsh", "fish", "ksh", "tcsh", "csh", "ash"}
 # would close other people's terminals and sessions
 KEEP = ("tmux", "screen", "SCREEN", "sshd", "systemd", "login", "su", "sudo", "PM2",
         "containerd", "dockerd", "docker", "cron", "crond", "init", "mosh-server")
+# what ZenithProxy runs as: its launchers and the program itself
+ZENITH_FILES = {"launch", "launch.sh", "launch.bat", "launcher-py.zip", "launcher.py",
+                "ZenithProxy", "ZenithProxy.jar"}
+# processes that can be ZenithProxy (an editor or `less` on launch.sh isn't)
+RUNNERS = SHELLS | {"java", "python", "python3", "ZenithProxy", "node"}
 DISCORD_HOOK = re.compile(
     r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_\-]+")
 MC_NAME = re.compile(r"^[A-Za-z0-9_]{1,16}$")
@@ -244,12 +249,17 @@ def proc_info(pid):
         except OSError:
             cwd = ""
         try:
+            exe = os.readlink("/proc/%s/exe" % pid)
+        except OSError:
+            exe = ""
+        try:
             with open("/proc/%s/cgroup" % pid) as f:
                 cgroup = f.read()
         except OSError:
             cgroup = ""
+        uid = os.stat("/proc/%s" % pid).st_uid
         return {"pid": int(pid), "ppid": ppid, "comm": comm, "cmd": cmd, "cwd": cwd,
-                "cgroup": cgroup}
+                "exe": exe, "cgroup": cgroup, "uid": uid}
     except (OSError, ValueError, IndexError):
         return None
 
@@ -275,33 +285,79 @@ def ancestors(pid, procs=None):
     return seen
 
 
+def user_name(uid):
+    try:
+        import pwd
+        return pwd.getpwuid(uid).pw_name
+    except (KeyError, ImportError):
+        return ""
+
+
 def inside(path, folder):
     return path == folder or path.startswith(folder.rstrip("/") + "/")
 
 
+def is_zenith_proc(p, folder):
+    """Whether this process is the ZenithProxy in `folder` itself: its
+    program, or java / python / a shell running its launcher there. Anything
+    else working in the folder (an editor, `less`, `tail -f`, someone's
+    shell) is left alone."""
+    if p["exe"] and inside(p["exe"], folder) and \
+            os.path.basename(p["exe"]) in ZENITH_FILES:
+        return True
+    # a script run by its #! line has the script's name as comm, so look at
+    # the program actually running (dash, python3.12, java...)
+    runner = os.path.basename(p["exe"]) or p["comm"]
+    if not runner.startswith(tuple(RUNNERS)) and p["comm"] not in ZENITH_FILES:
+        return False
+    cwd_in = inside(p["cwd"], folder)
+    for a in p["cmd"][1:]:
+        if a.startswith("-"):
+            continue
+        path = a if a.startswith("/") else os.path.normpath(os.path.join(p["cwd"] or "/", a))
+        base = os.path.basename(path)
+        if inside(path, folder) and (base in ZENITH_FILES or base.endswith(".jar")):
+            return True
+    # `java -jar ZenithProxy.jar`-style runs started from inside the folder
+    return cwd_in and runner.startswith(("java", "ZenithProxy"))
+
+
 def zenith_procs(folder, procs, skip):
-    """Processes that belong to the ZenithProxy in `folder`: anything working
-    in it or started from it. An interactive shell that's only sitting in
-    the folder isn't one (closing it would just close someone's terminal)."""
-    found = []
-    for p in procs.values():
-        if p["pid"] in skip or p["comm"].startswith(KEEP):
-            continue
-        mine = inside(p["cwd"], folder) or any(inside(a, folder) for a in p["cmd"])
-        if not mine:
-            continue
-        if p["comm"] in SHELLS and not any(
-                not a.startswith("-") for a in p["cmd"][1:]):
-            continue
-        found.append(p)
-    return found
+    """Processes that belong to the ZenithProxy in `folder`: the program and
+    its launchers (see is_zenith_proc), plus whatever they started."""
+    roots = [p for p in procs.values()
+             if p["pid"] not in skip and not p["comm"].startswith(KEEP)
+             and is_zenith_proc(p, folder)]
+    found = {p["pid"]: p for p in roots}
+    # a script that keeps restarting it (`while true; do ./launch; done`) from
+    # inside the folder: a non-interactive shell there, above the launcher
+    for p in roots:
+        parent = procs.get(p["ppid"])
+        while parent and parent["pid"] not in skip and \
+                not parent["comm"].startswith(KEEP) and \
+                os.path.basename(parent["exe"] or parent["comm"]) in SHELLS and \
+                inside(parent["cwd"], folder) and \
+                any(not a.startswith("-") for a in parent["cmd"][1:]):
+            found[parent["pid"]] = parent
+            parent = procs.get(parent["ppid"])
+    grew = True
+    while grew:
+        grew = False
+        for p in procs.values():
+            if p["ppid"] in found and p["pid"] not in found and p["pid"] not in skip \
+                    and not p["comm"].startswith(KEEP):
+                found[p["pid"]] = p
+                grew = True
+    return sorted(found.values(), key=lambda p: p["pid"])
 
 
 def manager_of(p, procs):
     """How a process was started: systemd, docker, pm2, tmux, screen, or a
     plain terminal / nohup."""
     m = re.search(r"/([^/\n]+)\.service", p["cgroup"])
-    if m and not m.group(1).startswith(("user@", "session-")):
+    if m and m.group(1).startswith("pm2-"):  # pm2 started at boot by `pm2 startup`
+        return ("pm2", m.group(1)[4:])
+    if m and not m.group(1).startswith(("user@", "session-", "dripleaf-")):
         return ("systemd", m.group(1) + ".service")
     for pid in ancestors(p["pid"], procs)[1:]:
         a = procs.get(pid)
@@ -314,7 +370,7 @@ def manager_of(p, procs):
             m = re.search(r"-S\s*(\S+)", cmd)
             return ("screen", m.group(1) if m else "")
         if "PM2" in cmd or "pm2" in a["comm"].lower():
-            return ("pm2", "")
+            return ("pm2", user_name(a["uid"]))
         if a["comm"].startswith("containerd-shim"):
             return ("docker", "")
     return ("terminal", "")
@@ -405,10 +461,58 @@ def unit_files_for(ctx, folder):
             for line in text.splitlines():
                 key, _, value = line.partition("=")
                 if key.strip() in ("WorkingDirectory", "ExecStart") and \
-                        any(inside(w, ctx.real(folder)) for w in value.split()):
+                        any(names_folder(w.strip("'\";"), ctx.real(folder))
+                            for w in value.split()):
                     out.append(name)
                     break
     return sorted(set(out))
+
+
+def names_folder(word, folder):
+    """`word` is the folder itself or one of ZenithProxy's files in it (a
+    unit for /root/zenith-old or /root/other.sh doesn't count)."""
+    word = os.path.normpath(word.lstrip("-@"))
+    if word == folder.rstrip("/"):
+        return True
+    return inside(word, folder) and (os.path.basename(word) in ZENITH_FILES
+                                     or word.endswith(".jar"))
+
+
+def mentions_folder(line, folder):
+    """The folder appears in the line as a whole path (not /root/zenith2
+    for /root/zenith)."""
+    return re.search(r"(?<![\w.\-/])%s(?![\w.\-])" % re.escape(folder.rstrip("/")),
+                     line) is not None
+
+
+def other_autostarts(ctx, folders):
+    """Lines that look like they start a ZenithProxy at boot but don't name
+    one of `folders` (relative paths, ~, wrapper scripts, user units,
+    rc.local), so they weren't turned off. Only reported, never changed."""
+    files = cron_files(ctx) + [ctx.p("/etc/rc.local")]
+    for home in [ctx.p("/root")] + [os.path.join(ctx.p("/home"), h) for h in
+                                    (os.listdir(ctx.p("/home"))
+                                     if os.path.isdir(ctx.p("/home")) else [])]:
+        d = os.path.join(home, ".config/systemd/user")
+        if os.path.isdir(d):
+            files += [os.path.join(d, f) for f in sorted(os.listdir(d))
+                      if f.endswith(".service")]
+    words = re.compile(r"(?<![\w.\-])(launch|launch\.sh|launcher-py\.zip|ZenithProxy"
+                       r"|ZenithProxy\.jar)(?![\w.\-])")
+    out = []
+    for path in files:
+        try:
+            lines = open(path).read().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            t = line.strip()
+            if t and not t.startswith("#") and words.search(t) and \
+                    not any(mentions_folder(t, ctx.real(f)) for f in folders) and \
+                    not mentions_folder(t, "/opt/dripleaf") and \
+                    ("@reboot" in t or path.endswith((".service", "rc.local"))):
+                out.append((path, line))
+    return out
 
 
 def cron_files(ctx):
@@ -430,7 +534,7 @@ def cron_lines_for(ctx, folder):
         except OSError:
             continue
         for line in lines:
-            if not line.lstrip().startswith("#") and ctx.real(folder) in line:
+            if not line.lstrip().startswith("#") and mentions_folder(line, ctx.real(folder)):
                 out.append((path, line))
     return out
 
@@ -535,17 +639,34 @@ def resolve_player(ctx, name, names, offline):
 
 def import_pearls(ctx, z):
     """ZenithProxy pearl loader entries to imported chambers. Returns
-    (chambers, skipped ids)."""
+    (chambers, skipped ids). The owner is the player the id names. Names on
+    ZenithProxy's own lists (whitelist, friends...) are taken as they are;
+    any other name could be a stranger's account (an id like "base" or
+    "stash"), so the admin has to confirm it."""
     chambers, skipped = [], []
     for p in z["pearls"]:
         pid = p["id"].strip()
-        owner, label = resolve_player(ctx, pid, z["names"], z["offline"]), None
+        m = re.match(r"^([A-Za-z0-9_]{1,16})[\s\-:/.]+([A-Za-z0-9_\-]{1,32})$", pid)
+        # "Steve", or "Steve-base" / "Steve base": a name and a label
+        tries = [(pid, None)] + ([(m.group(1), m.group(2))] if m else [])
+        owner = label = None
+        for who, lab in tries:
+            if who.lower() in z["names"]:
+                owner, label = z["names"][who.lower()], lab
+                break
         if not owner:
-            # "Steve-base", "Steve base": a name and a label
-            m = re.match(r"^([A-Za-z0-9_]{1,16})[\s\-:/.]+([A-Za-z0-9_\-]{1,32})$", pid)
-            if m:
-                owner = resolve_player(ctx, m.group(1), z["names"], z["offline"])
-                label = m.group(2) if owner else None
+            for who, lab in tries:
+                if not MC_NAME.match(who):
+                    continue
+                if not ask_yes(ctx, "The saved pearl '%s' isn't from a player ZenithProxy "
+                                    "knows. Give it to the player %s?" % (pid, who),
+                               default=False):
+                    continue
+                owner = resolve_player(ctx, who, {}, z["offline"])
+                if owner:
+                    label = lab
+                    break
+                note("Couldn't look up the player %s." % who)
         if not owner:
             skipped.append(pid)
             continue
@@ -565,7 +686,7 @@ def used_ports(ctx):
     if os.path.isdir(bots):
         for name in os.listdir(bots):
             bind = dig(load_json(os.path.join(bots, name, "config.json"), {}), "api", "bind")
-            if isinstance(bind, str) and ":" in bind:
+            if isinstance(bind, str) and bind.rsplit(":", 1)[-1].isdigit():
                 ports.add(int(bind.rsplit(":", 1)[1]))
     for table in ("/proc/net/tcp", "/proc/net/tcp6"):
         try:
@@ -672,10 +793,47 @@ def check_config(ctx, folder):
     return True
 
 
+def latest_tag(ctx):
+    """The newest pearl puller release (tags pearl-puller-v*; the repository
+    may have other releases too)."""
+    url = "https://api.github.com/repos/%s/releases?per_page=50" % ctx.repo
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "dripleaf-setup",
+                                                   "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            releases = json.loads(r.read().decode())
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    for rel in releases if isinstance(releases, list) else []:
+        tag = str(rel.get("tag_name", ""))
+        if tag.startswith("pearl-puller-v") and not rel.get("draft") \
+                and not rel.get("prerelease"):
+            return tag  # newest first
+    return None
+
+
+def program_runs(path):
+    """The program starts on this system (a download built for a newer Linux
+    fails with "GLIBC_2.xx not found"). Returns None or the error text."""
+    try:
+        r = subprocess.run([path, "--check", "/nonexistent/dripleaf-probe.json"],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           universal_newlines=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return str(e)
+    out = r.stdout.strip()
+    if r.returncode in (126, 127) or "GLIBC" in out or "error while loading" in out:
+        return out.splitlines()[-1] if out else "exit code %d" % r.returncode
+    return None
+
+
 def download_release(ctx):
     """The ready-made program from the GitHub release, or None."""
     name = "pearl_puller-%s-linux.tar.gz" % arch()
-    url = "https://github.com/%s/releases/latest/download/%s" % (ctx.repo, name)
+    tag = latest_tag(ctx)
+    if not tag:
+        return None
+    url = "https://github.com/%s/releases/download/%s/%s" % (ctx.repo, tag, name)
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "dripleaf-setup"})
         with urllib.request.urlopen(req, timeout=60) as r:
@@ -774,7 +932,12 @@ def build_from_source(ctx):
         info("Installing Rust (the language the pearl puller is written in)...")
         script = os.path.join(rust, "rustup-init.sh")
         os.makedirs(rust, exist_ok=True)
-        urllib.request.urlretrieve("https://sh.rustup.rs", script)
+        try:
+            urllib.request.urlretrieve("https://sh.rustup.rs", script)
+        except (urllib.error.URLError, OSError) as e:
+            raise Stop("downloading Rust failed (%s)." % e,
+                       "check the internet connection, then run sudo dripleaf-setup "
+                       "again.") from None
         run(["sh", script, "-y", "--no-modify-path", "--profile", "minimal",
              "--default-toolchain", "none"], "installing Rust")
     src = os.path.join(ctx.opt, "src")
@@ -787,6 +950,10 @@ def build_from_source(ctx):
         info("Downloading the source code...")
         run(["git", "clone", "--depth", "1", "--branch", ctx.ref, url, src],
             "downloading the source code")
+    swap = os.path.join(ctx.opt, "build.swap")
+    if os.path.exists(swap):  # left over from a build that was cut off
+        subprocess.run(["swapoff", swap], stdout=log, stderr=log)
+        os.unlink(swap)
     mem = meminfo()
     total = mem.get("MemTotal", 0) + mem.get("SwapTotal", 0)
     swap = None
@@ -835,6 +1002,10 @@ def ensure_program(ctx, args):
         info("Downloading the ready-made program for %s..." % arch())
         source = download_release(ctx)
         label = "release download" if source else None
+        problem = program_runs(source) if source else None
+        if problem:
+            note("The ready-made program doesn't run on this Linux (%s)." % problem)
+            source = None
         if not source:
             info("There's no ready-made download for this server; building it here instead.")
     if not source:
@@ -842,6 +1013,11 @@ def ensure_program(ctx, args):
             raise Stop("test mode can't build the program.",
                        "pass --binary PATH with a built pearl_puller.")
         source, label = build_from_source(ctx), "built from %s@%s" % (ctx.repo, ctx.ref)
+    problem = None if ctx.test else program_runs(source)
+    if problem:
+        raise Stop("the pearl puller program %s doesn't run here (%s)." % (source, problem),
+                   "run sudo dripleaf-setup --update --from-source to build it on this "
+                   "server.")
     shutil.copyfile(source, target + ".new")
     os.chmod(target + ".new", 0o755)
     os.replace(target + ".new", target)
@@ -927,16 +1103,25 @@ def back_up(ctx, z, name):
     if ctx.dry:
         info("(dry run) would copy ZenithProxy's settings from %s to %s" % (z["folder"], dest))
         return
-    skip = {"log", "logs", "replays", "maps", "launcher", "launch", "launcher-py.zip", ".lock"}
-    os.makedirs(dest, mode=0o700)
-    for entry in sorted(os.listdir(z["folder"])):
-        if entry in skip:
-            continue
-        src = os.path.join(z["folder"], entry)
-        if os.path.isdir(src) and not os.path.islink(src):
-            shutil.copytree(src, os.path.join(dest, entry), symlinks=True)
-        elif os.path.isfile(src):
-            shutil.copy2(src, os.path.join(dest, entry))
+    # only ZenithProxy's settings: its top-level files and its plugins folder
+    # (the folder may also hold other things, like a home folder would)
+    skip = {"launch", "launcher-py.zip", ".lock"}
+    limit = 20 * 1024 * 1024
+    os.makedirs(dest, mode=0o700, exist_ok=True)
+    try:
+        for entry in sorted(os.listdir(z["folder"])):
+            src = os.path.join(z["folder"], entry)
+            if entry in skip or os.path.islink(src):
+                continue
+            if os.path.isfile(src) and os.path.getsize(src) <= limit:
+                shutil.copy2(src, os.path.join(dest, entry))
+            elif entry == "plugins" and os.path.isdir(src):
+                shutil.copytree(src, os.path.join(dest, entry), symlinks=True,
+                                dirs_exist_ok=True)
+    except (OSError, shutil.Error) as e:
+        raise Stop("I couldn't back up ZenithProxy's settings in %s (%s)." % (z["folder"], e),
+                   "check the free disk space (df -h), then run sudo dripleaf-setup "
+                   "again.") from None
     write_text(os.path.join(dest, "FROM.txt"),
                "Copied from %s on %s.\nThe original folder was not changed.\n"
                % (z["folder"], time.ctime()))
@@ -945,6 +1130,17 @@ def back_up(ctx, z, name):
     rec["backup"] = dest
     ctx.save_state()
     good("Backed up ZenithProxy's settings to %s" % dest)
+
+
+def signal_all(ctx, procs, sig):
+    for p in procs:
+        if ctx.dry or ctx.test:
+            ctx.change(["kill", "-" + signal.Signals(sig).name[3:], str(p["pid"])])
+            continue
+        try:
+            os.kill(p["pid"], sig)
+        except (ProcessLookupError, PermissionError):
+            pass  # already gone
 
 
 def stop_zenith(ctx, z, name, docker):
@@ -978,36 +1174,51 @@ def stop_zenith(ctx, z, name, docker):
             subprocess.run(["crontab", "-u", user, "-"], input=text, universal_newlines=True)
     procs = all_procs()
     mine = zenith_procs(folder, procs, ctx.self_pids)
-    pm2 = [p for p in mine if manager_of(p, procs)[0] == "pm2"]
-    if pm2:
-        # pm2 would start it again: stop it in pm2 and save that
+    managers = {manager_of(p, procs) for p in mine}
+    # a service that runs it through a script of its own (not found above)
+    for kind, unit in sorted(managers):
+        if kind == "systemd" and unit not in unit_files_for(ctx, folder):
+            info("Stopping and disabling the service %s (it runs this ZenithProxy)..." % unit)
+            systemctl(ctx, "disable", "--now", unit)
+    for user in sorted({u for kind, u in managers if kind == "pm2"}):
+        # pm2 would start it again: stop it in pm2 (as the user who runs pm2) and save
         note("ZenithProxy in %s runs under pm2; stopping it there too." % folder)
+        as_user = [] if user in ("", "root") else ["runuser", "-u", user, "--"]
         try:
-            apps = json.loads(ctx.look(["pm2", "jlist"]) or "[]")
+            apps = json.loads(ctx.look(as_user + ["pm2", "jlist"]) or "[]")
         except ValueError:
             apps = []
         for app in apps:
             if inside(app.get("pm2_env", {}).get("pm_cwd", ""), folder):
-                ctx.change(["pm2", "stop", str(app["name"])], stdout=subprocess.DEVNULL)
-                ctx.change(["pm2", "save"], stdout=subprocess.DEVNULL)
+                ctx.change(as_user + ["pm2", "stop", str(app["name"])],
+                           stdout=subprocess.DEVNULL)
+                ctx.change(as_user + ["pm2", "save"], stdout=subprocess.DEVNULL)
     if mine:
         info("Stopping ZenithProxy (%s)..." % ", ".join(
             "%s %d" % (p["comm"], p["pid"]) for p in mine))
-        for p in mine:
-            ctx.change(["kill", "-TERM", str(p["pid"])])
-        if not ctx.dry and not ctx.test:
-            for _ in range(60):
-                if not zenith_procs(folder, all_procs(), ctx.self_pids):
+        signal_all(ctx, mine, signal.SIGTERM)
+    if not ctx.dry and not ctx.test:
+        def running():
+            return zenith_procs(folder, all_procs(), ctx.self_pids)
+        for _ in range(60):
+            if not running():
+                break
+            time.sleep(0.5)
+        signal_all(ctx, running(), signal.SIGKILL)
+        # something (a loop script, a service, pm2) may start it again: watch a while
+        if mine:
+            info("Making sure it stays stopped (15 seconds)...")
+            for _ in range(15):
+                time.sleep(1)
+                if running():
                     break
-                time.sleep(0.5)
-            left = zenith_procs(folder, all_procs(), ctx.self_pids)
-            for p in left:
-                os.kill(p["pid"], signal.SIGKILL)
-            time.sleep(1)
-            if zenith_procs(folder, all_procs(), ctx.self_pids):
-                raise Stop("ZenithProxy in %s keeps running." % folder,
-                           "stop it yourself (close its tmux/screen window or its service), "
-                           "then run sudo dripleaf-setup again.")
+        left = running()
+        if left:
+            how = sorted({manager_of(p, all_procs())[0] for p in left})
+            raise Stop("ZenithProxy in %s keeps running (started again by: %s)."
+                       % (folder, ", ".join(how)),
+                       "stop it yourself (close its tmux/screen window, its service or "
+                       "the script that restarts it), then run sudo dripleaf-setup again.")
     rec["stopped"] = True
     ctx.save_state()
     good("ZenithProxy in %s is stopped (its files are untouched)." % folder)
@@ -1072,6 +1283,11 @@ def write_bot(ctx, name, plan, chambers, taken):
     cfg_path = os.path.join(folder, "config.json")
     cfg = load_json(cfg_path)
     added = 0
+    if cfg is None and os.path.exists(cfg_path):
+        raise Stop("the settings of %s (%s) can't be read; they may have a typo."
+                   % (name, cfg_path),
+                   "fix the file (sudo dripleaf, E), or move it away to have new settings "
+                   "made, then run sudo dripleaf-setup again.")
     if cfg is not None:
         good("Keeping the existing settings of %s (%s)." % (name, cfg_path))
     else:
@@ -1123,8 +1339,12 @@ def wait_online(ctx, name, cfg, seconds=45):
     if ctx.dry or ctx.test:
         return
     import base64
-    bind = cfg["api"]["bind"]
-    token = base64.b64encode(("admin:" + cfg["api"]["admin_password"]).encode()).decode()
+    api = cfg.get("api") or {}
+    bind, password = api.get("bind"), api.get("admin_password")
+    if not api.get("enabled", True) or not bind or not password:
+        info("The bot '%s' is started; see it with: sudo dripleaf" % name)
+        return
+    token = base64.b64encode(("admin:" + password).encode()).decode()
     deadline = time.time() + seconds
     while time.time() < deadline:
         try:
@@ -1195,8 +1415,8 @@ def plan_zenith(ctx, z, names):
     if z["pearls"]:
         info("Saved pearls: %d of %d can be taken over." % (len(chambers), len(z["pearls"])))
         if skipped:
-            note("Not taken over (not a player name I could look up): %s"
-                 % ", ".join(skipped[:10]))
+            note("Not taken over (no player for them): %s" % ", ".join(skipped[:10]))
+            info("Their owners can throw a new pearl in, or you can add them later.")
     return {"name": name, "folder": z["folder"], "offline": z["offline"], "account": account,
             "expect": z["username"], "server": z["server"], "home": home,
             "whitelist": whitelist, "webhooks": webhooks, "chambers": chambers}
@@ -1240,6 +1460,9 @@ def convert(ctx, args):
              % (f, z["username"], z["server"], len(z["pearls"]), state))
         todo.append(z)
     if not todo:
+        say("")
+        info("Nothing to move. See and control your bots with: sudo dripleaf")
+        info("Add another bot with: sudo dripleaf-setup --add")
         return
     if not ask_yes(ctx, "Move %s to Dripleaf? ZenithProxy is stopped, never deleted."
                         % ("this bot" if len(todo) == 1 else "these %d bots" % len(todo))):
@@ -1285,6 +1508,14 @@ def convert(ctx, args):
             info("Imported pearls become pullable once the bot sees them in their chambers;")
             info("pearls behind levers or buttons can't be pulled (only trapdoors), so")
             info("their owners should throw a new pearl into a trapdoor chamber.")
+    left = other_autostarts(ctx, folders)
+    if left:
+        say("")
+        note("These lines look like they start a ZenithProxy when the server boots, but")
+        note("don't name its folder, so I left them alone. Check them, and put a # in")
+        note("front of any that would start a ZenithProxy you moved:")
+        for path, line in left:
+            info("%s: %s" % (ctx.real(path), line.strip()[:100]))
     finish(ctx)
 
 
@@ -1300,6 +1531,9 @@ def add_bot(ctx, args):
         info("There's already a bot called %s." % name)
     server = ask(ctx, "Server address (like play.example.com):", "")
     while not server:
+        if ctx.yes:
+            raise Stop("a new bot needs a server address, and --yes can't make one up.",
+                       "run sudo dripleaf-setup --add without --yes.")
         server = ask(ctx, "The server address is needed:", "")
     offline = not ask_yes(ctx, "Does the bot use a Microsoft (paid Minecraft) account?")
     if offline:
@@ -1346,10 +1580,16 @@ def relogin(ctx, name):
     if was_running:
         systemctl(ctx, "stop", "dripleaf-%s" % name)
     cache = os.path.join(ctx.bot_dir(name), cfg.get("auth_cache", "azalea-auth.json"))
-    if os.path.exists(cache) and not ctx.dry:
+    moved = os.path.exists(cache) and not ctx.dry
+    if moved:
         os.replace(cache, cache + ".old")
     try:
         ms_login(ctx, name)
+    except BaseException:
+        if moved and not os.path.exists(cache):
+            os.replace(cache + ".old", cache)
+            info("Kept the old sign-in.")
+        raise
     finally:
         if was_running:
             systemctl(ctx, "start", "dripleaf-%s" % name)
@@ -1382,8 +1622,9 @@ def finish(ctx):
     info("Add another bot with:            sudo dripleaf-setup --add")
     info("ZenithProxy's files are untouched; copies of its settings are in %s/backups."
          % ctx.opt)
-    info("To go back to ZenithProxy: stop the bot in sudo dripleaf (S), then start")
-    info("ZenithProxy the way you did before.")
+    info("To go back to ZenithProxy: sudo systemctl disable --now dripleaf-NAME")
+    info("(so it doesn't come back after a restart), then start ZenithProxy the way")
+    info("you did before.")
 
 
 def main(argv=None):
@@ -1438,6 +1679,20 @@ def main(argv=None):
         say("")
         say("Stopped. It's safe to run sudo dripleaf-setup again: it continues where it stopped.")
         return 130
+    except Exception:  # a bug: keep the details, show something readable
+        import traceback
+        log = os.path.join(ctx.opt, "logs", "setup-error.log")
+        try:
+            os.makedirs(os.path.dirname(log), exist_ok=True)
+            with open(log, "a") as f:
+                f.write("\n%s\n%s" % (time.ctime(), traceback.format_exc()))
+        except OSError:
+            log = None
+        say("")
+        say(_c("1;31", "Problem: ") + "something unexpected went wrong: %s" % sys.exc_info()[1])
+        say(_c("1", "What to do: ") + "run sudo dripleaf-setup again; it continues where it "
+            "stopped. If it happens again, report it with %s." % (log or "the text above"))
+        return 1
     return 0
 
 
