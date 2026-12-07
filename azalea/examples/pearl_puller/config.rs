@@ -12,6 +12,8 @@ use azalea_attach::{AttachPlugin, ClientAuth, RefreshMode, RefreshSettings};
 use serde::Deserialize;
 use uuid::Uuid;
 
+use crate::webhook::WebhookConfig;
+
 // no Debug: it would print API passwords
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -37,6 +39,8 @@ pub struct Config {
     pub api: ApiConfig,
     /// Attach a vanilla client to the bot (`azalea-attach`). Off unless set.
     pub attach: Option<AttachConfig>,
+    /// URLs to POST events to. None by default.
+    pub webhooks: Vec<WebhookConfig>,
 }
 
 /// Where a vanilla 1.21.4 client can attach to the bot and take it over.
@@ -109,6 +113,7 @@ impl Default for Config {
             chambers_file: "chambers.json".into(),
             api: ApiConfig::default(),
             attach: None,
+            webhooks: Vec::new(),
         }
     }
 }
@@ -135,6 +140,10 @@ impl Config {
                 .plugin()
                 .check()
                 .map_err(|e| eyre::eyre!("attach: {e}"))?;
+        }
+        for (i, hook) in config.webhooks.iter().enumerate() {
+            hook.check()
+                .map_err(|e| eyre::eyre!("webhooks[{i}]: {e}"))?;
         }
         Ok(config)
     }
@@ -180,6 +189,25 @@ mod tests {
         assert_eq!(c.api.users[&Uuid::from_u128(1)], "pw");
         // disabled with no users is fine
         assert!(Config::parse(r#"{"api": {"enabled": false}}"#).is_ok());
+    }
+
+    #[test]
+    fn webhooks_are_checked() {
+        assert!(Config::parse("{}").unwrap().webhooks.is_empty());
+        let c = Config::parse(
+            r#"{"webhooks": [{"url": "https://discord.com/api/webhooks/1/x", "format": "discord",
+                              "events": ["pull_done", "pull_failed"]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(c.webhooks.len(), 1);
+        let e = Config::parse(r#"{"webhooks": [{"url": "http://example.com/"}]}"#)
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("webhooks[0]"), "{e}");
+        assert!(
+            Config::parse(r#"{"webhooks": [{"url": "https://x.test/", "events": ["typo"]}]}"#)
+                .is_err()
+        );
     }
 
     #[test]

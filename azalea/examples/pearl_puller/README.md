@@ -163,6 +163,48 @@ so whisper replies from that time (`busy`, `failed: attached`) are held, at
 most 8, and sent after the detach, one a second. `POST /detach` (any API
 user) disconnects the attached client and gives the bot back.
 
+## Webhooks
+
+With a `webhooks` list the bot POSTs a JSON message to each URL when
+something happens:
+
+```json
+"webhooks": [
+  { "url": "https://discord.com/api/webhooks/...", "format": "discord",
+    "events": ["pull_done", "pull_failed", "attached"] },
+  { "url": "http://127.0.0.1:8096/hook" }
+]
+```
+
+- `url`: `https://`, or `http://` to a loopback address only. Treat a
+  Discord webhook URL as a password; the bot never logs it.
+- `format`: `json` (default) sends the event itself, `discord` sends a
+  Discord message that can't ping anyone (`allowed_mentions` is empty and
+  markdown in names and labels is escaped).
+- `events`: which events to send; empty or missing means all of them.
+
+| Event | Fields |
+|---|---|
+| `connected` | `bot` |
+| `disconnected` | `bot`, `reason` |
+| `pull_queued` | `player`, `uuid`, `place` (1 is next), `via` (`whisper` or `api`) |
+| `pull_done` | `player`, `uuid`, `trapdoor` |
+| `pull_failed` | `player`, `uuid`, `trapdoor`, `reason` (the whispered text) |
+| `chamber_added` | `owner`, `owner_name`, `trapdoor` |
+| `chamber_forgotten` | `owner`, `trapdoor`, `label`, `why` (`forget`, `trapdoor_gone`, `pearl_gone`, `mixed_owners`) |
+| `attached` | `player`, `uuid` |
+| `detached` | |
+
+Every JSON message also has `event` (the name above) and `time` (Unix
+seconds), for example
+`{"event":"pull_done","player":"Notch","uuid":"...","trapdoor":[8,-60,0],"time":1796615074}`.
+A pulled chamber sends `pull_done` only, not `chamber_forgotten` as well.
+
+Sending never holds up the bot. Each URL gets its own queue of 64 events
+(new events are dropped when it's full) and its events go out in order.
+A 429 is retried after its `Retry-After` (at most 30 s), a 5xx or network
+error after 2 s, three tries in all; any other answer is final.
+
 ## Combat hooks
 
 `combat.rs` has a `Combat` trait the bot asks before walking, before each

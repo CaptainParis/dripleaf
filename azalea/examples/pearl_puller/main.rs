@@ -10,6 +10,7 @@ mod detect;
 mod pull;
 mod registry;
 mod request;
+mod webhook;
 
 use std::{
     collections::HashMap,
@@ -38,6 +39,7 @@ use request::{
 use serde_json::{Value, json};
 use tokio::{sync::oneshot, time::Instant};
 use uuid::Uuid;
+use webhook::{Event as Hook, Webhooks};
 
 /// The longest one job may take, walking there and back included.
 const JOB_DEADLINE: Duration = Duration::from_secs(90);
@@ -96,6 +98,7 @@ struct State {
     combat: Arc<dyn Combat>,
     /// The attach listener, if `attach` is configured.
     attach: Option<AttachHandle>,
+    hooks: Webhooks,
 }
 
 impl Default for State {
@@ -106,6 +109,7 @@ impl Default for State {
             server: Default::default(),
             combat: Arc::new(NoCombat),
             attach: None,
+            hooks: Webhooks::default(),
         }
     }
 }
@@ -159,6 +163,7 @@ async fn main() -> AppExit {
     let attach = cfg.attach.as_ref().map(config::AttachConfig::plugin);
     let state = State {
         attach: attach.as_ref().map(azalea_attach::AttachPlugin::handle),
+        hooks: Webhooks::start(&cfg.webhooks),
         cfg: Arc::new(cfg),
         inner: Arc::new(Mutex::new(inner)),
         server: Default::default(),
@@ -174,13 +179,20 @@ async fn main() -> AppExit {
 async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
     match event {
         Event::Init => start_api(&bot, &state),
+        Event::Login => state.hooks.send(Hook::Connected {
+            bot: bot.username(),
+        }),
         Event::Spawn => {
             let mut inner = state.inner.lock();
             if inner.home.is_none() {
                 inner.home = bot.position().ok().map(BlockPos::from);
             }
         }
-        Event::Disconnect(_) => {
+        Event::Disconnect(reason) => {
+            state.hooks.send(Hook::Disconnected {
+                bot: bot.username(),
+                reason: reason.map(|r| r.to_string()),
+            });
             state.server.lock().reset();
             state.inner.lock().tracker.clear();
         }
@@ -251,7 +263,7 @@ fn on_tick(bot: &Client, state: &State) {
         .tracker
         .resolve_owners(tick, |id| player_uuid(bot, id));
     for (id, pearl_uuid) in inner.tracker.take_settled(tick) {
-        settle(bot, &mut inner, id, pearl_uuid);
+        settle(bot, state, &mut inner, id, pearl_uuid);
     }
 
     if tick.is_multiple_of(20) {
@@ -264,6 +276,21 @@ fn on_tick(bot: &Client, state: &State) {
         let owner_online = |u: Uuid| online.contains_key(&u);
         for c in inner.registry.sweep(tick, trapdoor_ok, owner_online) {
             println!("forgot chamber at {} (owner {})", c.trapdoor, c.owner);
+            let why = if c.removed_at.is_some() {
+                // the owner's running pull reports this one itself
+                if inner.running == Some(c.owner) {
+                    continue;
+                }
+                "pearl_gone"
+            } else {
+                "trapdoor_gone"
+            };
+            state.hooks.send(Hook::ChamberForgotten {
+                owner: c.owner,
+                trapdoor: c.trapdoor,
+                label: c.label,
+                why,
+            });
         }
         if let Err(e) = inner.registry.save_if_dirty() {
             eprintln!("couldn't save chambers: {e}");
@@ -274,8 +301,14 @@ fn on_tick(bot: &Client, state: &State) {
     if active != std::mem::replace(&mut inner.was_attached, active) {
         if active {
             println!("a client attached: pulls pause");
+            let who = state.attach.as_ref().and_then(AttachHandle::attached);
+            state.hooks.send(Hook::Attached {
+                player: who.as_ref().map_or_else(String::new, |w| w.name.clone()),
+                uuid: who.map_or(Uuid::nil(), |w| w.uuid),
+            });
         } else {
             println!("the client detached: pulls resume");
+            state.hooks.send(Hook::Detached);
         }
     }
     if let Some(msg) = inner.outbox.release(active, tick) {
@@ -289,7 +322,7 @@ fn on_tick(bot: &Client, state: &State) {
 }
 
 /// A pearl has been around long enough: see if it's parked in a chamber.
-fn settle(bot: &Client, inner: &mut Inner, id: i32, pearl_uuid: Uuid) {
+fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: Uuid) {
     let Some(pos) = bot
         .entity_by_uuid(pearl_uuid)
         .and_then(|e| e.position().ok())
@@ -313,7 +346,7 @@ fn settle(bot: &Client, inner: &mut Inner, id: i32, pearl_uuid: Uuid) {
             let seen_at = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
-            inner.registry.upsert(Chamber {
+            let new = inner.registry.upsert(Chamber {
                 pos,
                 trapdoor,
                 owner,
@@ -322,12 +355,29 @@ fn settle(bot: &Client, inner: &mut Inner, id: i32, pearl_uuid: Uuid) {
                 seen_at,
                 removed_at: None,
             });
+            if new {
+                let owner_name = bot
+                    .tab_list()
+                    .ok()
+                    .and_then(|t| t.get(&owner).map(|p| p.profile.name.clone()));
+                state.hooks.send(Hook::ChamberAdded {
+                    owner,
+                    owner_name,
+                    trapdoor,
+                });
+            }
         }
         None => {
-            if inner.registry.remove_trapdoor(trapdoor).is_some() {
+            if let Some(c) = inner.registry.remove_trapdoor(trapdoor) {
                 println!(
                     "chamber at {trapdoor} has pearls with mixed or unknown owners, ignoring it"
                 );
+                state.hooks.send(Hook::ChamberForgotten {
+                    owner: c.owner,
+                    trapdoor,
+                    label: c.label,
+                    why: "mixed_owners",
+                });
             }
         }
     }
@@ -365,7 +415,15 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
             false => "you don't have a chamber here".to_owned(),
         },
         Command::Forget(label) => match inner.registry.forget(uuid, label.as_deref(), from) {
-            Some(c) => format!("forgot your chamber at {}", c.trapdoor),
+            Some(c) => {
+                state.hooks.send(Hook::ChamberForgotten {
+                    owner: uuid,
+                    trapdoor: c.trapdoor,
+                    label: c.label,
+                    why: "forget",
+                });
+                format!("forgot your chamber at {}", c.trapdoor)
+            }
             None => "I don't know a chamber of yours with that name".to_owned(),
         },
         Command::Pull(label) => {
@@ -381,6 +439,14 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
                     now,
                 )
             });
+            if let Ok(n) = queued {
+                state.hooks.send(Hook::PullQueued {
+                    player: name.clone(),
+                    uuid,
+                    place: n + usize::from(inner.busy),
+                    via: "whisper",
+                });
+            }
             match queued {
                 Ok(1) if !inner.busy => "on my way".to_owned(),
                 Ok(n) => format!("queued, you're number {n}"),
@@ -484,14 +550,21 @@ impl api::Backend for BotApi {
         let place = request_pull(
             &inner.registry,
             &mut inner.queue,
-            (player, name),
+            (player, name.clone()),
             label.as_deref(),
             from,
             std::time::Instant::now(),
         )?;
         let (tx, rx) = oneshot::channel();
         inner.waiters.insert(player, tx);
-        Ok((place + usize::from(inner.busy), rx))
+        let place = place + usize::from(inner.busy);
+        self.state.hooks.send(Hook::PullQueued {
+            player: name,
+            uuid: player,
+            place,
+            via: "api",
+        });
+        Ok((place, rx))
     }
 
     fn detach(&self) -> Option<bool> {
@@ -539,6 +612,19 @@ async fn run_job(bot: Client, state: State, job: Job) {
         let mut inner = state.inner.lock();
         whisper(&bot, &mut inner, attached, &job.player, outcome.message());
         record_outcome(&mut inner.registry, job.trapdoor, outcome);
+        state.hooks.send(match outcome {
+            Outcome::Pulled => Hook::PullDone {
+                player: job.player.clone(),
+                uuid: job.uuid,
+                trapdoor: job.trapdoor,
+            },
+            Outcome::Failed(_) => Hook::PullFailed {
+                player: job.player.clone(),
+                uuid: job.uuid,
+                trapdoor: job.trapdoor,
+                reason: outcome.message().to_owned(),
+            },
+        });
         match outcome {
             Outcome::Pulled => inner.last_failure.remove(&job.uuid),
             Outcome::Failed(_) => inner.last_failure.insert(job.uuid, outcome.message()),

@@ -56,6 +56,8 @@ serde_json.workspace = true
 base64.workspace = true
 # the pearl_puller example's optional attach listener
 azalea-attach = { path = "../azalea-attach" }
+# the pearl_puller example's webhooks
+reqwest = { workspace = true, default-features = false, features = ["json", "rustls"] }
 
 [features]
 default = ["log", "serde", "packet-event", "online-mode", "multi_threaded"]

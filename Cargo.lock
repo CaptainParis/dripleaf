@@ -263,6 +263,7 @@ dependencies = [
  "parking_lot",
  "radix-heap",
  "rand 0.10.3",
+ "reqwest",
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",
