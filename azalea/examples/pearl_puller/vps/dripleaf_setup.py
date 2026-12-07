@@ -25,6 +25,7 @@ import re
 import secrets
 import shlex
 import shutil
+import socket
 import signal
 import subprocess
 import sys
@@ -1253,7 +1254,9 @@ def ensure_program(ctx, args):
 
 # ------------------------------------------------------------------ updates
 
-TOOLS = ("dripleaf_setup.py", "dripleaf_tui.py")
+TOOLS = ("dripleaf_setup.py", "dripleaf_tui.py", "dripleaf_hub.py")
+# not in older releases: missing is fine
+OPTIONAL_TOOLS = ("dripleaf_hub.py",)
 
 
 def tools_url(ctx, ref, name):
@@ -1282,6 +1285,10 @@ def fetch_tools(ctx, args):
             with urllib.request.urlopen(req, timeout=30) as r:
                 data = r.read()
             compile(data, name, "exec")  # a cut-off or broken download is never installed
+        except urllib.error.HTTPError as e:
+            if e.code == 404 and name in OPTIONAL_TOOLS:
+                continue
+            return None
         except (urllib.error.URLError, OSError, ValueError, SyntaxError):
             return None
         try:
@@ -1315,6 +1322,8 @@ def update_tools(ctx, args):
         os.chmod(path + ".new", 0o755)
         os.replace(path + ".new", path)
     good("Updated %s." % ", ".join(sorted(new)))
+    if "dripleaf_hub.py" in new:
+        systemctl(ctx, "try-restart", "dripleaf-hub")
     return "dripleaf_setup.py" in new
 
 
@@ -1382,7 +1391,7 @@ def restart_when_idle(ctx, names, wait_s=600):
                 continue
             pending.remove(n)
             systemctl(ctx, "restart", "dripleaf-%s" % n)
-            good("Restarted %s (new program)." % n)
+            good("Restarted %s." % n)
         if not pending or time.time() > deadline or ctx.dry or ctx.test:
             break
         info("Waiting: %s (%s)..." % (", ".join(pending), "; ".join(
@@ -1394,7 +1403,7 @@ def restart_when_idle(ctx, names, wait_s=600):
         if ask_yes(ctx, "Restart %s anyway?" % ", ".join(held), default=False):
             for n in held:
                 systemctl(ctx, "restart", "dripleaf-%s" % n)
-                good("Restarted %s (new program)." % n)
+                good("Restarted %s." % n)
             held = []
     left = pending + held
     ctx.state["restart_pending"] = left
@@ -1482,7 +1491,7 @@ def install_tools(ctx):
     if ctx.dry:
         return
     os.makedirs(bindir, exist_ok=True)
-    for f in ("dripleaf_setup.py", "dripleaf_tui.py"):
+    for f in TOOLS:
         src, dst = os.path.join(here, f), os.path.join(bindir, f)
         if os.path.exists(src) and os.path.realpath(src) != os.path.realpath(dst):
             shutil.copyfile(src, dst + ".new")
@@ -2198,6 +2207,119 @@ def verify(ctx):
     return not bad
 
 
+# ------------------------------------------------------------------ hub
+
+HUB_PORT = 8098
+PEER_PORT_OFFSET = 100
+
+
+def tailscale_ip(ctx, args):
+    if getattr(args, "tailscale_ip", None):
+        return args.tailscale_ip
+    out = ctx.look(["tailscale", "ip", "-4"]) or ""
+    ts = re.compile(r"100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+")
+    ips = [ip for ip in out.split() if ts.fullmatch(ip)]
+    return ips[0] if ips else None
+
+
+def hub_unit():
+    return """[Unit]
+Description=Dripleaf hub (players' API for every bot)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+User=dripleaf
+Group=dripleaf
+ExecStart=/usr/bin/python3 -I /opt/dripleaf/bin/dripleaf_hub.py /opt/dripleaf/hub.json
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def hub(ctx, args):
+    """--hub: open each bot's peer listener on this VPS's Tailscale address,
+    write hub-peers.json, and (if wanted) run the hub here."""
+    step("Hub (Tailscale)")
+    ip = tailscale_ip(ctx, args)
+    if not ip:
+        raise Stop("Tailscale isn't up on this VPS.",
+                   "install Tailscale (tailscale.com/download), run: sudo tailscale up. "
+                   "Then rerun.")
+    host = slug(socket.gethostname())[:16] or "vps"
+    peers, changed = [], []
+    for name in sorted(ctx.state.get("bots", {})):
+        path = os.path.join(ctx.bot_dir(name), "config.json")
+        cfg = load_json(path)
+        bind = dig(cfg or {}, "api", "bind", default="")
+        if not isinstance(bind, str) or not bind.rsplit(":", 1)[-1].isdigit():
+            note("%s: no API port in config, skipped." % name)
+            continue
+        api = cfg["api"]
+        want = "%s:%d" % (ip, int(bind.rsplit(":", 1)[1]) + PEER_PORT_OFFSET)
+        if api.get("peer_bind") != want or len(api.get("peer_password", "")) < 16:
+            api["peer_bind"] = want
+            if len(api.get("peer_password", "")) < 16:
+                api["peer_password"] = secrets.token_urlsafe(24)
+            if not ctx.dry:
+                write_json(path, cfg, mode=0o600)
+                own(ctx, path)
+            changed.append(name)
+        peers.append({"name": "%s.%s" % (host, name), "url": "http://" + want,
+                      "password": api["peer_password"]})
+    if not peers:
+        raise Stop("no bots on this VPS.", "add one first: sudo dripleaf-setup --add")
+    mine = os.path.join(ctx.opt, "hub-peers.json")
+    if not ctx.dry:
+        write_json(mine, peers, mode=0o600)
+    good("Peers: %s (%d bots). Secret: copy only over SSH." % (mine, len(peers)))
+    if changed:
+        restart_when_idle(ctx, changed)
+    if not ask_yes(ctx, "Run the hub on this VPS?", default=bool(args.peers)):
+        info("On the hub VPS: copy %s there, run sudo dripleaf-setup --hub --peers FILE" % mine)
+        return
+    path = os.path.join(ctx.opt, "hub.json")
+    old = load_json(path, {}) or {}
+    by_name = {p["name"]: p for p in old.get("peers", []) if isinstance(p, dict) and "name" in p}
+    for f in args.peers:
+        extra = load_json(f)
+        if not isinstance(extra, list):
+            raise Stop("%s isn't a hub-peers.json." % f, "copy the file again.")
+        for p in extra:
+            by_name[p.get("name", "")] = p
+    for p in peers:
+        by_name[p["name"]] = p
+    cfg = {"bind": "127.0.0.1:%d" % HUB_PORT,
+           "peers": sorted(by_name.values(), key=lambda p: p["name"])}
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import dripleaf_hub
+    try:
+        dripleaf_hub.check_config(cfg)
+    except ValueError as e:
+        raise Stop("hub config: %s." % e, "fix the peers file, rerun.") from None
+    if ctx.dry:
+        info("(dry run) would write %s with %d bots, start dripleaf-hub"
+             % (path, len(cfg["peers"])))
+        return
+    write_json(path, cfg, mode=0o600)
+    own(ctx, path)
+    write_text(ctx.p("/etc/systemd/system/dripleaf-hub.service"), hub_unit())
+    systemctl(ctx, "daemon-reload")
+    systemctl(ctx, "enable", "dripleaf-hub")
+    systemctl(ctx, "restart", "dripleaf-hub")
+    good("Hub on 127.0.0.1:%d, %d bots." % (HUB_PORT, len(cfg["peers"])))
+    info("Players (HTTPS): sudo tailscale funnel --bg %d" % HUB_PORT)
+    info("Tailnet only:    sudo tailscale serve --bg %d" % HUB_PORT)
+
+
 def finish(ctx):
     if not ctx.dry and "auto_update" not in ctx.state and ctx.state["bots"]:
         say("")
@@ -2213,6 +2335,7 @@ def finish(ctx):
     info("Add bot:   sudo dripleaf-setup --add")
     info("Check:     sudo dripleaf-setup --verify")
     info("Update:    sudo dripleaf-setup --update")
+    info("Hub:       sudo dripleaf-setup --hub")
     info("Backups:   %s/backups (ZenithProxy files untouched)" % ctx.opt)
     info("Undo:      sudo systemctl disable --now dripleaf-NAME, then start ZenithProxy")
 
@@ -2249,6 +2372,11 @@ def main(argv=None):
     ap.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)  # the timer
     ap.add_argument("--check-update", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--tools-updated", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--hub", action="store_true",
+                    help="let a hub use these bots over Tailscale; optionally run the hub")
+    ap.add_argument("--peers", action="append", default=[], metavar="FILE",
+                    help="with --hub: another VPS's hub-peers.json")
+    ap.add_argument("--tailscale-ip", help=argparse.SUPPRESS)  # test mode
     ap.add_argument("--dry-run", action="store_true", help="only show what would happen")
     ap.add_argument("--yes", action="store_true", help="take every suggested answer")
     ap.add_argument("--search", action="append", default=[], metavar="DIR",
@@ -2285,6 +2413,8 @@ def main(argv=None):
             relogin(ctx, slug(args.login))
         elif args.add:
             add_bot(ctx, args)
+        elif args.hub:
+            hub(ctx, args)
         elif args.update:
             update(ctx, args)
         elif args.verify:

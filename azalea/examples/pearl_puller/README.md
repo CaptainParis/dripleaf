@@ -215,7 +215,7 @@ A JSON file, every field optional:
   | `pearls_left` | you have {count} more pearls | `{count}` |
   | `labelled` | your newest chamber is now called {label} | `{label}` |
   | `no_chamber` | you don't have a chamber here | |
-  | `forgot` | forgot your chamber at {pos} | `{pos}` |
+  | `forgot` | forgot your chamber {label} | `{label}` |
   | `unknown_chamber` | I don't know a chamber of yours with that name | |
   | `not_online` | you have to be online | |
   | `busy` | busy | |
@@ -245,9 +245,16 @@ queue and safety rules as a whisper.
 # pull (optionally by label); waits for the result
 curl -u Notch:password -X POST 'http://127.0.0.1:8095/pull?label=base'
 # {"result":"pulled"} or {"result":"failed","reason":"..."}
+# don't wait: 202 {"result":"queued","place":1}, then poll /status
+curl -u Notch:password -X POST 'http://127.0.0.1:8095/pull?label=base&wait=0'
+# armed pull: works while you're offline; the bot waits at the chamber and
+# pulls on the first tick your pearl is back after you join; 120 s
+curl -u Notch:password -X POST 'http://127.0.0.1:8095/arm?label=base'
+# 202 {"result":"armed","place":1}
 curl -u Notch:password http://127.0.0.1:8095/status
-# {"connected":true,"attached":false,"in_queue":false,"queue_len":0,"last_failure":null}
-curl -u Notch:password http://127.0.0.1:8095/chambers   # your chambers only
+# {"connected":true,"attached":false,"in_queue":false,"queue_len":0,"last_failure":null,
+#  "pull":{"kind":"arm","label":"base","state":"ready","reason":null,"expires_in":95,"updated":1796615000}}
+curl -u Notch:password http://127.0.0.1:8095/chambers   # [{"label":"base","seen_at":1796610000}]
 # detach the client attached to the bot (see Attach below)
 curl -u Notch:password -X POST http://127.0.0.1:8095/detach
 # {"result":"detached"}; 409 if nobody is attached, 404 if attach is off
@@ -379,6 +386,48 @@ While nothing is queued or running and nobody is attached, the bot:
 `auto_totem` (on by default) keeps a totem of undying in the offhand
 whenever nobody is attached, also during pulls.
 
+`pull.state`: `queued`, `walking`, `ready` (at the chamber; an armed pull
+waits here), `pulling`, `pulled`, `failed` (`reason`: `owner_offline`,
+`unreachable`, `pearl_missing`, `disconnected`, `flipped`, `no_change`,
+`stuck`, `combat`, `owner_left`, `attached`) or `expired`. At most 2 armed
+pulls queue at once (each can hold the bot 2 minutes).
+
+**Players and peers never get coordinates**: chambers are labels only.
+Only the admin login sees positions.
+
+### Hub (many bots, one endpoint)
+
+`sudo dripleaf-setup --hub` on each VPS (needs Tailscale up): every bot gets
+a second listener, `api.peer_bind`, on the VPS's Tailscale address (100.x,
+config refuses any other) with a random `api.peer_password`. That listener
+takes only the `peer` login, and the `peer` login works nowhere else. It
+writes `/opt/dripleaf/hub-peers.json` (secret: copy over SSH only). On the
+VPS that runs the hub: `sudo dripleaf-setup --hub --peers other-vps.json`.
+The hub (`vps/dripleaf_hub.py`, standard library, `dripleaf-hub.service`)
+listens on 127.0.0.1:8098; give players HTTPS with `sudo tailscale funnel
+--bg 8098`.
+
+Players log in with their Minecraft account, the same check a server does:
+
+```sh
+POST /auth/start  {"name":"Notch"}                 # {"server_id":"<40 hex>"}, 60 s
+# client: Mojang session join with that serverId (the token stays with Mojang)
+POST /auth/finish {"name":"Notch","server_id":...}  # {"token":...,"uuid":...,"expires_in":3600}
+GET  /pearls   Authorization: Bearer TOKEN   # {"pearls":[{bot,server,label,seen_at,online}],"unreachable":0}
+POST /pull     {"bot":"vps1.zenbot","label":"base"}   # 202 {"result":"queued","place":1}
+POST /arm      {"bot":"vps1.zenbot","label":"base"}   # 202 {"result":"armed","place":1,"expires_in":120}
+GET  /status   # {"pulls":[{bot,kind,label,state,reason,expires_in,updated}]}
+```
+
+The hub passes on only these fields (never coordinates), keeps only token
+hashes, logs paths without queries, rate-limits per IP (logins 10/min,
+reads 120/min) and per player (pulls 6/min), and caps connections (32).
+
+Peer API (what the hub calls, `peer` login, peer listener only):
+`GET /info`, `GET /status?player=UUID`, `GET /chambers?player=UUID`,
+`POST /pull?player=UUID&label=L`, `POST /arm?player=UUID&name=NAME&label=L`.
+The whitelist still applies; requests answer at once (202).
+
 ## Webhooks
 
 With a `webhooks` list the bot POSTs a JSON message to each URL when
@@ -398,6 +447,8 @@ something happens:
   Discord message that can't ping anyone (`allowed_mentions` is empty and
   markdown in names and labels is escaped).
 - `events`: which events to send; empty or missing means all of them.
+- `coords`: `true` adds chamber coordinates; off by default (a leaked
+  webhook would leak your stash).
 
 | Event | Fields |
 |---|---|

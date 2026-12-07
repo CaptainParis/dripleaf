@@ -43,7 +43,7 @@ MESSAGES = [
     ("pearls_left", "you have {count} more pearls"),
     ("labelled", "your newest chamber is now called {label}"),
     ("no_chamber", "you don't have a chamber here"),
-    ("forgot", "forgot your chamber at {pos}"),
+    ("forgot", "forgot your chamber {label}"),
     ("unknown_chamber", "I don't know a chamber of yours with that name"),
     ("not_online", "you have to be online"),
     ("busy", "busy"),
@@ -63,6 +63,7 @@ MESSAGES = [
     ("reasons.combat", "had to stop because of a fight"),
     ("reasons.owner_left", "you left the server"),
     ("reasons.attached", "attached"),
+    ("reasons.expired", "you didn't join in time"),
 ]
 
 
@@ -729,6 +730,8 @@ def info_rows(bot, reveal):
         ("login", "admin / %s" % (api.get("admin_password") if reveal else
                                         "******** (p = show)")
          if api.get("admin_password") else "none", None),
+        ("hub", "peer on %s" % api["peer_bind"] if api.get("peer_bind") else
+         "off (sudo dripleaf-setup --hub)", None),
         ("attach", "%s  (%s)" % (att.get("bind"), ", ".join(att.get("allow") or []) or
                                  "nobody allowed") if att else "off", None),
         ("home", " ".join(map(str, cfg.get("home") or [])) or "where it logs in", None),

@@ -70,6 +70,13 @@ for f in dripleaf_setup.py dripleaf_tui.py; do
   chmod 755 "$BIN/$f.new"
   mv -f "$BIN/$f.new" "$BIN/$f"
 done
+# the hub is newer than some releases: optional
+if fetch "$BASE/dripleaf_hub.py" "$BIN/dripleaf_hub.py.new"; then
+  chmod 755 "$BIN/dripleaf_hub.py.new"
+  mv -f "$BIN/dripleaf_hub.py.new" "$BIN/dripleaf_hub.py"
+else
+  rm -f "$BIN/dripleaf_hub.py.new"
+fi
 
 # keep reading answers from the keyboard even though this script came from a pipe
 if (exec </dev/tty) 2>/dev/null; then
