@@ -10,7 +10,6 @@ set -eu
 
 REPO=${DRIPLEAF_REPO:-CaptainParis/dripleaf}
 REF=${DRIPLEAF_REF:-main}
-BASE="https://raw.githubusercontent.com/$REPO/$REF/azalea/examples/pearl_puller/vps"
 BIN=/opt/dripleaf/bin
 
 say() { printf '%s\n' "$*"; }
@@ -43,6 +42,26 @@ fetch() {
   else python3 -c 'import sys,urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' "$1" "$2"
   fi
 }
+
+# From main, take the setup from the newest pearl-puller-v* release (the
+# same one the program comes from); from any other branch, from that branch.
+FROM=$REF
+if [ "$REF" = main ]; then
+  TAG=$(python3 - "$REPO" <<'EOF' 2>/dev/null || true
+import json, re, sys, urllib.request
+req = urllib.request.Request("https://api.github.com/repos/%s/releases?per_page=100" % sys.argv[1],
+                             headers={"User-Agent": "dripleaf-install"})
+tags = [r["tag_name"] for r in json.load(urllib.request.urlopen(req, timeout=30))
+        if not r.get("draft") and not r.get("prerelease")
+        and r.get("tag_name", "").startswith("pearl-puller-v")]
+key = lambda t: [int(x) if x.isdigit() else -1 for x in re.split(r"[.\-+]", t[14:])]
+print(max(tags, key=key) if tags else "")
+EOF
+)
+  [ -n "$TAG" ] && FROM=$TAG
+fi
+BASE="https://raw.githubusercontent.com/$REPO/$FROM/azalea/examples/pearl_puller/vps"
+say "Getting the setup program from $REPO ($FROM)..."
 
 mkdir -p "$BIN"
 for f in dripleaf_setup.py dripleaf_tui.py; do

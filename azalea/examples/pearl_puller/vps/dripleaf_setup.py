@@ -797,23 +797,55 @@ def check_config(ctx, folder):
     return True
 
 
+class NoAnswer(Exception):
+    """GitHub couldn't be asked (no connection, rate limit, a cut-off
+    download). Updates keep what's installed and try again next time."""
+
+
+def version_key(tag):
+    """pearl-puller-v0.10.2 sorts after pearl-puller-v0.9.0."""
+    return tuple(int(x) if x.isdigit() else -1
+                 for x in re.split(r"[.\-+]", tag[len("pearl-puller-v"):]))
+
+
 def latest_tag(ctx):
     """The newest pearl puller release (tags pearl-puller-v*; the repository
-    may have other releases too)."""
-    url = "https://api.github.com/repos/%s/releases?per_page=50" % ctx.repo
+    may have other releases too), or None if there's none. Drafts (a release
+    still being built) and prereleases don't count. Raises NoAnswer."""
+    url = "https://api.github.com/repos/%s/releases?per_page=100" % ctx.repo
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "dripleaf-setup",
                                                    "Accept": "application/vnd.github+json"})
         with urllib.request.urlopen(req, timeout=30) as r:
             releases = json.loads(r.read().decode())
-    except (urllib.error.URLError, OSError, ValueError):
-        return None
-    for rel in releases if isinstance(releases, list) else []:
-        tag = str(rel.get("tag_name", ""))
-        if tag.startswith("pearl-puller-v") and not rel.get("draft") \
-                and not rel.get("prerelease"):
-            return tag  # newest first
-    return None
+    except urllib.error.HTTPError as e:
+        if e.code == 404:  # no such repository
+            return None
+        raise NoAnswer("GitHub said %s" % e.code) from None
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise NoAnswer(str(e)) from None
+    tags = [str(rel.get("tag_name", "")) for rel in releases if isinstance(rel, dict)
+            and not rel.get("draft") and not rel.get("prerelease")] \
+        if isinstance(releases, list) else []
+    tags = [t for t in tags if t.startswith("pearl-puller-v")]
+    return max(tags, key=version_key) if tags else None
+
+
+def channel(ctx, args):
+    """Where the tools and the program come from: ("release", TAG), the
+    newest pearl puller release, or ("branch", REF) with --from-source, a
+    branch other than main, or a repository without releases. None when
+    GitHub couldn't be asked. Asked once per run."""
+    if getattr(args, "from_source", False) or ctx.ref != "main":
+        return "branch", ctx.ref
+    if not hasattr(ctx, "_channel"):
+        try:
+            tag = latest_tag(ctx) if ctx.network else None
+            ctx._channel = ("release", tag) if tag else \
+                ("branch", ctx.ref) if ctx.network else None
+        except NoAnswer:
+            ctx._channel = None
+    return ctx._channel
 
 
 def program_runs(path):
@@ -832,23 +864,25 @@ def program_runs(path):
 
 
 def download_release(ctx, tag):
-    """The ready-made program from the GitHub release `tag`, or None."""
+    """The ready-made program from the GitHub release `tag`, or None if the
+    release has none for this architecture. Raises NoAnswer."""
     name = "pearl_puller-%s-linux.tar.gz" % arch()
-    if not tag:
-        return None
     url = "https://github.com/%s/releases/download/%s/%s" % (ctx.repo, tag, name)
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "dripleaf-setup"})
-        with urllib.request.urlopen(req, timeout=60) as r:
+        with urllib.request.urlopen(req, timeout=120) as r:
             data = r.read()
         req = urllib.request.Request(url + ".sha256", headers={"User-Agent": "dripleaf-setup"})
         with urllib.request.urlopen(req, timeout=30) as r:
             want = r.read().decode().split()[0].lower()
-    except (urllib.error.URLError, OSError, IndexError):
-        return None
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise NoAnswer("GitHub said %s" % e.code) from None
+    except (urllib.error.URLError, OSError, IndexError) as e:
+        raise NoAnswer(str(e)) from None
     if hashlib.sha256(data).hexdigest() != want:
-        note("The download didn't match its checksum; building it here instead.")
-        return None
+        raise NoAnswer("the download didn't match its checksum")
     tmp = tempfile.mkdtemp(dir=ctx.opt)
     archive = os.path.join(tmp, name)
     with open(archive, "wb") as f:
@@ -905,7 +939,7 @@ def install_build_tools(ctx):
                        "manager works, then run sudo dripleaf-setup again.")
 
 
-def build_from_source(ctx):
+def build_from_source(ctx, ref):
     """rustup + cargo build, all inside /opt/dripleaf. Returns the program."""
     install_build_tools(ctx)
     rust = os.path.join(ctx.opt, "rust")
@@ -913,6 +947,9 @@ def build_from_source(ctx):
                CARGO_HOME=os.path.join(rust, "cargo"))
     env.pop("RUSTUP_TOOLCHAIN", None)
     env["PATH"] = os.path.join(rust, "cargo", "bin") + ":" + env.get("PATH", "")
+    # rustup runs its installer from TMPDIR, and many VPSes mount /tmp noexec
+    env["TMPDIR"] = os.path.join(rust, "tmp")
+    os.makedirs(env["TMPDIR"], exist_ok=True)
     logs = os.path.join(ctx.opt, "logs")
     os.makedirs(logs, exist_ok=True)
     log_path = os.path.join(logs, "build.log")
@@ -947,11 +984,11 @@ def build_from_source(ctx):
     url = "https://github.com/%s.git" % ctx.repo
     if os.path.isdir(os.path.join(src, ".git")):
         info("Getting the newest source code...")
-        run(["git", "fetch", "--depth", "1", url, ctx.ref], "downloading the source code", src)
+        run(["git", "fetch", "--depth", "1", url, ref], "downloading the source code", src)
         run(["git", "reset", "--hard", "FETCH_HEAD"], "updating the source code", src)
     else:
         info("Downloading the source code...")
-        run(["git", "clone", "--depth", "1", "--branch", ctx.ref, url, src],
+        run(["git", "clone", "--depth", "1", "--branch", ref, url, src],
             "downloading the source code")
     swap = os.path.join(ctx.opt, "build.swap")
     if os.path.exists(swap):  # left over from a build that was cut off
@@ -1005,12 +1042,11 @@ def newest_program(ctx, args):
     source commit, or a local file. None if it can't be told (no network)."""
     if args.binary:
         return "file:" + file_sha(args.binary)[:16], "local"
-    if not ctx.network:
+    ch = channel(ctx, args)
+    if ch is None:
         return None
-    if not args.from_source:
-        tag = latest_tag(ctx)
-        if tag:
-            return tag, "release"
+    if ch[0] == "release":
+        return ch[1], "release"
     head = git_head(ctx)
     return ("git:" + head[:12], "source") if head else None
 
@@ -1024,56 +1060,77 @@ def ensure_program(ctx, args):
     if have and not args.update and not args.binary:
         good("The pearl puller program is installed (%s)." % ctx.state.get("program", "?"))
         return False
-    newest = newest_program(ctx, args) if (have and args.update) or args.binary else None
-    if have and newest and newest[0] == ctx.state.get("version"):
-        good("The pearl puller program is the newest (%s)." % newest[0])
-        return False
-    if have and args.update and not newest and not args.binary:
-        note("I couldn't check for a newer program (no connection to GitHub); "
+    newest = newest_program(ctx, args)
+    if not have and not newest and ctx.network:
+        raise Stop("I couldn't ask GitHub which pearl puller release is the newest.",
+                   "check that this server can reach github.com (try: curl -I "
+                   "https://api.github.com), wait a few minutes, then run sudo "
+                   "dripleaf-setup again.")
+    if have and not newest:
+        note("I couldn't check for a newer program (no answer from GitHub); "
              "keeping this one.")
+        return False
+    if have and newest[0] == ctx.state.get("version"):
+        good("The pearl puller program is the newest (%s)." % newest[0])
         return False
     step("Installing the pearl puller program" if not have else
          "Updating the pearl puller program (%s to %s)"
-         % (ctx.state.get("version", "?"), newest[0] if newest else "?"))
+         % (ctx.state.get("version", "?"), newest[0]))
     if ctx.dry:
         info("(dry run) would %s" % ("copy " + args.binary if args.binary else
                                       "download it, or build it if there's no download"))
         return False
     os.makedirs(os.path.dirname(target), exist_ok=True)
-    source, label, version = None, None, None
+    source, label, version, tmp = None, None, None, None
+    tag = newest[0] if newest and newest[1] == "release" else None
     if args.binary:
         source, label = os.path.abspath(args.binary), "local file"
         version = "file:" + file_sha(source)[:16]
-    if not source and not args.from_source and ctx.network:
-        tag = newest[0] if newest and newest[1] == "release" else latest_tag(ctx)
-        if tag:
-            info("Downloading the ready-made program %s for %s..." % (tag, arch()))
-        source = download_release(ctx, tag)
-        label, version = ("release %s" % tag, tag) if source else (None, None)
+    elif tag:
+        info("Downloading the ready-made program %s for %s..." % (tag, arch()))
+        try:
+            source = download_release(ctx, tag)
+        except NoAnswer as e:
+            if have:  # try again next time rather than build for an hour
+                note("Downloading %s didn't work (%s); keeping this program." % (tag, e))
+                return False
+            note("Downloading %s didn't work (%s)." % (tag, e))
+        tmp = os.path.dirname(source) if source else None
         problem = program_runs(source) if source else None
         if problem:
             note("The ready-made program doesn't run on this Linux (%s)." % problem)
             source = None
-        if not source:
-            info("There's no ready-made download for this server; building it here instead.")
+        if source:
+            label, version = "release %s" % tag, tag
+        else:
+            info("There's no ready-made program for this server; building %s here instead."
+                 % tag)
     if not source:
         if ctx.test:
             raise Stop("test mode can't build the program.",
                        "pass --binary PATH with a built pearl_puller.")
-        source, label = build_from_source(ctx), "built from %s@%s" % (ctx.repo, ctx.ref)
-        head = ctx.look(["git", "-C", os.path.join(ctx.opt, "src"), "rev-parse", "HEAD"])
-        version = "git:" + head.strip()[:12] if head else None
-    problem = None if ctx.test else program_runs(source)
-    if problem:
-        raise Stop("the pearl puller program %s doesn't run here (%s)." % (source, problem),
-                   "run sudo dripleaf-setup --update --from-source to build it on this "
-                   "server.")
-    if have and version and version == ctx.state.get("version"):
-        good("The pearl puller program is the newest (%s)." % version)
-        return False
-    shutil.copyfile(source, target + ".new")
-    os.chmod(target + ".new", 0o755)
-    os.replace(target + ".new", target)
+        ref = tag or ctx.ref
+        source, label = build_from_source(ctx, ref), "built from %s@%s" % (ctx.repo, ref)
+        if tag:  # the release's own source, so the next update sees it as current
+            version = tag
+        else:
+            head = ctx.look(["git", "-C", os.path.join(ctx.opt, "src"), "rev-parse", "HEAD"])
+            version = "git:" + head.strip()[:12] if head else None
+    try:
+        problem = None if ctx.test else program_runs(source)
+        if problem:
+            raise Stop("the pearl puller program %s doesn't run here (%s)." % (source, problem),
+                       "run sudo dripleaf-setup --update --from-source to build it on this "
+                       "server.")
+        if have and version and version == ctx.state.get("version"):
+            good("The pearl puller program is the newest (%s)." % version)
+            return False
+        shutil.copyfile(source, target + ".new")
+        os.chmod(target + ".new", 0o755)
+        os.replace(target + ".new", target)
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
     ctx.state["program"] = label
     ctx.state["version"] = version
     ctx.save_state()
@@ -1086,22 +1143,28 @@ def ensure_program(ctx, args):
 TOOLS = ("dripleaf_setup.py", "dripleaf_tui.py")
 
 
-def tools_url(ctx, name):
+def tools_url(ctx, ref, name):
     base = os.environ.get("DRIPLEAF_RAW") or \
         "https://raw.githubusercontent.com/%s/%s/azalea/examples/pearl_puller/vps" % (
-            ctx.repo, ctx.ref)
+            ctx.repo, ref)
     return base.rstrip("/") + "/" + name
 
 
-def fetch_tools(ctx):
-    """The newest dripleaf_setup.py and dripleaf_tui.py: {name: bytes}, only
-    those that differ from the installed ones. None if they can't be got."""
+def fetch_tools(ctx, args):
+    """The newest dripleaf_setup.py and dripleaf_tui.py, from the same
+    release as the program (so the setup never writes config the program
+    doesn't know): {name: bytes}, only those that differ from the installed
+    ones. None if they can't be got."""
     if not ctx.network and not os.environ.get("DRIPLEAF_RAW"):
         return None
+    ch = channel(ctx, args)
+    if ch is None and not os.environ.get("DRIPLEAF_RAW"):
+        return None
+    ref = ch[1] if ch else ctx.ref
     out = {}
     for name in TOOLS:
         try:
-            req = urllib.request.Request(tools_url(ctx, name),
+            req = urllib.request.Request(tools_url(ctx, ref, name),
                                          headers={"User-Agent": "dripleaf-setup"})
             with urllib.request.urlopen(req, timeout=30) as r:
                 data = r.read()
@@ -1118,10 +1181,10 @@ def fetch_tools(ctx):
     return out
 
 
-def update_tools(ctx):
+def update_tools(ctx, args):
     """Replace the setup and the admin screen with their newest versions.
     True if the setup program itself changed (the caller runs it again)."""
-    new = fetch_tools(ctx)
+    new = fetch_tools(ctx, args)
     if new is None:
         note("I couldn't download the newest dripleaf tools; keeping these.")
         return False
@@ -1188,8 +1251,11 @@ def update(ctx, args):
     With --auto (the daily timer) nothing is asked and bots are only
     restarted while they aren't pulling."""
     step("Updating dripleaf")
-    info("From %s (%s)" % (ctx.repo, ctx.ref))
-    if not args.tools_updated and update_tools(ctx):
+    ch = channel(ctx, args)
+    info("From %s, %s" % (ctx.repo, "no answer from GitHub" if ch is None and ctx.network
+                          else "offline (--no-network)" if ch is None else
+                          "release %s" % ch[1] if ch[0] == "release" else "branch %s" % ch[1]))
+    if not args.tools_updated and update_tools(ctx, args):
         info("Running the new setup program...")
         new = os.path.join(ctx.opt, "bin", "dripleaf_setup.py")
         argv = [a for a in (args.argv or []) if a != "--tools-updated"]
@@ -1240,7 +1306,7 @@ def set_auto_update(ctx, on):
 
 def check_update(ctx, args):
     """--check-update: one JSON line for the admin screen, nothing changed."""
-    tools = fetch_tools(ctx)
+    tools = fetch_tools(ctx, args)
     newest = newest_program(ctx, args)
     print(json.dumps({
         "tools": sorted(tools) if tools else [],

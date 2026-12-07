@@ -480,8 +480,13 @@ The program comes from the newest `pearl-puller-v*` GitHub release
 (`pearl_puller-ARCH-linux.tar.gz` with a `.sha256`, built by
 `.github/workflows/pearl-puller-release.yml` on such a tag); it's tried
 once before it's installed, since it needs glibc 2.35 (Ubuntu 22.04, Debian
-12) or newer. Without a release, or on an older system, it installs Rust (rustup, in `/opt/dripleaf/rust`) and builds
-it, with temporary swap space on servers under 4 GB. Everything lives in
+12) or newer. Without a download for this system (an older glibc, another
+architecture), it installs Rust (rustup, in `/opt/dripleaf/rust`) and builds
+that release's source, with temporary swap space on servers under 4 GB.
+`install.sh` takes the setup from the same release, so the setup never
+writes config the program doesn't know. With `--from-source`, or
+`DRIPLEAF_REF` set to a branch other than `main`, everything comes from the
+branch instead, built here. Everything lives in
 `/opt/dripleaf`: `bin/`, `bots/NAME/` (config, chambers, Microsoft token),
 `backups/`, `state.json`.
 
@@ -503,16 +508,18 @@ dripleaf-setup --dry-run --yes     # show everything it would do, change nothing
 
 `sudo dripleaf-setup --update` (or `u`, `u` in `sudo dripleaf`):
 
-1. Downloads the newest `dripleaf_setup.py` and `dripleaf_tui.py` from the
-   repository and branch it was installed from (`--repo`/`--ref` of
-   `install.sh`, kept in `state.json`), checks they're whole Python, and
-   replaces the installed ones. If the setup changed, the new one carries
-   on; if the admin screen changed, it restarts itself.
-2. Replaces the pearl puller program only if a newer one exists: a newer
-   `pearl-puller-v*` release, or else a new commit on the branch (then it's
-   built here). The installed version (release tag, `git:COMMIT` or
-   `file:SHA256`) is in `state.json`.
-3. Restarts the running bots on the new program, each only once it isn't
+1. Finds the newest `pearl-puller-v*` release of the repository it was
+   installed from (`state.json`; drafts and prereleases don't count).
+2. Downloads `dripleaf_setup.py` and `dripleaf_tui.py` from that release's
+   tag, checks they're whole Python, and replaces the installed ones. If
+   the setup changed, the new one carries on; if the admin screen changed,
+   it restarts itself.
+3. Replaces the pearl puller program if that release isn't the one
+   installed (the version, a release tag, `git:COMMIT` or `file:SHA256`, is
+   in `state.json`). A system the download doesn't run on builds the
+   release's source instead. Installed from a branch, it follows the
+   branch's newest commit and builds it.
+4. Restarts the running bots on the new program, each only once it isn't
    pulling, has no one waiting and no one attached (up to 10 minutes; a
    bot still busy is restarted by the next update run).
 
@@ -520,7 +527,9 @@ dripleaf-setup --dry-run --yes     # show everything it would do, change nothing
 `dripleaf-setup --update --auto` once a day (at a random time within two
 hours of midnight, or at boot if a day was missed), asks nothing, and logs
 to `journalctl -u dripleaf-update`. The first setup offers to turn it on.
-Only one setup runs at a time (`/opt/dripleaf/.setup.lock`).
+Only one setup runs at a time (`/opt/dripleaf/.setup.lock`). When GitHub
+doesn't answer or a download fails, an update keeps what's installed and
+tries again next time; it never falls back to building for that.
 
 Going back: `sudo systemctl disable --now dripleaf-NAME` (so the bot doesn't
 start again after a reboot) and start ZenithProxy the way you did before;
