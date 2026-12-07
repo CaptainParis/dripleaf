@@ -7,6 +7,7 @@ mod api;
 mod combat;
 mod config;
 mod detect;
+mod idle;
 mod pull;
 mod registry;
 mod request;
@@ -67,6 +68,8 @@ struct Inner {
     outbox: Outbox,
     /// No restock trip before this (an empty barrel isn't visited each tick).
     next_restock: Option<std::time::Instant>,
+    /// When the arm last swung (anti-AFK).
+    last_swing: Option<std::time::Instant>,
 }
 
 /// Whisper `line` to `player` now, or after the detach if a person is
@@ -322,7 +325,34 @@ fn on_tick(bot: &Client, state: &State) {
         inner.busy = true;
         inner.running = Some(job.uuid);
         tokio::spawn(run_job(bot.clone(), state.clone(), job));
-    } else if !inner.busy && !active && inner.queue.is_empty() && tick.is_multiple_of(20) {
+    } else if !inner.busy && !active && inner.queue.is_empty() {
+        idle_tick(bot, state, &mut inner, tick);
+    }
+    if state.cfg.auto_totem && !active && tick.is_multiple_of(20) {
+        idle::equip_totem(bot);
+    }
+}
+
+/// One tick with nothing queued, running or attached: fight, eat, restock,
+/// look around, keep from being kicked as AFK.
+fn idle_tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
+    let cfg = &state.cfg;
+    if cfg.auto_kill.enabled && idle::attack_nearest(bot, cfg.auto_kill.range) {
+        return;
+    }
+    let now = std::time::Instant::now();
+    if cfg.anti_afk.enabled
+        && inner
+            .last_swing
+            .is_none_or(|t| now >= t + Duration::from_secs(cfg.anti_afk.every_s))
+    {
+        inner.last_swing = Some(now);
+        idle::swing(bot);
+    }
+    if cfg.auto_look.enabled && tick.is_multiple_of(5) {
+        idle::look_at_player(bot, cfg.auto_look.range);
+    }
+    if tick.is_multiple_of(20) {
         let cfg = &state.cfg.supplies;
         let now = std::time::Instant::now();
         if supplies::wants_to_eat(bot, cfg) {
@@ -402,6 +432,20 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
     let Some(trapdoor) = trapdoor else { return };
     inner.tracker.set_trapdoor(id, trapdoor);
     match single_owner(&inner.tracker.owners_at(trapdoor)) {
+        Some(owner) if !under_limit(&inner.registry, owner, trapdoor, state.cfg.pearl_limit) => {
+            println!("{owner} is at the pearl limit: not saving the pearl at {trapdoor}");
+            let name = bot
+                .tab_list()
+                .ok()
+                .and_then(|t| t.get(&owner).map(|p| p.profile.name.clone()));
+            if let Some(name) = name
+                && whitelisted(&state.cfg.whitelist, owner)
+            {
+                let limit = state.cfg.pearl_limit;
+                let text = format!("you have {limit} pearls saved already, that one isn't");
+                whisper(bot, inner, attach_active(bot, state), &name, &text);
+            }
+        }
         Some(owner) => {
             let seen_at = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -515,9 +559,17 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
                     via: "whisper",
                 });
             }
+            // after this pull: the owner's other chambers
+            let left = inner
+                .registry
+                .chambers
+                .iter()
+                .filter(|c| c.owner == uuid)
+                .count();
+            let left = pearls_left(left.saturating_sub(1));
             match queued {
-                Ok(1) if !inner.busy => "on my way".to_owned(),
-                Ok(n) => format!("queued, you're number {n}"),
+                Ok(1) if !inner.busy => format!("on my way, {left}"),
+                Ok(n) => format!("queued, you're number {n}, {left}"),
                 Err(refusal) => refusal.to_string(),
             }
         }
@@ -527,6 +579,22 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
     if let Some(text) = inner.replies.reply(uuid, now).text(&answer) {
         whisper(bot, &mut inner, attach_active(bot, state), &name, &text);
     }
+}
+
+/// The end of a reply to `pull`, as ShaysBot words it.
+fn pearls_left(n: usize) -> String {
+    match n {
+        0 => "this was your last pearl!".to_owned(),
+        1 => "you have one more pearl".to_owned(),
+        n => format!("you have {n} more pearls"),
+    }
+}
+
+/// Whether `owner` may save a pearl at `trapdoor`: always where they have
+/// one already, else only under `limit` chambers (0 is no limit).
+fn under_limit(registry: &Registry, owner: Uuid, trapdoor: BlockPos, limit: usize) -> bool {
+    let mine = registry.chambers.iter().filter(|c| c.owner == owner);
+    limit == 0 || mine.clone().any(|c| c.trapdoor == trapdoor) || mine.count() < limit
 }
 
 /// Pulled means the server removed the pearl next to us and its owner
@@ -814,6 +882,42 @@ mod tests {
         record_outcome(&mut registry, trapdoor, outcome);
         registry.sweep(100, |_| Some(true), |_| owner_stays);
         (outcome, registry.chambers.len())
+    }
+
+    #[test]
+    fn replies_count_the_pearls_left() {
+        assert_eq!(pearls_left(0), "this was your last pearl!");
+        assert_eq!(pearls_left(1), "you have one more pearl");
+        assert_eq!(pearls_left(4), "you have 4 more pearls");
+    }
+
+    #[test]
+    fn pearl_limit_counts_other_chambers_only() {
+        let owner = Uuid::from_u128(1);
+        let mut registry = Registry::default();
+        for x in 0..2 {
+            registry.upsert(Chamber {
+                pos: BlockPos::new(x, 64, 0),
+                trapdoor: BlockPos::new(x, 65, 0),
+                owner,
+                pearl_uuid: Uuid::from_u128(100 + x as u128),
+                label: None,
+                seen_at: 0,
+                removed_at: None,
+            });
+        }
+        let new = BlockPos::new(9, 65, 0);
+        assert!(!under_limit(&registry, owner, new, 2), "a third chamber");
+        assert!(
+            under_limit(&registry, owner, BlockPos::new(1, 65, 0), 2),
+            "a new pearl in one of theirs"
+        );
+        assert!(under_limit(&registry, owner, new, 3));
+        assert!(under_limit(&registry, owner, new, 0), "0 is no limit");
+        assert!(
+            under_limit(&registry, Uuid::from_u128(2), new, 2),
+            "someone else"
+        );
     }
 
     #[test]

@@ -12,7 +12,9 @@ cargo run --example pearl_puller -- config.json
 Whisper the bot (`/msg`); it ignores public chat, where nickname plugins
 can make anyone look like anyone:
 
-- `pull` pulls your nearest chamber.
+- `pull` pulls your nearest chamber (`pearl`, `tp`, `teleport`, `warp` and
+  `home` work too, as in ShaysBot). The bot answers `on my way, you have 2
+  more pearls` (or `this was your last pearl!`).
 - `pull <label>` pulls your nearest chamber with that label.
 - `label <name>` names your newest chamber.
 - `forget [label]` drops your nearest chamber (with that label).
@@ -81,6 +83,11 @@ A JSON file, every field optional:
   "chambers_file": "chambers.json",
   "saved_message": "your pearl is saved",
   "drop_pearls": 1,
+  "pearl_limit": 10,
+  "anti_afk": { "enabled": true, "every_s": 60 },
+  "auto_look": { "enabled": true, "range": 12.0 },
+  "auto_totem": true,
+  "auto_kill": { "enabled": false, "range": 3.5 },
   "supplies": {
     "barrel": [104, 64, -20],
     "keep_pearls": 16,
@@ -112,6 +119,10 @@ A JSON file, every field optional:
 - `drop_pearls`: pearls the bot drops to you after a pull, so you can
   stash a new one right away; 0 drops none.
 - `supplies`: see [Supplies](#supplies).
+- `pearl_limit`: chambers one player may have (0 is no limit). A pearl
+  past the limit isn't saved and its owner is told so.
+- `anti_afk`, `auto_look`, `auto_totem`, `auto_kill`: see
+  [Between pulls](#between-pulls).
 - `verify_ticks`: server ticks to wait for the pearl once the trapdoor
   flipped. Time is counted from the server's time updates, not the bot's
   clock. After 30 seconds the bot gives up and tells you it's stuck.
@@ -200,6 +211,21 @@ idle:
 Restocking and eating only happen while no pull is queued or running and
 nobody is attached; an attach stops a trip where it is. Without a barrel
 the bot still drops and eats what it carries.
+
+## Between pulls
+
+While nothing is queued or running and nobody is attached, the bot:
+
+- `anti_afk`: swings its arm every `every_s` seconds so the server doesn't
+  kick it for being AFK;
+- `auto_look`: looks at the nearest player within `range` blocks;
+- `auto_kill` (off by default): attacks the nearest hostile mob within
+  `range` blocks with its best sword or axe (moved to the first hotbar slot
+  if it's in the main inventory). Endermen and zombified piglins are never
+  attacked.
+
+`auto_totem` (on by default) keeps a totem of undying in the offhand
+whenever nobody is attached, also during pulls.
 
 ## Webhooks
 

@@ -12,7 +12,11 @@ use azalea_attach::{AttachPlugin, ClientAuth, RefreshMode, RefreshSettings};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::{supplies::SuppliesConfig, webhook::WebhookConfig};
+use crate::{
+    idle::{AntiAfk, AutoKill, AutoLook},
+    supplies::SuppliesConfig,
+    webhook::WebhookConfig,
+};
 
 // no Debug: it would print API passwords
 #[derive(Deserialize)]
@@ -49,6 +53,17 @@ pub struct Config {
     pub drop_pearls: u32,
     /// Pearls and food: a barrel to restock from, and when to eat.
     pub supplies: SuppliesConfig,
+    /// Chambers one player may have. 0 is no limit.
+    pub pearl_limit: usize,
+    /// Swing the arm now and then while idle, so the server doesn't kick
+    /// the bot for being AFK.
+    pub anti_afk: AntiAfk,
+    /// Look at the nearest player while idle.
+    pub auto_look: AutoLook,
+    /// Keep a totem of undying in the offhand.
+    pub auto_totem: bool,
+    /// Attack hostile mobs in reach while idle.
+    pub auto_kill: AutoKill,
 }
 
 /// Where a vanilla 1.21.4 client can attach to the bot and take it over.
@@ -125,6 +140,11 @@ impl Default for Config {
             saved_message: "your pearl is saved".to_owned(),
             drop_pearls: 1,
             supplies: SuppliesConfig::default(),
+            pearl_limit: 10,
+            anti_afk: AntiAfk::default(),
+            auto_look: AutoLook::default(),
+            auto_totem: true,
+            auto_kill: AutoKill::default(),
         }
     }
 }
@@ -218,6 +238,15 @@ mod tests {
         assert_eq!(c.supplies.barrel, Some(BlockPos::new(5, -49, 3)));
         assert_eq!((c.supplies.keep_pearls, c.supplies.eat_below), (8, 0));
         assert!(Config::parse(r#"{"supplies": {"barell": [0, 0, 0]}}"#).is_err());
+        let c = Config::parse(
+            r#"{"pearl_limit": 3, "anti_afk": {"every_s": 30}, "auto_look": {"enabled": false},
+                "auto_totem": false, "auto_kill": {"enabled": true, "range": 3.0}}"#,
+        )
+        .unwrap();
+        assert_eq!(c.pearl_limit, 3);
+        assert_eq!(c.anti_afk.every_s, 30);
+        assert!(c.anti_afk.enabled && !c.auto_look.enabled && !c.auto_totem);
+        assert!(c.auto_kill.enabled);
     }
 
     #[test]

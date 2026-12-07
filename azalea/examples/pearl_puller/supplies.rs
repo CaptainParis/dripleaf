@@ -115,7 +115,7 @@ pub fn plan_take(
 
 /// The bot's inventory, as the player inventory menu's slots (also while a
 /// container is open, when `Client::menu` is the container's).
-fn inventory(bot: &Client) -> Vec<ItemStack> {
+pub fn inventory(bot: &Client) -> Vec<ItemStack> {
     bot.component::<Inventory>()
         .map(|inv| inv.inventory_menu.slots())
         .unwrap_or_default()

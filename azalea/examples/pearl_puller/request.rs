@@ -29,7 +29,8 @@ pub fn parse(content: &str) -> Option<Command> {
         return None;
     }
     match cmd.as_str() {
-        "pull" => Some(Command::Pull(arg)),
+        // ShaysBot's names for it too
+        "pull" | "pearl" | "tp" | "teleport" | "warp" | "home" => Some(Command::Pull(arg)),
         "label" => arg.map(Command::Label),
         "forget" => Some(Command::Forget(arg)),
         _ => None,
@@ -348,6 +349,10 @@ mod tests {
             Some(Command::Pull(Some("base".into())))
         );
         assert_eq!(parse("label home"), Some(Command::Label("home".into())));
+        for alias in ["pearl", "tp", "teleport", "warp", "home"] {
+            assert_eq!(parse(alias), Some(Command::Pull(None)), "{alias}");
+        }
+        assert_eq!(parse("tp base"), Some(Command::Pull(Some("base".into()))));
         assert_eq!(parse("label"), None);
         assert_eq!(parse("forget"), Some(Command::Forget(None)));
         assert_eq!(
