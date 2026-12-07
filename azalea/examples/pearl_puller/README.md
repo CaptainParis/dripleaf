@@ -31,7 +31,9 @@ queues the rest.
 1. Build a normal stasis chamber: a water (or bubble) column that holds a
    thrown pearl, with a wooden or copper trapdoor in the same column within
    5 blocks of where the pearl floats. Iron trapdoors are ignored, the bot
-   can't open them by hand.
+   can't open them by hand. With two trapdoors in the column (an open one
+   on top that pearls drop through and a waterlogged one in the water where
+   the pearl floats), the bot flips the waterlogged one.
 2. Stand where the bot can see you and throw your pearl into it. The bot
    reads who threw it from the spawn packet; it never guesses the owner from
    who is standing nearby. If it can't see the thrower within about 2

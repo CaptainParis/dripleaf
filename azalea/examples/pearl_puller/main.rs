@@ -20,6 +20,7 @@ use std::{
 
 use azalea::{
     BlockPos,
+    block::properties::Waterlogged,
     client_chat::ChatPacket,
     core::entity_id::MinecraftEntityId,
     prelude::*,
@@ -334,9 +335,9 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
     let trapdoor = {
         let world = world.read();
         find_trapdoor(pos, |p| {
-            world
-                .get_block_state(p)
-                .is_some_and(|s| is_pull_trapdoor(BlockKind::from(s)))
+            let s = world.get_block_state(p)?;
+            is_pull_trapdoor(BlockKind::from(s))
+                .then(|| s.property::<Waterlogged>().unwrap_or_default())
         })
     };
     let Some(trapdoor) = trapdoor else { return };

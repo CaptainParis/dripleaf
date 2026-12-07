@@ -84,6 +84,12 @@ impl Registry {
     /// owner keeps its label. Only real changes mark the file dirty. True if
     /// the chamber is new or has a new owner.
     pub fn upsert(&mut self, mut c: Chamber) -> bool {
+        // the same pearl saved under another trapdoor (the chamber got a
+        // second trapdoor since) is this chamber now
+        let before = self.chambers.len();
+        self.chambers
+            .retain(|old| old.pearl_uuid != c.pearl_uuid || old.trapdoor == c.trapdoor);
+        self.dirty |= self.chambers.len() != before;
         match self
             .chambers
             .iter_mut()
@@ -255,6 +261,18 @@ mod tests {
         assert_eq!(loaded.chambers, r.chambers);
         assert_eq!(fs::metadata(&r.path).unwrap().modified().unwrap(), written);
         assert!(!r.path.with_extension("json.tmp").exists());
+    }
+
+    #[test]
+    fn same_pearl_at_another_trapdoor_moves_the_chamber() {
+        let mut r = registry("moved");
+        r.upsert(chamber(0, 1, 100));
+        r.save_if_dirty().unwrap();
+        let mut moved = chamber(0, 1, 100);
+        moved.trapdoor = moved.trapdoor.down(1);
+        r.upsert(moved.clone());
+        assert_eq!(r.chambers, [moved]);
+        assert!(r.dirty);
     }
 
     #[test]

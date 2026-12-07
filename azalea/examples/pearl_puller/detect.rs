@@ -139,13 +139,27 @@ pub fn is_pull_trapdoor(kind: BlockKind) -> bool {
     kind != BlockKind::IronTrapdoor && TRAPDOORS.contains(&kind)
 }
 
-/// The nearest pullable trapdoor in the pearl's column, within
-/// [`COLUMN_RANGE`] blocks up or down.
-pub fn find_trapdoor(pearl: BlockPos, is_trapdoor: impl Fn(BlockPos) -> bool) -> Option<BlockPos> {
-    (0..=COLUMN_RANGE)
+/// The trapdoor to flip for the pearl: in its column, within
+/// [`COLUMN_RANGE`] blocks up or down. `trapdoor(pos)` is `None` for no
+/// pullable trapdoor, else whether it's waterlogged.
+///
+/// A chamber with two trapdoors has an open one on top that pearls drop
+/// through and a waterlogged one in the water, which is the one that pulls,
+/// so the nearest waterlogged trapdoor wins; without one, the nearest.
+pub fn find_trapdoor(
+    pearl: BlockPos,
+    trapdoor: impl Fn(BlockPos) -> Option<bool>,
+) -> Option<BlockPos> {
+    let found: Vec<(BlockPos, bool)> = (0..=COLUMN_RANGE)
         .flat_map(|d| if d == 0 { vec![0] } else { vec![d, -d] })
         .map(|dy| pearl.up(dy))
-        .find(|&pos| is_trapdoor(pos))
+        .filter_map(|pos| Some((pos, trapdoor(pos)?)))
+        .collect();
+    found
+        .iter()
+        .find(|(_, waterlogged)| *waterlogged)
+        .or(found.first())
+        .map(|(pos, _)| *pos)
 }
 
 /// The trapdoor's owner, if every pearl at it has the same known owner.
@@ -239,17 +253,40 @@ mod tests {
     #[test]
     fn finds_nearest_trapdoor_in_column() {
         let pearl = BlockPos::new(0, 64, 0);
-        let found = find_trapdoor(pearl, |p| {
-            p == BlockPos::new(0, 66, 0) || p == BlockPos::new(0, 61, 0)
-        });
-        assert_eq!(found, Some(BlockPos::new(0, 66, 0)));
+        let dry = |ys: &'static [i32]| {
+            move |p: BlockPos| (p.x == 0 && ys.contains(&p.y)).then_some(false)
+        };
         assert_eq!(
-            find_trapdoor(pearl, |p| p.y == 59),
+            find_trapdoor(pearl, dry(&[66, 61])),
+            Some(BlockPos::new(0, 66, 0))
+        );
+        assert_eq!(
+            find_trapdoor(pearl, dry(&[59])),
             Some(BlockPos::new(0, 59, 0))
         );
-        assert_eq!(find_trapdoor(pearl, |p| p.y == 58), None);
+        assert_eq!(find_trapdoor(pearl, dry(&[58])), None);
         // only the same column counts
-        assert_eq!(find_trapdoor(pearl, |p| p.x == 1), None);
+        assert_eq!(find_trapdoor(pearl, |p| (p.x == 1).then_some(true)), None);
+    }
+
+    /// An open trapdoor on top to drop pearls through and a waterlogged one
+    /// in the water below it: the waterlogged one pulls, even when the
+    /// pearl bobs nearer the top one.
+    #[test]
+    fn waterlogged_trapdoor_beats_a_nearer_dry_one() {
+        let two = |p: BlockPos| match p.y {
+            -49 => Some(false),
+            -50 => Some(true),
+            _ => None,
+        };
+        for y in [-51, -50, -49, -48] {
+            let pearl = BlockPos::new(8, y, 0);
+            assert_eq!(
+                find_trapdoor(pearl, two),
+                Some(BlockPos::new(8, -50, 0)),
+                "pearl at {y}"
+            );
+        }
     }
 
     #[test]
