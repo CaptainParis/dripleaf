@@ -472,9 +472,33 @@ ZenithProxy that's running again after the move is offered to be stopped.
 sudo dripleaf-setup                # find ZenithProxy bots and move them
 sudo dripleaf-setup --add          # a new bot, from a few questions
 sudo dripleaf-setup --login NAME   # sign a bot in to Microsoft again
-sudo dripleaf-setup --update       # the newest program (asks to restart bots)
+sudo dripleaf-setup --update       # the newest dripleaf and program (see Updates)
+sudo dripleaf-setup --auto-update on   # update by itself once a day (off: stop)
 dripleaf-setup --dry-run --yes     # show everything it would do, change nothing
 ```
+
+### Updates
+
+`sudo dripleaf-setup --update` (or `u`, `u` in `sudo dripleaf`):
+
+1. Downloads the newest `dripleaf_setup.py` and `dripleaf_tui.py` from the
+   repository and branch it was installed from (`--repo`/`--ref` of
+   `install.sh`, kept in `state.json`), checks they're whole Python, and
+   replaces the installed ones. If the setup changed, the new one carries
+   on; if the admin screen changed, it restarts itself.
+2. Replaces the pearl puller program only if a newer one exists: a newer
+   `pearl-puller-v*` release, or else a new commit on the branch (then it's
+   built here). The installed version (release tag, `git:COMMIT` or
+   `file:SHA256`) is in `state.json`.
+3. Restarts the running bots on the new program, each only once it isn't
+   pulling, has no one waiting and no one attached (up to 10 minutes; a
+   bot still busy is restarted by the next update run).
+
+`--auto-update on` adds `dripleaf-update.timer`, which runs
+`dripleaf-setup --update --auto` once a day (at a random time within two
+hours of midnight, or at boot if a day was missed), asks nothing, and logs
+to `journalctl -u dripleaf-update`. The first setup offers to turn it on.
+Only one setup runs at a time (`/opt/dripleaf/.setup.lock`).
 
 Going back: `sudo systemctl disable --now dripleaf-NAME` (so the bot doesn't
 start again after a reboot) and start ZenithProxy the way you did before;
@@ -512,7 +536,7 @@ python3 vps/dripleaf_setup.py --root /tmp/fakevps --yes --no-network --binary pa
  > zenbot         ● online      0     1     16    16  pulled Alice 2m ago
    testworld      ● online      0     0      -     -  no pulls yet (limited view)
 ──────────────────────────────────────────────────────────────────────
- s start  x stop  r restart  l logs  e edit  t texts  m sign in  a add bot  q quit
+ s start  x stop  r restart  l logs  e edit  t texts  m sign in  a add bot  u update  q quit
 ```
 
 `sudo dripleaf` shows every bot in `/opt/dripleaf/bots`, refreshed every 2
@@ -529,7 +553,10 @@ Ctrl+C goes back); `e` its config in your editor (`$EDITOR`, else nano),
 checked with `pearl_puller --check` before it's saved, then it offers a
 restart; `t` everything the bot says (`chat.messages`), one line at a
 time (Enter alone keeps a line, `off` turns it off, `d` puts the default
-back); `m` Microsoft sign-in; `a` add a bot; `q` quit.
+back); `m` Microsoft sign-in; `a` add a bot; `u` update (then `u` to
+update now, or `a` to turn the daily automatic update on or off); `q` quit.
+The top line says `update: ... (u)` when something newer is out (checked
+when the screen opens) or `auto-update on`.
 
 Narrower than 72 columns, each bot takes two lines (`q0 c1 p16 f16`) and the
 keys wrap, so it fits a phone in Termux (40 columns). `dripleaf --once`

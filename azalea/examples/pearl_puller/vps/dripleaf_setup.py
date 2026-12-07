@@ -8,7 +8,8 @@ and never deletes anything of ZenithProxy's.
     sudo dripleaf-setup              find ZenithProxy bots and move them over
     sudo dripleaf-setup --add        add a new bot
     sudo dripleaf-setup --login NAME sign a bot in to Microsoft again
-    sudo dripleaf-setup --update     get the newest pearl puller program
+    sudo dripleaf-setup --update     the newest dripleaf and pearl puller program
+    sudo dripleaf-setup --auto-update on|off   do that by itself once a day
     dripleaf-setup --dry-run         only show what would happen
 
 Python 3.8+, standard library only.
@@ -104,14 +105,17 @@ class Ctx:
     def __init__(self, args):
         self.root = os.path.abspath(args.root) if args.root else ""
         self.dry = args.dry_run
-        self.yes = args.yes
+        self.auto = getattr(args, "auto", False)
+        self.yes = args.yes or self.auto
         self.network = not args.no_network
         self.search = [os.path.realpath(d) for d in args.search]
-        self.repo = args.repo
-        self.ref = args.ref
         self.opt = self.p("/opt/dripleaf")
         self.state_file = os.path.join(self.opt, "state.json")
         self.state = load_json(self.state_file, {"bots": {}, "zenith": {}})
+        # where updates come from: as given, else as installed, else the default
+        self.repo = args.repo or self.state.get("repo") or \
+            os.environ.get("DRIPLEAF_REPO", "CaptainParis/dripleaf")
+        self.ref = args.ref or self.state.get("ref") or os.environ.get("DRIPLEAF_REF", "main")
         self.self_pids = ancestors(os.getpid())
 
     def p(self, path):
@@ -827,10 +831,9 @@ def program_runs(path):
     return None
 
 
-def download_release(ctx):
-    """The ready-made program from the GitHub release, or None."""
+def download_release(ctx, tag):
+    """The ready-made program from the GitHub release `tag`, or None."""
     name = "pearl_puller-%s-linux.tar.gz" % arch()
-    tag = latest_tag(ctx)
     if not tag:
         return None
     url = "https://github.com/%s/releases/download/%s/%s" % (ctx.repo, tag, name)
@@ -982,26 +985,71 @@ def build_from_source(ctx):
     return os.path.join(ctx.opt, "build", "release", "examples", "pearl_puller")
 
 
+def file_sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def git_head(ctx):
+    """The commit the source branch is at now, or None."""
+    out = ctx.look(["git", "ls-remote", "https://github.com/%s.git" % ctx.repo, ctx.ref]) \
+        if ctx.network else None
+    return out.split()[0] if out and out.split() else None
+
+
+def newest_program(ctx, args):
+    """(version, how) of the newest program available: a release tag, a
+    source commit, or a local file. None if it can't be told (no network)."""
+    if args.binary:
+        return "file:" + file_sha(args.binary)[:16], "local"
+    if not ctx.network:
+        return None
+    if not args.from_source:
+        tag = latest_tag(ctx)
+        if tag:
+            return tag, "release"
+    head = git_head(ctx)
+    return ("git:" + head[:12], "source") if head else None
+
+
 def ensure_program(ctx, args):
-    """Put the pearl puller program in /opt/dripleaf/bin. True if it changed."""
+    """Put the pearl puller program in /opt/dripleaf/bin. True if it changed.
+    Without --update an installed program is kept; with it, it's replaced
+    only by a newer one."""
     target = binary(ctx)
     have = os.path.exists(target)
     if have and not args.update and not args.binary:
         good("The pearl puller program is installed (%s)." % ctx.state.get("program", "?"))
         return False
-    step("Installing the pearl puller program")
+    newest = newest_program(ctx, args) if (have and args.update) or args.binary else None
+    if have and newest and newest[0] == ctx.state.get("version"):
+        good("The pearl puller program is the newest (%s)." % newest[0])
+        return False
+    if have and args.update and not newest and not args.binary:
+        note("I couldn't check for a newer program (no connection to GitHub); "
+             "keeping this one.")
+        return False
+    step("Installing the pearl puller program" if not have else
+         "Updating the pearl puller program (%s to %s)"
+         % (ctx.state.get("version", "?"), newest[0] if newest else "?"))
     if ctx.dry:
         info("(dry run) would %s" % ("copy " + args.binary if args.binary else
                                       "download it, or build it if there's no download"))
         return False
     os.makedirs(os.path.dirname(target), exist_ok=True)
-    source, label = None, None
+    source, label, version = None, None, None
     if args.binary:
         source, label = os.path.abspath(args.binary), "local file"
+        version = "file:" + file_sha(source)[:16]
     if not source and not args.from_source and ctx.network:
-        info("Downloading the ready-made program for %s..." % arch())
-        source = download_release(ctx)
-        label = "release download" if source else None
+        tag = newest[0] if newest and newest[1] == "release" else latest_tag(ctx)
+        if tag:
+            info("Downloading the ready-made program %s for %s..." % (tag, arch()))
+        source = download_release(ctx, tag)
+        label, version = ("release %s" % tag, tag) if source else (None, None)
         problem = program_runs(source) if source else None
         if problem:
             note("The ready-made program doesn't run on this Linux (%s)." % problem)
@@ -1013,18 +1061,195 @@ def ensure_program(ctx, args):
             raise Stop("test mode can't build the program.",
                        "pass --binary PATH with a built pearl_puller.")
         source, label = build_from_source(ctx), "built from %s@%s" % (ctx.repo, ctx.ref)
+        head = ctx.look(["git", "-C", os.path.join(ctx.opt, "src"), "rev-parse", "HEAD"])
+        version = "git:" + head.strip()[:12] if head else None
     problem = None if ctx.test else program_runs(source)
     if problem:
         raise Stop("the pearl puller program %s doesn't run here (%s)." % (source, problem),
                    "run sudo dripleaf-setup --update --from-source to build it on this "
                    "server.")
+    if have and version and version == ctx.state.get("version"):
+        good("The pearl puller program is the newest (%s)." % version)
+        return False
     shutil.copyfile(source, target + ".new")
     os.chmod(target + ".new", 0o755)
     os.replace(target + ".new", target)
     ctx.state["program"] = label
+    ctx.state["version"] = version
     ctx.save_state()
     good("Installed the pearl puller program (%s)." % label)
     return True
+
+
+# ------------------------------------------------------------------ updates
+
+TOOLS = ("dripleaf_setup.py", "dripleaf_tui.py")
+
+
+def tools_url(ctx, name):
+    base = os.environ.get("DRIPLEAF_RAW") or \
+        "https://raw.githubusercontent.com/%s/%s/azalea/examples/pearl_puller/vps" % (
+            ctx.repo, ctx.ref)
+    return base.rstrip("/") + "/" + name
+
+
+def fetch_tools(ctx):
+    """The newest dripleaf_setup.py and dripleaf_tui.py: {name: bytes}, only
+    those that differ from the installed ones. None if they can't be got."""
+    if not ctx.network and not os.environ.get("DRIPLEAF_RAW"):
+        return None
+    out = {}
+    for name in TOOLS:
+        try:
+            req = urllib.request.Request(tools_url(ctx, name),
+                                         headers={"User-Agent": "dripleaf-setup"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                data = r.read()
+            compile(data, name, "exec")  # a cut-off or broken download is never installed
+        except (urllib.error.URLError, OSError, ValueError, SyntaxError):
+            return None
+        try:
+            with open(os.path.join(ctx.opt, "bin", name), "rb") as f:
+                same = f.read() == data
+        except OSError:
+            same = False
+        if not same:
+            out[name] = data
+    return out
+
+
+def update_tools(ctx):
+    """Replace the setup and the admin screen with their newest versions.
+    True if the setup program itself changed (the caller runs it again)."""
+    new = fetch_tools(ctx)
+    if new is None:
+        note("I couldn't download the newest dripleaf tools; keeping these.")
+        return False
+    if not new:
+        good("dripleaf (the admin screen and this setup) is the newest.")
+        return False
+    if ctx.dry:
+        info("(dry run) would update %s" % ", ".join(sorted(new)))
+        return False
+    for name, data in new.items():
+        path = os.path.join(ctx.opt, "bin", name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".new", "wb") as f:
+            f.write(data)
+        os.chmod(path + ".new", 0o755)
+        os.replace(path + ".new", path)
+    good("Updated %s." % ", ".join(sorted(new)))
+    return "dripleaf_setup.py" in new
+
+
+def bot_busy(ctx, name):
+    """The bot is pulling, has players waiting, or someone is attached.
+    False when it can't be asked (stopped, no API): a restart harms nothing."""
+    import base64
+    api = (load_json(os.path.join(ctx.bot_dir(name), "config.json"), {}) or {}).get("api") or {}
+    if not api.get("enabled") or not api.get("bind") or not api.get("admin_password"):
+        return False
+    token = base64.b64encode(("admin:" + api["admin_password"]).encode()).decode()
+    try:
+        req = urllib.request.Request("http://%s/status" % api["bind"],
+                                     headers={"Authorization": "Basic " + token})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            st = json.loads(r.read().decode())
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+    return bool(st.get("busy") or st.get("attached") or st.get("queue_len"))
+
+
+def restart_when_idle(ctx, names, wait_s=600):
+    """Restart each bot once it's not busy, waiting up to `wait_s`. Bots
+    still busy are remembered and restarted by the next update run."""
+    pending = list(names)
+    deadline = time.time() + wait_s
+    while pending:
+        for n in list(pending):
+            if not bot_busy(ctx, n):
+                systemctl(ctx, "restart", "dripleaf-%s" % n)
+                good("Restarted %s with the new program." % n)
+                pending.remove(n)
+        if not pending or time.time() > deadline or ctx.dry or ctx.test:
+            break
+        info("Waiting for %s to finish pulling..." % ", ".join(pending))
+        time.sleep(15)
+    ctx.state["restart_pending"] = pending
+    ctx.save_state()
+    if pending:
+        note("%s %s busy; the next update run restarts %s."
+             % (", ".join(pending), "is" if len(pending) == 1 else "are",
+                "it" if len(pending) == 1 else "them"))
+
+
+def update(ctx, args):
+    """--update: the newest tools and program, then the bots restarted on it.
+    With --auto (the daily timer) nothing is asked and bots are only
+    restarted while they aren't pulling."""
+    step("Updating dripleaf")
+    info("From %s (%s)" % (ctx.repo, ctx.ref))
+    if not args.tools_updated and update_tools(ctx):
+        info("Running the new setup program...")
+        new = os.path.join(ctx.opt, "bin", "dripleaf_setup.py")
+        argv = [a for a in (args.argv or []) if a != "--tools-updated"]
+        os.execv(sys.executable, [sys.executable, new] + argv + ["--tools-updated"])
+    ensure_user(ctx)
+    changed = ensure_program(ctx, args)
+    install_tools(ctx)
+    bots = sorted(ctx.state["bots"])
+    pending = [n for n in ctx.state.get("restart_pending", []) if n in bots]
+    if changed:
+        pending = sorted(set(pending) | {n for n in bots if service_active(ctx, n)})
+    if pending:
+        if ctx.auto or ask_yes(ctx, "Restart the running bots (%s) to use the new program? "
+                                    "Each waits until it isn't pulling." % ", ".join(pending)):
+            restart_when_idle(ctx, pending)
+        else:
+            info("They use the new program after their next restart.")
+    ctx.state["last_update"] = int(time.time())
+    ctx.save_state()
+
+
+def set_auto_update(ctx, on):
+    """A daily systemd timer that runs dripleaf-setup --update --auto."""
+    unit = ctx.p("/etc/systemd/system/dripleaf-update")
+    if on:
+        if not ctx.dry:
+            write_text(unit + ".service", (
+                "[Unit]\nDescription=Dripleaf update (tools and pearl puller program)\n"
+                "Wants=network-online.target\nAfter=network-online.target\n\n"
+                "[Service]\nType=oneshot\n"
+                "ExecStart=%s %s/bin/dripleaf_setup.py --update --auto\n"
+                "Nice=10\nIOSchedulingClass=idle\nTimeoutStartSec=3h\n"
+                % (sys.executable if not ctx.test else "/usr/bin/python3", "/opt/dripleaf")))
+            write_text(unit + ".timer", (
+                "[Unit]\nDescription=Daily Dripleaf update\n\n"
+                "[Timer]\nOnCalendar=daily\nRandomizedDelaySec=2h\nPersistent=true\n\n"
+                "[Install]\nWantedBy=timers.target\n"))
+        systemctl(ctx, "daemon-reload")
+        systemctl(ctx, "enable", "--now", "dripleaf-update.timer")
+        good("Automatic updates are on: once a day, bots restart only when idle.")
+        info("Its log: journalctl -u dripleaf-update")
+    else:
+        systemctl(ctx, "disable", "--now", "dripleaf-update.timer")
+        good("Automatic updates are off. Update by hand with: sudo dripleaf-setup --update")
+    ctx.state["auto_update"] = bool(on)
+    ctx.save_state()
+
+
+def check_update(ctx, args):
+    """--check-update: one JSON line for the admin screen, nothing changed."""
+    tools = fetch_tools(ctx)
+    newest = newest_program(ctx, args)
+    print(json.dumps({
+        "tools": sorted(tools) if tools else [],
+        "program": bool(newest and newest[0] != ctx.state.get("version")),
+        "version": ctx.state.get("version"),
+        "newest": newest[0] if newest else None,
+        "auto_update": bool(ctx.state.get("auto_update")),
+        "checked": tools is not None or newest is not None,
+    }))
 
 
 def install_tools(ctx):
@@ -1599,6 +1824,8 @@ def relogin(ctx, name):
 
 def prepare(ctx, args):
     step("Getting the pearl puller ready")
+    if not ctx.dry and (args.repo or args.ref):
+        ctx.state["repo"], ctx.state["ref"] = ctx.repo, ctx.ref
     ensure_user(ctx)
     if not ctx.dry:
         os.makedirs(os.path.join(ctx.opt, "bots"), exist_ok=True)
@@ -1614,17 +1841,40 @@ def prepare(ctx, args):
 
 
 def finish(ctx):
+    if not ctx.dry and "auto_update" not in ctx.state and ctx.state["bots"]:
+        say("")
+        on = ask_yes(ctx, "Update dripleaf and the pearl puller by themselves once a day? "
+                          "(bots restart only when they aren't pulling)")
+        set_auto_update(ctx, on)
     step("Done")
     if ctx.dry:
         info("That was a dry run: nothing was changed.")
         return
     info("See and control your bots with:  " + _c("1", "sudo dripleaf"))
     info("Add another bot with:            sudo dripleaf-setup --add")
+    info("Update now with:                 sudo dripleaf-setup --update  (or u in dripleaf)")
     info("ZenithProxy's files are untouched; copies of its settings are in %s/backups."
          % ctx.opt)
     info("To go back to ZenithProxy: sudo systemctl disable --now dripleaf-NAME")
     info("(so it doesn't come back after a restart), then start ZenithProxy the way")
     info("you did before.")
+
+
+def lock_or_stop(ctx):
+    """One setup at a time (the daily update and someone at the keyboard)."""
+    if ctx.dry:
+        return
+    import fcntl
+    os.makedirs(ctx.opt, exist_ok=True)
+    f = open(os.path.join(ctx.opt, ".setup.lock"), "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise Stop("dripleaf-setup is already running (maybe the daily update).",
+                   "wait for it to finish (journalctl -u dripleaf-update -f), then run this "
+                   "again.") from None
+    ctx.lock_file = f  # held until the program ends (exec closes it; the new
+    # setup program after a self-update takes it again)
 
 
 def main(argv=None):
@@ -1633,7 +1883,13 @@ def main(argv=None):
         description="Set up Dripleaf pearl puller bots, or move ZenithProxy bots over.")
     ap.add_argument("--add", action="store_true", help="add a new bot")
     ap.add_argument("--login", metavar="NAME", help="sign a bot in to Microsoft again")
-    ap.add_argument("--update", action="store_true", help="get the newest program")
+    ap.add_argument("--update", action="store_true",
+                    help="get the newest dripleaf and pearl puller program")
+    ap.add_argument("--auto-update", choices=("on", "off"),
+                    help="update by itself once a day (bots restart only when idle)")
+    ap.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)  # the timer
+    ap.add_argument("--check-update", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--tools-updated", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--dry-run", action="store_true", help="only show what would happen")
     ap.add_argument("--yes", action="store_true", help="take every suggested answer")
     ap.add_argument("--search", action="append", default=[], metavar="DIR",
@@ -1643,12 +1899,14 @@ def main(argv=None):
     ap.add_argument("--no-network", action="store_true",
                     help="don't look up player names or download anything")
     ap.add_argument("--root", metavar="DIR", help=argparse.SUPPRESS)  # test mode
-    ap.add_argument("--repo", default=os.environ.get("DRIPLEAF_REPO", "CaptainParis/dripleaf"),
-                    help=argparse.SUPPRESS)
-    ap.add_argument("--ref", default=os.environ.get("DRIPLEAF_REF", "main"),
-                    help=argparse.SUPPRESS)
+    ap.add_argument("--repo", help=argparse.SUPPRESS)
+    ap.add_argument("--ref", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
+    args.argv = list(sys.argv[1:] if argv is None else argv)
     ctx = Ctx(args)
+    if args.check_update:
+        check_update(ctx, args)
+        return 0
     say(_c("1;32", "Dripleaf pearl puller setup") +
         (_c("33", "  (dry run: nothing will be changed)") if ctx.dry else "") +
         (_c("33", "  (test mode in %s)" % ctx.root) if ctx.test else ""))
@@ -1661,12 +1919,15 @@ def main(argv=None):
         if not ctx.test and not shutil.which("systemctl"):
             raise Stop("this server doesn't use systemd, which keeps the bots running.",
                        "use a VPS with a common Linux (Ubuntu, Debian, Fedora...).")
-        if args.login:
+        lock_or_stop(ctx)
+        if args.auto_update:
+            set_auto_update(ctx, args.auto_update == "on")
+        elif args.login:
             relogin(ctx, slug(args.login))
         elif args.add:
             add_bot(ctx, args)
         elif args.update:
-            prepare(ctx, args)
+            update(ctx, args)
         else:
             convert(ctx, args)
     except Stop as e:

@@ -379,6 +379,63 @@ def run_setup(args):
     pause()
 
 
+# ------------------------------------------------------------------ updates
+
+# what the header says about updates; filled by check_updates()
+UPDATE = {"ready": False, "auto": False, "what": ""}
+RELAUNCH = []  # set when this screen's own file was updated
+
+
+def auto_update_on():
+    state = load_json(os.path.join(ARGS.home, "state.json")) or {}
+    return bool(state.get("auto_update"))
+
+
+def check_updates():
+    """Ask the setup program (in the background) whether anything is newer."""
+    UPDATE["auto"] = auto_update_on()
+    try:
+        r = subprocess.run(setup_program() + ["--check-update"], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, universal_newlines=True, timeout=90)
+        info = json.loads(r.stdout.strip().splitlines()[-1])
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+        return
+    what = []
+    if info.get("tools"):
+        what.append("dripleaf")
+    if info.get("program"):
+        what.append("pearl puller %s" % (info.get("newest") or ""))
+    UPDATE.update(ready=bool(what), what=" + ".join(what).strip(),
+                  auto=bool(info.get("auto_update")))
+
+
+def update_menu(stdscr, say_now):
+    """u: update now, or turn the daily automatic update on or off."""
+    auto = auto_update_on()
+    say_now("u: update now   a: turn auto-update %s   other key: back"
+            % ("off" if auto else "on"))
+    stdscr.timeout(-1)
+    k = stdscr.getch()
+    stdscr.timeout(500)
+    me = os.path.realpath(__file__)
+    try:
+        before = os.stat(me).st_mtime
+    except OSError:
+        before = None
+    if k in (ord("u"), ord("U")):
+        run_outside(stdscr, lambda: run_setup(["--update"]))
+        try:
+            if before is not None and os.stat(me).st_mtime != before:
+                RELAUNCH.append(True)  # this screen was updated: start the new one
+        except OSError:
+            pass
+    elif k in (ord("a"), ord("A")):
+        run_outside(stdscr, lambda: run_setup(["--auto-update", "off" if auto else "on"]))
+    else:
+        return
+    threading.Thread(target=check_updates, daemon=True).start()
+
+
 # ------------------------------------------------------------------ screen
 
 COLORS = {}
@@ -417,7 +474,7 @@ def put(win, y, x, text, attr=0):
 
 
 KEYS = [("s", "start"), ("x", "stop"), ("r", "restart"), ("l", "logs"), ("e", "edit"),
-        ("t", "texts"), ("m", "sign in"), ("a", "add bot"), ("q", "quit")]
+        ("t", "texts"), ("m", "sign in"), ("a", "add bot"), ("u", "update"), ("q", "quit")]
 
 
 def footer(win, y, w):
@@ -454,6 +511,11 @@ def draw(win, bots, sel, message):
     put(win, 0, 1, "dripleaf", COLORS["title"])
     online = sum(1 for b in bots if b.view()[0] == "online")
     put(win, 0, 10, "%d/%d online" % (online, len(bots)), COLORS["dim"])
+    if UPDATE["ready"]:
+        note = "update: %s (u)" % UPDATE["what"] if w >= 60 else "u: new"
+        put(win, 0, 23, note[:max(0, w - 34)], COLORS["yellow"] | curses.A_BOLD)
+    elif UPDATE["auto"] and w >= 48:
+        put(win, 0, 23, "auto-update on", COLORS["dim"])
     clock = time.strftime("%H:%M:%S")
     put(win, 0, w - len(clock) - 1, clock, COLORS["dim"])
     put(win, 1, 0, "─" * w, COLORS["dim"])
@@ -611,6 +673,7 @@ def main_loop(stdscr, bots):
             stop.wait(POLL_S)
 
     threading.Thread(target=poller, daemon=True).start()
+    threading.Thread(target=check_updates, daemon=True).start()
     sel, message, message_until = 0, "", 0
     try:
         while True:
@@ -637,6 +700,12 @@ def main_loop(stdscr, bots):
                 sel = int(ch) - 1
             elif ch == "a":
                 run_outside(stdscr, lambda: run_setup(["--add"]))
+                bots[:] = find_bots(ARGS.home, ARGS.bot)
+            elif ch == "u":
+                update_menu(stdscr, lambda text, s_=sel: draw(stdscr, bots, s_, text))
+                say("")
+                if RELAUNCH:
+                    return
                 bots[:] = find_bots(ARGS.home, ARGS.bot)
             elif not bot:
                 continue
@@ -710,6 +779,9 @@ def main(argv=None):
         return 0
     os.environ.setdefault("ESCDELAY", "25")
     curses.wrapper(main_loop, bots)
+    if RELAUNCH:  # the update replaced this program: start the new one
+        me = os.path.realpath(__file__)
+        os.execv(sys.executable, [sys.executable, me] + sys.argv[1:])
     return 0
 
 
