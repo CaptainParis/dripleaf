@@ -1,7 +1,12 @@
 # Builds the pearl_puller example for Linux (x86_64, aarch64) when a
 # pearl-puller-v* tag is pushed, and attaches it to the GitHub release.
-# vps/dripleaf_setup.py downloads these (pearl_puller-ARCH-linux.tar.gz and
-# its .sha256) instead of building on the VPS.
+# vps/dripleaf_setup.py and its updater download these
+# (pearl_puller-ARCH-linux.tar.gz and its .sha256) instead of building on
+# the VPS.
+#
+# The release starts as a draft and is published only after every build
+# uploaded its files: the updater skips drafts, so it never sees a release
+# without the program in it. A failed build leaves the draft for a rerun.
 name: pearl_puller release
 
 on:
@@ -12,19 +17,22 @@ permissions:
   contents: write
 
 jobs:
-  # one job makes the release, so the two builds don't race to create it
-  release:
+  # one job makes the release, so the builds don't race to create it
+  draft:
     runs-on: ubuntu-latest
     steps:
-      - name: Create the release
+      - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes "pearl_puller for Linux (glibc 2.35+)"
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+              --title "$GITHUB_REF_NAME" \
+              --notes "pearl_puller for Linux (x86_64 and aarch64, glibc 2.35+). Install or update with dripleaf-setup; see azalea/examples/pearl_puller/README.md."
 
   build:
-    needs: release
+    needs: draft
     strategy:
       matrix:
         include:
@@ -38,8 +46,14 @@ jobs:
       CARGO_PROFILE_RELEASE_STRIP: "true"
     steps:
       - uses: actions/checkout@v4
+      # rust-toolchain.toml pins the nightly; rustup installs it here
       - name: Build
-        run: cargo build --release -p azalea --example pearl_puller
+        run: cargo build --release --locked -p azalea --example pearl_puller
+      - name: Check that it runs
+        run: |
+          out=$(target/release/examples/pearl_puller --check /nonexistent/probe.json 2>&1 || true)
+          echo "$out"
+          if echo "$out" | grep -qE 'GLIBC|error while loading'; then exit 1; fi
       - name: Package
         run: |
           name=pearl_puller-${{ matrix.arch }}-linux.tar.gz
@@ -48,5 +62,17 @@ jobs:
       - name: Upload
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release upload "$GITHUB_REF_NAME" pearl_puller-${{ matrix.arch }}-linux.tar.gz* --clobber
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest

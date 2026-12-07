@@ -593,6 +593,23 @@ build or a download per architecture for something that only draws text,
 and a shell script couldn't parse ZenithProxy's JSON or draw a live screen
 reliably.
 
+## Releases
+
+Installs and the updater take the program from GitHub releases tagged
+`pearl-puller-v*`. To make one, tag a commit on `main` and push the tag:
+
+```sh
+git tag pearl-puller-v0.2.0
+git push origin pearl-puller-v0.2.0
+```
+
+`.github/workflows/pearl-puller-release.yml` then builds the program for
+x86_64 and aarch64 Linux on Ubuntu 22.04 (so it runs on glibc 2.35 and
+newer), checks that it starts, and uploads `pearl_puller-ARCH-linux.tar.gz`
+with its `.sha256`. The release is a draft until both builds have uploaded,
+so the updater never picks up a release without the program. VPSes with
+auto-update on install it within a day; bots restart when they're idle.
+
 ## Combat hooks
 
 `combat.rs` has a `Combat` trait the bot asks before walking, before each
