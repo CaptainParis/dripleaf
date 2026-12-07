@@ -82,7 +82,7 @@ impl Registry {
 
     /// Add or refresh the chamber at `c.trapdoor`. A chamber that keeps its
     /// owner keeps its label. Only real changes mark the file dirty. True if
-    /// the chamber is new or has a new owner.
+    /// a pearl was saved: the chamber is new or holds a new pearl.
     pub fn upsert(&mut self, mut c: Chamber) -> bool {
         // the same pearl saved under another trapdoor (the chamber got a
         // second trapdoor since) is this chamber now
@@ -103,13 +103,12 @@ impl Registry {
                 false
             }
             Some(old) => {
-                let new_owner = old.owner != c.owner;
-                if !new_owner {
+                if old.owner == c.owner {
                     c.label = old.label.take();
                 }
                 *old = c;
                 self.dirty = true;
-                new_owner
+                true
             }
             None => {
                 self.chambers.push(c);
@@ -280,7 +279,7 @@ mod tests {
         let mut r = registry("label");
         assert!(r.upsert(chamber(0, 1, 100)), "new chamber");
         assert!(r.set_label(Uuid::from_u128(1), "base"));
-        assert!(!r.upsert(chamber(0, 1, 101)), "same owner, new pearl");
+        assert!(r.upsert(chamber(0, 1, 101)), "same owner, new pearl");
         assert!(!r.upsert(chamber(0, 1, 101)), "seen again");
         assert_eq!(r.chambers[0].label.as_deref(), Some("base"));
         assert!(r.upsert(chamber(0, 2, 102)), "new owner");

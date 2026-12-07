@@ -361,6 +361,19 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
                     .tab_list()
                     .ok()
                     .and_then(|t| t.get(&owner).map(|p| p.profile.name.clone()));
+                if let Some(name) = &owner_name
+                    && whitelisted(&state.cfg.whitelist, owner)
+                {
+                    let at = format!("{} {} {}", trapdoor.x, trapdoor.y, trapdoor.z);
+                    println!("{name}'s pearl is saved at {at}");
+                    whisper(
+                        bot,
+                        inner,
+                        attach_active(bot, state),
+                        name,
+                        &format!("your pearl is saved at {at}"),
+                    );
+                }
                 state.hooks.send(Hook::ChamberAdded {
                     owner,
                     owner_name,

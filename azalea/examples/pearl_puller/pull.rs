@@ -14,7 +14,7 @@ use azalea::{
     block::BlockState,
     core::entity_id::MinecraftEntityId,
     interact::BlockStatePredictionHandler,
-    pathfinder::{PathfinderOpts, goals::ReachBlockPosGoal},
+    pathfinder::{PathfinderOpts, goals::Goal},
     prelude::*,
     protocol::packets::game::ClientboundGamePacket,
 };
@@ -361,10 +361,12 @@ impl ServerView {
 /// Walk somewhere within `reach` of `pos`. False if we didn't get there by
 /// the deadline.
 pub async fn goto_near(bot: &Client, pos: BlockPos, reach: f64, deadline: Instant) -> bool {
-    let Ok(world) = bot.world() else { return false };
-    let chunks = world.read().chunks.clone();
-    let goal = ReachBlockPosGoal::new_with_distance(pos, reach, chunks);
-    let opts = PathfinderOpts::new().retry_on_no_path(false);
+    let goal = WithinReach { pos, reach };
+    // never break or place blocks on the way: the chamber, its glass and
+    // the floor around it are the owner's
+    let opts = PathfinderOpts::new()
+        .retry_on_no_path(false)
+        .allow_mining(false);
     if tokio::time::timeout_at(deadline, bot.goto_with_opts(goal, opts))
         .await
         .is_err()
@@ -375,6 +377,36 @@ pub async fn goto_near(bot: &Client, pos: BlockPos, reach: f64, deadline: Instan
     bot.eye_position()
         .is_ok_and(|eye| eye.distance_to(pos.center()) <= reach + 0.5)
 }
+
+/// Standing where the eyes are within `reach` of the block's centre. Unlike
+/// `ReachBlockPosGoal` it needs no clear line of sight: the server takes a
+/// click on a block it can't see, so a trapdoor in the water under a second
+/// trapdoor (or behind glass) is clicked through it, and nothing gets mined
+/// to see it.
+#[derive(Debug)]
+struct WithinReach {
+    pos: BlockPos,
+    reach: f64,
+}
+
+impl Goal for WithinReach {
+    fn heuristic(&self, n: BlockPos) -> f32 {
+        let d = self
+            .pos
+            .center()
+            .distance_to(n.center_bottom().up(EYE_HEIGHT));
+        (d - self.reach).max(0.0) as f32
+    }
+
+    fn success(&self, n: BlockPos) -> bool {
+        n.center_bottom()
+            .up(EYE_HEIGHT)
+            .distance_to(self.pos.center())
+            <= self.reach
+    }
+}
+
+const EYE_HEIGHT: f64 = 1.62;
 
 pub struct PullOpts {
     pub reach: f64,
@@ -648,6 +680,29 @@ mod tests {
 
     fn failed(reason: Reason) -> Step {
         Step::Done(Outcome::Failed(reason))
+    }
+
+    /// The goal is eye distance only: a trapdoor in the water one block
+    /// under another trapdoor is reached from the platform beside it,
+    /// without a line of sight (and so without mining toward it).
+    #[test]
+    fn within_reach_is_eye_distance_only() {
+        let goal = WithinReach {
+            pos: BlockPos::new(8, -50, 0),
+            reach: 4.0,
+        };
+        assert!(
+            goal.success(BlockPos::new(8, -49, 2)),
+            "on the platform, two blocks south"
+        );
+        assert!(goal.success(BlockPos::new(10, -49, 2)));
+        assert!(!goal.success(BlockPos::new(8, -49, 5)), "too far");
+        assert!(
+            !goal.success(BlockPos::new(8, -60, 2)),
+            "on the ground, below"
+        );
+        assert_eq!(goal.heuristic(BlockPos::new(8, -49, 2)), 0.0);
+        assert!(goal.heuristic(BlockPos::new(8, -49, 20)) > 10.0);
     }
 
     fn clicked_once() -> Verify<u32> {

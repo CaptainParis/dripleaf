@@ -22,7 +22,9 @@ cooldown gets one short `cooldown Ns` and then nothing until it's over. It
 doesn't reply at all to players who aren't in the tab list or on the
 whitelist.
 
-The bot walks to the chamber, flips the trapdoor, waits for the pearl to go,
+The bot walks to the chamber (it never breaks or places blocks on the way,
+and it clicks the trapdoor from within `reach` even through another
+trapdoor or glass), flips the trapdoor, waits for the pearl to go,
 whispers you the result and walks back home. It runs one pull at a time and
 queues the rest.
 
@@ -38,7 +40,8 @@ queues the rest.
    reads who threw it from the spawn packet; it never guesses the owner from
    who is standing nearby. If it can't see the thrower within about 2
    seconds, that pearl is never pullable.
-3. After about 5 seconds the chamber is registered to you. A trapdoor with
+3. After about 5 seconds the chamber is registered to you and the bot
+   whispers `your pearl is saved at x y z`. A trapdoor with
    pearls from more than one person (or an unknown thrower) is ignored.
 
 Chambers are saved to `chambers.json`; the bot won't start if that file is
