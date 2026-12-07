@@ -580,7 +580,10 @@ mod tests {
         assert_eq!(check(&basic("alice", "pw!")), Err(401));
         assert_eq!(check(&basic("carol", "pw")), Err(401));
         assert_eq!(check(&basic("alice", "pw")), Ok(Login::Player(ALICE)));
-        assert_eq!(check(&basic(&ALICE.to_string(), "pw")), Ok(Login::Player(ALICE)));
+        assert_eq!(
+            check(&basic(&ALICE.to_string(), "pw")),
+            Ok(Login::Player(ALICE))
+        );
         // right password, not whitelisted
         assert_eq!(check(&basic(&BOB.to_string(), "bobpw")), Err(403));
         // the admin login, and no admin without a password
@@ -590,7 +593,10 @@ mod tests {
             admin_password: String::new(),
             ..auth()
         };
-        assert_eq!(authenticate(Some(&basic("admin", "")), &off, by_name), Err(401));
+        assert_eq!(
+            authenticate(Some(&basic("admin", "")), &off, by_name),
+            Err(401)
+        );
         assert!(same(b"abc", b"abc") && !same(b"abc", b"abd") && !same(b"abc", b"ab"));
     }
 

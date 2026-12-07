@@ -13,6 +13,7 @@ mod messages;
 mod pull;
 mod registry;
 mod request;
+mod server_list;
 mod supplies;
 mod webhook;
 
@@ -83,6 +84,10 @@ struct Inner {
     /// Whether each player's last command came from public chat (by name),
     /// for `notify_to: "same"`.
     asked_public: HashMap<String, bool>,
+    /// Online time and queue, for the attach listener's server list.
+    session: server_list::Session,
+    /// The server list icon was asked for (once per process).
+    icon_requested: bool,
 }
 
 /// Tell `player` something they didn't just ask for (pearl saved, pull
@@ -250,6 +255,14 @@ async fn main() -> AppExit {
         server: Default::default(),
         combat: Arc::new(NoCombat),
     };
+    if let (Some(handle), Some(cfg)) = (&state.attach, &state.cfg.attach) {
+        let offline = server_list::Phase::Offline;
+        handle.set_motd(Some(cfg.server_list.motd(
+            &offline,
+            &state.cfg.account,
+            None,
+        )));
+    }
     let mut builder = ClientBuilder::new().set_handler(handle).set_state(state);
     if let Some(attach) = attach {
         builder = builder.add_plugins(attach);
@@ -261,7 +274,10 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
     match event {
         Event::Init => start_api(&bot, &state),
         Event::Login => {
-            state.inner.lock().online_since = Some(unix_now());
+            let mut inner = state.inner.lock();
+            inner.online_since = Some(unix_now());
+            inner.session.connected(std::time::Instant::now());
+            drop(inner);
             state.hooks.send(Hook::Connected {
                 bot: bot.username(),
             });
@@ -270,6 +286,11 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
             let mut inner = state.inner.lock();
             if inner.home.is_none() {
                 inner.home = bot.position().ok().map(BlockPos::from);
+            }
+            if !inner.icon_requested {
+                inner.icon_requested = true;
+                drop(inner);
+                request_icon(&bot, &state);
             }
         }
         Event::Disconnect(reason) => {
@@ -281,13 +302,58 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
             let mut inner = state.inner.lock();
             inner.tracker.clear();
             inner.online_since = None;
+            inner.session.disconnected();
+            update_server_list(&bot, &state, &mut inner);
         }
         Event::Packet(packet) => on_packet(&bot, &state, &packet),
         Event::Tick => on_tick(&bot, &state),
-        Event::Chat(chat) => on_chat(&bot, &state, &chat),
+        Event::Chat(chat) => {
+            let text = chat.message().to_string();
+            let mut inner = state.inner.lock();
+            inner.session.on_text(&text, std::time::Instant::now());
+            drop(inner);
+            on_chat(&bot, &state, &chat);
+        }
         _ => {}
     }
     Ok(())
+}
+
+/// The listener's server list text: name, online time, queue (as
+/// `attach.server_list` words it).
+fn update_server_list(bot: &Client, state: &State, inner: &mut Inner) {
+    let (Some(handle), Some(cfg)) = (&state.attach, &state.cfg.attach) else {
+        return;
+    };
+    let phase = inner.session.phase(std::time::Instant::now());
+    let pilot = handle.attached().map(|a| a.name);
+    let name = bot.username();
+    handle.set_motd(Some(cfg.server_list.motd(&phase, &name, pilot.as_deref())));
+}
+
+/// Set the listener's icon: the bot's face from its skin (fetched from
+/// Mojang's texture server, Steve's without a skin) or a PNG file.
+fn request_icon(bot: &Client, state: &State) {
+    let (Some(handle), Some(cfg)) = (state.attach.clone(), &state.cfg.attach) else {
+        return;
+    };
+    match cfg.server_list.icon.as_str() {
+        "none" => {}
+        "head" => {
+            let textures = bot.tab_list().ok().and_then(|t| {
+                let me = t.get(&bot.uuid())?;
+                Some(me.profile.properties.map.get("textures")?.value.clone())
+            });
+            let url = textures.as_deref().and_then(server_list::skin_url);
+            tokio::spawn(async move {
+                handle.set_favicon(Some(server_list::head_icon(url).await));
+            });
+        }
+        path => match server_list::icon_from_file(path) {
+            Ok(icon) => handle.set_favicon(Some(icon)),
+            Err(e) => println!("server list icon: {e}"),
+        },
+    }
 }
 
 /// The UUID of the player with this entity id, if we can see them.
@@ -304,6 +370,17 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
     }
     let new_world = state.server.lock().on_packet(packet);
     let mut inner = state.inner.lock();
+    match packet {
+        ClientboundGamePacket::TabList(p) => {
+            let header = p.header.to_string();
+            inner.session.on_text(&header, std::time::Instant::now());
+        }
+        ClientboundGamePacket::SetActionBarText(p) => {
+            let text = p.text.to_string();
+            inner.session.on_text(&text, std::time::Instant::now());
+        }
+        _ => {}
+    }
     if new_world {
         inner.tracker.clear();
     }
@@ -353,6 +430,7 @@ fn on_tick(bot: &Client, state: &State) {
     }
 
     if tick.is_multiple_of(20) {
+        update_server_list(bot, state, &mut inner);
         let world = bot.world().ok();
         let trapdoor_ok = |pos: BlockPos| {
             let state = world.as_ref()?.read().get_block_state(pos)?;

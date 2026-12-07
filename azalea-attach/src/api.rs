@@ -440,6 +440,19 @@ impl AttachHandle {
         self.0.port.attached()
     }
 
+    /// Set the text the server list shows for the listener (legacy `§`
+    /// colour codes work; a newline starts the second line). `None` goes
+    /// back to the default (`name: state`, and ` attached`).
+    pub fn set_motd(&self, motd: Option<String>) {
+        self.0.port.set_motd(motd);
+    }
+
+    /// Set the server list icon: a `data:image/png;base64,...` URL of a
+    /// 64x64 PNG, or `None` for no icon.
+    pub fn set_favicon(&self, favicon: Option<String>) {
+        self.0.port.set_favicon(favicon);
+    }
+
     /// Replace the allow list. A pilot taken off it is detached within a
     /// few seconds.
     pub fn set_allow(&self, uuids: impl IntoIterator<Item = Uuid>) {

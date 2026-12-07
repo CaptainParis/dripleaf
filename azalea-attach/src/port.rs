@@ -207,6 +207,11 @@ pub struct AttachPort {
     /// reservation act on the slot only under the generation they were made
     /// in, so an abandoned app that runs again can't touch the next attach.
     generation: AtomicU64,
+    /// The server list text the bot app set, in place of the default.
+    motd: Mutex<Option<String>>,
+    /// The server list icon the bot app set: a `data:image/png;base64,`
+    /// URL of a 64x64 PNG.
+    favicon: Mutex<Option<String>>,
 }
 
 /// Alerts a port keeps until the owner takes them (older ones go first).
@@ -295,6 +300,8 @@ impl Registry {
                     refresh_history: Mutex::default(),
                     mirror_live: AtomicBool::new(false),
                     generation: AtomicU64::new(0),
+                    motd: Mutex::new(None),
+                    favicon: Mutex::new(None),
                 })
             })
             .clone()
@@ -420,8 +427,23 @@ impl AttachPort {
         self.slot.lock().attached.clone()
     }
 
-    /// The status ping's description.
+    pub fn set_motd(&self, motd: Option<String>) {
+        *self.motd.lock() = motd;
+    }
+
+    pub fn set_favicon(&self, favicon: Option<String>) {
+        *self.favicon.lock() = favicon;
+    }
+
+    pub fn favicon(&self) -> Option<String> {
+        self.favicon.lock().clone()
+    }
+
+    /// The status ping's description: the bot app's text, if it set one.
     pub fn description(&self) -> String {
+        if let Some(motd) = self.motd.lock().clone() {
+            return motd;
+        }
         let s = self.status();
         let mut d = format!("{}: {}", s.name, s.state);
         if self.attached().is_some() {
@@ -1146,6 +1168,21 @@ mod tests {
             profile: Some(GameProfile::new(Uuid::from_u128(1), "Bot".into())),
             ..BotStatus::new("Bot")
         });
+    }
+
+    #[test]
+    fn the_bot_app_sets_the_server_list_text_and_icon() {
+        let r = Registry::new(1, || true);
+        let p = r.port("A");
+        joinable(&p);
+        assert_eq!(p.description(), "Bot: Play");
+        assert_eq!(p.favicon(), None);
+        p.set_motd(Some("§bBot§7 - in game\nonline 1h".into()));
+        p.set_favicon(Some("data:image/png;base64,AA==".into()));
+        assert_eq!(p.description(), "§bBot§7 - in game\nonline 1h");
+        assert_eq!(p.favicon().as_deref(), Some("data:image/png;base64,AA=="));
+        p.set_motd(None);
+        assert_eq!(p.description(), "Bot: Play");
     }
 
     #[test]

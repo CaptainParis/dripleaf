@@ -306,6 +306,28 @@ without the server seeing a reconnect, and hand it back by disconnecting.
 - `refresh`: `on` makes the bot lower and restore its view distance once
   per attach so the client gets complete chunks; the server sees those two
   settings changes. `off` sends nothing extra.
+- `server_list`: what the listener shows in a client's multiplayer list,
+  as ZenithProxy does. Every field optional:
+
+  ```json
+  "server_list": {
+    "motd_game": "§8[§b{name}§8] §aIn game §8| §7online §f{online}\n§7pilot: §f{pilot}",
+    "motd_queue": "§8[§b{name}§8] §eIn queue §f{position} §8| §7ETA §f{eta}\n§7queued §f{queued} §8| §7online §f{online}",
+    "motd_offline": "§8[§b{name}§8] §cOffline §8| §7reconnecting",
+    "icon": "head"
+  }
+  ```
+
+  `§` colour codes work and `\n` starts the second line. `{name}` is the
+  bot, `{online}` the time since it connected, `{pilot}` who is attached
+  (`nobody`). The queue line is used while the server says `Position in
+  queue: N` (2b2t, in chat, the action bar or the tab list header):
+  `{position}`, `{queued}` (time in the queue) and `{eta}`, estimated
+  from how fast the position went down over the last 20 minutes (`?`
+  until it has moved). The queue ends at `Connected to the server` or
+  after 90 s without a position. `icon`: `"head"` is the bot's face from
+  its skin (fetched from Mojang's texture server only; Steve's face for
+  accounts without one), `"none"`, or the path of a 64x64 PNG.
 
 While someone is attached the bot starts no pulls (queued ones wait), a
 pull that was running (or the walk home after one) stops where it is and

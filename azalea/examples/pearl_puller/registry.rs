@@ -393,9 +393,15 @@ mod tests {
             seen_at: 0,
             removed_at: None,
         });
-        assert_eq!(r.adopt(BlockPos::new(9, 9, 9), Uuid::from_u128(100), td), None);
+        assert_eq!(
+            r.adopt(BlockPos::new(9, 9, 9), Uuid::from_u128(100), td),
+            None
+        );
         let pos = BlockPos::new(0, 64, 0);
-        assert_eq!(r.adopt(td, Uuid::from_u128(100), pos), Some(Uuid::from_u128(1)));
+        assert_eq!(
+            r.adopt(td, Uuid::from_u128(100), pos),
+            Some(Uuid::from_u128(1))
+        );
         assert_eq!(r.chambers[0].pearl_uuid, Uuid::from_u128(100));
         assert_eq!(r.chambers[0].pos, pos);
         assert!(r.dirty);

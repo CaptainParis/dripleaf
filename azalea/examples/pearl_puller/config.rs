@@ -90,6 +90,9 @@ pub struct AttachConfig {
     /// `on` (the server sees two view distance changes) or `off`.
     #[serde(default)]
     pub refresh: RefreshMode,
+    /// What a client's server list shows for the listener.
+    #[serde(default)]
+    pub server_list: crate::server_list::ServerListConfig,
 }
 
 impl AttachConfig {
@@ -195,6 +198,7 @@ impl Config {
                 .plugin()
                 .check()
                 .map_err(|e| eyre::eyre!("attach: {e}"))?;
+            attach.server_list.check().map_err(|e| eyre::eyre!(e))?;
         }
         config.chat.check().map_err(|e| eyre::eyre!(e))?;
         for (i, hook) in config.webhooks.iter().enumerate() {

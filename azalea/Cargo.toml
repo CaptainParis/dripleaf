@@ -58,6 +58,8 @@ base64.workspace = true
 azalea-attach = { path = "../azalea-attach" }
 # the pearl_puller example's webhooks
 reqwest = { workspace = true, default-features = false, features = ["json", "rustls"] }
+# the pearl_puller example's server list icon (the bot's face)
+png = "0.17"
 
 [features]
 default = ["log", "serde", "packet-event", "online-mode", "multi_threaded"]

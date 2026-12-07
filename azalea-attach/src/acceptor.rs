@@ -580,7 +580,7 @@ async fn status(s: &mut TcpStream, c: &mut FrameCodec, l: &Listener) -> Option<(
         c,
         ClientboundStatusPacket::StatusResponse(ClientboundStatusResponse {
             description: FormattedText::from(l.port.description()),
-            favicon: None,
+            favicon: l.port.favicon(),
             players: Players {
                 max: 1,
                 online: i32::from(l.port.attached().is_some()),
