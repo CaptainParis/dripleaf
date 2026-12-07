@@ -9,14 +9,16 @@ cargo run --example pearl_puller -- config.json
 
 ## Using it
 
-Whisper the bot (`/msg`); it ignores public chat, where nickname plugins
-can make anyone look like anyone:
+Whisper the bot (`/msg`). Public chat commands are off by default, because
+nickname plugins can make anyone look like anyone there; see
+[Chat](#chat) to turn them on.
 
-- `pull` pulls your nearest chamber (`pearl`, `tp`, `teleport`, `warp` and
-  `home` work too, as in ShaysBot). The bot answers `on my way, you have 2
+- `pull` pulls your nearest chamber (`load`, `pearl`, `tp`, `teleport`,
+  `warp` and `home` work too). The bot answers `on my way, you have 2
   more pearls` (or `this was your last pearl!`).
 - `pull <label>` pulls your nearest chamber with that label.
-- `label <name>` names your newest chamber.
+- `label <name>` names your newest chamber (`name` and `set` work too), so
+  `name base` and then `load base` pulls that one.
 - `forget [label]` drops your nearest chamber (with that label).
 
 It answers at most once per `cooldown_s` per player; a request inside the
@@ -99,6 +101,24 @@ A JSON file, every field optional:
     "enabled": false,
     "bind": "127.0.0.1:8095",
     "users": { "069a79f4-44e9-4726-a5be-fca90e38aaf5": "a long random password" }
+  },
+  "chat": {
+    "public_commands": false,
+    "prefix": "",
+    "reply_public": false,
+    "public_format": "{player}, {message}",
+    "anti_spam": {
+      "enabled": false,
+      "length": 8,
+      "chars": "abcdefghijklmnopqrstuvwxyz0123456789",
+      "format": " [{}]",
+      "whispers": true
+    },
+    "commands": {
+      "pull": ["pull", "load", "pearl", "tp", "teleport", "warp", "home"],
+      "label": ["label", "name", "set"],
+      "forget": ["forget"]
+    }
   }
 }
 ```
@@ -126,6 +146,28 @@ A JSON file, every field optional:
 - `verify_ticks`: server ticks to wait for the pearl once the trapdoor
   flipped. Time is counted from the server's time updates, not the bot's
   clock. After 30 seconds the bot gives up and tells you it's stuck.
+- `chat`: see [Chat](#chat).
+
+## Chat
+
+- `public_commands`: also take commands from public chat, like `load base`.
+  Only signed-in player chat counts (a chat packet that carries the
+  sender's UUID, checked against the name). `/say`, server broadcasts and
+  plugin-formatted chat that arrives as a system message are ignored, so
+  nobody can pass as you. Use it only on servers where display names can't
+  be faked.
+- `prefix`: a public command must start with this, e.g. `"!"` for
+  `!load base`. Whispers never need it. No spaces.
+- `reply_public`: answer a public command in public chat (as
+  `public_format`, which must contain `{message}` and may contain
+  `{player}`); otherwise the bot whispers the answer.
+- `anti_spam`: appends a random tag to every line the bot sends, so
+  servers' repeated-message filters don't block it. `length` (1 to 64)
+  characters picked from `chars`, put into `format` where `{}` is (exactly
+  one `{}`), e.g. `" {{}]"` gives `on my way {mrqtl7b71hj4]`. `whispers`:
+  tag whispers too. Lines are cut to 256 characters, keeping the tag.
+- `commands`: the words for each command, single words without spaces, no
+  word in two lists. Matching ignores case.
 
 ## HTTP API
 

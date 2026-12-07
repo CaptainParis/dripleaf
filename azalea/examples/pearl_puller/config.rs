@@ -13,6 +13,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{
+    chat::ChatConfig,
     idle::{AntiAfk, AutoKill, AutoLook},
     supplies::SuppliesConfig,
     webhook::WebhookConfig,
@@ -64,6 +65,8 @@ pub struct Config {
     pub auto_totem: bool,
     /// Attack hostile mobs in reach while idle.
     pub auto_kill: AutoKill,
+    /// Command words, public chat commands, anti-spam.
+    pub chat: ChatConfig,
 }
 
 /// Where a vanilla 1.21.4 client can attach to the bot and take it over.
@@ -145,6 +148,7 @@ impl Default for Config {
             auto_look: AutoLook::default(),
             auto_totem: true,
             auto_kill: AutoKill::default(),
+            chat: ChatConfig::default(),
         }
     }
 }
@@ -172,6 +176,7 @@ impl Config {
                 .check()
                 .map_err(|e| eyre::eyre!("attach: {e}"))?;
         }
+        config.chat.check().map_err(|e| eyre::eyre!(e))?;
         for (i, hook) in config.webhooks.iter().enumerate() {
             hook.check()
                 .map_err(|e| eyre::eyre!("webhooks[{i}]: {e}"))?;
@@ -198,8 +203,18 @@ mod tests {
         assert!(!c.api.enabled);
         assert_eq!(c.api.bind, "127.0.0.1:8095");
         assert!(Config::parse(r#"{"typo": 1}"#).is_err());
-        // public chat is gone: whispers only
+        // public commands are chat.public_commands, off by default
         assert!(Config::parse(r#"{"public_chat": true}"#).is_err());
+        assert!(!c.chat.public_commands);
+        let c = Config::parse(
+            r#"{"chat": {"public_commands": true, "prefix": "!",
+                         "anti_spam": {"enabled": true, "format": " {{}}"},
+                         "commands": {"pull": ["load"]}}}"#,
+        )
+        .unwrap();
+        assert!(c.chat.public_commands && c.chat.anti_spam.enabled);
+        assert_eq!(c.chat.commands.pull, ["load"]);
+        assert!(Config::parse(r#"{"chat": {"anti_spam": {"format": "x"}}}"#).is_err());
     }
 
     #[test]

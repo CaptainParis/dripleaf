@@ -9,7 +9,10 @@ use std::{
 use azalea::BlockPos;
 use uuid::Uuid;
 
-use crate::registry::Registry;
+use crate::{
+    chat::{Commands, Word},
+    registry::Registry,
+};
 
 #[derive(Debug, PartialEq)]
 pub enum Command {
@@ -21,19 +24,17 @@ pub enum Command {
     Forget(Option<String>),
 }
 
-pub fn parse(content: &str) -> Option<Command> {
+pub fn parse(content: &str, words_for: &Commands) -> Option<Command> {
     let mut words = content.split_whitespace();
-    let cmd = words.next()?.to_ascii_lowercase();
+    let cmd = words_for.word(words.next()?)?;
     let arg = words.next().map(str::to_owned);
     if words.next().is_some() {
         return None;
     }
-    match cmd.as_str() {
-        // ShaysBot's names for it too
-        "pull" | "pearl" | "tp" | "teleport" | "warp" | "home" => Some(Command::Pull(arg)),
-        "label" => arg.map(Command::Label),
-        "forget" => Some(Command::Forget(arg)),
-        _ => None,
+    match cmd {
+        Word::Pull => Some(Command::Pull(arg)),
+        Word::Label => arg.map(Command::Label),
+        Word::Forget => Some(Command::Forget(arg)),
     }
 }
 
@@ -343,25 +344,45 @@ mod tests {
 
     #[test]
     fn parses_commands() {
-        assert_eq!(parse("pull"), Some(Command::Pull(None)));
         assert_eq!(
-            parse("  PULL base "),
+            parse("pull", &Commands::default()),
+            Some(Command::Pull(None))
+        );
+        assert_eq!(
+            parse("  PULL base ", &Commands::default()),
             Some(Command::Pull(Some("base".into())))
         );
-        assert_eq!(parse("label home"), Some(Command::Label("home".into())));
-        for alias in ["pearl", "tp", "teleport", "warp", "home"] {
-            assert_eq!(parse(alias), Some(Command::Pull(None)), "{alias}");
-        }
-        assert_eq!(parse("tp base"), Some(Command::Pull(Some("base".into()))));
-        assert_eq!(parse("label"), None);
-        assert_eq!(parse("forget"), Some(Command::Forget(None)));
         assert_eq!(
-            parse("forget old"),
+            parse("label home", &Commands::default()),
+            Some(Command::Label("home".into()))
+        );
+        for alias in ["pearl", "tp", "teleport", "warp", "home", "load"] {
+            assert_eq!(
+                parse(alias, &Commands::default()),
+                Some(Command::Pull(None)),
+                "{alias}"
+            );
+        }
+        assert_eq!(
+            parse("load base", &Commands::default()),
+            Some(Command::Pull(Some("base".into())))
+        );
+        assert_eq!(
+            parse("name base", &Commands::default()),
+            Some(Command::Label("base".into()))
+        );
+        assert_eq!(parse("label", &Commands::default()), None);
+        assert_eq!(
+            parse("forget", &Commands::default()),
+            Some(Command::Forget(None))
+        );
+        assert_eq!(
+            parse("forget old", &Commands::default()),
             Some(Command::Forget(Some("old".into())))
         );
-        assert_eq!(parse("pull a b"), None);
-        assert_eq!(parse("hello"), None);
-        assert_eq!(parse(""), None);
+        assert_eq!(parse("pull a b", &Commands::default()), None);
+        assert_eq!(parse("hello", &Commands::default()), None);
+        assert_eq!(parse("", &Commands::default()), None);
     }
 
     #[test]

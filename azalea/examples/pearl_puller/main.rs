@@ -4,6 +4,7 @@
 //! Run with `cargo run --example pearl_puller -- [config.json]`.
 
 mod api;
+mod chat;
 mod combat;
 mod config;
 mod detect;
@@ -70,13 +71,22 @@ struct Inner {
     next_restock: Option<std::time::Instant>,
     /// When the arm last swung (anti-AFK).
     last_swing: Option<std::time::Instant>,
+    /// How replies are written (a copy of the config's).
+    chat: chat::ChatConfig,
 }
 
-/// Whisper `line` to `player` now, or after the detach if a person is
+/// Whisper `text` to `player` now, or after the detach if a person is
 /// attached (the bot's own chat doesn't reach the server meanwhile).
-fn whisper(bot: &Client, inner: &mut Inner, attached: bool, player: &str, line: &str) {
+fn whisper(bot: &Client, inner: &mut Inner, attached: bool, player: &str, text: &str) {
+    tell(bot, inner, attached, player, text, false);
+}
+
+/// Answer `player` by whisper or in public chat (as `chat` formats it),
+/// now or after the detach.
+fn tell(bot: &Client, inner: &mut Inner, attached: bool, player: &str, text: &str, public: bool) {
+    let line = inner.chat.line(player, text, public);
     let dropped = inner.outbox.dropped();
-    match inner.outbox.send(attached, format!("/msg {player} {line}")) {
+    match inner.outbox.send(attached, line) {
         Some(msg) => bot.chat(msg),
         None if inner.outbox.dropped() > dropped => {
             println!("too many replies held during the attach: dropped one to {player}");
@@ -164,6 +174,7 @@ async fn main() -> AppExit {
         queue: Queue::new(cfg.queue_cap, Duration::from_secs(cfg.cooldown_s)),
         replies: Replies::new(Duration::from_secs(cfg.cooldown_s)),
         home: cfg.home,
+        chat: cfg.chat.clone(),
         ..Default::default()
     };
     let (account, server) = (Account::offline(&cfg.account), cfg.server.clone());
@@ -496,15 +507,24 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
 }
 
 fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
-    // whispers only: in public chat, nickname plugins can make anyone look
-    // like anyone
-    if !chat.is_whisper() {
+    let public = !chat.is_whisper();
+    // in public chat only what the server sends as a player's own chat (with
+    // their UUID) counts: system and plugin messages can show any name
+    if public && !matches!(chat, ChatPacket::Player(_)) {
         return;
     }
     let (Some(name), content) = chat.split_sender_and_content() else {
         return;
     };
-    let Some(cmd) = request::parse(&content) else {
+    let content = if public {
+        match state.cfg.chat.public_command(&content) {
+            Some(command) => command.to_owned(),
+            None => return,
+        }
+    } else {
+        content
+    };
+    let Some(cmd) = request::parse(&content, &state.cfg.chat.commands) else {
         return;
     };
     // unknown and non-whitelisted senders get no reply at all
@@ -513,10 +533,12 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
     };
     if uuid == bot.uuid()
         || chat.sender_uuid().is_some_and(|u| u != uuid)
+        || (public && chat.sender_uuid() != Some(uuid))
         || !whitelisted(&state.cfg.whitelist, uuid)
     {
         return;
     }
+    let public_reply = public && state.cfg.chat.reply_public;
 
     let from = bot.position().map(BlockPos::from).unwrap_or_default();
     let mut inner = state.inner.lock();
@@ -577,7 +599,14 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
     // one answer per cooldown; inside it one short "cooldown Ns", then
     // nothing
     if let Some(text) = inner.replies.reply(uuid, now).text(&answer) {
-        whisper(bot, &mut inner, attach_active(bot, state), &name, &text);
+        tell(
+            bot,
+            &mut inner,
+            attach_active(bot, state),
+            &name,
+            &text,
+            public_reply,
+        );
     }
 }
 

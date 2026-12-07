@@ -1,0 +1,265 @@
+//! Chat settings: which words are commands, whether commands work in public
+//! chat, how public replies look, and the anti-spam suffix servers like
+//! 2b2t need before they'll show the same message twice.
+
+use rand::RngExt;
+use serde::Deserialize;
+
+/// The most a chat message may hold (vanilla's limit).
+pub const MAX_CHAT: usize = 256;
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChatConfig {
+    /// Also take commands said in public chat (`load base`). Off by default:
+    /// only chat the server signs with the sender's UUID counts there, never
+    /// system or plugin messages, so a nickname can't pass for a player.
+    pub public_commands: bool,
+    /// What a public command must start with (e.g. `!` for `!load base`).
+    /// Whispers never need it.
+    pub prefix: String,
+    /// Answer public commands in public chat (formatted by `public_format`)
+    /// instead of by whisper.
+    pub reply_public: bool,
+    /// `{player}` and `{message}` are filled in.
+    pub public_format: String,
+    pub anti_spam: AntiSpam,
+    pub commands: Commands,
+}
+
+impl Default for ChatConfig {
+    fn default() -> Self {
+        Self {
+            public_commands: false,
+            prefix: String::new(),
+            reply_public: false,
+            public_format: "{player}, {message}".to_owned(),
+            anti_spam: AntiSpam::default(),
+            commands: Commands::default(),
+        }
+    }
+}
+
+/// A random tag after each message, like ` [k3j9x0q2]`, so the server's
+/// spam filter doesn't drop repeated replies.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct AntiSpam {
+    pub enabled: bool,
+    /// Random characters per tag, 1 to 64.
+    pub length: usize,
+    /// The characters the tag is made of.
+    pub chars: String,
+    /// Where the tag goes: `{}` is replaced by it.
+    pub format: String,
+    /// Tag whispers too (public messages always are, when enabled).
+    pub whispers: bool,
+}
+
+impl Default for AntiSpam {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            length: 8,
+            chars: "abcdefghijklmnopqrstuvwxyz0123456789".to_owned(),
+            format: " [{}]".to_owned(),
+            whispers: true,
+        }
+    }
+}
+
+/// The words for each command. The first word of a message picks it.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Commands {
+    pub pull: Vec<String>,
+    pub label: Vec<String>,
+    pub forget: Vec<String>,
+}
+
+impl Default for Commands {
+    fn default() -> Self {
+        let words = |w: &[&str]| w.iter().map(|s| (*s).to_owned()).collect();
+        Self {
+            pull: words(&["pull", "load", "pearl", "tp", "teleport", "warp", "home"]),
+            label: words(&["label", "name", "set"]),
+            forget: words(&["forget"]),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Word {
+    Pull,
+    Label,
+    Forget,
+}
+
+impl Commands {
+    pub fn word(&self, w: &str) -> Option<Word> {
+        let has = |list: &[String]| list.iter().any(|x| x.eq_ignore_ascii_case(w));
+        if has(&self.pull) {
+            Some(Word::Pull)
+        } else if has(&self.label) {
+            Some(Word::Label)
+        } else if has(&self.forget) {
+            Some(Word::Forget)
+        } else {
+            None
+        }
+    }
+}
+
+impl ChatConfig {
+    pub fn check(&self) -> Result<(), String> {
+        let a = &self.anti_spam;
+        if !(1..=64).contains(&a.length) {
+            return Err(format!(
+                "chat.anti_spam.length must be 1 to 64, not {}",
+                a.length
+            ));
+        }
+        if a.chars.is_empty() || a.chars.chars().any(char::is_whitespace) {
+            return Err("chat.anti_spam.chars must be characters without spaces".to_owned());
+        }
+        if a.format.matches("{}").count() != 1 {
+            return Err("chat.anti_spam.format must contain {} once".to_owned());
+        }
+        if self.prefix.chars().any(char::is_whitespace) {
+            return Err("chat.prefix can't contain spaces".to_owned());
+        }
+        if !self.public_format.contains("{message}") {
+            return Err("chat.public_format must contain {message}".to_owned());
+        }
+        let c = &self.commands;
+        let all: Vec<&String> = c.pull.iter().chain(&c.label).chain(&c.forget).collect();
+        if c.pull.is_empty() || c.label.is_empty() || c.forget.is_empty() {
+            return Err("chat.commands: every command needs at least one word".to_owned());
+        }
+        for (i, w) in all.iter().enumerate() {
+            if w.is_empty() || w.chars().any(char::is_whitespace) {
+                return Err(format!("chat.commands: {w:?} must be one word"));
+            }
+            if all[..i].iter().any(|x| x.eq_ignore_ascii_case(w)) {
+                return Err(format!("chat.commands: {w:?} is used twice"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The command part of a public message: `None` unless public commands
+    /// are on and the message starts with the prefix.
+    pub fn public_command<'a>(&self, content: &'a str) -> Option<&'a str> {
+        if !self.public_commands {
+            return None;
+        }
+        content.trim_start().strip_prefix(self.prefix.as_str())
+    }
+
+    fn tag(&self) -> String {
+        let a = &self.anti_spam;
+        let chars: Vec<char> = a.chars.chars().collect();
+        let mut rng = rand::rng();
+        let tag: String = (0..a.length)
+            .map(|_| chars[rng.random_range(0..chars.len())])
+            .collect();
+        a.format.replacen("{}", &tag, 1)
+    }
+
+    /// The chat line that answers `player` with `text`: a whisper, or a
+    /// public message, with the anti-spam tag if it's on. The text is cut so
+    /// the whole line fits in one chat message.
+    pub fn line(&self, player: &str, text: &str, public: bool) -> String {
+        let tag = if self.anti_spam.enabled && (public || self.anti_spam.whispers) {
+            self.tag()
+        } else {
+            String::new()
+        };
+        let (head, body) = if public {
+            let filled = self.public_format.replace("{player}", player);
+            let (a, b) = filled.split_once("{message}").unwrap_or((&filled, ""));
+            (a.to_owned(), format!("{text}{b}"))
+        } else {
+            (format!("/msg {player} "), text.to_owned())
+        };
+        let room = MAX_CHAT.saturating_sub(head.chars().count() + tag.chars().count());
+        let body: String = body.chars().take(room).collect();
+        format!("{head}{body}{tag}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_words_and_aliases() {
+        let c = Commands::default();
+        for w in ["pull", "load", "LOAD", "tp", "home", "pearl"] {
+            assert_eq!(c.word(w), Some(Word::Pull), "{w}");
+        }
+        assert_eq!(c.word("name"), Some(Word::Label));
+        assert_eq!(c.word("forget"), Some(Word::Forget));
+        assert_eq!(c.word("hello"), None);
+    }
+
+    #[test]
+    fn checks() {
+        assert!(ChatConfig::default().check().is_ok());
+        let mut c = ChatConfig::default();
+        c.commands.label.push("load".into());
+        assert!(c.check().unwrap_err().contains("twice"));
+        let mut c = ChatConfig::default();
+        c.anti_spam.format = "no tag".into();
+        assert!(c.check().is_err());
+        let mut c = ChatConfig::default();
+        c.anti_spam.length = 0;
+        assert!(c.check().is_err());
+        let mut c = ChatConfig::default();
+        c.commands.pull = vec!["two words".into()];
+        assert!(c.check().is_err());
+        let mut c = ChatConfig::default();
+        c.public_format = "{player}".into();
+        assert!(c.check().is_err());
+    }
+
+    #[test]
+    fn public_commands_need_the_switch_and_prefix() {
+        let mut c = ChatConfig::default();
+        assert_eq!(c.public_command("load base"), None, "off by default");
+        c.public_commands = true;
+        assert_eq!(c.public_command("load base"), Some("load base"));
+        c.prefix = "!".into();
+        assert_eq!(c.public_command("load base"), None);
+        assert_eq!(c.public_command("!load base"), Some("load base"));
+    }
+
+    #[test]
+    fn lines_with_and_without_the_tag() {
+        let mut c = ChatConfig::default();
+        assert_eq!(c.line("8th", "on my way", false), "/msg 8th on my way");
+        assert_eq!(c.line("8th", "on my way", true), "8th, on my way");
+        c.anti_spam.enabled = true;
+        c.anti_spam.format = " {{}}".into();
+        let line = c.line("8th", "on my way", true);
+        let tag = line
+            .strip_prefix("8th, on my way {")
+            .unwrap()
+            .strip_suffix('}')
+            .unwrap();
+        assert_eq!(tag.len(), 8);
+        assert!(tag.chars().all(|ch| c.anti_spam.chars.contains(ch)));
+        assert_ne!(c.line("8th", "x", true), c.line("8th", "x", true), "random");
+        c.anti_spam.whispers = false;
+        assert_eq!(c.line("8th", "hi", false), "/msg 8th hi");
+    }
+
+    #[test]
+    fn long_lines_fit_one_message() {
+        let mut c = ChatConfig::default();
+        c.anti_spam.enabled = true;
+        let line = c.line("8th", &"x".repeat(400), true);
+        assert_eq!(line.chars().count(), MAX_CHAT);
+        assert!(line.ends_with(']'), "the tag survives the cut");
+    }
+}
