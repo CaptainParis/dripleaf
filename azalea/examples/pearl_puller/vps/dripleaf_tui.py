@@ -190,6 +190,9 @@ class Bot:
         if bind:
             try:
                 status = self.get(bind, login, "/status")
+                if not isinstance(status, dict):  # an old or broken program
+                    status = None
+                    raise ValueError
                 # the admin status has the count; only a player login needs the list
                 if limited:
                     chambers = self.get(bind, login, "/chambers")
@@ -836,6 +839,7 @@ def bot_info(stdscr, bot):
 
 
 def wrap(text, width):
+    width = max(3, width)  # each piece moves on by at least one character
     out = []
     for line in text.splitlines() or [""]:
         while len(line) > width:
@@ -860,16 +864,20 @@ def console(stdscr, bot):
                 next_poll = time.time() + 1
                 try:
                     got = bot.get(bind, login, "/chat?after=%d" % last)
+                    if not isinstance(got, dict):  # an old or broken program
+                        raise ValueError
                     for x in got.get("lines") or []:
-                        lines.append("%s %s" % (time.strftime("%H:%M", time.localtime(
-                            x.get("time", 0))), x.get("text", "")))
-                    last = got.get("last", last)
+                        if isinstance(x, dict) and isinstance(x.get("time", 0), (int, float)):
+                            lines.append("%s %s" % (time.strftime("%H:%M", time.localtime(
+                                x.get("time", 0))), x.get("text", "")))
+                    if isinstance(got.get("last"), int):
+                        last = got["last"]
                     del lines[:-500]
                     if error.startswith("no answer"):
                         error = ""
                 except urllib.error.HTTPError as e:
                     error = "API error %d (old program? u = update)" % e.code
-                except (urllib.error.URLError, OSError, ValueError):
+                except (urllib.error.URLError, OSError, ValueError, OverflowError):
                     error = "no answer from API"
             stdscr.erase()
             h, w = stdscr.getmaxyx()
@@ -1073,7 +1081,10 @@ def main(argv=None):
                 b.name, state, f["queue"], f["chambers"], f["pearls"], f["food"], last))
         return 0
     os.environ.setdefault("ESCDELAY", "25")
-    curses.wrapper(main_loop, bots)
+    try:
+        curses.wrapper(main_loop, bots)
+    except KeyboardInterrupt:  # Ctrl+C quits like q, without a traceback
+        return 130
     if RELAUNCH:  # the update replaced this program: start the new one
         me = os.path.realpath(__file__)
         os.execv(sys.executable, [sys.executable, me] + sys.argv[1:])
