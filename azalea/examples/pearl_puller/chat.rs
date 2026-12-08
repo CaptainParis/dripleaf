@@ -284,7 +284,7 @@ mod tests {
         assert_eq!(c.line("8th", "hi", false), "/w 8th hi");
         assert_eq!(c.messages.saved, "saved!");
         assert_eq!(c.messages.reasons.stuck, "lag");
-        assert_eq!(c.messages.pulled, "pulled your pearl, see you there");
+        assert_eq!(c.messages.pulled, "pulled");
         assert!(serde_json::from_str::<ChatConfig>(r#"{"reply_to": "loud"}"#).is_err());
         assert!(serde_json::from_str::<ChatConfig>(r#"{"messages": {"savd": ""}}"#).is_err());
     }

@@ -70,24 +70,24 @@ fn s(x: &str) -> String {
 impl Default for Messages {
     fn default() -> Self {
         Self {
-            saved: s("your pearl is saved"),
-            limit_reached: s("you have {limit} pearls saved already, that one isn't"),
+            saved: s("pearl saved"),
+            limit_reached: s("you already have {limit} pearls saved, not this one"),
             on_my_way: s("on my way, {left}"),
-            queued: s("queued, you're number {place}, {left}"),
-            pearls_none_left: s("this was your last pearl!"),
-            pearls_one_left: s("you have one more pearl"),
-            pearls_left: s("you have {count} more pearls"),
-            labelled: s("your newest chamber is now called {label}"),
-            no_chamber: s("you don't have a chamber here"),
-            forgot: s("forgot your chamber {label}"),
-            unknown_chamber: s("I don't know a chamber of yours with that name"),
-            not_online: s("you have to be online"),
+            queued: s("queued #{place}, {left}"),
+            pearls_none_left: s("last pearl"),
+            pearls_one_left: s("1 pearl left"),
+            pearls_left: s("{count} pearls left"),
+            labelled: s("newest chamber named {label}"),
+            no_chamber: s("no chamber of yours here"),
+            forgot: s("forgot chamber {label}"),
+            unknown_chamber: s("no chamber of yours by that name"),
+            not_online: s("you must be online"),
             busy: s("busy"),
-            pull_cooldown: s("wait {seconds}s before pulling again"),
-            already_queued: s("you're already in the queue"),
-            queue_full: s("the queue is full, try again later"),
+            pull_cooldown: s("wait {seconds}s"),
+            already_queued: s("already queued"),
+            queue_full: s("queue full, try later"),
             reply_cooldown: s("cooldown {seconds}s"),
-            pulled: s("pulled your pearl, see you there"),
+            pulled: s("pulled"),
             failed: s("failed: {reason}"),
             reasons: Reasons::default(),
         }
@@ -98,16 +98,16 @@ impl Default for Reasons {
     fn default() -> Self {
         Self {
             owner_offline: s("you went offline"),
-            unreachable: s("couldn't reach your chamber"),
-            pearl_missing: s("your pearl isn't in the chamber anymore"),
+            unreachable: s("can't reach your chamber"),
+            pearl_missing: s("pearl gone"),
             disconnected: s("I lost the connection, try again"),
-            flipped: s("flipped the trapdoor but the pearl is still there"),
-            no_change: s("the trapdoor didn't respond, ask an admin"),
-            stuck: s("stuck, the server didn't answer in time"),
-            combat: s("had to stop because of a fight"),
-            owner_left: s("you left the server"),
-            attached: s("attached"),
-            expired: s("you didn't join in time"),
+            flipped: s("trapdoor flipped, pearl didn't go"),
+            no_change: s("trapdoor didn't respond, ask an admin"),
+            stuck: s("server didn't answer in time"),
+            combat: s("stopped for a fight"),
+            owner_left: s("you left"),
+            attached: s("bot is being controlled"),
+            expired: s("you didn't rejoin in time"),
             cancelled: s("cancelled"),
         }
     }
@@ -206,9 +206,9 @@ mod tests {
         ] {
             assert_eq!(m.refusal(&r), r.to_string());
         }
-        assert_eq!(m.left(0), "this was your last pearl!");
-        assert_eq!(m.left(1), "you have one more pearl");
-        assert_eq!(m.left(4), "you have 4 more pearls");
+        assert_eq!(m.left(0), "last pearl");
+        assert_eq!(m.left(1), "1 pearl left");
+        assert_eq!(m.left(4), "4 pearls left");
     }
 
     #[test]
@@ -226,7 +226,7 @@ mod tests {
         };
         assert_eq!(
             m.outcome(Outcome::Failed(Reason::Stuck)),
-            "no luck (stuck, the server didn't answer in time)"
+            "no luck (server didn't answer in time)"
         );
     }
 }

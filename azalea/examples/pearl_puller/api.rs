@@ -984,12 +984,12 @@ mod tests {
 
         *b.next.lock() = Some(Ok(Outcome::Failed(Reason::OwnerLeft)));
         let left = call("POST", "/pull", alice(), &b).await;
-        assert_eq!(left, (200, failed("you left the server")));
+        assert_eq!(left, (200, failed("you left")));
         assert_eq!(b.labels.lock().last(), Some(&None));
 
         *b.next.lock() = Some(Err(Refusal::Denied(Deny::Cooldown(12))));
         let cooling = call("POST", "/pull", alice(), &b).await;
-        assert_eq!(cooling, (429, failed("wait 12s before pulling again")));
+        assert_eq!(cooling, (429, failed("wait 12s")));
         *b.next.lock() = Some(Err(Refusal::Denied(Deny::QueueFull)));
         assert_eq!(call("POST", "/pull", alice(), &b).await.0, 503);
 
@@ -1010,7 +1010,7 @@ mod tests {
         *b.next.lock() = Some(Ok(Outcome::Failed(Reason::Attached)));
         assert_eq!(
             call("POST", "/pull", alice(), &b).await,
-            (200, failed("attached"))
+            (200, failed("bot is being controlled"))
         );
     }
 

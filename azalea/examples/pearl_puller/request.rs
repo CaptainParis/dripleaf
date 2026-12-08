@@ -62,10 +62,10 @@ pub enum Deny {
 impl fmt::Display for Deny {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Deny::Cooldown(s) => write!(f, "wait {s}s before pulling again"),
-            Deny::AlreadyQueued => write!(f, "you're already in the queue"),
-            Deny::QueueFull => write!(f, "the queue is full, try again later"),
-            Deny::TooManyArmed => write!(f, "too many armed pulls waiting, try again later"),
+            Deny::Cooldown(s) => write!(f, "wait {s}s"),
+            Deny::AlreadyQueued => write!(f, "already queued"),
+            Deny::QueueFull => write!(f, "queue full, try later"),
+            Deny::TooManyArmed => write!(f, "too many holds waiting, try later"),
             Deny::TooSoon => write!(f, "too soon"),
             Deny::HoldLimit => write!(f, "hold limit"),
         }
@@ -97,8 +97,8 @@ impl Refusal {
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Refusal::NotOnline => write!(f, "you have to be online"),
-            Refusal::NoChamber => write!(f, "I don't know a chamber of yours with that name"),
+            Refusal::NotOnline => write!(f, "you must be online"),
+            Refusal::NoChamber => write!(f, "no chamber of yours by that name"),
             Refusal::Denied(deny) => deny.fmt(f),
             Refusal::Busy => write!(f, "busy"),
         }

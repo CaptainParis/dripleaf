@@ -1659,7 +1659,7 @@ mod tests {
         );
         assert_eq!(
             Outcome::Failed(pull::Reason::Attached).message(),
-            "failed: attached"
+            "failed: bot is being controlled"
         );
         // no attach: the job's own outcome
         let done = std::future::ready(Outcome::Pulled);

@@ -130,19 +130,19 @@ impl Reason {
 impl Outcome {
     pub fn message(self) -> &'static str {
         match self {
-            Outcome::Pulled => "pulled your pearl, see you there",
+            Outcome::Pulled => "pulled",
             Outcome::Failed(reason) => match reason {
                 Reason::OwnerOffline => "failed: you went offline",
-                Reason::Unreachable => "failed: couldn't reach your chamber",
-                Reason::PearlMissing => "failed: your pearl isn't in the chamber anymore",
+                Reason::Unreachable => "failed: can't reach your chamber",
+                Reason::PearlMissing => "failed: pearl gone",
                 Reason::Disconnected => "failed: I lost the connection, try again",
-                Reason::Flipped => "failed: flipped the trapdoor but the pearl is still there",
-                Reason::NoChange => "failed: the trapdoor didn't respond, ask an admin",
-                Reason::Stuck => "failed: stuck, the server didn't answer in time",
-                Reason::Combat => "failed: had to stop because of a fight",
-                Reason::OwnerLeft => "failed: you left the server",
-                Reason::Attached => "failed: attached",
-                Reason::Expired => "failed: you didn't join in time",
+                Reason::Flipped => "failed: trapdoor flipped, pearl didn't go",
+                Reason::NoChange => "failed: trapdoor didn't respond, ask an admin",
+                Reason::Stuck => "failed: server didn't answer in time",
+                Reason::Combat => "failed: stopped for a fight",
+                Reason::OwnerLeft => "failed: you left",
+                Reason::Attached => "failed: bot is being controlled",
+                Reason::Expired => "failed: you didn't rejoin in time",
                 Reason::Cancelled => "failed: cancelled",
             },
         }

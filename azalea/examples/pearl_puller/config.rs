@@ -379,7 +379,7 @@ mod tests {
     #[test]
     fn messages_drops_and_supplies() {
         let c = Config::parse("{}").unwrap();
-        assert_eq!(c.chat.messages.saved, "your pearl is saved");
+        assert_eq!(c.chat.messages.saved, "pearl saved");
         assert_eq!(c.drop_pearls, 1);
         assert_eq!(c.supplies.barrel, None);
         let c = Config::parse(

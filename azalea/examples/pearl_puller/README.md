@@ -18,8 +18,8 @@ nickname plugins can make anyone look like anyone there; see
 [Chat](#chat) to turn them on.
 
 - `pull` pulls your nearest chamber (`load`, `pearl`, `tp`, `teleport`,
-  `warp` and `home` work too). The bot answers `on my way, you have 2
-  more pearls` (or `this was your last pearl!`).
+  `warp` and `home` work too). The bot answers `on my way, 2 pearls
+  left` (or `on my way, last pearl`).
 - `pull <label>` pulls your nearest chamber with that label.
 - `label <name>` names your newest chamber (`name` and `set` work too), so
   `name base` and then `load base` pulls that one.
@@ -49,7 +49,7 @@ queues the rest.
    who is standing nearby. If it can't see the thrower within about 2
    seconds, that pearl is never pullable.
 3. After about 5 seconds the chamber is registered to you and the bot
-   whispers `chat.messages.saved` (`your pearl is saved` by default). A trapdoor with
+   whispers `chat.messages.saved` (`pearl saved` by default). A trapdoor with
    pearls from more than one person (or an unknown thrower) is ignored.
 
 Chambers are saved to `chambers.json` (readable by the bot's user only);
@@ -132,7 +132,7 @@ A JSON file, every field optional:
       "forget": ["forget"]
     },
     "messages": {
-      "saved": "your pearl is saved",
+      "saved": "pearl saved",
       "on_my_way": "on my way, {left}",
       "failed": "failed: {reason}",
       "reasons": { "stuck": "the server is lagging, try again" }
@@ -212,24 +212,24 @@ A JSON file, every field optional:
 
   | key | default | placeholders |
   |---|---|---|
-  | `saved` | your pearl is saved | |
-  | `limit_reached` | you have {limit} pearls saved already, that one isn't | `{limit}` |
+  | `saved` | pearl saved | |
+  | `limit_reached` | you already have {limit} pearls saved, not this one | `{limit}` |
   | `on_my_way` | on my way, {left} | `{left}` |
-  | `queued` | queued, you're number {place}, {left} | `{place}`, `{left}` |
-  | `pearls_none_left` | this was your last pearl! | |
-  | `pearls_one_left` | you have one more pearl | |
-  | `pearls_left` | you have {count} more pearls | `{count}` |
-  | `labelled` | your newest chamber is now called {label} | `{label}` |
-  | `no_chamber` | you don't have a chamber here | |
-  | `forgot` | forgot your chamber {label} | `{label}` |
-  | `unknown_chamber` | I don't know a chamber of yours with that name | |
-  | `not_online` | you have to be online | |
+  | `queued` | queued #{place}, {left} | `{place}`, `{left}` |
+  | `pearls_none_left` | last pearl | |
+  | `pearls_one_left` | 1 pearl left | |
+  | `pearls_left` | {count} pearls left | `{count}` |
+  | `labelled` | newest chamber named {label} | `{label}` |
+  | `no_chamber` | no chamber of yours here | |
+  | `forgot` | forgot chamber {label} | `{label}` |
+  | `unknown_chamber` | no chamber of yours by that name | |
+  | `not_online` | you must be online | |
   | `busy` | busy | |
-  | `pull_cooldown` | wait {seconds}s before pulling again | `{seconds}` |
-  | `already_queued` | you're already in the queue | |
-  | `queue_full` | the queue is full, try again later | |
+  | `pull_cooldown` | wait {seconds}s | `{seconds}` |
+  | `already_queued` | already queued | |
+  | `queue_full` | queue full, try later | |
   | `reply_cooldown` | cooldown {seconds}s | `{seconds}` |
-  | `pulled` | pulled your pearl, see you there | |
+  | `pulled` | pulled | |
   | `failed` | failed: {reason} | `{reason}` |
 
   `{left}` is one of the three `pearls_*` lines. `{reason}` comes from
