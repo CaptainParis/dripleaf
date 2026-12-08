@@ -29,6 +29,9 @@ import urllib.error
 import urllib.request
 
 POLL_S = 2.0
+# the most read of one API answer, and of the end of a log file
+MAX_ANSWER = 8 << 20
+LOG_TAIL = 64 << 10
 # `--user` (testing): user units instead of system ones
 SYSTEMCTL = ["systemctl"]
 JOURNAL = ["journalctl", "-u"]
@@ -64,6 +67,7 @@ MESSAGES = [
     ("reasons.owner_left", "you left the server"),
     ("reasons.attached", "attached"),
     ("reasons.expired", "you didn't join in time"),
+    ("reasons.cancelled", "cancelled"),
 ]
 
 
@@ -133,7 +137,7 @@ class Bot:
         req = urllib.request.Request("http://%s%s" % (bind, path),
                                      headers={"Authorization": "Basic " + token})
         with urllib.request.urlopen(req, timeout=2) as r:
-            return json.loads(r.read().decode())
+            return json.loads(r.read(MAX_ANSWER).decode())
 
     def post(self, bind, login, path, body):
         token = base64.b64encode(("%s:%s" % login).encode()).decode()
@@ -142,7 +146,7 @@ class Bot:
                                      headers={"Authorization": "Basic " + token,
                                               "Content-Type": "text/plain"})
         with urllib.request.urlopen(req, timeout=5) as r:
-            return json.loads(r.read().decode())
+            return json.loads(r.read(MAX_ANSWER).decode())
 
     def unit_props(self):
         """MainPID, since when it runs, whether it starts at boot."""
@@ -215,8 +219,11 @@ class Bot:
                                       stderr=subprocess.DEVNULL, universal_newlines=True,
                                       timeout=3).stdout
             if self.log:
-                with open(self.log, errors="replace") as f:
-                    return "".join(f.readlines()[-lines:])
+                # the end of the file only: a log can grow without bound
+                with open(self.log, "rb") as f:
+                    f.seek(max(0, f.seek(0, os.SEEK_END) - LOG_TAIL))
+                    tail = f.read().decode(errors="replace")
+                return "".join(tail.splitlines(True)[-lines:])
         except (OSError, subprocess.TimeoutExpired):
             pass
         return ""
@@ -871,10 +878,13 @@ def console(stdscr, bot):
                 "console  Enter = send as bot, /cmd = command, Esc = back",
                 COLORS["dim"])
             put(stdscr, 1, 0, "─" * w, COLORS["dim"])
-            rows = []
-            for line in lines:
-                rows += wrap(line, w - 2)
             room = h - 5
+            # wrap from the newest line back, only as many as fit
+            rows = []
+            for line in reversed(lines):
+                if len(rows) >= max(room, 0):
+                    break
+                rows[:0] = wrap(line, w - 2)
             for i, line in enumerate(rows[-room:] if room > 0 else []):
                 put(stdscr, 2 + i, 1, line)
             put(stdscr, h - 3, 0, "─" * w, COLORS["dim"])

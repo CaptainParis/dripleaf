@@ -65,6 +65,22 @@ class Fake(BaseHTTPRequestHandler):
         self.answer(202, {"result": result, "place": 1})
 
 
+class _Body:
+    status = 200
+
+    def __init__(self, data):
+        self.data = data
+
+    def read(self, n):
+        return self.data[:n]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
 def serve(handler, hub_obj=None):
     srv = hub.Server(("127.0.0.1", 0), hub_obj) if hub_obj else ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -275,6 +291,27 @@ class HubTest(unittest.TestCase):
         self.assertEqual(shut, ["sock"])
         srv._ip_release(key)
         self.assertEqual(srv.per_ip[key], hub.MAX_PER_IP - 1)
+
+    def test_nested_json_and_early_timeouts_never_crash(self):
+        # a nested, cut-off body is a bad body
+        import socket as so
+        c = so.create_connection(("127.0.0.1", self.port))
+        body = b"[" * 1000
+        c.sendall(b"POST /auth/start HTTP/1.1\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+        c.settimeout(3)
+        self.assertTrue(c.recv(100).startswith(b"HTTP/1.1 400"))
+        c.close()
+        # logging a request that never sent its request line
+        h = hub.Handler.__new__(hub.Handler)
+        h.client_address = ("127.0.0.1", 1)
+        h.log_message("Request timed out: %r", None)
+        # a bot's answer nested too deep reads as no answer
+        deep = self.hub.open
+        try:
+            self.hub.open = lambda *a, **k: _Body(b"[" * 100000)
+            self.assertEqual(self.hub.peer(self.hub.peers["puller1"], "GET", "/info", {}), (None, None))
+        finally:
+            self.hub.open = deep
 
     def test_rate_limit(self):
         lim = hub.Limiter()

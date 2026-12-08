@@ -56,6 +56,7 @@ HOLD_KINDS = ("arm", "standby")
 HELD_STATES = ("queued", "walking", "ready")
 RESULTS = ("queued", "armed", "standby", "extended", "cancelled", "failed")
 ACTIONS = ("pull", "arm", "standby", "cancel")
+ROUTES = frozenset({("GET", "/pearls"), ("GET", "/status")} | {("POST", "/" + a) for a in ACTIONS})
 PEER_TIMEOUT = 3
 READ_TIMEOUT = 5
 # a whole request, slow senders included, then the socket is closed
@@ -199,7 +200,7 @@ class Hub:
             uuid = profile["id"]
             if not re.fullmatch(r"[0-9a-f]{32}", uuid) or profile["name"].lower() != name.lower():
                 raise ValueError
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, AttributeError):
             return 401, {"result": "failed", "reason": "not verified by Mojang"}
         uuid = f"{uuid[:8]}-{uuid[8:12]}-{uuid[12:16]}-{uuid[16:20]}-{uuid[20:]}"
         token = secrets.token_urlsafe(32)
@@ -227,15 +228,16 @@ class Hub:
         req = urllib.request.Request(f"{p['url']}{path}?{q}", method=method, data=b"" if method == "POST" else None)
         cred = base64.b64encode(f"peer:{p['password']}".encode()).decode()
         req.add_header("Authorization", f"Basic {cred}")
+        # a deeply nested answer raises RecursionError, not ValueError
         try:
             with self.open(req, timeout=PEER_TIMEOUT) as r:
                 return r.status, json.loads(r.read(65536) or b"null")
         except urllib.error.HTTPError as e:
             try:
                 return e.code, json.loads(e.read(4096) or b"null")
-            except ValueError:
+            except (ValueError, RecursionError, OSError):
                 return e.code, None
-        except (urllib.error.URLError, OSError, ValueError):
+        except (urllib.error.URLError, OSError, ValueError, RecursionError):
             return None, None
 
     def pearls(self, uuid):
@@ -371,12 +373,16 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):
-        # path only: never query strings or headers (tokens)
-        sys.stderr.write(f"{self.client()} {self.command} {self.path.split('?')[0][:64]}\n")
+        # path only: never query strings or headers (tokens); a timeout
+        # before the request line leaves no command or path
+        path = (getattr(self, "path", "") or "").split("?")[0][:64]
+        line = f"{self.client()} {getattr(self, 'command', '') or '-'} {path}"
+        sys.stderr.write("".join(c if c.isprintable() else "?" for c in line) + "\n")
 
     def client(self):
         ip = self.client_address[0]
-        fwd = self.headers.get("X-Forwarded-For") if self.headers else None
+        headers = getattr(self, "headers", None)
+        fwd = headers.get("X-Forwarded-For") if headers else None
         # behind tailscale serve/funnel the connection comes from loopback
         if fwd and ipaddress.ip_address(ip).is_loopback:
             ip = fwd.split(",")[-1].strip()[:64]
@@ -424,8 +430,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/auth/start":
                 return self.reply(*hub.start(b.get("name"), now))
             return self.reply(*hub.finish(b.get("name"), b.get("nonce"), now))
-        known = {("GET", "/pearls"), ("GET", "/status")} | {("POST", "/" + a) for a in ACTIONS}
-        if (method, path) not in known:
+        if (method, path) not in ROUTES:
             return self.reply(404, {"result": "failed", "reason": "not found"})
         if not hub.limiter.allow("read", ip, now):
             return self.reply(429, {"result": "failed", "reason": "slow down"})
@@ -462,7 +467,11 @@ class Server(ThreadingHTTPServer):
         self.slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
         self.per_ip = {}
         self.per_ip_lock = threading.Lock()
+        # request socket -> when it gets cut, watched by one thread
+        self.deadlines = {}
+        self.deadlines_lock = threading.Lock()
         super().__init__(addr, Handler)
+        threading.Thread(target=self._reaper, daemon=True).start()
 
     def _ip_key(self, client_address):
         try:
@@ -498,22 +507,28 @@ class Server(ThreadingHTTPServer):
 
     def process_request_thread(self, request, client_address):
         # a client sending a byte every few seconds would keep a slot forever
-        watchdog = threading.Timer(REQUEST_DEADLINE, self._cut, (request,))
-        watchdog.daemon = True
-        watchdog.start()
+        with self.deadlines_lock:
+            self.deadlines[request] = time.monotonic() + REQUEST_DEADLINE
         try:
             super().process_request_thread(request, client_address)
         finally:
-            watchdog.cancel()
+            with self.deadlines_lock:
+                self.deadlines.pop(request, None)
             self.slots.release()
             self._ip_release(self._ip_key(client_address))
 
-    @staticmethod
-    def _cut(request):
-        try:
-            request.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
+    def _reaper(self):
+        """Cut requests past their deadline (one thread, not one per request)."""
+        while True:
+            time.sleep(0.25)
+            now = time.monotonic()
+            with self.deadlines_lock:
+                late = [r for r, t in self.deadlines.items() if t <= now]
+            for request in late:
+                try:
+                    request.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
 
 
 def main():
