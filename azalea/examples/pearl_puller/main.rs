@@ -558,8 +558,21 @@ fn on_tick(bot: &Client, state: &State) {
     for (id, pearl_uuid) in inner.tracker.take_settled(tick) {
         settle(bot, state, &mut inner, id, pearl_uuid);
     }
+    // written after the lock is let go: the API waits on it meanwhile
+    let mut save = None;
 
     if tick.is_multiple_of(20) {
+        // armed pulls and standbys that ran out in line end now, not when
+        // the bot gets to them
+        let expired = inner.queue.take_expired(std::time::Instant::now());
+        if !expired.is_empty() {
+            let attached = attach_active(bot, state);
+            let outcome = Outcome::Failed(pull::Reason::Expired);
+            for job in expired {
+                println!("pull for {}: {outcome:?} (queued)", job.player);
+                finish(bot, state, &mut inner, attached, &job, outcome);
+            }
+        }
         update_server_list(bot, state, &mut inner);
         let world = bot.world().ok();
         // one read lock for the whole sweep
@@ -595,9 +608,10 @@ fn on_tick(bot: &Client, state: &State) {
                 why,
             });
         }
-        if let Err(e) = inner.registry.save_if_dirty() {
+        save = inner.registry.take_save().unwrap_or_else(|e| {
             eprintln!("couldn't save chambers: {e}");
-        }
+            None
+        });
     }
 
     let active = attach_active(bot, state);
@@ -626,6 +640,13 @@ fn on_tick(bot: &Client, state: &State) {
     }
     if state.cfg.auto_totem && !active && tick.is_multiple_of(20) {
         idle::equip_totem(bot);
+    }
+    drop(inner);
+    if let Some(save) = save
+        && let Err(e) = save.write()
+    {
+        eprintln!("couldn't save chambers: {e}");
+        state.inner.lock().registry.mark_dirty();
     }
 }
 
@@ -1049,10 +1070,14 @@ impl BotApi {
 
 impl api::Backend for BotApi {
     fn uuid_of(&self, name: &str) -> Option<Uuid> {
-        self.bot.player_uuid_by_username(name).ok().flatten().or_else(|| {
-            let key = name.to_ascii_lowercase();
-            self.state.inner.lock().known_names.get(&key).copied()
-        })
+        self.bot
+            .player_uuid_by_username(name)
+            .ok()
+            .flatten()
+            .or_else(|| {
+                let key = name.to_ascii_lowercase();
+                self.state.inner.lock().known_names.get(&key).copied()
+            })
     }
 
     fn status(&self, player: Uuid) -> Value {
@@ -1325,54 +1350,12 @@ async fn run_job(bot: Client, state: State, job: Job) {
     {
         let attached = attach_active(&bot, &state);
         let mut inner = state.inner.lock();
-        let text = state.cfg.chat.messages.outcome(outcome);
-        // an arm made while they were offline has no name yet; a whisper to
-        // someone offline goes nowhere; a cancel was their own doing
-        if outcome != Outcome::Failed(pull::Reason::Cancelled)
-            && let Some(name) = pull::name_of(&bot, job.uuid)
-        {
-            notify(&bot, &mut inner, attached, &name, &text);
-        }
-        record_outcome(&mut inner.registry, job.trapdoor, outcome);
-        state.hooks.send(match outcome {
-            Outcome::Pulled => Hook::PullDone {
-                player: job.player.clone(),
-                uuid: job.uuid,
-                trapdoor: job.trapdoor,
-            },
-            Outcome::Failed(_) => Hook::PullFailed {
-                player: job.player.clone(),
-                uuid: job.uuid,
-                trapdoor: job.trapdoor,
-                reason: outcome.message().to_owned(),
-            },
-        });
-        match outcome {
-            Outcome::Pulled => inner.last_failure.remove(&job.uuid),
-            Outcome::Failed(_) => inner.last_failure.insert(job.uuid, outcome.message()),
-        };
-        inner.last_pull = Some((job.player.clone(), outcome, unix_now()));
-        let (done, reason) = match outcome {
-            Outcome::Pulled => ("pulled", None),
-            Outcome::Failed(pull::Reason::Expired) => ("expired", Some("expired")),
-            Outcome::Failed(r) => ("failed", Some(r.key())),
-        };
-        inner.set_pull(job.uuid, None, done);
-        if let Some(p) = inner.pull_states.get_mut(&job.uuid) {
-            p.reason = reason;
-        }
-        match outcome {
-            Outcome::Pulled => inner.pulls.0 += 1,
-            Outcome::Failed(_) => inner.pulls.1 += 1,
-        }
-        if let Some(waiter) = inner.waiters.remove(&job.uuid) {
-            let _ = waiter.send(outcome);
-        }
+        finish(&bot, &state, &mut inner, attached, &job, outcome);
         // the job is over for the player (the walk home isn't theirs): a new
         // request may queue, and /status no longer says in_queue
         inner.running_job = None;
     }
-    // nothing to hand over without pearls (no supply barrel, or it ran dry): no wait
+    // no pearls to hand over (no supply barrel, or it ran dry): no wait
     if outcome == Outcome::Pulled && state.cfg.drop_pearls > 0 && supplies::pearls(&bot) > 0 {
         // the owner arrives at the chamber, next to the bot
         let drop = async {
@@ -1402,6 +1385,61 @@ async fn run_job(bot: Client, state: State, job: Job) {
             Home::Failed => println!("couldn't get back home to {home}"),
             Home::Attached => println!("a client attached: not walking home"),
         }
+    }
+}
+
+/// Report a job's outcome: tell the owner, update the chambers, the
+/// webhooks, the API's state and anyone waiting on it.
+fn finish(
+    bot: &Client,
+    state: &State,
+    inner: &mut Inner,
+    attached: bool,
+    job: &Job,
+    outcome: Outcome,
+) {
+    let text = state.cfg.chat.messages.outcome(outcome);
+    // an arm made while they were offline has no name yet; a whisper to
+    // someone offline goes nowhere; a cancel was their own doing
+    if outcome != Outcome::Failed(pull::Reason::Cancelled)
+        && let Some(name) = pull::name_of(bot, job.uuid)
+    {
+        notify(bot, inner, attached, &name, &text);
+    }
+    record_outcome(&mut inner.registry, job.trapdoor, outcome);
+    state.hooks.send(match outcome {
+        Outcome::Pulled => Hook::PullDone {
+            player: job.player.clone(),
+            uuid: job.uuid,
+            trapdoor: job.trapdoor,
+        },
+        Outcome::Failed(_) => Hook::PullFailed {
+            player: job.player.clone(),
+            uuid: job.uuid,
+            trapdoor: job.trapdoor,
+            reason: outcome.message().to_owned(),
+        },
+    });
+    match outcome {
+        Outcome::Pulled => inner.last_failure.remove(&job.uuid),
+        Outcome::Failed(_) => inner.last_failure.insert(job.uuid, outcome.message()),
+    };
+    inner.last_pull = Some((job.player.clone(), outcome, unix_now()));
+    let (done, reason) = match outcome {
+        Outcome::Pulled => ("pulled", None),
+        Outcome::Failed(pull::Reason::Expired) => ("expired", Some("expired")),
+        Outcome::Failed(r) => ("failed", Some(r.key())),
+    };
+    inner.set_pull(job.uuid, None, done);
+    if let Some(p) = inner.pull_states.get_mut(&job.uuid) {
+        p.reason = reason;
+    }
+    match outcome {
+        Outcome::Pulled => inner.pulls.0 += 1,
+        Outcome::Failed(_) => inner.pulls.1 += 1,
+    }
+    if let Some(waiter) = inner.waiters.remove(&job.uuid) {
+        let _ = waiter.send(outcome);
     }
 }
 

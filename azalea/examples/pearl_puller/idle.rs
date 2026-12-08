@@ -129,7 +129,7 @@ pub fn look_at_player(bot: &Client, range: f64) {
 /// Swap a totem into the offhand if it holds none and the inventory has one.
 pub fn equip_totem(bot: &Client) {
     let is_totem = |s: &ItemStack| s.kind() == ItemKind::TotemOfUndying;
-    let slot = supplies::with_inventory(bot, |m| {
+    let slot = supplies::find_to_click(bot, |m| {
         if m.slot(OFFHAND).is_some_and(is_totem) {
             None
         } else {
@@ -166,7 +166,7 @@ pub fn attack_nearest(bot: &Client, range: f64) -> bool {
     }) else {
         return false;
     };
-    if let Some(slot) = supplies::with_inventory(bot, best_weapon) {
+    if let Some(slot) = supplies::find_to_click(bot, best_weapon) {
         let hotbar = if slot >= HOTBAR_START {
             (slot - HOTBAR_START) as u8
         } else {

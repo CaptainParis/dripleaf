@@ -346,6 +346,19 @@ impl Queue {
     pub fn contains(&self, player: Uuid) -> bool {
         self.jobs.iter().any(|j| j.uuid == player)
     }
+
+    /// Take out the armed pulls and standbys that ran out while waiting in
+    /// line (a running job reports its own), so they don't hold a place or
+    /// an arm slot until the bot gets to them.
+    pub fn take_expired(&mut self, now: Instant) -> Vec<Job> {
+        let expired = |j: &Job| j.hold.as_ref().is_some_and(|h| now >= h.get().until);
+        if !self.jobs.iter().any(expired) {
+            return Vec::new();
+        }
+        let (gone, kept): (Vec<_>, Vec<_>) = self.jobs.drain(..).partition(expired);
+        self.jobs = kept.into();
+        gone
+    }
 }
 
 /// At most one command reply per player per cooldown, so nobody can make
@@ -534,6 +547,37 @@ mod tests {
         let h = Hold::new(t0, w, false);
         assert!(h.cancel());
         assert!(!h.start_clicking() && !h.fire());
+    }
+
+    #[test]
+    fn expired_holds_leave_the_queue() {
+        let t0 = Instant::now();
+        let w = Duration::from_secs(120);
+        let mut q = Queue::new(8, Duration::ZERO);
+        let held = |n, standby| Job {
+            hold: Some(Hold::new(t0, w, standby)),
+            ..job(n)
+        };
+        q.push(job(1), t0).unwrap();
+        q.push(held(2, false), t0).unwrap();
+        q.push(held(3, true), t0).unwrap();
+        assert!(q.take_expired(t0 + secs(119.)).is_empty());
+        // one of them was extended: it stays
+        let extended = q.find(Uuid::from_u128(3)).unwrap().1.hold.clone().unwrap();
+        extended.extend(t0 + secs(60.), w).unwrap();
+        let gone = q.take_expired(t0 + secs(120.));
+        assert_eq!(
+            gone.iter().map(|j| j.uuid).collect::<Vec<_>>(),
+            [Uuid::from_u128(2)]
+        );
+        assert_eq!((q.len(), q.armed()), (2, 1));
+        assert_eq!(
+            q.find(Uuid::from_u128(3)).map(|(i, _)| i),
+            Some(2),
+            "order kept"
+        );
+        assert_eq!(q.take_expired(t0 + secs(180.)).len(), 1);
+        assert_eq!(q.pop().map(|j| j.uuid), Some(Uuid::from_u128(1)));
     }
 
     #[test]

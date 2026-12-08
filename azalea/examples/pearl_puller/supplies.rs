@@ -143,6 +143,28 @@ pub fn with_inventory<R: Default>(bot: &Client, f: impl FnOnce(&azalea_inventory
         .unwrap_or_default()
 }
 
+/// The inventory slot `find` picks, only while no container is open: a
+/// click goes to the open menu, where these slot numbers are the
+/// container's (a totem swap during a restock would take a barrel item).
+pub fn slot_to_click(
+    inv: &Inventory,
+    find: impl FnOnce(&azalea_inventory::Menu) -> Option<usize>,
+) -> Option<usize> {
+    if inv.id != 0 {
+        return None;
+    }
+    find(&inv.inventory_menu)
+}
+
+/// [`slot_to_click`] on the bot's inventory.
+pub fn find_to_click(
+    bot: &Client,
+    find: impl FnOnce(&azalea_inventory::Menu) -> Option<usize>,
+) -> Option<usize> {
+    let inv = bot.component::<Inventory>().ok()?;
+    slot_to_click(&inv, find)
+}
+
 pub fn pearls(bot: &Client) -> u32 {
     with_inventory(bot, |m| count(m, is_pearl))
 }
@@ -155,7 +177,7 @@ pub fn food(bot: &Client) -> u32 {
 pub fn wants_to_eat(bot: &Client, cfg: &SuppliesConfig) -> bool {
     cfg.eat_below > 0
         && bot.hunger().is_ok_and(|h| h.food < cfg.eat_below)
-        && with_inventory(bot, |m| find(m, is_food)).is_some()
+        && find_to_click(bot, |m| find(m, is_food)).is_some()
 }
 
 /// Whether a trip to the barrel would help.
@@ -167,7 +189,7 @@ pub fn wants_restock(bot: &Client, cfg: &SuppliesConfig, drop_pearls: u32) -> bo
 
 /// Eat one food item. Returns whether the food bar went up.
 pub async fn eat(bot: &Client) -> bool {
-    let Some(slot) = with_inventory(bot, |m| find(m, is_food)) else {
+    let Some(slot) = find_to_click(bot, |m| find(m, is_food)) else {
         return false;
     };
     let hotbar = if slot >= HOTBAR_START {
@@ -200,7 +222,7 @@ pub async fn drop_pearls(bot: &Client, player: Uuid, n: u32) -> u32 {
     }
     let mut dropped = 0;
     while dropped < n {
-        let Some(slot) = with_inventory(bot, |m| find(m, is_pearl)) else {
+        let Some(slot) = find_to_click(bot, |m| find(m, is_pearl)) else {
             break;
         };
         let Ok(inv) = bot.get_inventory() else { break };
@@ -310,6 +332,18 @@ mod tests {
         assert!(plan_take(&barrel, (16, 16), (20, 16)).is_empty());
         // pearls off (want 0): food only
         assert_eq!(plan_take(&barrel, (0, 0), (0, 5)), [2]);
+    }
+
+    /// Slots are only picked for a click while no container is open: the
+    /// click would go to the container's menu, whose slot numbers differ.
+    #[test]
+    fn no_slot_to_click_while_a_container_is_open() {
+        let mut inv = Inventory::default();
+        *inv.inventory_menu.slot_mut(20).unwrap() = stack(ItemKind::TotemOfUndying, 1);
+        let totem = |m: &azalea_inventory::Menu| find(m, |s| s.kind() == ItemKind::TotemOfUndying);
+        assert_eq!(slot_to_click(&inv, totem), Some(20));
+        inv.id = 3;
+        assert_eq!(slot_to_click(&inv, totem), None, "a barrel is open");
     }
 
     #[test]

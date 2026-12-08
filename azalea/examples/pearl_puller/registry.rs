@@ -69,28 +69,33 @@ impl Registry {
         })
     }
 
-    /// Write the file if anything changed: to a synced temp file, renamed
-    /// over the old one, then the directory synced, so a crash leaves either
-    /// the old file or the new one. Owner-only (it holds coordinates).
+    /// Write the file if anything changed (see [`Save::write`]); a failed
+    /// write leaves it dirty.
+    #[cfg(test)]
     pub fn save_if_dirty(&mut self) -> io::Result<()> {
-        if !self.dirty {
+        let Some(save) = self.take_save()? else {
             return Ok(());
+        };
+        save.write().inspect_err(|_| self.dirty = true)
+    }
+
+    /// The file's new contents if anything changed (then no longer dirty),
+    /// so the slow write can happen without holding the registry.
+    pub fn take_save(&mut self) -> io::Result<Option<Save>> {
+        if !self.dirty {
+            return Ok(None);
         }
-        let tmp = self.path.with_extension("json.tmp");
-        let mut file = File::create(&tmp)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // also a temp file left over from before, with other modes
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(&serde_json::to_vec_pretty(&self.chambers)?)?;
-        file.sync_all()?;
-        fs::rename(&tmp, &self.path)?;
-        let dir = self.path.parent().filter(|d| !d.as_os_str().is_empty());
-        File::open(dir.unwrap_or(".".as_ref()))?.sync_all()?;
+        let bytes = serde_json::to_vec_pretty(&self.chambers)?;
         self.dirty = false;
-        Ok(())
+        Ok(Some(Save {
+            path: self.path.clone(),
+            bytes,
+        }))
+    }
+
+    /// A [`Save`] failed: write again next time.
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
     }
 
     /// Add or refresh the chamber at `c.trapdoor`. A chamber that keeps its
@@ -256,6 +261,33 @@ impl Registry {
     }
 }
 
+/// The chambers file's contents, to write with [`Save::write`].
+pub struct Save {
+    path: PathBuf,
+    bytes: Vec<u8>,
+}
+
+impl Save {
+    /// Write to a synced temp file, rename it over the old one, then sync
+    /// the directory, so a crash leaves either the old file or the new one.
+    /// Owner-only (it holds coordinates).
+    pub fn write(&self) -> io::Result<()> {
+        let tmp = self.path.with_extension("json.tmp");
+        let mut file = File::create(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // also a temp file left over from before, with other modes
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(&self.bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, &self.path)?;
+        let dir = self.path.parent().filter(|d| !d.as_os_str().is_empty());
+        File::open(dir.unwrap_or(".".as_ref()))?.sync_all()
+    }
+}
+
 /// Keep a used chamber's label (the chamber stays, a new pearl may come).
 fn remember_label(used: &mut std::collections::VecDeque<(Uuid, BlockPos, String)>, c: &Chamber) {
     let Some(label) = &c.label else { return };
@@ -324,6 +356,26 @@ mod tests {
             let mode = fs::metadata(&r.path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "owner only");
         }
+    }
+
+    /// The contents are taken under the lock and written after it; a write
+    /// that fails leaves the registry dirty, so the next sweep tries again.
+    #[test]
+    fn a_failed_save_is_tried_again() {
+        let mut r = registry("retry");
+        r.upsert(chamber(0, 1, 100));
+        let save = r.take_save().unwrap().expect("dirty");
+        assert!(!r.dirty && r.take_save().unwrap().is_none());
+        save.write().unwrap();
+        assert_eq!(Registry::load(r.path.clone()).unwrap().chambers, r.chambers);
+        r.upsert(chamber(1, 1, 101));
+        let good = r.path.clone();
+        r.path = good.with_file_name("missing").join("chambers.json");
+        assert!(r.save_if_dirty().is_err());
+        assert!(r.dirty, "kept for the next try");
+        r.path = good;
+        r.save_if_dirty().unwrap();
+        assert_eq!(Registry::load(r.path.clone()).unwrap().chambers.len(), 2);
     }
 
     #[test]
