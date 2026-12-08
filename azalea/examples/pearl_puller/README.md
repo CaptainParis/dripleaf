@@ -392,8 +392,8 @@ While someone is attached the bot starts no pulls (queued ones wait), a
 pull that was running (or the walk home after one) stops where it is and
 fails with `attached`, and new requests (whispers and `POST /pull`) get
 `busy`. The bot's own chat doesn't reach the server while a person drives,
-so whisper replies from that time (`busy`, `failed: attached`) are held, at
-most 8, and sent after the detach, one a second. `POST /detach` (any API
+so whisper replies from that time (`busy`, `failed: bot is being
+controlled`) are held, at most 8, and sent after the detach, one a second. `POST /detach` (any API
 user) disconnects the attached client and gives the bot back.
 
 ## Supplies
@@ -431,7 +431,8 @@ While nothing is queued or running and nobody is attached, the bot:
   blocks (at most 6; vanilla reach is 3) with its best sword or axe (moved
   to the first hotbar slot if it's in the main inventory), one full-strength
   hit each time its attack cooldown runs out. `mobs` picks the targets:
-  entity ids such as `"zombified_piglin"`, plus `"hostile"` for every
+  living entity ids such as `"zombified_piglin"` (items, XP orbs and other
+  non-living entities are never hit), plus `"hostile"` for every
   hostile mob except endermen and zombified piglins. Empty (the default)
   means `["hostile"]`; an unknown id stops the bot at startup. Players are
   never attacked. With `skip_named` (on by default) mobs with a name tag

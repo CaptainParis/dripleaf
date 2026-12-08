@@ -6,8 +6,8 @@
 use azalea::{
     ecs::prelude::*,
     entity::{
-        Dead, LocalEntity, Position,
-        metadata::{AbstractMonster, CustomName, Player},
+        Dead, EntityKindComponent, LocalEntity, Position,
+        metadata::{AbstractLiving, AbstractMonster, CustomName, Player},
     },
     prelude::*,
     protocol::packets::game::ServerboundSwing,
@@ -74,8 +74,10 @@ pub struct AutoKill {
     pub mobs: Vec<String>,
     /// Leave mobs with a name tag alone (pets, a farm's named mobs).
     pub skip_named: bool,
-    /// Parsed from `mobs` by [`AutoKill::check`].
-    #[serde(skip)]
+    /// Parsed from `mobs` by [`AutoKill::check`]. Nothing until then, so a
+    /// config that skipped the check attacks nothing rather than every
+    /// hostile mob.
+    #[serde(skip, default = "Targets::none")]
     targets: Targets,
 }
 
@@ -110,14 +112,18 @@ impl Default for Targets {
 }
 
 impl Targets {
+    fn none() -> Self {
+        Self {
+            hostile: false,
+            kinds: Vec::new(),
+        }
+    }
+
     pub fn parse(mobs: &[String]) -> Result<Self, String> {
         if mobs.is_empty() {
             return Ok(Self::default());
         }
-        let mut t = Self {
-            hostile: false,
-            kinds: Vec::new(),
-        };
+        let mut t = Self::none();
         for m in mobs {
             let m = m.trim().to_ascii_lowercase();
             if m == "hostile" {
@@ -151,6 +157,11 @@ impl AutoKill {
         }
         self.targets = Targets::parse(&self.mobs)?;
         Ok(())
+    }
+
+    /// Whether a mob is one to hit.
+    pub fn wants(&self, kind: EntityKind, monster: bool, named: bool) -> bool {
+        self.targets.wants(kind, monster) && !(self.skip_named && named)
     }
 }
 
@@ -230,21 +241,26 @@ pub fn attack_nearest(bot: &Client, kill: &AutoKill) -> bool {
     let Ok(me) = bot.eye_position() else {
         return false;
     };
-    let range = kill.range;
-    let near = bot.nearest_entities_by::<&Position, (
+    // living entities only: attacking an item, an XP orb or an arrow gets
+    // the bot kicked, and they never die, so a listed one would be hit
+    // forever. Everything is decided in the one query, no lookups per mob.
+    let near = bot.nearest_entities_by::<(
+        &Position,
+        &EntityKindComponent,
+        Has<AbstractMonster>,
+        Option<&CustomName>,
+    ), (
+        With<AbstractLiving>,
         Without<Player>,
         Without<LocalEntity>,
         Without<Dead>,
-    )>(|p: &Position| me.distance_to(**p) <= range);
-    let Some(target) = near.ok().and_then(|t| {
-        t.into_iter().find(|e| {
-            e.kind().is_ok_and(|k| {
-                kill.targets
-                    .wants(k, e.get_component::<AbstractMonster>().is_some())
-            }) && !(kill.skip_named
-                && e.get_component::<CustomName>().is_some_and(|n| n.0.is_some()))
-        })
-    }) else {
+    )>(
+        |(p, kind, monster, name): (&Position, &EntityKindComponent, bool, Option<&CustomName>)| {
+            kill.wants(**kind, monster, name.is_some_and(|n| n.0.is_some()))
+                && me.distance_to(**p) <= kill.range
+        },
+    );
+    let Some(target) = near.ok().and_then(|t| t.into_iter().next()) else {
         return false;
     };
     if let Some(slot) = supplies::find_to_click(bot, best_weapon) {
@@ -295,10 +311,14 @@ mod tests {
 
     #[test]
     fn kill_targets() {
-        let t = |mobs: &[&str]| Targets::parse(&mobs.iter().map(|m| m.to_string()).collect::<Vec<_>>());
+        let t =
+            |mobs: &[&str]| Targets::parse(&mobs.iter().map(|m| m.to_string()).collect::<Vec<_>>());
         let hostile = t(&[]).unwrap();
         assert!(hostile.wants(EntityKind::Zombie, true));
-        assert!(!hostile.wants(EntityKind::ZombifiedPiglin, true), "neutral by default");
+        assert!(
+            !hostile.wants(EntityKind::ZombifiedPiglin, true),
+            "neutral by default"
+        );
         assert!(!hostile.wants(EntityKind::Enderman, true));
         assert!(!hostile.wants(EntityKind::Cow, false));
         // a gold farm: only zombified piglins
@@ -306,15 +326,32 @@ mod tests {
         assert!(gold.wants(EntityKind::ZombifiedPiglin, true));
         assert!(!gold.wants(EntityKind::Zombie, true), "nothing else");
         let both = t(&["hostile", "minecraft:Zombified_Piglin", "zombified_piglin"]).unwrap();
-        assert!(both.wants(EntityKind::ZombifiedPiglin, true) && both.wants(EntityKind::Skeleton, true));
+        assert!(
+            both.wants(EntityKind::ZombifiedPiglin, true) && both.wants(EntityKind::Skeleton, true)
+        );
         assert_eq!(both.kinds.len(), 1);
         assert!(t(&["zombie_pigman"]).is_err());
         assert!(t(&["player"]).is_err());
         let mut k: AutoKill = serde_json::from_str(r#"{"enabled": true, "range": 7}"#).unwrap();
         assert!(k.check().is_err());
         let mut k: AutoKill = serde_json::from_str(r#"{"mobs": ["zombified_piglin"]}"#).unwrap();
+        assert!(
+            !k.wants(EntityKind::Zombie, true, false),
+            "unchecked: attacks nothing, not every hostile mob"
+        );
         k.check().unwrap();
         assert!(k.skip_named);
-        assert!(k.targets.wants(EntityKind::ZombifiedPiglin, true));
+        assert!(k.wants(EntityKind::ZombifiedPiglin, true, false));
+        assert!(
+            !k.wants(EntityKind::ZombifiedPiglin, true, true),
+            "name-tagged"
+        );
+        assert!(!k.wants(EntityKind::Zombie, true, false));
+        k.skip_named = false;
+        assert!(k.wants(EntityKind::ZombifiedPiglin, true, true));
+        let mut k = AutoKill::default();
+        assert!(k.wants(EntityKind::Zombie, true, false), "default: hostile");
+        k.check().unwrap();
+        assert!(k.wants(EntityKind::Zombie, true, false));
     }
 }

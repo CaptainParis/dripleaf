@@ -430,7 +430,7 @@ impl Replies {
 
 /// Replies held while a person is attached: the attach drops every chat
 /// line the bot itself sends while a person drives, so a "busy" or a late
-/// "failed: attached" would be lost. Held up to [`OUTBOX_CAP`] (later ones
+/// "failed: bot is being controlled" would be lost. Held up to [`OUTBOX_CAP`] (later ones
 /// dropped) and sent after the detach, one per [`OUTBOX_GAP`] ticks.
 #[derive(Default)]
 pub struct Outbox {
