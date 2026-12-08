@@ -3,10 +3,12 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use azalea::BlockPos;
+use parking_lot::Mutex;
 use uuid::Uuid;
 
 use crate::{
@@ -51,6 +53,10 @@ pub enum Deny {
     QueueFull,
     /// Too many armed pulls waiting (each can hold the bot 2 minutes).
     TooManyArmed,
+    /// A hold was extended less than [`HOLD_EXTEND_GAP`] ago.
+    TooSoon,
+    /// A hold can't be kept past [`HOLD_LIMIT`] after it was made.
+    HoldLimit,
 }
 
 impl fmt::Display for Deny {
@@ -60,6 +66,8 @@ impl fmt::Display for Deny {
             Deny::AlreadyQueued => write!(f, "you're already in the queue"),
             Deny::QueueFull => write!(f, "the queue is full, try again later"),
             Deny::TooManyArmed => write!(f, "too many armed pulls waiting, try again later"),
+            Deny::TooSoon => write!(f, "too soon"),
+            Deny::HoldLimit => write!(f, "hold limit"),
         }
     }
 }
@@ -78,9 +86,9 @@ impl Refusal {
     /// The HTTP status the API answers with.
     pub fn status(&self) -> u16 {
         match self {
-            Refusal::NotOnline | Refusal::Denied(Deny::AlreadyQueued) => 409,
+            Refusal::NotOnline | Refusal::Denied(Deny::AlreadyQueued | Deny::HoldLimit) => 409,
             Refusal::NoChamber => 404,
-            Refusal::Denied(Deny::Cooldown(_)) => 429,
+            Refusal::Denied(Deny::Cooldown(_) | Deny::TooSoon) => 429,
             Refusal::Denied(Deny::QueueFull | Deny::TooManyArmed) | Refusal::Busy => 503,
         }
     }
@@ -115,7 +123,7 @@ pub fn request_pull(
     label: Option<&str>,
     from: BlockPos,
     now: Instant,
-    armed_until: Option<Instant>,
+    hold: Option<Arc<Hold>>,
 ) -> Result<usize, Refusal> {
     let c = registry
         .choose(player, label, from)
@@ -126,7 +134,7 @@ pub fn request_pull(
         trapdoor: c.trapdoor,
         pearl_uuid: c.pearl_uuid,
         label: c.label.clone(),
-        armed_until,
+        hold,
     };
     queue.push(job, now).map_err(Refusal::Denied)
 }
@@ -138,9 +146,112 @@ pub struct Job {
     pub trapdoor: BlockPos,
     pub pearl_uuid: Uuid,
     pub label: Option<String>,
-    /// An armed pull: it may start with the owner offline and waits at the
-    /// chamber for them until then.
-    pub armed_until: Option<Instant>,
+    /// An armed pull or a standby: it may start with the owner offline and
+    /// holds at the chamber until it fires, runs out or is cancelled.
+    pub hold: Option<Arc<Hold>>,
+}
+
+/// How long one extension of a hold may be apart from the last.
+pub const HOLD_EXTEND_GAP: Duration = Duration::from_secs(10);
+/// No hold is kept longer than this after it was made, extensions included.
+pub const HOLD_LIMIT: Duration = Duration::from_secs(15 * 60);
+
+/// An armed pull's or a standby's shared state: the queue, the running job
+/// and the API all hold it, so the API can extend, fire or cancel a job
+/// that is queued or already running.
+#[derive(Debug)]
+pub struct Hold(Mutex<HoldState>);
+
+#[derive(Clone, Copy, Debug)]
+pub struct HoldState {
+    pub created: Instant,
+    /// The hold runs out at this moment (wall clock).
+    pub until: Instant,
+    pub last_extended: Option<Instant>,
+    /// A standby: hold even while the owner is online, until it is fired.
+    /// Turns false (an armed pull) once the owner is seen offline.
+    pub standby: bool,
+    /// The owner asked to pull now.
+    pub fire: bool,
+    pub cancelled: bool,
+    /// The first click is under way: no more cancelling or extending.
+    pub clicking: bool,
+}
+
+/// Holds are only ever compared by identity (a job's equality in tests).
+impl PartialEq for Hold {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Hold {
+    pub fn new(now: Instant, window: Duration, standby: bool) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(HoldState {
+            created: now,
+            until: now + window,
+            last_extended: None,
+            standby,
+            fire: false,
+            cancelled: false,
+            clicking: false,
+        })))
+    }
+
+    pub fn get(&self) -> HoldState {
+        *self.0.lock()
+    }
+
+    fn open(h: &HoldState) -> bool {
+        !h.cancelled && !h.clicking
+    }
+
+    /// Run out `window` from `now` instead. At most once per
+    /// [`HOLD_EXTEND_GAP`], never past [`HOLD_LIMIT`] after it was made.
+    pub fn extend(&self, now: Instant, window: Duration) -> Result<(), Deny> {
+        let mut h = self.0.lock();
+        if !Self::open(&h) {
+            return Err(Deny::AlreadyQueued);
+        }
+        if h.last_extended.is_some_and(|t| now < t + HOLD_EXTEND_GAP) {
+            return Err(Deny::TooSoon);
+        }
+        if now + window > h.created + HOLD_LIMIT {
+            return Err(Deny::HoldLimit);
+        }
+        h.until = now + window;
+        h.last_extended = Some(now);
+        Ok(())
+    }
+
+    /// Pull as soon as the owner and their pearl are there. False if the
+    /// job is clicking or cancelled already.
+    pub fn fire(&self) -> bool {
+        let mut h = self.0.lock();
+        let open = Self::open(&h);
+        h.fire |= open;
+        open
+    }
+
+    /// False if the first click started already (or it was cancelled).
+    pub fn cancel(&self) -> bool {
+        let mut h = self.0.lock();
+        let open = Self::open(&h);
+        h.cancelled |= open;
+        open
+    }
+
+    /// The job is about to click: false if it was cancelled first.
+    pub fn start_clicking(&self) -> bool {
+        let mut h = self.0.lock();
+        h.clicking = !h.cancelled;
+        h.clicking
+    }
+
+    /// The owner went offline during a standby: it is an armed pull now.
+    pub fn to_arm(&self) {
+        self.0.lock().standby = false;
+    }
 }
 
 /// Whole seconds left of `d`, rounded up.
@@ -204,9 +315,24 @@ impl Queue {
         self.jobs.back()
     }
 
-    /// Armed pulls waiting.
+    /// Armed pulls and standbys waiting.
     pub fn armed(&self) -> usize {
-        self.jobs.iter().filter(|j| j.armed_until.is_some()).count()
+        self.jobs.iter().filter(|j| j.hold.is_some()).count()
+    }
+
+    /// `player`'s queued job and its 1-based place.
+    pub fn find(&self, player: Uuid) -> Option<(usize, &Job)> {
+        self.jobs
+            .iter()
+            .enumerate()
+            .find(|(_, j)| j.uuid == player)
+            .map(|(i, j)| (i + 1, j))
+    }
+
+    /// Take `player`'s job out of the queue.
+    pub fn remove(&mut self, player: Uuid) -> Option<Job> {
+        let i = self.jobs.iter().position(|j| j.uuid == player)?;
+        self.jobs.remove(i)
     }
 
     pub fn contains(&self, player: Uuid) -> bool {
@@ -361,8 +487,56 @@ mod tests {
             trapdoor: BlockPos::new(0, 0, 0),
             pearl_uuid: Uuid::from_u128(n + 100),
             label: None,
-            armed_until: None,
+            hold: None,
         }
+    }
+
+    #[test]
+    fn holds_extend_fire_and_cancel_within_limits() {
+        let t0 = Instant::now();
+        let w = Duration::from_secs(120);
+        let h = Hold::new(t0, w, true);
+        assert!(h.get().standby && h.get().until == t0 + w);
+        // the first extension may come at once, then one per 10 s
+        assert_eq!(h.extend(t0 + secs(1.), w), Ok(()));
+        assert_eq!(h.get().until, t0 + secs(121.));
+        assert_eq!(h.extend(t0 + secs(10.9), w), Err(Deny::TooSoon));
+        assert_eq!(h.extend(t0 + secs(11.), w), Ok(()));
+        // never past 15 minutes after it was made
+        assert_eq!(h.extend(t0 + secs(780.), w), Ok(()));
+        assert_eq!(h.extend(t0 + secs(790.), w), Err(Deny::HoldLimit));
+        assert_eq!(Refusal::Denied(Deny::HoldLimit).status(), 409);
+        assert_eq!(Refusal::Denied(Deny::TooSoon).status(), 429);
+        assert_eq!(Refusal::Denied(Deny::TooSoon).to_string(), "too soon");
+        h.to_arm();
+        assert!(!h.get().standby);
+        // fire, then the click starts: nothing can be cancelled or extended
+        assert!(h.fire() && h.get().fire);
+        assert!(h.start_clicking());
+        assert!(!h.cancel() && !h.get().cancelled);
+        assert_eq!(h.extend(t0 + secs(800.), w), Err(Deny::AlreadyQueued));
+        assert!(!h.fire());
+        // cancelled before the click: the click never starts
+        let h = Hold::new(t0, w, false);
+        assert!(h.cancel());
+        assert!(!h.start_clicking() && !h.fire());
+    }
+
+    #[test]
+    fn queue_finds_and_removes_one_player() {
+        let t0 = Instant::now();
+        let mut q = Queue::new(8, Duration::ZERO);
+        q.push(job(1), t0).unwrap();
+        q.push(job(2), t0).unwrap();
+        q.push(job(3), t0).unwrap();
+        assert_eq!(q.find(Uuid::from_u128(2)).map(|(i, _)| i), Some(2));
+        assert_eq!(
+            q.remove(Uuid::from_u128(2)).map(|j| j.uuid),
+            Some(Uuid::from_u128(2))
+        );
+        assert_eq!(q.find(Uuid::from_u128(3)).map(|(i, _)| i), Some(2));
+        assert!(q.remove(Uuid::from_u128(2)).is_none());
+        assert_eq!(q.len(), 2);
     }
 
     #[test]

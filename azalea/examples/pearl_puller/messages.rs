@@ -60,6 +60,7 @@ pub struct Reasons {
     pub owner_left: String,
     pub attached: String,
     pub expired: String,
+    pub cancelled: String,
 }
 
 fn s(x: &str) -> String {
@@ -107,6 +108,7 @@ impl Default for Reasons {
             owner_left: s("you left the server"),
             attached: s("attached"),
             expired: s("you didn't join in time"),
+            cancelled: s("cancelled"),
         }
     }
 }
@@ -136,6 +138,8 @@ impl Messages {
             Refusal::Denied(Deny::Cooldown(sec)) => fill(&self.pull_cooldown, &[("seconds", sec)]),
             Refusal::Denied(Deny::AlreadyQueued) => self.already_queued.clone(),
             Refusal::Denied(Deny::QueueFull | Deny::TooManyArmed) => self.queue_full.clone(),
+            // API only (holds): not worded in the config
+            Refusal::Denied(d @ (Deny::TooSoon | Deny::HoldLimit)) => d.to_string(),
         }
     }
 
@@ -155,6 +159,7 @@ impl Messages {
                 Reason::OwnerLeft => &r.owner_left,
                 Reason::Attached => &r.attached,
                 Reason::Expired => &r.expired,
+                Reason::Cancelled => &r.cancelled,
             },
         };
         fill(&self.failed, &[("reason", reason)])
@@ -182,6 +187,7 @@ mod tests {
             Reason::OwnerLeft,
             Reason::Attached,
             Reason::Expired,
+            Reason::Cancelled,
         ];
         for o in all
             .map(Outcome::Failed)

@@ -26,7 +26,7 @@ use tokio::{
 
 use crate::{
     combat::{Combat, Gate, Moment},
-    request::Job,
+    request::{Hold, Job},
 };
 
 /// Whether `player` is in the tab list, read in place (`Client::tab_list`
@@ -83,6 +83,8 @@ pub enum Reason {
     /// An armed pull: the owner didn't join (or their pearl didn't show up)
     /// before the arm ran out.
     Expired,
+    /// The owner cancelled their armed pull or standby before it clicked.
+    Cancelled,
 }
 
 /// Where a running job is, for the API's status.
@@ -120,6 +122,7 @@ impl Reason {
             Reason::OwnerLeft => "owner_left",
             Reason::Attached => "attached",
             Reason::Expired => "expired",
+            Reason::Cancelled => "cancelled",
         }
     }
 }
@@ -140,6 +143,7 @@ impl Outcome {
                 Reason::OwnerLeft => "failed: you left the server",
                 Reason::Attached => "failed: attached",
                 Reason::Expired => "failed: you didn't join in time",
+                Reason::Cancelled => "failed: cancelled",
             },
         }
     }
@@ -575,21 +579,25 @@ async fn wait_for_pearl(
     }
 }
 
-/// An armed pull at its chamber: wait for the owner to join and their
-/// pearl to come back, and return it on the first client tick both are
-/// seen. Fails `Expired` at `until`, `PearlMissing` if the owner is online
-/// and the pearl doesn't show up within [`ARRIVAL_WAIT_TICKS`], `Combat` if
-/// the combat hook aborts.
+/// An armed pull or standby at its chamber: wait for the owner to join
+/// and their pearl to come back, and return it on the first client tick both
+/// are seen. A standby doesn't click while its owner is online until it is
+/// fired; if the owner is seen offline it turns into an armed pull. The
+/// hold's end is read every tick (the API may extend it). Fails `Expired`
+/// when the hold runs out, `Cancelled` when the owner cancels,
+/// `PearlMissing` if the owner is online (and wants the pull) and the pearl
+/// doesn't show up within [`ARRIVAL_WAIT_TICKS`], `Combat` if the combat
+/// hook aborts.
 async fn wait_for_owner(
     bot: &Client,
     job: &Job,
+    hold: &Hold,
     hooks: &Hooks<'_>,
     generation: u64,
-    until: Instant,
 ) -> Result<MinecraftEntityId, Reason> {
     let server = hooks.server;
     let mut ticks = bot.get_tick_broadcaster();
-    // started once the owner is seen online
+    // started once the owner is seen online and wanting the pull
     let mut arrival: Option<ArrivalWait> = None;
     loop {
         let time = {
@@ -602,7 +610,18 @@ async fn wait_for_owner(
         if hooks.tick() == Gate::Abort {
             return Err(Reason::Combat);
         }
-        if online(bot, job.uuid) {
+        let h = hold.get();
+        if h.cancelled {
+            return Err(Reason::Cancelled);
+        }
+        if std::time::Instant::now() >= h.until {
+            return Err(Reason::Expired);
+        }
+        let online = online(bot, job.uuid);
+        if h.standby && !online {
+            hold.to_arm();
+        }
+        if online && (!h.standby || h.fire) {
             let pearl = bot
                 .entity_by_uuid(job.pearl_uuid)
                 .and_then(|e| e.minecraft_id().ok());
@@ -613,13 +632,27 @@ async fn wait_for_owner(
                 _ => {}
             }
         } else {
-            // left again before the pearl came back: wait for the next join
+            // offline (or a standby not fired yet): wait for the next join
             arrival = None;
         }
-        match tokio::time::timeout_at(until, ticks.recv()).await {
-            Err(_) => return Err(Reason::Expired),
-            Ok(Err(RecvError::Closed)) => return Err(Reason::Disconnected),
-            Ok(_) => {}
+        // a timeout only means the hold may be over: checked at the top
+        let until = Instant::from_std(h.until);
+        if let Ok(Err(RecvError::Closed)) = tokio::time::timeout_at(until, ticks.recv()).await {
+            return Err(Reason::Disconnected);
+        }
+    }
+}
+
+/// Resolves on the first tick the hold is cancelled.
+async fn cancelled(bot: &Client, hold: &Hold) {
+    let mut ticks = bot.get_tick_broadcaster();
+    loop {
+        if hold.get().cancelled {
+            return;
+        }
+        if let Err(RecvError::Closed) = ticks.recv().await {
+            // disconnected: the walk reports it
+            return std::future::pending().await;
         }
     }
 }
@@ -649,9 +682,11 @@ pub async fn before_attach<T>(
     }
 }
 
-/// Run one job. An armed job (`job.armed_until`) may start with the owner
-/// offline: it walks over and holds at the chamber until they join, then
-/// clicks on the first tick their pearl is seen. `phase` hears each step.
+/// Run one job. A held job (`job.hold`: an armed pull or a standby) may
+/// start with the owner offline: it walks over and holds at the chamber
+/// until they join (and, for a standby, until it is fired), then clicks on
+/// the first tick their pearl is seen; it can be cancelled until then.
+/// `phase` hears each step.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     bot: &Client,
@@ -671,33 +706,56 @@ pub async fn run(
         server,
     };
     let online = |bot: &Client| online(bot, job.uuid);
-    let armed_until = job.armed_until.map(Instant::from_std);
-    if armed_until.is_some_and(|until| Instant::now() >= until) {
+    let hold = job.hold.as_deref();
+    let expired = |h: &Hold| std::time::Instant::now() >= h.get().until;
+    if hold.is_some_and(|h| h.get().cancelled) {
+        return Failed(Reason::Cancelled);
+    }
+    if hold.is_some_and(expired) {
         return Failed(Reason::Expired);
     }
-    if armed_until.is_none() && !online(bot) {
+    if hold.is_none() && !online(bot) {
         return Failed(Reason::OwnerOffline);
     }
     phase(Phase::Walking);
-    let walk_until = armed_until.map_or(deadline, |until| until.min(deadline));
-    if let Err(reason) = walk(bot, &hooks, opts.reach, walk_until).await {
-        let expired = reason == Reason::Stuck || reason == Reason::Unreachable;
-        if expired && armed_until.is_some_and(|until| Instant::now() >= until) {
+    let walked = match hold {
+        Some(h) => tokio::select! {
+            walked = walk(bot, &hooks, opts.reach, deadline) => walked,
+            () = cancelled(bot, h) => {
+                bot.stop_pathfinding();
+                Err(Reason::Cancelled)
+            }
+        },
+        None => walk(bot, &hooks, opts.reach, deadline).await,
+    };
+    if let Err(reason) = walked {
+        let lost = reason == Reason::Stuck || reason == Reason::Unreachable;
+        if lost && hold.is_some_and(expired) {
             return Failed(Reason::Expired);
         }
         return Failed(reason);
     }
     phase(Phase::Ready);
-    let pearl = match armed_until {
-        Some(until) => wait_for_owner(bot, job, &hooks, generation, until).await,
+    let pearl = match hold {
+        Some(h) => wait_for_owner(bot, job, h, &hooks, generation).await,
         None => wait_for_pearl(bot, job, server, generation, deadline).await,
     };
     let pearl = match pearl {
         Ok(pearl) => pearl,
         Err(reason) => return Failed(reason),
     };
+    // a hold may have waited past the job's deadline: the clicking gets its
+    // own time
+    let deadline = if hold.is_some() {
+        deadline.max(Instant::now() + WALL_CAP)
+    } else {
+        deadline
+    };
     if !online(bot) {
         return Failed(Reason::OwnerOffline);
+    }
+    if hold.is_some_and(|h| !h.start_clicking()) {
+        return Failed(Reason::Cancelled);
     }
     // Our world copy only holds server data here (chunk data and block
     // updates): `block_interact` sends the click without predicting a new

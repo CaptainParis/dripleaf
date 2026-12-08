@@ -28,6 +28,30 @@ use crate::{pull::Outcome, request::Refusal};
 const MAX_HEAD: usize = 8 * 1024;
 const MAX_BODY: usize = 1024;
 const MAX_CONNECTIONS: usize = 16;
+/// Connections at once from one address.
+const MAX_PER_IP: usize = 8;
+
+/// What a player asks for: a pull now, an armed pull (pulls on the first
+/// tick they're online with their pearl there), or a standby (holds at the
+/// chamber without pulling until they say `/pull`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Pull,
+    Arm,
+    Standby,
+}
+
+/// What became of a request.
+pub enum Queued {
+    /// A new job: how many jobs run before (and including) it, and where
+    /// its outcome arrives.
+    New(usize, oneshot::Receiver<Outcome>),
+    /// The player's armed pull or standby now runs out this many seconds
+    /// from now.
+    Extended(u64),
+    /// `/pull` fired the player's standby: its place and outcome.
+    Fired(usize, oneshot::Receiver<Outcome>),
+}
 
 /// What the API needs from the bot.
 pub trait Backend: Send + Sync {
@@ -42,17 +66,20 @@ pub trait Backend: Send + Sync {
     fn admin_status(&self) -> Value;
     /// Every chamber, for the `admin` login.
     fn all_chambers(&self) -> Value;
-    /// Queue a pull exactly like a whisper would. Returns how many jobs run
-    /// before (and including) this one, and where its outcome arrives.
-    /// `arm`: the player may be offline (`name` is theirs then); the bot
-    /// waits at the chamber and pulls on the first tick they're back.
+    /// Queue a pull exactly like a whisper would, or an armed pull or
+    /// standby (the player may be offline: `name` is theirs then). While
+    /// the player holds an armed pull or standby that hasn't clicked,
+    /// `Arm` and `Standby` extend it and `Pull` fires it.
     fn pull(
         &self,
         player: Uuid,
         name: Option<String>,
         label: Option<String>,
-        arm: bool,
-    ) -> Result<(usize, oneshot::Receiver<Outcome>), Refusal>;
+        kind: Kind,
+    ) -> Result<Queued, Refusal>;
+    /// End the player's armed pull or standby (queued, or running before
+    /// its first click). False: nothing to cancel.
+    fn cancel(&self, player: Uuid) -> bool;
     /// Detach the client attached to the bot. `None` if attach is off,
     /// else whether a client was attached.
     fn detach(&self) -> Option<bool>;
@@ -79,6 +106,41 @@ pub struct Auth {
     pub peer_password: String,
     pub whitelist: HashSet<Uuid>,
     pub lockout: Mutex<Lockout>,
+    /// Pulls, arms, standbys and cancels per player.
+    pub acts: Mutex<Acts>,
+}
+
+/// Act calls (`/pull`, `/arm`, `/standby`, `/cancel`) a player may make
+/// per [`ACT_WINDOW`], whoever asks for them (themselves or a hub).
+const MAX_ACTS: u32 = 12;
+const ACT_WINDOW: Duration = Duration::from_secs(60);
+const MAX_TRACKED_PLAYERS: usize = 4096;
+
+/// Fixed-window counter of act calls per player, bounded.
+#[derive(Default)]
+pub struct Acts {
+    players: HashMap<Uuid, (Instant, u32)>,
+}
+
+impl Acts {
+    pub fn allow(&mut self, player: Uuid, now: Instant) -> bool {
+        if !self.players.contains_key(&player) && self.players.len() >= MAX_TRACKED_PLAYERS {
+            self.players
+                .retain(|_, (start, _)| now.duration_since(*start) < ACT_WINDOW);
+            if self.players.len() >= MAX_TRACKED_PLAYERS {
+                return false;
+            }
+        }
+        let (start, n) = self.players.entry(player).or_insert((now, 0));
+        if now.duration_since(*start) >= ACT_WINDOW {
+            (*start, *n) = (now, 0);
+        }
+        if *n >= MAX_ACTS {
+            return false;
+        }
+        *n += 1;
+        true
+    }
 }
 
 const MAX_FAILURES: u32 = 5;
@@ -217,6 +279,8 @@ pub struct Request {
     pub method: String,
     pub target: String,
     pub authorization: Option<String>,
+    /// It had an `Origin` or a `Sec-Fetch-*` header: a browser sent it.
+    pub browser: bool,
     pub body: Vec<u8>,
 }
 
@@ -244,13 +308,14 @@ pub async fn read_request<R: AsyncBufRead + Unpin>(r: &mut R) -> Result<Request,
     if !version.starts_with("HTTP/1.") {
         return Err(400);
     }
-    let (mut authorization, mut length) = (None, 0usize);
+    let (mut authorization, mut length, mut browser) = (None, 0usize, false);
     for line in lines.take_while(|l| !l.is_empty()) {
         let (name, value) = line.split_once(':').ok_or(400u16)?;
         match name.trim().to_ascii_lowercase().as_str() {
             "authorization" => authorization = Some(value.trim().to_owned()),
             "content-length" => length = value.trim().parse().map_err(|_| 400u16)?,
             "transfer-encoding" => return Err(501),
+            n if n == "origin" || n.starts_with("sec-fetch-") => browser = true,
             _ => {}
         }
     }
@@ -263,6 +328,7 @@ pub async fn read_request<R: AsyncBufRead + Unpin>(r: &mut R) -> Result<Request,
         method: method.to_owned(),
         target: target.to_owned(),
         authorization,
+        browser,
         body,
     })
 }
@@ -276,7 +342,9 @@ fn param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 }
 
 fn valid_label(l: &str) -> bool {
-    (1..=32).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+    (1..=32).contains(&l.len())
+        && l.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
 }
 
 fn valid_name(n: &str) -> bool {
@@ -292,6 +360,11 @@ pub async fn route(
     listener: Listener,
 ) -> (u16, String) {
     let now = Instant::now();
+    // no web page may call this API (CSRF, DNS rebinding): browsers always
+    // send one of these on a cross-site or scripted request
+    if req.browser {
+        return (403, String::new());
+    }
     if peer.is_some_and(|ip| auth.lockout.lock().locked(ip, now)) {
         return (429, String::new());
     }
@@ -325,7 +398,7 @@ pub async fn route(
         (Login::Admin, "GET", "/status") => return (200, backend.admin_status().to_string()),
         (Login::Admin, "GET", "/chambers") => return (200, backend.all_chambers().to_string()),
         // the admin has no pearls; detach is handled below
-        (Login::Admin, "POST", "/pull" | "/arm") => {
+        (Login::Admin, "POST", "/pull" | "/arm" | "/standby" | "/cancel") => {
             return (403, failed("the admin can't pull"));
         }
         (Login::Admin, "GET", "/chat") => {
@@ -349,31 +422,53 @@ pub async fn route(
     };
     // a peer's requests always return at once; the hub polls /status
     let peer_login = login == Login::Peer;
+    let act = req.method == "POST" && matches!(path, "/pull" | "/arm" | "/standby" | "/cancel");
+    if act && !auth.acts.lock().allow(player, now) {
+        return (429, failed("slow down"));
+    }
     match (req.method.as_str(), path) {
         ("GET", "/status") => (200, backend.status(player).to_string()),
         ("GET", "/chambers") => (200, backend.chambers(player).to_string()),
-        ("POST", "/pull" | "/arm") => {
+        ("POST", "/cancel") => match backend.cancel(player) {
+            true => (200, json!({"result": "cancelled"}).to_string()),
+            false => (409, failed("nothing to cancel")),
+        },
+        ("POST", "/pull" | "/arm" | "/standby") => {
             let label = param(query, "label");
             if label.is_some_and(|l| !valid_label(l)) {
                 return (400, failed("bad label"));
             }
-            // only a peer names an offline player (a player logs in as themselves)
+            // only a peer names an offline player (a player logs in as
+            // themselves)
             let name = param(query, "name").filter(|_| peer_login);
             if name.is_some_and(|n| !valid_name(n)) {
                 return (400, failed("bad name"));
             }
-            let arm = path == "/arm";
-            let wait = !peer_login && !arm && param(query, "wait") != Some("0");
+            let kind = match path {
+                "/arm" => Kind::Arm,
+                "/standby" => Kind::Standby,
+                _ => Kind::Pull,
+            };
+            let wait = !peer_login && kind == Kind::Pull && param(query, "wait") != Some("0");
             let label = label.map(str::to_owned);
             let name = name.map(str::to_owned);
-            pull(backend, (player, name), label, arm, wait.then_some(t.per_job)).await
+            pull(
+                backend,
+                (player, name),
+                label,
+                kind,
+                wait.then_some(t.per_job),
+            )
+            .await
         }
         ("POST", "/detach") if !peer_login => match backend.detach() {
             Some(true) => (200, json!({"result": "detached"}).to_string()),
             Some(false) => (409, failed("nobody is attached")),
             None => (404, failed("attach is off")),
         },
-        (_, "/status" | "/chambers" | "/pull" | "/arm" | "/detach") => (405, String::new()),
+        (_, "/status" | "/chambers" | "/pull" | "/arm" | "/standby" | "/cancel" | "/detach") => {
+            (405, String::new())
+        }
         _ => (404, String::new()),
     }
 }
@@ -382,21 +477,30 @@ fn failed(reason: &str) -> String {
     json!({"result": "failed", "reason": reason}).to_string()
 }
 
-/// Queue a pull or arm. With `wait`, answer with its outcome; without,
-/// answer 202 at once (the state is in `GET /status`).
+/// Queue a pull, arm or standby, or extend or fire the player's hold. With
+/// `wait` (pulls only), answer with its outcome; without, answer 202 at once
+/// (the state is in `GET /status`).
 async fn pull(
     backend: &dyn Backend,
     (player, name): (Uuid, Option<String>),
     label: Option<String>,
-    arm: bool,
+    kind: Kind,
     wait: Option<Duration>,
 ) -> (u16, String) {
-    let (jobs, outcome) = match backend.pull(player, name, label, arm) {
-        Ok(queued) => queued,
+    let (jobs, outcome) = match backend.pull(player, name, label, kind) {
+        Ok(Queued::New(jobs, outcome) | Queued::Fired(jobs, outcome)) => (jobs, outcome),
+        Ok(Queued::Extended(expires_in)) => {
+            let body = json!({"result": "extended", "expires_in": expires_in});
+            return (202, body.to_string());
+        }
         Err(refusal) => return (refusal.status(), failed(&refusal.to_string())),
     };
     let Some(per_job) = wait else {
-        let result = if arm { "armed" } else { "queued" };
+        let result = match kind {
+            Kind::Arm => "armed",
+            Kind::Standby => "standby",
+            Kind::Pull => "queued",
+        };
         return (202, json!({"result": result, "place": jobs}).to_string());
     };
     match timeout(per_job * jobs as u32, outcome).await {
@@ -429,11 +533,20 @@ pub async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
     let reason = match status {
         200 => "OK",
         202 => "Accepted",
+        400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        413 => "Content Too Large",
         429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "",
     };
     let challenge = if status == 401 {
@@ -442,7 +555,7 @@ pub async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
         ""
     };
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n{challenge}\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n{challenge}\r\n",
         body.len()
     );
     w.write_all(head.as_bytes()).await?;
@@ -450,8 +563,39 @@ pub async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
     w.shutdown().await
 }
 
-/// Accept connections forever, at most [`MAX_CONNECTIONS`] at a time
-/// (extra ones are closed straight away).
+/// Open connections per remote address.
+#[derive(Default)]
+struct PerIp(Mutex<HashMap<IpAddr, usize>>);
+
+/// One open connection from an address; dropping it frees the place.
+struct IpSlot(Arc<PerIp>, IpAddr);
+
+impl PerIp {
+    fn take(self: &Arc<Self>, ip: IpAddr) -> Option<IpSlot> {
+        let mut m = self.0.lock();
+        let n = m.entry(ip).or_insert(0);
+        if *n >= MAX_PER_IP {
+            return None;
+        }
+        *n += 1;
+        Some(IpSlot(self.clone(), ip))
+    }
+}
+
+impl Drop for IpSlot {
+    fn drop(&mut self) {
+        let mut m = (self.0).0.lock();
+        if let Some(n) = m.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.1);
+            }
+        }
+    }
+}
+
+/// Accept connections forever, at most [`MAX_CONNECTIONS`] at a time and
+/// [`MAX_PER_IP`] from one address (extra ones are closed straight away).
 pub async fn serve(
     bind: &str,
     auth: Arc<Auth>,
@@ -461,14 +605,18 @@ pub async fn serve(
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(bind).await?;
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let per_ip = Arc::new(PerIp::default());
     loop {
         let (stream, peer) = listener.accept().await?;
+        let Some(ip_slot) = per_ip.take(peer.ip()) else {
+            continue;
+        };
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             continue;
         };
         let (auth, backend, t) = (auth.clone(), backend.clone(), t.clone());
         tokio::spawn(async move {
-            let _slot = slot;
+            let _slots = (slot, ip_slot);
             let _ = connection(stream, Some(peer.ip()), &auth, &*backend, &t, kind).await;
         });
     }
@@ -491,8 +639,11 @@ mod tests {
         attached: Mutex<Option<bool>>,
         next: Mutex<Option<Result<Outcome, Refusal>>>,
         labels: Mutex<Vec<Option<String>>>,
-        /// (player, name, arm) of each pull.
-        asked: Mutex<Vec<(Uuid, Option<String>, bool)>>,
+        /// (player, name, kind) of each pull.
+        asked: Mutex<Vec<(Uuid, Option<String>, Kind)>>,
+        /// Players holding an armed pull or standby: `/arm` and `/standby`
+        /// extend it, `/pull` fires it, `/cancel` ends it.
+        holds: Mutex<HashSet<Uuid>>,
         pending: Mutex<Vec<oneshot::Sender<Outcome>>>,
         said: Mutex<Vec<String>>,
     }
@@ -521,17 +672,30 @@ mod tests {
             player: Uuid,
             name: Option<String>,
             label: Option<String>,
-            arm: bool,
-        ) -> Result<(usize, oneshot::Receiver<Outcome>), Refusal> {
+            kind: Kind,
+        ) -> Result<Queued, Refusal> {
             self.labels.lock().push(label);
-            self.asked.lock().push((player, name, arm));
+            self.asked.lock().push((player, name, kind));
+            let held = self.holds.lock().contains(&player);
+            if held && kind != Kind::Pull {
+                return Ok(Queued::Extended(120));
+            }
             let (tx, rx) = oneshot::channel();
             match self.next.lock().take() {
                 Some(Err(refusal)) => return Err(refusal),
                 Some(Ok(outcome)) => tx.send(outcome).unwrap(),
                 None => self.pending.lock().push(tx),
             }
-            Ok((1, rx))
+            if held {
+                return Ok(Queued::Fired(1, rx));
+            }
+            if kind != Kind::Pull {
+                self.holds.lock().insert(player);
+            }
+            Ok(Queued::New(1, rx))
+        }
+        fn cancel(&self, player: Uuid) -> bool {
+            self.holds.lock().remove(&player)
         }
         fn detach(&self) -> Option<bool> {
             let mut a = self.attached.lock();
@@ -557,6 +721,7 @@ mod tests {
             peer_password: "peerpw-0123456789".to_owned(),
             whitelist: HashSet::from([ALICE]),
             lockout: Mutex::default(),
+            acts: Mutex::default(),
         }
     }
 
@@ -601,7 +766,8 @@ mod tests {
             client.read_to_string(&mut response).await.unwrap();
             response
         };
-        let (served, response) = tokio::join!(connection(server, peer, auth, backend, &t, listener), talk);
+        let (served, response) =
+            tokio::join!(connection(server, peer, auth, backend, &t, listener), talk);
         served.unwrap();
         let status = response[9..12].parse().unwrap();
         let body = response.split_once("\r\n\r\n").unwrap().1.to_owned();
@@ -904,12 +1070,24 @@ mod tests {
         );
     }
 
-    async fn call_peer(method: &str, target: &str, auth: Option<String>, b: &Fake) -> (u16, String) {
+    async fn call_peer(
+        method: &str,
+        target: &str,
+        auth: Option<String>,
+        b: &Fake,
+    ) -> (u16, String) {
         let auth = auth
             .map(|a| format!("Authorization: {a}\r\n"))
             .unwrap_or_default();
         let raw = format!("{method} {target} HTTP/1.1\r\nHost: x\r\n{auth}\r\n");
-        exchange_on(raw.as_bytes(), None, &super::tests::auth(), b, Listener::Peer).await
+        exchange_on(
+            raw.as_bytes(),
+            None,
+            &super::tests::auth(),
+            b,
+            Listener::Peer,
+        )
+        .await
     }
 
     #[tokio::test]
@@ -943,16 +1121,26 @@ mod tests {
         let (status, body) = call_peer("GET", &target, peer(), &b).await;
         assert_eq!(status, 200);
         assert!(body.contains(&ALICE.to_string()));
-        // an arm for an offline player, by name; pending forever, answered at once
+        // an arm for an offline player, by name; pending forever, answered at
+        // once
         let target = format!("/arm?player={ALICE}&name=alice_1&label=base");
         let (status, body) = call_peer("POST", &target, peer(), &b).await;
-        assert_eq!((status, body.as_str()), (202, r#"{"place":1,"result":"armed"}"#));
+        assert_eq!(
+            (status, body.as_str()),
+            (202, r#"{"place":1,"result":"armed"}"#)
+        );
         let target = format!("/pull?player={ALICE}");
         let (status, body) = call_peer("POST", &target, peer(), &b).await;
-        assert_eq!((status, body.as_str()), (202, r#"{"place":1,"result":"queued"}"#));
+        assert_eq!(
+            (status, body.as_str()),
+            (202, r#"{"place":1,"result":"queued"}"#)
+        );
         assert_eq!(
             *b.asked.lock(),
-            [(ALICE, Some("alice_1".to_owned()), true), (ALICE, None, false)]
+            [
+                (ALICE, Some("alice_1".to_owned()), Kind::Arm),
+                (ALICE, None, Kind::Pull)
+            ]
         );
         let target = format!("/arm?player={ALICE}&name=bad%20name");
         let (status, _) = call_peer("POST", &target, peer(), &b).await;
@@ -967,11 +1155,200 @@ mod tests {
         let b = Fake::default();
         // a player can't name someone else
         let (status, body) = call("POST", "/arm?name=bob", Some(basic("alice", "pw")), &b).await;
-        assert_eq!((status, body.as_str()), (202, r#"{"place":1,"result":"armed"}"#));
+        assert_eq!(
+            (status, body.as_str()),
+            (202, r#"{"place":1,"result":"armed"}"#)
+        );
         let (status, _) = call("POST", "/pull?wait=0", Some(basic("alice", "pw")), &b).await;
         assert_eq!(status, 202);
-        assert_eq!(*b.asked.lock(), [(ALICE, None, true), (ALICE, None, false)]);
+        assert_eq!(
+            *b.asked.lock(),
+            [(ALICE, None, Kind::Arm), (ALICE, None, Kind::Pull)]
+        );
         let (status, _) = call("POST", "/arm", Some(basic("admin", "adminpw")), &b).await;
         assert_eq!(status, 403);
+    }
+
+    #[tokio::test]
+    async fn standby_extend_fire_and_cancel() {
+        let b = Fake::default();
+        let alice = || Some(basic("alice", "pw"));
+        let (status, body) = call("POST", "/standby?label=base", alice(), &b).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (202, r#"{"place":1,"result":"standby"}"#)
+        );
+        // a second standby or arm extends it
+        for again in ["/standby", "/arm"] {
+            let (status, body) = call("POST", again, alice(), &b).await;
+            assert_eq!(
+                (status, body.as_str()),
+                (202, r#"{"expires_in":120,"result":"extended"}"#)
+            );
+        }
+        // /pull fires it, with the usual pull reply
+        *b.next.lock() = Some(Ok(Outcome::Pulled));
+        let (status, body) = call("POST", "/pull", alice(), &b).await;
+        assert_eq!((status, body.as_str()), (200, r#"{"result":"pulled"}"#));
+        let (status, body) = call("POST", "/pull?wait=0", alice(), &b).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (202, r#"{"place":1,"result":"queued"}"#)
+        );
+        let kinds: Vec<Kind> = b.asked.lock().iter().map(|a| a.2).collect();
+        assert_eq!(
+            kinds,
+            [
+                Kind::Standby,
+                Kind::Standby,
+                Kind::Arm,
+                Kind::Pull,
+                Kind::Pull
+            ]
+        );
+        // cancel once, then nothing is left
+        let (status, body) = call("POST", "/cancel", alice(), &b).await;
+        assert_eq!((status, body.as_str()), (200, r#"{"result":"cancelled"}"#));
+        let (status, body) = call("POST", "/cancel", alice(), &b).await;
+        assert_eq!((status, body), (409, failed("nothing to cancel")));
+        assert_eq!(call("GET", "/cancel", alice(), &b).await.0, 405);
+        assert_eq!(call("GET", "/standby", alice(), &b).await.0, 405);
+        // bad labels never reach the bot
+        assert_eq!(
+            call("POST", "/standby?label=a%20b", alice(), &b).await.0,
+            400
+        );
+        // refusals from the hold limits
+        *b.next.lock() = Some(Err(Refusal::Denied(Deny::TooSoon)));
+        let (status, body) = call("POST", "/standby", alice(), &b).await;
+        assert_eq!((status, body), (429, failed("too soon")));
+        *b.next.lock() = Some(Err(Refusal::Denied(Deny::HoldLimit)));
+        let (status, body) = call("POST", "/arm", alice(), &b).await;
+        assert_eq!((status, body), (409, failed("hold limit")));
+        // the admin has nothing to hold or cancel
+        let admin = || Some(basic("admin", "adminpw"));
+        assert_eq!(call("POST", "/standby", admin(), &b).await.0, 403);
+        assert_eq!(call("POST", "/cancel", admin(), &b).await.0, 403);
+    }
+
+    #[tokio::test]
+    async fn a_peer_standbys_and_cancels_for_a_player() {
+        let b = Fake::default();
+        let peer = || Some(basic("peer", "peerpw-0123456789"));
+        let target = format!("/standby?player={ALICE}&name=alice_1");
+        let (status, body) = call_peer("POST", &target, peer(), &b).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (202, r#"{"place":1,"result":"standby"}"#)
+        );
+        let (status, _) = call_peer("POST", "/cancel", peer(), &b).await;
+        assert_eq!(status, 400, "no player");
+        let target = format!("/cancel?player={ALICE}");
+        let (status, body) = call_peer("POST", &target, peer(), &b).await;
+        assert_eq!((status, body.as_str()), (200, r#"{"result":"cancelled"}"#));
+    }
+
+    #[tokio::test]
+    async fn browsers_are_refused_before_anything_else() {
+        let b = Fake::default();
+        let auth = basic("alice", "pw");
+        for header in [
+            "Origin: http://evil.example",
+            "origin: null",
+            "Sec-Fetch-Site: cross-site",
+            "sec-fetch-mode: no-cors",
+        ] {
+            let raw = format!("POST /pull HTTP/1.1\r\nAuthorization: {auth}\r\n{header}\r\n\r\n");
+            assert_eq!(
+                exchange(raw.as_bytes(), &b).await,
+                (403, String::new()),
+                "{header}"
+            );
+        }
+        assert!(b.asked.lock().is_empty());
+        // and they don't count as failed logins
+        let a = super::tests::auth();
+        for _ in 0..MAX_FAILURES + 2 {
+            let raw = format!(
+                "GET /status HTTP/1.1\r\nOrigin: x\r\nAuthorization: {}\r\n\r\n",
+                basic("alice", "no")
+            );
+            assert_eq!(
+                exchange_from(raw.as_bytes(), Some(ip(9)), &a, &b).await.0,
+                403
+            );
+        }
+        assert!(!a.lockout.lock().locked(ip(9), Instant::now()));
+    }
+
+    #[tokio::test]
+    async fn every_answer_has_the_safe_headers() {
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let t = Timeouts {
+            read: Duration::from_millis(100),
+            per_job: Duration::from_millis(100),
+        };
+        let (a, b) = (auth(), Fake::default());
+        let talk = async {
+            client
+                .write_all(b"GET /nope HTTP/1.1\r\n\r\n")
+                .await
+                .unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            response
+        };
+        let (_, response) =
+            tokio::join!(connection(server, None, &a, &b, &t, Listener::Local), talk);
+        for h in [
+            "Content-Type: application/json\r\n",
+            "Cache-Control: no-store\r\n",
+            "X-Content-Type-Options: nosniff\r\n",
+        ] {
+            assert!(response.contains(h), "{h:?} in {response:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn act_calls_are_limited_per_player() {
+        let b = Fake::default();
+        let alice = || Some(basic("alice", "pw"));
+        let a = auth();
+        let mut statuses = Vec::new();
+        for _ in 0..MAX_ACTS + 1 {
+            *b.next.lock() = Some(Ok(Outcome::Pulled));
+            let raw = format!(
+                "POST /pull HTTP/1.1\r\nAuthorization: {}\r\n\r\n",
+                alice().unwrap()
+            );
+            statuses.push(exchange_from(raw.as_bytes(), None, &a, &b).await);
+        }
+        assert!(statuses[..MAX_ACTS as usize].iter().all(|s| s.0 == 200));
+        assert_eq!(statuses.last().unwrap(), &(429, failed("slow down")));
+        // reads aren't acts
+        let raw = format!(
+            "GET /status HTTP/1.1\r\nAuthorization: {}\r\n\r\n",
+            alice().unwrap()
+        );
+        assert_eq!(exchange_from(raw.as_bytes(), None, &a, &b).await.0, 200);
+        let mut acts = Acts::default();
+        let t0 = Instant::now();
+        assert!((0..MAX_ACTS).all(|_| acts.allow(ALICE, t0)));
+        assert!(!acts.allow(ALICE, t0));
+        assert!(acts.allow(BOB, t0));
+        assert!(acts.allow(ALICE, t0 + ACT_WINDOW));
+    }
+
+    #[test]
+    fn connections_per_ip_are_capped() {
+        let per_ip = Arc::new(PerIp::default());
+        let held: Vec<_> = (0..MAX_PER_IP)
+            .map(|_| per_ip.take(ip(1)).unwrap())
+            .collect();
+        assert!(per_ip.take(ip(1)).is_none());
+        assert!(per_ip.take(ip(2)).is_some());
+        drop(held);
+        assert!(per_ip.take(ip(1)).is_some());
+        assert!(per_ip.0.lock().get(&ip(1)).is_none_or(|n| *n <= 1));
     }
 }

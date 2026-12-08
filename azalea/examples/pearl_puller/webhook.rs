@@ -231,11 +231,7 @@ impl fmt::Display for Text<'_> {
                     .as_deref()
                     .map(|l| format!(" ({l})"))
                     .unwrap_or_default();
-                write!(
-                    f,
-                    "forgot chamber{label} of {owner}{}: {why}",
-                    at(trapdoor)
-                )
+                write!(f, "forgot chamber{label} of {owner}{}: {why}", at(trapdoor))
             }
             Event::Attached { player, .. } => write!(f, "{player} attached to the bot"),
             Event::Detached => write!(f, "the attached client left"),

@@ -214,7 +214,9 @@ impl Config {
         }
         let api = &config.api;
         if api.enabled
-            && ((api.users.is_empty() && api.admin_password.is_empty() && api.peer_password.is_empty())
+            && ((api.users.is_empty()
+                && api.admin_password.is_empty()
+                && api.peer_password.is_empty())
                 || api.users.values().any(String::is_empty))
         {
             eyre::bail!("the API is enabled but has no users or an empty password");
@@ -231,8 +233,13 @@ impl Config {
                 );
             }
         }
-        for (key, path) in [("auth_cache", &config.auth_cache), ("chambers_file", &config.chambers_file)] {
-            let inside = path.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+        for (key, path) in [
+            ("auth_cache", &config.auth_cache),
+            ("chambers_file", &config.chambers_file),
+        ] {
+            let inside = path
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)));
             if !inside {
                 eyre::bail!("{key} must be a file name inside the bot's folder, without ..");
             }

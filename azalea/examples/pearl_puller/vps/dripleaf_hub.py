@@ -3,7 +3,7 @@
 
 Players log in with their Minecraft account (Mojang session check, the
 same check a server does), then list their pearls on every bot, pull, arm
-a pull, and read the state. The hub talks to each bot's `peer` listener
+a pull, hold a bot on standby, cancel, and read the state. The hub talks to each bot's `peer` listener
 over Tailscale. Players never get coordinates: bots send labels only and
 the hub passes on only known fields.
 
@@ -14,7 +14,14 @@ Config:
               "password": "..."}]}
 `bind` must be loopback or a Tailscale address. Give players HTTPS with
 `tailscale funnel 8098` (or `tailscale serve` for the tailnet only).
-Standard library only.
+Standard library only. No browser may call it: any request with an Origin
+or Sec-Fetch-* header gets 403.
+
+Login: POST /auth/start {"name"?} -> {"nonce": 32 hex}; the client joins
+with serverId = mc_hex_digest(sha1("dripleaf-hub|" + nonce)) (Java's
+BigInteger(digest).toString(16)); POST /auth/finish {"name", "nonce"}. The
+hub never picks the server id, so it can't hand a client a real server's
+handshake to relay.
 """
 
 import base64
@@ -40,16 +47,44 @@ MAX_BODY = 1024
 MAX_CHALLENGES = 4096
 MAX_TOKENS = 16384
 MAX_CONNECTIONS = 32
+# connections at once from one non-loopback address (behind tailscale
+# serve/funnel every connection comes from loopback: only the total counts)
+MAX_PER_IP = 8
+# how long the hub remembers which bot holds a player's arm or standby
+HOLD_MEMORY = 15 * 60
+HOLD_KINDS = ("arm", "standby")
+HELD_STATES = ("queued", "walking", "ready")
+RESULTS = ("queued", "armed", "standby", "extended", "cancelled", "failed")
+ACTIONS = ("pull", "arm", "standby", "cancel")
 PEER_TIMEOUT = 3
 READ_TIMEOUT = 5
 # a whole request, slow senders included, then the socket is closed
 REQUEST_DEADLINE = 20
 NAME = re.compile(r"[A-Za-z0-9_]{1,16}")
+NONCE = re.compile(r"[0-9a-f]{32}")
 LABEL = re.compile(r"[A-Za-z0-9_-]{1,32}")
 PEER_NAME = re.compile(r"[A-Za-z0-9_.-]{1,32}")
 STATES = {"queued", "walking", "ready", "pulling", "pulled", "failed", "expired"}
 # requests per window per key: (count, seconds)
 LIMITS = {"auth": (10, 60), "auth_all": (600, 60), "act": (6, 60), "read": (120, 60)}
+
+
+def mc_hex_digest(data):
+    """sha1 as Minecraft prints a server id: Java's
+    new BigInteger(digest).toString(16) (signed, no leading zeros)."""
+    n = int.from_bytes(hashlib.sha1(data).digest(), "big", signed=True)
+    return format(n, "x") if n >= 0 else "-" + format(-n, "x")
+
+
+def server_id_for(nonce):
+    """The serverId both the client and the hub derive from a login nonce."""
+    return mc_hex_digest(("dripleaf-hub|" + nonce).encode())
+
+
+def from_browser(headers):
+    """A web page's request (CSRF, DNS rebinding): browsers always send
+    Origin or Sec-Fetch-* on those."""
+    return headers.get("Origin") is not None or any(k.lower().startswith("sec-fetch-") for k in headers)
 
 
 def tailnet_or_loopback(host):
@@ -117,8 +152,9 @@ class Hub:
         self.session_server = session_server
         self.open = opener or urllib.request.build_opener(NoRedirect).open
         self.lock = threading.Lock()
-        self.challenges = {}  # server_id -> (name, expiry)
+        self.challenges = {}  # nonce -> (name or None, expiry)
         self.tokens = {}  # sha256(token) -> (uuid, name, expiry)
+        self.holds = {}  # player uuid -> (bot, expiry): who got their arm or standby
         self.limiter = Limiter()
         # two calls per bot at once, so one slow bot doesn't hold up the rest
         self.pool = ThreadPoolExecutor(max_workers=min(64, 2 * len(self.peers) + 2))
@@ -128,28 +164,31 @@ class Hub:
     def _expire(self, now):
         self.challenges = {k: v for k, v in self.challenges.items() if v[1] > now}
         self.tokens = {k: v for k, v in self.tokens.items() if v[2] > now}
+        self.holds = {k: v for k, v in self.holds.items() if v[1] > now}
 
     def start(self, name, now):
-        if not NAME.fullmatch(name or ""):
+        """A one-use nonce for 60 s, bound to `name` if one is given."""
+        if name is not None and (not isinstance(name, str) or not NAME.fullmatch(name)):
             return 400, {"result": "failed", "reason": "bad name"}
-        server_id = secrets.token_hex(20)
+        nonce = secrets.token_hex(16)
         with self.lock:
             if len(self.challenges) >= MAX_CHALLENGES:
                 self._expire(now)
             if len(self.challenges) >= MAX_CHALLENGES:
                 return 503, {"result": "failed", "reason": "busy"}
-            self.challenges[server_id] = (name, now + CHALLENGE_TTL)
-        return 200, {"server_id": server_id}
+            self.challenges[nonce] = (name, now + CHALLENGE_TTL)
+        return 200, {"nonce": nonce}
 
-    def finish(self, name, server_id, now):
-        if not NAME.fullmatch(name or "") or not re.fullmatch(r"[0-9a-f]{40}", server_id or ""):
+    def finish(self, name, nonce, now):
+        if not isinstance(name, str) or not NAME.fullmatch(name) or \
+                not isinstance(nonce, str) or not NONCE.fullmatch(nonce):
             return 400, {"result": "failed", "reason": "bad request"}
         with self.lock:
-            # one try per challenge
-            c = self.challenges.pop(server_id, None)
-        if not c or c[0] != name or c[1] <= now:
+            # one try per nonce
+            c = self.challenges.pop(nonce, None)
+        if not c or (c[0] is not None and c[0] != name) or c[1] <= now:
             return 401, {"result": "failed", "reason": "no such challenge"}
-        query = urllib.parse.urlencode({"username": name, "serverId": server_id})
+        query = urllib.parse.urlencode({"username": name, "serverId": server_id_for(nonce)})
         try:
             with self.open(f"{self.session_server}?{query}", timeout=5) as r:
                 body = r.read(4096) if r.status == 200 else b""
@@ -234,7 +273,7 @@ class Hub:
                 return None
             return {
                 "bot": p["name"],
-                "kind": "arm" if pull.get("kind") == "arm" else "pull",
+                "kind": pull["kind"] if pull.get("kind") in HOLD_KINDS else "pull",
                 "label": pull.get("label") if isinstance(pull.get("label"), str) else None,
                 "state": pull["state"],
                 "reason": pull.get("reason") if isinstance(pull.get("reason"), str) else None,
@@ -244,27 +283,80 @@ class Hub:
         rs = list(self.pool.map(one, self.peers.values()))
         return 200, {"pulls": [r for r in rs if r], "unreachable": rs.count(False)}
 
-    def act(self, who, body, arm):
+    def held_bot(self, uuid, now):
+        """The bot holding the player's armed pull or standby: whichever bot
+        says so in /status, else the one the hub last gave it to."""
+        def one(p):
+            s, st = self.peer(p, "GET", "/status", {"player": uuid})
+            pull = st.get("pull") if s == 200 and isinstance(st, dict) else None
+            return isinstance(pull, dict) and pull.get("kind") in HOLD_KINDS and pull.get("state") in HELD_STATES
+        names = list(self.peers)
+        for name, holds in zip(names, self.pool.map(one, self.peers.values())):
+            if holds:
+                return name
+        with self.lock:
+            h = self.holds.get(uuid)
+        return h[0] if h and h[1] > now and h[0] in self.peers else None
+
+    def bot_for_label(self, uuid, label):
+        """The one bot with a chamber of the player's under `label` (any
+        chamber without a label). (bot, None) or (None, error reply)."""
+        _, r = self.pearls(uuid)
+        bots = {c["bot"] for c in r["pearls"] if label is None or c["label"] == label}
+        if len(bots) == 1:
+            return bots.pop(), None
+        if not bots:
+            return None, (404, {"result": "failed", "reason": "no such bot"})
+        return None, (409, {"result": "failed", "reason": "say which bot"})
+
+    def remember(self, uuid, bot, now):
+        with self.lock:
+            if bot is None:
+                self.holds.pop(uuid, None)
+                return
+            if uuid not in self.holds and len(self.holds) >= MAX_TOKENS:
+                self._expire(now)
+            if uuid in self.holds or len(self.holds) < MAX_TOKENS:
+                self.holds[uuid] = (bot, now + HOLD_MEMORY)
+
+    def act(self, who, body, action, now=None):
+        """POST /pull, /arm, /standby or /cancel on one bot: the one named,
+        else for /pull and /cancel the one holding the player's arm or
+        standby, else the one with the chamber of that label."""
+        now = time.time() if now is None else now
         bot, label = body.get("bot"), body.get("label")
-        p = self.peers.get(bot) if isinstance(bot, str) else None
-        if not p:
-            return 404, {"result": "failed", "reason": "no such bot"}
         if label is not None and (not isinstance(label, str) or not LABEL.fullmatch(label)):
             return 400, {"result": "failed", "reason": "bad label"}
+        if bot is not None and (not isinstance(bot, str) or bot not in self.peers):
+            return 404, {"result": "failed", "reason": "no such bot"}
+        if bot is None and action in ("pull", "cancel"):
+            bot = self.held_bot(who[0], now)
+        if bot is None:
+            if action == "cancel":
+                return 409, {"result": "failed", "reason": "nothing to cancel"}
+            bot, err = self.bot_for_label(who[0], label)
+            if err:
+                return err
         params = {"player": who[0], "name": who[1]}
-        if label:
+        if label and action != "cancel":
             params["label"] = label
-        s, r = self.peer(p, "POST", "/arm" if arm else "/pull", params)
+        s, r = self.peer(self.peers[bot], "POST", "/" + action, params)
         if s is None:
             return 502, {"result": "failed", "reason": "bot unreachable"}
         r = r if isinstance(r, dict) else {}
-        out = {"result": r.get("result") if r.get("result") in ("queued", "armed", "failed") else "failed"}
+        out = {"result": r.get("result") if r.get("result") in RESULTS else "failed"}
         if isinstance(r.get("place"), int):
             out["place"] = r["place"]
         if isinstance(r.get("reason"), str):
             out["reason"] = r["reason"][:200]
-        if s == 202 and arm:
+        if isinstance(r.get("expires_in"), int):
+            out["expires_in"] = r["expires_in"]
+        elif s == 202 and out["result"] in ("armed", "standby"):
             out["expires_in"] = 120
+        if s == 202 and out["result"] in ("armed", "standby", "extended"):
+            self.remember(who[0], bot, now)
+        elif s == 200 and out["result"] == "cancelled":
+            self.remember(who[0], None, now)
         return (s if 200 <= s < 500 or s == 503 else 502), out
 
 
@@ -291,11 +383,12 @@ class Handler(BaseHTTPRequestHandler):
         return ip
 
     def reply(self, status, obj):
-        data = json.dumps(obj, separators=(",", ":")).encode()
+        data = b"" if obj is None else json.dumps(obj, separators=(",", ":")).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(data)
@@ -318,6 +411,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def route(self, method):
         hub, now = self.server.hub, time.time()
+        if from_browser(self.headers):
+            return self.reply(403, None)
         path = self.path.split("?")[0]
         ip = self.client()
         if method == "POST" and path in ("/auth/start", "/auth/finish"):
@@ -328,8 +423,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(400, {"result": "failed", "reason": "bad body"})
             if path == "/auth/start":
                 return self.reply(*hub.start(b.get("name"), now))
-            return self.reply(*hub.finish(b.get("name"), b.get("server_id"), now))
-        known = {("GET", "/pearls"), ("GET", "/status"), ("POST", "/pull"), ("POST", "/arm")}
+            return self.reply(*hub.finish(b.get("name"), b.get("nonce"), now))
+        known = {("GET", "/pearls"), ("GET", "/status")} | {("POST", "/" + a) for a in ACTIONS}
         if (method, path) not in known:
             return self.reply(404, {"result": "failed", "reason": "not found"})
         if not hub.limiter.allow("read", ip, now):
@@ -345,13 +440,17 @@ class Handler(BaseHTTPRequestHandler):
         b = self.body()
         if b is None:
             return self.reply(400, {"result": "failed", "reason": "bad body"})
-        return self.reply(*hub.act(who, b, path == "/arm"))
+        return self.reply(*hub.act(who, b, path[1:], now))
 
     def do_GET(self):
         self.route("GET")
 
     def do_POST(self):
         self.route("POST")
+
+    def do_OPTIONS(self):
+        # a CORS preflight: never allowed
+        self.reply(403, None)
 
 
 class Server(ThreadingHTTPServer):
@@ -361,10 +460,37 @@ class Server(ThreadingHTTPServer):
     def __init__(self, addr, hub):
         self.hub = hub
         self.slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        self.per_ip = {}
+        self.per_ip_lock = threading.Lock()
         super().__init__(addr, Handler)
 
+    def _ip_key(self, client_address):
+        try:
+            loopback = ipaddress.ip_address(client_address[0]).is_loopback
+        except ValueError:
+            loopback = False
+        return None if loopback else client_address[0]
+
+    def _ip_release(self, key):
+        if key is None:
+            return
+        with self.per_ip_lock:
+            n = self.per_ip.get(key, 1) - 1
+            if n > 0:
+                self.per_ip[key] = n
+            else:
+                self.per_ip.pop(key, None)
+
     def process_request(self, request, client_address):
+        key = self._ip_key(client_address)
+        if key is not None:
+            with self.per_ip_lock:
+                if self.per_ip.get(key, 0) >= MAX_PER_IP:
+                    self.shutdown_request(request)
+                    return
+                self.per_ip[key] = self.per_ip.get(key, 0) + 1
         if not self.slots.acquire(blocking=False):
+            self._ip_release(key)
             self.shutdown_request(request)
             return
         request.settimeout(READ_TIMEOUT)
@@ -380,6 +506,7 @@ class Server(ThreadingHTTPServer):
         finally:
             watchdog.cancel()
             self.slots.release()
+            self._ip_release(self._ip_key(client_address))
 
     @staticmethod
     def _cut(request):

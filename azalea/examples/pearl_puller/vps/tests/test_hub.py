@@ -3,12 +3,14 @@
 Run: python3 -m unittest discover -s vps/tests
 """
 
+import http.client
 import json
 import os
 import sys
 import threading
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -21,6 +23,7 @@ PW = "peerpw-0123456789"
 
 class Fake(BaseHTTPRequestHandler):
     calls = []
+    extend = False
 
     def log_message(self, *a):
         pass
@@ -53,7 +56,13 @@ class Fake(BaseHTTPRequestHandler):
 
     def do_POST(self):
         Fake.calls.append(("POST", self.path, self.headers.get("Authorization")))
-        self.answer(202, {"result": "armed" if self.path.startswith("/arm") else "queued", "place": 1})
+        path = self.path.partition("?")[0]
+        if path == "/cancel":
+            return self.answer(200, {"result": "cancelled"})
+        if path == "/standby" and Fake.extend:
+            return self.answer(202, {"result": "extended", "expires_in": 120})
+        result = {"/arm": "armed", "/standby": "standby"}.get(path, "queued")
+        self.answer(202, {"result": result, "place": 1})
 
 
 def serve(handler, hub_obj=None):
@@ -62,16 +71,28 @@ def serve(handler, hub_obj=None):
     return srv
 
 
-def call(port, method, path, body=None, token=None):
+def call(port, method, path, body=None, token=None, headers=None):
     req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method,
                                  data=json.dumps(body).encode() if body is not None else None)
     if token:
         req.add_header("Authorization", f"Bearer {token}")
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
     try:
         with urllib.request.urlopen(req, timeout=5) as r:
             return r.status, json.loads(r.read())
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read() or b"null")
+
+
+def raw_response(port, method, path, headers=None):
+    """Status, headers and body bytes, without urllib's error handling."""
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    c.request(method, path, headers=headers or {})
+    r = c.getresponse()
+    out = r.status, dict(r.getheaders()), r.read()
+    c.close()
+    return out
 
 
 class HubTest(unittest.TestCase):
@@ -97,7 +118,8 @@ class HubTest(unittest.TestCase):
     def login(self, name="alice"):
         s, r = call(self.port, "POST", "/auth/start", {"name": name})
         self.assertEqual(s, 200)
-        return call(self.port, "POST", "/auth/finish", {"name": name, "server_id": r["server_id"]})
+        self.assertRegex(r["nonce"], r"^[0-9a-f]{32}$")
+        return call(self.port, "POST", "/auth/finish", {"name": name, "nonce": r["nonce"]})
 
     def test_login_list_arm_status(self):
         s, r = self.login()
@@ -122,13 +144,22 @@ class HubTest(unittest.TestCase):
     def test_bad_logins(self):
         s, _ = self.login("bob")  # Mojang says no
         self.assertEqual(s, 401)
-        s, _ = call(self.port, "POST", "/auth/finish", {"name": "alice", "server_id": "0" * 40})
+        s, _ = call(self.port, "POST", "/auth/finish", {"name": "alice", "nonce": "0" * 32})
         self.assertEqual(s, 401)
         s, r = call(self.port, "POST", "/auth/start", {"name": "alice"})
-        call(self.port, "POST", "/auth/finish", {"name": "alice", "server_id": r["server_id"]})
-        # a challenge works once
-        s, _ = call(self.port, "POST", "/auth/finish", {"name": "alice", "server_id": r["server_id"]})
+        call(self.port, "POST", "/auth/finish", {"name": "alice", "nonce": r["nonce"]})
+        # a nonce works once
+        s, _ = call(self.port, "POST", "/auth/finish", {"name": "alice", "nonce": r["nonce"]})
         self.assertEqual(s, 401)
+        # bound to the name it was asked for
+        s, r = call(self.port, "POST", "/auth/start", {"name": "carol"})
+        s, _ = call(self.port, "POST", "/auth/finish", {"name": "alice", "nonce": r["nonce"]})
+        self.assertEqual(s, 401)
+        self.hub.limiter = hub.Limiter()  # past the 10 logins a minute
+        for bad in [{"name": "alice", "nonce": "0" * 40}, {"name": "alice", "nonce": "Z" * 32},
+                    {"name": "alice", "nonce": 5}, {"name": "alice", "server_id": "0" * 40}]:
+            s, _ = call(self.port, "POST", "/auth/finish", bad)
+            self.assertEqual(s, 400, bad)
         s, _ = call(self.port, "GET", "/pearls", token="nope")
         self.assertEqual(s, 401)
         s, _ = call(self.port, "POST", "/auth/start", {"name": "bad name!"})
@@ -165,6 +196,85 @@ class HubTest(unittest.TestCase):
             c.close()
         finally:
             hub.REQUEST_DEADLINE = old
+
+    def test_mc_hex_digest(self):
+        for plain, want in [("Notch", "4ed1f46bbe04bc756bcb17c0c7ce3e4632f06a48"),
+                            ("jeb_", "-7c9d5b0044c130109a5d7b5fb5c317c02b4e28c1"),
+                            ("simon", "88e16a1019277b15d58faf0541e11910eb756f6")]:
+            self.assertEqual(hub.mc_hex_digest(plain.encode()), want)
+        n = "0123456789abcdef0123456789abcdef"
+        self.assertEqual(hub.server_id_for(n), hub.mc_hex_digest(("dripleaf-hub|" + n).encode()))
+
+    def test_login_asks_mojang_with_the_derived_server_id(self):
+        # a nonce without a name works too
+        s, r = call(self.port, "POST", "/auth/start", {})
+        self.assertEqual(s, 200)
+        nonce = r["nonce"]
+        s, r = call(self.port, "POST", "/auth/finish", {"name": "alice", "nonce": nonce})
+        self.assertEqual(s, 200)
+        asked = [c[1] for c in Fake.calls if c[1].startswith("/hasJoined")][-1]
+        q = urllib.parse.parse_qs(asked.partition("?")[2])
+        self.assertEqual(q["serverId"], [hub.server_id_for(nonce)])
+        self.assertEqual(q["username"], ["alice"])
+
+    def test_standby_extend_pull_and_cancel_reach_the_holding_bot(self):
+        token = self.login()[1]["token"]
+        Fake.extend = False
+        s, r = call(self.port, "POST", "/standby", {"bot": "puller1", "label": "base"}, token)
+        self.assertEqual((s, r), (202, {"result": "standby", "place": 1, "expires_in": 120}))
+        Fake.extend = True
+        try:
+            # no bot named: the one with the chamber called base
+            s, r = call(self.port, "POST", "/standby", {"label": "base"}, token)
+        finally:
+            Fake.extend = False
+        self.assertEqual((s, r), (202, {"result": "extended", "expires_in": 120}))
+        self.assertTrue([c for c in Fake.calls if c[0] == "POST"][-1][1].startswith("/standby?player=" + ALICE))
+        # /pull and /cancel without a bot go to the bot whose status shows the hold
+        s, r = call(self.port, "POST", "/pull", {}, token)
+        self.assertEqual((s, r), (202, {"result": "queued", "place": 1}))
+        self.assertTrue([c for c in Fake.calls if c[0] == "POST"][-1][1].startswith("/pull?player=" + ALICE))
+        s, r = call(self.port, "POST", "/cancel", {}, token)
+        self.assertEqual((s, r), (200, {"result": "cancelled"}))
+        posted = [c for c in Fake.calls if c[0] == "POST"][-1][1]
+        self.assertEqual(posted, f"/cancel?player={ALICE}&name=Alice")
+        self.assertNotIn(ALICE, self.hub.holds)
+        s, _ = call(self.port, "POST", "/standby", {"bot": "puller1", "label": "a b"}, token)
+        self.assertEqual(s, 400)
+        s, r = call(self.port, "POST", "/arm", {"label": "nowhere"}, token)
+        self.assertEqual(s, 404)
+
+    def test_browsers_are_refused(self):
+        token = self.login()[1]["token"]
+        for h in [{"Origin": "https://evil.example"}, {"Sec-Fetch-Site": "cross-site"},
+                  {"sec-fetch-mode": "cors"}]:
+            for method, path in [("GET", "/status"), ("POST", "/pull"), ("POST", "/auth/start")]:
+                s, _, body = raw_response(self.port, method, path,
+                                                {**h, "Authorization": f"Bearer {token}"})
+                self.assertEqual((s, body), (403, b""), (h, path))
+        s, _, body = raw_response(self.port, "OPTIONS", "/pull")
+        self.assertEqual((s, body), (403, b""))
+
+    def test_every_answer_has_the_safe_headers(self):
+        for method, path in [("GET", "/nope"), ("GET", "/status"), ("POST", "/auth/start")]:
+            _, headers, _ = raw_response(self.port, method, path)
+            self.assertEqual(headers.get("Content-Type"), "application/json")
+            self.assertEqual(headers.get("Cache-Control"), "no-store")
+            self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
+
+    def test_connections_per_ip_are_capped(self):
+        srv = hub.Server.__new__(hub.Server)
+        srv.per_ip, srv.per_ip_lock = {}, threading.Lock()
+        self.assertIsNone(srv._ip_key(("127.0.0.1", 1)))
+        key = srv._ip_key(("100.64.0.9", 1))
+        self.assertEqual(key, "100.64.0.9")
+        srv.per_ip[key] = hub.MAX_PER_IP
+        shut = []
+        srv.shutdown_request = shut.append
+        srv.process_request("sock", ("100.64.0.9", 1))
+        self.assertEqual(shut, ["sock"])
+        srv._ip_release(key)
+        self.assertEqual(srv.per_ip[key], hub.MAX_PER_IP - 1)
 
     def test_rate_limit(self):
         lim = hub.Limiter()

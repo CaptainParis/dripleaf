@@ -231,7 +231,8 @@ A JSON file, every field optional:
   `{left}` is one of the three `pearls_*` lines. `{reason}` comes from
   `messages.reasons`: `owner_offline`, `unreachable`, `pearl_missing`,
   `disconnected`, `flipped`, `no_change`, `stuck`, `combat`, `owner_left`,
-  `attached`. The HTTP API and webhooks keep their fixed English reasons,
+  `attached`, `expired`, `cancelled` (a cancel isn't whispered: you asked
+  for it). The HTTP API and webhooks keep their fixed English reasons,
   so scripts reading them don't break.
 
 ## HTTP API
@@ -253,6 +254,13 @@ curl -u Notch:password -X POST 'http://127.0.0.1:8095/pull?label=base&wait=0'
 # pulls on the first tick your pearl is back after you join; 120 s
 curl -u Notch:password -X POST 'http://127.0.0.1:8095/arm?label=base'
 # 202 {"result":"armed","place":1}
+# standby: the bot walks to the chamber and holds there for 120 s without
+# pulling, even while you're online; a /pull then pulls at once
+curl -u Notch:password -X POST 'http://127.0.0.1:8095/standby?label=base'
+# 202 {"result":"standby","place":1}
+# cancel your armed pull or standby (only before it has started clicking)
+curl -u Notch:password -X POST http://127.0.0.1:8095/cancel
+# {"result":"cancelled"}; 409 {"result":"failed","reason":"nothing to cancel"}
 curl -u Notch:password http://127.0.0.1:8095/status
 # {"connected":true,"attached":false,"in_queue":false,"queue_len":0,"last_failure":null,
 #  "pull":{"kind":"arm","label":"base","state":"ready","reason":null,"expires_in":95,"updated":1796615000}}
@@ -262,9 +270,31 @@ curl -u Notch:password -X POST http://127.0.0.1:8095/detach
 # {"result":"detached"}; 409 if nobody is attached, 404 if attach is off
 ```
 
+Armed pulls and standbys both hold the bot at your chamber; at most two
+can wait at once (queued or running). While yours is held and hasn't
+started clicking:
+
+- another `/arm` or `/standby` extends it to 120 s from now:
+  `202 {"result":"extended","expires_in":120}`. No cooldown, but at most one
+  extension every 10 s (`429 {"result":"failed","reason":"too soon"}`), and
+  nothing is held more than 15 minutes after it was first made
+  (`409 {"result":"failed","reason":"hold limit"}`).
+- `/pull` (no label, or the same chamber's) pulls a standby straight away,
+  with no cooldown and no "already queued"; the reply is a normal pull
+  reply.
+- if you go offline during a standby it becomes an armed pull: the bot
+  pulls the moment you're back and your pearl is there. `/status` then says
+  `"kind":"arm"`.
+- `/cancel` ends it. `/status` shows `"state":"failed","reason":"cancelled"`.
+
+If nothing happens before the time runs out it ends as
+`"state":"expired"`. `pull.kind` in `/status` is `pull`, `arm` or
+`standby`. Each player may make 12 pulls, arms, standbys and cancels a
+minute in all (`429 {"result":"failed","reason":"slow down"}`).
+
 With `api.admin_password` set, the user name `admin` with that password is
 the admin login (the [admin screen](#the-admin-screen) uses it). It sees the
-whole bot and never pulls (403):
+whole bot and never pulls, arms, holds or cancels (403):
 
 ```sh
 curl -u admin:password http://127.0.0.1:8095/status
@@ -293,7 +323,14 @@ logins (5 less than 30 s apart lock that IP out for 30 s; a good login
 doesn't reset the count), 503 queue full, too many armed pulls, or busy
 (someone is attached, or the bot is offline), 504 the job
 didn't report back in time. Requests are capped (8 KiB of headers, 1 KiB of
-body, 10 s to send them, 16 connections at a time).
+body, 10 s to send them, 16 connections at a time, 8 from one address).
+
+**No browser may use the API.** A request with an `Origin` header or any
+`Sec-Fetch-*` header gets a bare 403 before its login is even looked at, so
+a web page you visit can't make your browser pull, arm or cancel through
+the bot (no cross-site requests, no DNS rebinding). curl, scripts, the
+client mod and the hub don't send those headers. Every answer is JSON with
+`Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
 
 **Basic auth sends the password in plaintext.** `api.bind` must be loopback
 or a Tailscale address; `"allow_public_bind": true` lifts that, only for a
@@ -392,8 +429,9 @@ whenever nobody is attached, also during pulls.
 `pull.state`: `queued`, `walking`, `ready` (at the chamber; an armed pull
 waits here), `pulling`, `pulled`, `failed` (`reason`: `owner_offline`,
 `unreachable`, `pearl_missing`, `disconnected`, `flipped`, `no_change`,
-`stuck`, `combat`, `owner_left`, `attached`) or `expired`. At most 2 armed
-pulls queue at once (each can hold the bot 2 minutes).
+`stuck`, `combat`, `owner_left`, `attached`, `cancelled`) or `expired`. At
+most 2 armed pulls and standbys queue at once (each holds the bot 2
+minutes, longer when extended, never past 15).
 
 **Players and peers never get coordinates**: chambers are labels only.
 Only the admin login sees positions.
@@ -414,23 +452,42 @@ bots' folder hidden), listens on 127.0.0.1:8098; give players HTTPS with `sudo t
 Players log in with their Minecraft account, the same check a server does:
 
 ```sh
-POST /auth/start  {"name":"Notch"}                 # {"server_id":"<40 hex>"}, 60 s
-# client: Mojang session join with that serverId (the token stays with Mojang)
-POST /auth/finish {"name":"Notch","server_id":...}  # {"token":...,"uuid":...,"expires_in":3600}
+POST /auth/start  {"name":"Notch"}                 # {"nonce":"<32 hex>"}, one use, 60 s
+# client: serverId = mcHexDigest(sha1("dripleaf-hub|" + nonce)), then a
+# Mojang session join with that serverId (the token stays with Mojang)
+POST /auth/finish {"name":"Notch","nonce":...}     # {"token":...,"uuid":...,"expires_in":3600}
 GET  /pearls   Authorization: Bearer TOKEN   # {"pearls":[{bot,server,label,seen_at,online}],"unreachable":0}
 POST /pull     {"bot":"vps1.zenbot","label":"base"}   # 202 {"result":"queued","place":1}
 POST /arm      {"bot":"vps1.zenbot","label":"base"}   # 202 {"result":"armed","place":1,"expires_in":120}
+POST /standby  {"bot":"vps1.zenbot","label":"base"}   # 202 {"result":"standby","place":1,"expires_in":120}
+POST /cancel   {}                                     # 200 {"result":"cancelled"}
 GET  /status   # {"pulls":[{bot,kind,label,state,reason,expires_in,updated}]}
 ```
 
+`mcHexDigest` is how Minecraft prints a server id: the SHA-1 read as a
+signed number in hex (Java's `new BigInteger(digest).toString(16)`, a `-`
+in front when negative, no leading zeros). The hub never picks the server
+id itself, so a hub run by someone else can't hand your client a real
+server's login to pass on. `name` in `/auth/start` is optional; given, the
+nonce works only for that name.
+
+`bot` may be left out: `/pull` and `/cancel` then go to the bot holding
+your armed pull or standby (as its `/status` says), and otherwise the
+request goes to the one bot with a chamber of yours by that label (409
+`say which bot` if several have one). Extending, firing and cancelling work
+through the hub exactly as above.
+
 The hub passes on only these fields (never coordinates), keeps only token
 hashes, logs paths without queries, rate-limits per IP (logins 10/min,
-reads 120/min, logins 600/min in all) and per player (pulls 6/min), caps
-connections (32) and closes any request still open after 20 s.
+reads 120/min, logins 600/min in all) and per player (pulls, arms,
+standbys and cancels 6/min), caps connections (32 in all, 8 from one
+non-loopback address), closes any request still open after 20 s, and
+refuses browsers (any `Origin` or `Sec-Fetch-*` header: 403) like the bot.
 
 Peer API (what the hub calls, `peer` login, peer listener only):
 `GET /info`, `GET /status?player=UUID`, `GET /chambers?player=UUID`,
-`POST /pull?player=UUID&label=L`, `POST /arm?player=UUID&name=NAME&label=L`.
+`POST /pull?player=UUID&label=L`, `POST /arm?player=UUID&name=NAME&label=L`,
+`POST /standby?player=UUID&name=NAME&label=L`, `POST /cancel?player=UUID`.
 The whitelist still applies; requests answer at once (202).
 
 ## Webhooks
