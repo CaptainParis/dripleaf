@@ -179,12 +179,6 @@ impl Event {
 /// An event as one line of text, with or without coordinates.
 struct Text<'a>(&'a Event, bool);
 
-impl fmt::Display for Event {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        Text(self, true).fmt(f)
-    }
-}
-
 impl fmt::Display for Text<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let coords = self.1;

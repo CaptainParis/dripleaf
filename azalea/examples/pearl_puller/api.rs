@@ -333,7 +333,6 @@ pub async fn read_request<R: AsyncBufRead + Unpin>(r: &mut R) -> Result<Request,
     })
 }
 
-/// Answer an authenticated or unauthenticated request: status and JSON body.
 /// The value of `key` in a query string.
 fn param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     query
@@ -351,6 +350,7 @@ fn valid_name(n: &str) -> bool {
     (1..=16).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+/// Answer an authenticated or unauthenticated request: status and JSON body.
 pub async fn route(
     req: &Request,
     peer: Option<IpAddr>,
@@ -402,9 +402,7 @@ pub async fn route(
             return (403, failed("the admin can't pull"));
         }
         (Login::Admin, "GET", "/chat") => {
-            let after = query
-                .split('&')
-                .find_map(|kv| kv.strip_prefix("after="))
+            let after = param(query, "after")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0);
             return (200, backend.chat_log(after).to_string());
@@ -503,7 +501,8 @@ async fn pull(
         };
         return (202, json!({"result": result, "place": jobs}).to_string());
     };
-    match timeout(per_job * jobs as u32, outcome).await {
+    let jobs = u32::try_from(jobs).unwrap_or(u32::MAX);
+    match timeout(per_job.saturating_mul(jobs), outcome).await {
         Ok(Ok(Outcome::Pulled)) => (200, json!({"result": "pulled"}).to_string()),
         Ok(Ok(outcome)) => (
             200,

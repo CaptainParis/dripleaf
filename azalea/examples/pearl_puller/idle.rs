@@ -100,7 +100,7 @@ const WEAPONS: [ItemKind; 12] = [
 ];
 
 /// The best weapon's inventory slot (hotbar preferred among equals).
-pub fn best_weapon(slots: &[ItemStack]) -> Option<usize> {
+pub fn best_weapon(slots: &(impl supplies::Slots + ?Sized)) -> Option<usize> {
     WEAPONS
         .iter()
         .find_map(|w| supplies::find(slots, |s| s.kind() == *w))
@@ -128,12 +128,15 @@ pub fn look_at_player(bot: &Client, range: f64) {
 
 /// Swap a totem into the offhand if it holds none and the inventory has one.
 pub fn equip_totem(bot: &Client) {
-    let slots = supplies::inventory(bot);
     let is_totem = |s: &ItemStack| s.kind() == ItemKind::TotemOfUndying;
-    if slots.get(OFFHAND).is_some_and(is_totem) {
-        return;
-    }
-    if let Some(slot) = supplies::find(&slots, is_totem)
+    let slot = supplies::with_inventory(bot, |m| {
+        if m.slot(OFFHAND).is_some_and(is_totem) {
+            None
+        } else {
+            supplies::find(m, is_totem)
+        }
+    });
+    if let Some(slot) = slot
         && let Ok(inv) = bot.get_inventory()
     {
         inv.click(SwapClick {
@@ -163,8 +166,7 @@ pub fn attack_nearest(bot: &Client, range: f64) -> bool {
     }) else {
         return false;
     };
-    let slots = supplies::inventory(bot);
-    if let Some(slot) = best_weapon(&slots) {
+    if let Some(slot) = supplies::with_inventory(bot, best_weapon) {
         let hotbar = if slot >= HOTBAR_START {
             (slot - HOTBAR_START) as u8
         } else {

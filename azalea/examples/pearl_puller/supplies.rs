@@ -72,10 +72,33 @@ pub fn is_food(item: &ItemStack) -> bool {
     !item.is_empty() && !NEVER.contains(&item.kind()) && item.get_component::<Food>().is_some()
 }
 
+/// Slots read by index: a copy (a barrel, tests) or the live inventory menu.
+pub trait Slots {
+    fn at(&self, i: usize) -> Option<&ItemStack>;
+}
+
+impl Slots for [ItemStack] {
+    fn at(&self, i: usize) -> Option<&ItemStack> {
+        self.get(i)
+    }
+}
+
+impl Slots for Vec<ItemStack> {
+    fn at(&self, i: usize) -> Option<&ItemStack> {
+        self.get(i)
+    }
+}
+
+impl Slots for azalea_inventory::Menu {
+    fn at(&self, i: usize) -> Option<&ItemStack> {
+        self.slot(i)
+    }
+}
+
 /// How many items in the inventory part of `slots` match.
-pub fn count(slots: &[ItemStack], want: impl Fn(&ItemStack) -> bool) -> u32 {
+pub fn count(slots: &(impl Slots + ?Sized), want: impl Fn(&ItemStack) -> bool) -> u32 {
     INVENTORY
-        .filter_map(|i| slots.get(i))
+        .filter_map(|i| slots.at(i))
         .filter(|s| want(s))
         .map(|s| s.count().max(0) as u32)
         .sum()
@@ -83,12 +106,10 @@ pub fn count(slots: &[ItemStack], want: impl Fn(&ItemStack) -> bool) -> u32 {
 
 /// The inventory slot to use an item from: the hotbar first (no swap
 /// needed), else the main inventory.
-pub fn find(slots: &[ItemStack], want: impl Fn(&ItemStack) -> bool) -> Option<usize> {
+pub fn find(slots: &(impl Slots + ?Sized), want: impl Fn(&ItemStack) -> bool) -> Option<usize> {
     let hotbar = HOTBAR_START..=*INVENTORY.end();
     let main = *INVENTORY.start()..HOTBAR_START;
-    hotbar
-        .chain(main)
-        .find(|&i| slots.get(i).is_some_and(&want))
+    hotbar.chain(main).find(|&i| slots.at(i).is_some_and(&want))
 }
 
 /// The barrel slots to shift-click so the bot has at least `want` pearls
@@ -113,27 +134,28 @@ pub fn plan_take(
     take
 }
 
-/// The bot's inventory, as the player inventory menu's slots (also while a
-/// container is open, when `Client::menu` is the container's).
-pub fn inventory(bot: &Client) -> Vec<ItemStack> {
+/// `f` on the bot's player inventory menu (also while a container is open,
+/// when `Client::menu` is the container's), read in place: no copy of the
+/// slots. `f` must not touch the bot (the ECS is locked meanwhile).
+pub fn with_inventory<R: Default>(bot: &Client, f: impl FnOnce(&azalea_inventory::Menu) -> R) -> R {
     bot.component::<Inventory>()
-        .map(|inv| inv.inventory_menu.slots())
+        .map(|inv| f(&inv.inventory_menu))
         .unwrap_or_default()
 }
 
 pub fn pearls(bot: &Client) -> u32 {
-    count(&inventory(bot), is_pearl)
+    with_inventory(bot, |m| count(m, is_pearl))
 }
 
 pub fn food(bot: &Client) -> u32 {
-    count(&inventory(bot), is_food)
+    with_inventory(bot, |m| count(m, is_food))
 }
 
 /// Whether the bot should eat now and has something to eat.
 pub fn wants_to_eat(bot: &Client, cfg: &SuppliesConfig) -> bool {
     cfg.eat_below > 0
         && bot.hunger().is_ok_and(|h| h.food < cfg.eat_below)
-        && find(&inventory(bot), is_food).is_some()
+        && with_inventory(bot, |m| find(m, is_food)).is_some()
 }
 
 /// Whether a trip to the barrel would help.
@@ -145,8 +167,7 @@ pub fn wants_restock(bot: &Client, cfg: &SuppliesConfig, drop_pearls: u32) -> bo
 
 /// Eat one food item. Returns whether the food bar went up.
 pub async fn eat(bot: &Client) -> bool {
-    let slots = inventory(bot);
-    let Some(slot) = find(&slots, is_food) else {
+    let Some(slot) = with_inventory(bot, |m| find(m, is_food)) else {
         return false;
     };
     let hotbar = if slot >= HOTBAR_START {
@@ -179,7 +200,7 @@ pub async fn drop_pearls(bot: &Client, player: Uuid, n: u32) -> u32 {
     }
     let mut dropped = 0;
     while dropped < n {
-        let Some(slot) = find(&inventory(bot), is_pearl) else {
+        let Some(slot) = with_inventory(bot, |m| find(m, is_pearl)) else {
             break;
         };
         let Ok(inv) = bot.get_inventory() else { break };

@@ -254,6 +254,10 @@ impl Hold {
     }
 }
 
+/// Past this many tracked players, entries whose cooldown is over are
+/// dropped (they no longer change any answer).
+const PRUNE_AT: usize = 1024;
+
 /// Whole seconds left of `d`, rounded up.
 fn secs_left(d: Duration) -> u64 {
     u64::try_from(d.as_millis().div_ceil(1000)).unwrap_or(u64::MAX)
@@ -292,6 +296,10 @@ impl Queue {
         }
         if self.jobs.len() >= self.cap {
             return Err(Deny::QueueFull);
+        }
+        if self.last_request.len() >= PRUNE_AT {
+            let cooldown = self.cooldown;
+            self.last_request.retain(|_, t| now < *t + cooldown);
         }
         self.last_request.insert(job.uuid, now);
         self.jobs.push_back(job);
@@ -384,6 +392,12 @@ impl Replies {
     }
 
     pub fn reply(&mut self, player: Uuid, now: Instant) -> Reply {
+        if self.last.len() >= PRUNE_AT {
+            let cooldown = self.cooldown;
+            self.last.retain(|_, t| now < *t + cooldown);
+            let last = &self.last;
+            self.noticed.retain(|p, _| last.contains_key(p));
+        }
         let Some(&last) = self.last.get(&player) else {
             self.last.insert(player, now);
             return Reply::Full;
@@ -646,6 +660,29 @@ mod tests {
             Some("on my way".to_owned())
         );
         assert_eq!(Reply::Quiet.text("on my way", "cooldown {seconds}s"), None);
+    }
+
+    /// Per-player tables drop players whose cooldown is over, so they
+    /// don't grow with every player the bot ever answered.
+    #[test]
+    fn cooldown_tables_are_pruned() {
+        let t0 = Instant::now();
+        let mut q = Queue::new(1, secs(10.));
+        let mut r = Replies::new(secs(10.));
+        for n in 0..PRUNE_AT as u128 {
+            q.push(job(n), t0).unwrap();
+            q.pop();
+            r.reply(Uuid::from_u128(n), t0);
+            r.reply(Uuid::from_u128(n), t0);
+        }
+        let later = t0 + secs(11.);
+        q.push(job(9999), later).unwrap();
+        r.reply(Uuid::from_u128(9999), later);
+        assert_eq!(q.last_request.len(), 1);
+        assert_eq!((r.last.len(), r.noticed.len()), (1, 0));
+        // inside the cooldown nothing is dropped
+        assert_eq!(q.push(job(9999), later), Err(Deny::AlreadyQueued));
+        assert_eq!(r.reply(Uuid::from_u128(9999), later), Reply::Cooldown(10));
     }
 
     #[test]

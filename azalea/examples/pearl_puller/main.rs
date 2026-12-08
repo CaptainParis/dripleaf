@@ -18,7 +18,7 @@ mod supplies;
 mod webhook;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -102,13 +102,13 @@ struct Inner {
     queue: Queue,
     replies: Replies,
     busy: bool,
-    /// Whose job is running.
-    running: Option<Uuid>,
     /// The running job (its hold, if it has one, until it ends).
     running_job: Option<Job>,
     home: Option<BlockPos>,
     /// API callers waiting for their job's outcome.
     waiters: HashMap<Uuid, oneshot::Sender<Outcome>>,
+    /// Each player's last failure, until a pull works (pruned with
+    /// `pull_states`).
     last_failure: HashMap<Uuid, &'static str>,
     /// The last job's player, outcome and Unix time (the admin's status).
     last_pull: Option<(String, Outcome, u64)>,
@@ -127,9 +127,9 @@ struct Inner {
     last_swing: Option<std::time::Instant>,
     /// How replies are written (a copy of the config's).
     chat: chat::ChatConfig,
-    /// Whether each player's last command came from public chat (by name),
-    /// for `notify_to: "same"`.
-    asked_public: HashMap<String, bool>,
+    /// Players whose last command came from public chat (by name), for
+    /// `notify_to: "same"`. At most [`MAX_PULL_STATES`].
+    asked_public: HashSet<String>,
     /// Online time and queue, for the attach listener's server list.
     session: server_list::Session,
     /// The last chat lines (line number, unix time, text), for the admin
@@ -145,8 +145,10 @@ struct Inner {
 /// Tell `player` something they didn't just ask for (pearl saved, pull
 /// result), where `chat.notify_to` says.
 fn notify(bot: &Client, inner: &mut Inner, attached: bool, player: &str, text: &str) {
-    let asked_public = inner.asked_public.get(player).copied().unwrap_or(false);
-    let public = inner.chat.notify_to.public(asked_public);
+    let public = inner
+        .chat
+        .notify_to
+        .public(inner.asked_public.contains(player));
     tell(bot, inner, attached, player, text, public);
 }
 
@@ -169,6 +171,25 @@ fn tell(bot: &Client, inner: &mut Inner, attached: bool, player: &str, text: &st
 }
 
 impl Inner {
+    /// Whose job is running.
+    fn running(&self) -> Option<Uuid> {
+        self.running_job.as_ref().map(|j| j.uuid)
+    }
+
+    /// Remember where `player`'s last command came from (only public counts;
+    /// a whisper is the default).
+    fn set_asked_public(&mut self, player: &str, public: bool) {
+        if !public {
+            self.asked_public.remove(player);
+            return;
+        }
+        if self.asked_public.len() >= MAX_PULL_STATES && !self.asked_public.contains(player) {
+            let any = self.asked_public.iter().next().cloned();
+            any.map(|p| self.asked_public.remove(&p));
+        }
+        self.asked_public.insert(player.to_owned());
+    }
+
     /// Set a player's pull state (and drop the oldest past the cap).
     fn set_pull(&mut self, player: Uuid, job: Option<&Job>, state: &'static str) {
         let reason = None;
@@ -187,7 +208,10 @@ impl Inner {
                         .iter()
                         .min_by_key(|(_, p)| p.updated)
                         .map(|(u, _)| *u);
-                    oldest.map(|u| self.pull_states.remove(&u));
+                    if let Some(u) = oldest {
+                        self.pull_states.remove(&u);
+                        self.last_failure.remove(&u);
+                    }
                 }
                 self.pull_states.insert(
                     player,
@@ -267,8 +291,9 @@ async fn attach_started(bot: Client, state: State) {
     }
 }
 
-/// Chat lines kept for the admin console.
+/// Chat lines kept for the admin console, and the most kept of one.
 const CHAT_LOG_LINES: usize = 300;
+const CHAT_LINE_BYTES: usize = 1024;
 
 fn unix_now() -> u64 {
     SystemTime::now()
@@ -397,9 +422,11 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
         Event::Packet(packet) => on_packet(&bot, &state, &packet),
         Event::Tick => on_tick(&bot, &state),
         Event::Chat(chat) => {
-            let text = chat.message().to_string();
+            let mut text = chat.message().to_string();
             let mut inner = state.inner.lock();
             inner.session.on_text(&text, std::time::Instant::now());
+            // a server may send huge system messages: keep the start
+            text.truncate(text.floor_char_boundary(CHAT_LINE_BYTES));
             inner.chat_seq += 1;
             let seq = inner.chat_seq;
             inner.chat_log.push_back((seq, unix_now(), text));
@@ -458,23 +485,28 @@ fn player_uuid(bot: &Client, id: i32) -> Option<Uuid> {
 }
 
 fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
-    if let ClientboundGamePacket::DamageEvent(p) = packet
-        && bot.entity().minecraft_id().ok() == Some(p.entity_id)
-    {
-        state.server.lock().hit = true;
+    let hit = matches!(packet, ClientboundGamePacket::DamageEvent(p)
+        if bot.entity().minecraft_id().ok() == Some(p.entity_id));
+    let new_world = {
+        let mut server = state.server.lock();
+        server.hit |= hit;
+        server.on_packet(packet)
+    };
+    let text = match packet {
+        ClientboundGamePacket::TabList(p) => Some(p.header.to_string()),
+        ClientboundGamePacket::SetActionBarText(p) => Some(p.text.to_string()),
+        _ => None,
+    };
+    let pearls = matches!(packet, ClientboundGamePacket::RemoveEntities(_))
+        || matches!(packet, ClientboundGamePacket::AddEntity(p)
+            if p.entity_type == EntityKind::EnderPearl);
+    // most packets need nothing from the bot's state
+    if !new_world && !pearls && text.is_none() {
+        return;
     }
-    let new_world = state.server.lock().on_packet(packet);
     let mut inner = state.inner.lock();
-    match packet {
-        ClientboundGamePacket::TabList(p) => {
-            let header = p.header.to_string();
-            inner.session.on_text(&header, std::time::Instant::now());
-        }
-        ClientboundGamePacket::SetActionBarText(p) => {
-            let text = p.text.to_string();
-            inner.session.on_text(&text, std::time::Instant::now());
-        }
-        _ => {}
+    if let Some(text) = text {
+        inner.session.on_text(&text, std::time::Instant::now());
     }
     if new_world {
         inner.tracker.clear();
@@ -527,17 +559,21 @@ fn on_tick(bot: &Client, state: &State) {
     if tick.is_multiple_of(20) {
         update_server_list(bot, state, &mut inner);
         let world = bot.world().ok();
+        // one read lock for the whole sweep
+        let world = world.as_ref().map(|w| w.read());
         let trapdoor_ok = |pos: BlockPos| {
-            let state = world.as_ref()?.read().get_block_state(pos)?;
+            let state = world.as_ref()?.get_block_state(pos)?;
             Some(is_pull_trapdoor(BlockKind::from(state)))
         };
         let tab = bot.component::<azalea::local_player::TabList>().ok();
         let owner_online = |u: Uuid| tab.as_ref().is_some_and(|t| t.contains_key(&u));
-        for c in inner.registry.sweep(tick, trapdoor_ok, owner_online) {
+        let forgotten = inner.registry.sweep(tick, trapdoor_ok, owner_online);
+        drop(world);
+        for c in forgotten {
             println!("forgot chamber at {} (owner {})", c.trapdoor, c.owner);
             let why = if c.removed_at.is_some() {
                 // the owner's running pull reports this one itself
-                if inner.running == Some(c.owner) {
+                if inner.running() == Some(c.owner) {
                     continue;
                 }
                 "pearl_gone"
@@ -575,7 +611,6 @@ fn on_tick(bot: &Client, state: &State) {
     }
     if let Some(job) = inner.next_job(active) {
         inner.busy = true;
-        inner.running = Some(job.uuid);
         inner.running_job = Some(job.clone());
         tokio::spawn(run_job(bot.clone(), state.clone(), job));
     } else if !inner.busy && !active && inner.queue.is_empty() {
@@ -710,16 +745,13 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
             }
         }
         Some(owner) => {
-            let seen_at = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
             let new = inner.registry.upsert(Chamber {
                 pos,
                 trapdoor,
                 owner,
                 pearl_uuid,
                 label: None,
-                seen_at,
+                seen_at: unix_now(),
                 removed_at: None,
             });
             if new {
@@ -792,7 +824,7 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
     let from = bot.position().map(BlockPos::from).unwrap_or_default();
     let mut inner = state.inner.lock();
     let now = std::time::Instant::now();
-    inner.asked_public.insert(name.clone(), public);
+    inner.set_asked_public(&name, public);
     let answer = match cmd {
         Command::Label(label) => match inner.registry.set_label(uuid, &label) {
             true => messages::fill(&m.labelled, &[("label", &label)]),
@@ -814,7 +846,7 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
         Command::Pull(label) => {
             let inner = &mut *inner;
             let player = (uuid, name.clone());
-            let running = inner.running == Some(uuid);
+            let running = inner.running() == Some(uuid);
             let queued = not_attached(attach_active(bot, state)).and_then(|()| {
                 if running {
                     return Err(Refusal::Denied(request::Deny::AlreadyQueued));
@@ -1000,7 +1032,7 @@ impl api::Backend for BotApi {
         json!({
             "connected": self.bot.logged_in(),
             "attached": attach_active(&self.bot, &self.state),
-            "in_queue": inner.queue.contains(player) || inner.running == Some(player),
+            "in_queue": inner.queue.contains(player) || inner.running() == Some(player),
             "queue_len": inner.queue.len(),
             "last_failure": inner.last_failure.get(&player),
             "pull": inner.pull_states.get(&player).map(PullState::json),
@@ -1054,7 +1086,7 @@ impl api::Backend for BotApi {
             _ => Value::Null,
         };
         let running = inner
-            .running
+            .running()
             .map(|uuid| pull::name_of(bot, uuid).unwrap_or_else(|| uuid.to_string()));
         let last_pull = inner.last_pull.as_ref().map(|(player, outcome, time)| {
             json!({
@@ -1126,7 +1158,7 @@ impl api::Backend for BotApi {
         };
         let mut inner = self.state.inner.lock();
         let inner = &mut *inner;
-        if inner.running == Some(player) {
+        if inner.running() == Some(player) {
             return Err(Refusal::Denied(request::Deny::AlreadyQueued));
         }
         let running_held = inner.running_job.as_ref().is_some_and(|j| j.hold.is_some());
@@ -1228,9 +1260,8 @@ impl Drop for BusyGuard {
     fn drop(&mut self) {
         let mut inner = self.0.lock();
         inner.busy = false;
-        inner.running_job = None;
-        if let Some(player) = inner.running.take() {
-            inner.waiters.remove(&player);
+        if let Some(job) = inner.running_job.take() {
+            inner.waiters.remove(&job.uuid);
         }
     }
 }
@@ -1311,7 +1342,6 @@ async fn run_job(bot: Client, state: State, job: Job) {
         }
         // the job is over for the player (the walk home isn't theirs): a new
         // request may queue, and /status no longer says in_queue
-        inner.running = None;
         inner.running_job = None;
     }
     if outcome == Outcome::Pulled && state.cfg.drop_pearls > 0 {

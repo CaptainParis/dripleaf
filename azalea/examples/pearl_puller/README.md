@@ -52,8 +52,8 @@ queues the rest.
    whispers `chat.messages.saved` (`your pearl is saved` by default). A trapdoor with
    pearls from more than one person (or an unknown thrower) is ignored.
 
-Chambers are saved to `chambers.json`; the bot won't start if that file is
-corrupt. A chamber in that file with the nil UUID
+Chambers are saved to `chambers.json` (readable by the bot's user only);
+the bot won't start if that file is corrupt. A chamber in that file with the nil UUID
 (`00000000-0000-0000-0000-000000000000`) as `pearl_uuid` is an imported one
 (the installer writes them from ZenithProxy's pearl loader): the first pearl
 the bot sees settle at its trapdoor without a known thrower becomes its
@@ -155,7 +155,11 @@ A JSON file, every field optional:
 - `whitelist`: player UUIDs. If not empty, only these players may use the
   bot. Everyone can only ever pull their own chambers.
 - `cooldown_s`: per-player time between requests (wall-clock: it runs on
-  while the bot is offline).
+  while the bot is offline). At most 86400, like `anti_afk.every_s` and
+  `supplies.restock_every_s`.
+- `queue_cap` (1 to 256, default 8): jobs waiting at once.
+- `reach` (over 0, at most 6, default 4): how close the bot's eyes get to a
+  trapdoor or barrel.
 - `max_clicks` (1 to 4, default 4): clicks per pull. The bot clicks again
   only after the server has acked the last click and the trapdoor it
   reports still hasn't moved 10 server ticks later, so a lagging server
@@ -730,7 +734,8 @@ Keys (shown at the bottom): arrows, `j`/`k` or `1`-`9` pick a bot.
   home, whitelist, chat mode, webhooks, chambers, pulls, systemd unit (PID,
   start time, boot, restarts), program version, folder, config path,
   source ZenithProxy. From there: `c` `l` `e` `t` `r`, `Esc` back.
-- `c`: console. Live chat the bot sees (last 300 lines) and an input line:
+- `c`: console. Live chat the bot sees (last 300 lines, each cut at 1024
+  bytes) and an input line:
   Enter sends it as the bot, `/cmd` runs a command (`/msg Name hi`). Needs
   the admin login. `Esc` back.
 - `s` start, `x` stop (asks), `r` restart (asks if the bot queued).

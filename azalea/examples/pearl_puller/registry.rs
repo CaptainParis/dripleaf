@@ -64,13 +64,19 @@ impl Registry {
 
     /// Write the file if anything changed: to a synced temp file, renamed
     /// over the old one, then the directory synced, so a crash leaves either
-    /// the old file or the new one.
+    /// the old file or the new one. Owner-only (it holds coordinates).
     pub fn save_if_dirty(&mut self) -> io::Result<()> {
         if !self.dirty {
             return Ok(());
         }
         let tmp = self.path.with_extension("json.tmp");
         let mut file = File::create(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // also a temp file left over from before, with other modes
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
         file.write_all(&serde_json::to_vec_pretty(&self.chambers)?)?;
         file.sync_all()?;
         fs::rename(&tmp, &self.path)?;
@@ -277,6 +283,12 @@ mod tests {
         assert_eq!(loaded.chambers, r.chambers);
         assert_eq!(fs::metadata(&r.path).unwrap().modified().unwrap(), written);
         assert!(!r.path.with_extension("json.tmp").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&r.path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "owner only");
+        }
     }
 
     #[test]

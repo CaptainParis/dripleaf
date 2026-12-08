@@ -157,25 +157,31 @@ impl Queue {
             return None;
         }
         let per_sec = f64::from(p0 - p1) / secs;
-        Some(Duration::from_secs_f64(f64::from(self.position) / per_sec))
+        Duration::try_from_secs_f64(f64::from(self.position) / per_sec).ok()
     }
 }
 
 /// The number after "position in queue" (2b2t says `Position in queue: 42`,
 /// in chat, the action bar and the tab list header), any case.
 pub fn queue_position(text: &str) -> Option<u32> {
-    let lower = text.to_lowercase();
-    let at = lower.find("position in queue")? + "position in queue".len();
-    let rest = &lower[at..];
-    let start = rest.find(|c: char| c.is_ascii_digit())?;
+    // every chat line, action bar and tab list header comes here: no copies
+    const KEY: &[u8] = b"position in queue";
+    let at = text
+        .as_bytes()
+        .windows(KEY.len())
+        .position(|w| w.eq_ignore_ascii_case(KEY))?
+        + KEY.len();
+    let rest = &text.as_bytes()[at..];
+    let start = rest.iter().position(u8::is_ascii_digit)?;
     if start > 8 {
         return None;
     }
-    let digits: String = rest[start..]
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    digits.parse().ok()
+    let digits = &rest[start..];
+    let end = digits
+        .iter()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(digits.len());
+    std::str::from_utf8(&digits[..end]).ok()?.parse().ok()
 }
 
 /// `3d 4h`, `1h 2m`, `5m 6s`, `7s`.
@@ -253,21 +259,28 @@ pub async fn head_icon(skin_url: Option<String>) -> String {
     data_url(&encode(&face.unwrap_or_else(steve)))
 }
 
+/// The largest skin PNG fetched.
+const MAX_SKIN: usize = 256 * 1024;
+
 async fn fetch(url: &str) -> Result<Vec<u8>, String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())?;
-    let r = client.get(url).send().await.map_err(|e| e.to_string())?;
+    let mut r = client.get(url).send().await.map_err(|e| e.to_string())?;
     if !r.status().is_success() {
         return Err(format!("HTTP {}", r.status()));
     }
-    let bytes = r.bytes().await.map_err(|e| e.to_string())?;
-    if bytes.len() > 256 * 1024 {
-        return Err("the skin is too big".to_owned());
+    // read in pieces, so a huge answer is cut off instead of held whole
+    let mut bytes = Vec::new();
+    while let Some(chunk) = r.chunk().await.map_err(|e| e.to_string())? {
+        if bytes.len() + chunk.len() > MAX_SKIN {
+            return Err("the skin is too big".to_owned());
+        }
+        bytes.extend_from_slice(&chunk);
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
 /// RGBA pixels of a PNG, with its width and height.
@@ -402,6 +415,9 @@ mod tests {
             Some(7)
         );
         assert_eq!(queue_position("hello"), None);
+        assert_eq!(queue_position("POSITION IN QUEUE:\u{a7}l 9 left"), Some(9));
+        assert_eq!(queue_position("Position in queue: 99999999999"), None);
+        assert_eq!(queue_position("é position in queue: 3"), Some(3));
         assert_eq!(
             queue_position("position in queue unknown, try 5 minutes later"),
             None

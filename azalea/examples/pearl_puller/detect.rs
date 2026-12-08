@@ -158,16 +158,19 @@ pub fn find_trapdoor(
     pearl: BlockPos,
     trapdoor: impl Fn(BlockPos) -> Option<bool>,
 ) -> Option<BlockPos> {
-    let found: Vec<(BlockPos, bool)> = (0..=COLUMN_RANGE)
-        .flat_map(|d| if d == 0 { vec![0] } else { vec![d, -d] })
-        .map(|dy| pearl.up(dy))
-        .filter_map(|pos| Some((pos, trapdoor(pos)?)))
-        .collect();
-    found
-        .iter()
-        .find(|(_, waterlogged)| *waterlogged)
-        .or(found.first())
-        .map(|(pos, _)| *pos)
+    let mut nearest = None;
+    // 0, 1, -1, 2, -2, ...: nearest first
+    for dy in (0..=COLUMN_RANGE).flat_map(|d| [d, -d]).skip(1) {
+        let pos = pearl.up(dy);
+        match trapdoor(pos) {
+            Some(true) => return Some(pos),
+            Some(false) => {
+                nearest.get_or_insert(pos);
+            }
+            None => {}
+        }
+    }
+    nearest
 }
 
 /// The trapdoor's owner, if every pearl at it has the same known owner.

@@ -199,6 +199,11 @@ impl Default for Config {
     }
 }
 
+/// The longest `queue_cap`.
+const MAX_QUEUE: usize = 256;
+/// The longest cooldown or interval, in seconds.
+const MAX_SECONDS: u64 = 86_400;
+
 impl Config {
     pub fn load(path: Option<&str>) -> eyre::Result<Self> {
         let Some(path) = path else {
@@ -211,6 +216,22 @@ impl Config {
         let config: Self = serde_json::from_str(json)?;
         if !(1..=4).contains(&config.max_clicks) {
             eyre::bail!("max_clicks must be 1 to 4, not {}", config.max_clicks);
+        }
+        if !(config.reach > 0.0 && config.reach <= 6.0) {
+            eyre::bail!("reach must be over 0 and at most 6 blocks");
+        }
+        if !(1..=MAX_QUEUE).contains(&config.queue_cap) {
+            eyre::bail!("queue_cap must be 1 to {MAX_QUEUE}");
+        }
+        // added to clock readings: past this they would overflow them
+        for (key, secs) in [
+            ("cooldown_s", config.cooldown_s),
+            ("anti_afk.every_s", config.anti_afk.every_s),
+            ("supplies.restock_every_s", config.supplies.restock_every_s),
+        ] {
+            if secs > MAX_SECONDS {
+                eyre::bail!("{key} must be at most {MAX_SECONDS} (a day)");
+            }
         }
         let api = &config.api;
         if api.enabled
@@ -302,6 +323,23 @@ mod tests {
         assert!(c.chat.public_commands && c.chat.anti_spam.enabled);
         assert_eq!(c.chat.commands.pull, ["load"]);
         assert!(Config::parse(r#"{"chat": {"anti_spam": {"format": "x"}}}"#).is_err());
+    }
+
+    #[test]
+    fn numbers_in_range() {
+        for bad in [
+            r#"{"reach": 0}"#,
+            r#"{"reach": 7.5}"#,
+            r#"{"queue_cap": 0}"#,
+            r#"{"queue_cap": 100000}"#,
+            r#"{"cooldown_s": 18446744073709551615}"#,
+            r#"{"anti_afk": {"every_s": 99999999999}}"#,
+            r#"{"supplies": {"restock_every_s": 86401}}"#,
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
+        let c = Config::parse(r#"{"reach": 4.5, "queue_cap": 256, "cooldown_s": 86400}"#);
+        assert!(c.is_ok());
     }
 
     #[test]
