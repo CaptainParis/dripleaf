@@ -213,7 +213,8 @@ impl Config {
     }
 
     pub fn parse(json: &str) -> eyre::Result<Self> {
-        let config: Self = serde_json::from_str(json)?;
+        let mut config: Self = serde_json::from_str(json)?;
+        config.auto_kill.check().map_err(|e| eyre::eyre!(e))?;
         if !(1..=4).contains(&config.max_clicks) {
             eyre::bail!("max_clicks must be 1 to 4, not {}", config.max_clicks);
         }

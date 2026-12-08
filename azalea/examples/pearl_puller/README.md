@@ -98,7 +98,7 @@ A JSON file, every field optional:
   "anti_afk": { "enabled": true, "every_s": 60 },
   "auto_look": { "enabled": true, "range": 12.0 },
   "auto_totem": true,
-  "auto_kill": { "enabled": false, "range": 3.5 },
+  "auto_kill": { "enabled": false, "range": 3.5, "mobs": [], "skip_named": true },
   "supplies": {
     "barrel": [104, 64, -20],
     "keep_pearls": 16,
@@ -427,10 +427,27 @@ While nothing is queued or running and nobody is attached, the bot:
 - `anti_afk`: swings its arm every `every_s` seconds so the server doesn't
   kick it for being AFK;
 - `auto_look`: looks at the nearest player within `range` blocks;
-- `auto_kill` (off by default): attacks the nearest hostile mob within
-  `range` blocks with its best sword or axe (moved to the first hotbar slot
-  if it's in the main inventory). Endermen and zombified piglins are never
-  attacked.
+- `auto_kill` (off by default): attacks the nearest mob within `range`
+  blocks (at most 6; vanilla reach is 3) with its best sword or axe (moved
+  to the first hotbar slot if it's in the main inventory), one full-strength
+  hit each time its attack cooldown runs out. `mobs` picks the targets:
+  entity ids such as `"zombified_piglin"`, plus `"hostile"` for every
+  hostile mob except endermen and zombified piglins. Empty (the default)
+  means `["hostile"]`; an unknown id stops the bot at startup. Players are
+  never attacked. With `skip_named` (on by default) mobs with a name tag
+  are left alone.
+
+  For a gold farm, park the bot at the kill spot (set `home` there) and
+  give it a sword:
+
+  ```json
+  "home": [100, 128, -40],
+  "auto_kill": { "enabled": true, "range": 3.0, "mobs": ["zombified_piglin"] }
+  ```
+
+  It only fights while idle: during a pull, or while someone is attached,
+  it stops. Angry piglins hit back, so keep `auto_totem` on and give it
+  food (`supplies`).
 
 `auto_totem` (on by default) keeps a totem of undying in the offhand
 whenever nobody is attached, also during pulls.

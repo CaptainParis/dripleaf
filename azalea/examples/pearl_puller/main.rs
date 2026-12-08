@@ -657,7 +657,7 @@ fn idle_tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
     // the nearest-entity search is a full scan: 5 times a second is plenty
     if cfg.auto_kill.enabled
         && tick.is_multiple_of(4)
-        && idle::attack_nearest(bot, cfg.auto_kill.range)
+        && idle::attack_nearest(bot, &cfg.auto_kill)
     {
         return;
     }
