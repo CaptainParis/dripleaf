@@ -39,11 +39,18 @@ pub struct Chamber {
     pub removed_at: Option<u64>,
 }
 
+/// Labels kept for pearls that were used up, at most this many.
+const USED_LABELS_CAP: usize = 256;
+
 #[derive(Default)]
 pub struct Registry {
     pub chambers: Vec<Chamber>,
     path: PathBuf,
     dirty: bool,
+    /// Labels of chambers whose pearl was used (owner, trapdoor, label), so
+    /// a pearl thrown back into the same chamber gets its label back. In
+    /// memory only, oldest dropped first.
+    used_labels: std::collections::VecDeque<(Uuid, BlockPos, String)>,
 }
 
 impl Registry {
@@ -58,7 +65,7 @@ impl Registry {
         Ok(Self {
             chambers,
             path,
-            dirty: false,
+            ..Self::default()
         })
     }
 
@@ -117,6 +124,13 @@ impl Registry {
                 true
             }
             None => {
+                if c.label.is_none() {
+                    let i = self
+                        .used_labels
+                        .iter()
+                        .position(|(o, t, _)| *o == c.owner && *t == c.trapdoor);
+                    c.label = i.and_then(|i| self.used_labels.remove(i)).map(|(.., l)| l);
+                }
                 self.chambers.push(c);
                 self.dirty = true;
                 true
@@ -176,11 +190,18 @@ impl Registry {
         owner_online: impl Fn(Uuid) -> bool,
     ) -> Vec<Chamber> {
         let mut removed = Vec::new();
+        let used = &mut self.used_labels;
         self.chambers.retain_mut(|c| {
             let confirmed = c.removed_at.filter(|t| tick >= t + REMOVAL_CONFIRM_TICKS);
-            if trapdoor_ok(c.trapdoor) == Some(false)
-                || (confirmed.is_some() && owner_online(c.owner))
-            {
+            let broken = trapdoor_ok(c.trapdoor) == Some(false);
+            if broken || (confirmed.is_some() && owner_online(c.owner)) {
+                // a used pearl's chamber stays: remember its label for the next pearl
+                if let (false, Some(label)) = (broken, &c.label) {
+                    if used.len() >= USED_LABELS_CAP {
+                        used.pop_front();
+                    }
+                    used.push_back((c.owner, c.trapdoor, label.clone()));
+                }
                 removed.push(c.clone());
                 return false;
             }
@@ -372,6 +393,36 @@ mod tests {
         assert_eq!(r.chambers.len(), 2);
         assert!(r.chambers.iter().all(|c| c.removed_at.is_none()));
         assert!(r.sweep(1000, ok, |_| true).is_empty());
+    }
+
+    #[test]
+    fn a_used_pearls_label_goes_to_the_next_pearl_in_that_chamber() {
+        let mut r = registry("used_label");
+        r.upsert(chamber(1, 1, 10));
+        r.upsert(chamber(2, 1, 20));
+        assert!(r.set_label(Uuid::from_u128(1), "stash"));
+        // pulled: removed while the owner stays online
+        r.pearl_removed(Uuid::from_u128(20), 100, |_| true);
+        let gone = r.sweep(100 + REMOVAL_CONFIRM_TICKS, |_| Some(true), |_| true);
+        assert_eq!(gone.len(), 1);
+        // someone else's pearl there doesn't get it; the owner's next one does
+        r.upsert(chamber(2, 2, 30));
+        assert_eq!(r.chambers.last().unwrap().label, None);
+        r.remove_trapdoor(BlockPos::new(2, 65, 0));
+        r.upsert(chamber(2, 1, 40));
+        assert_eq!(r.chambers.last().unwrap().label.as_deref(), Some("stash"));
+        // used once
+        assert!(r.used_labels.is_empty());
+    }
+
+    #[test]
+    fn a_broken_chamber_forgets_its_label() {
+        let mut r = registry("broken_label");
+        r.upsert(chamber(1, 1, 10));
+        assert!(r.set_label(Uuid::from_u128(1), "base"));
+        r.sweep(1, |_| Some(false), |_| true);
+        r.upsert(chamber(1, 1, 11));
+        assert_eq!(r.chambers[0].label, None);
     }
 
     #[test]

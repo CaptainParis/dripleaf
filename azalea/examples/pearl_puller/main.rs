@@ -97,6 +97,9 @@ impl PullState {
 #[derive(Default)]
 struct Inner {
     tick: u64,
+    /// Names of API users seen in the tab list (lowercase), so they can log
+    /// in by name while offline: a rejoin arms before they are back.
+    known_names: HashMap<String, Uuid>,
     tracker: Tracker,
     registry: Registry,
     queue: Queue,
@@ -566,6 +569,11 @@ fn on_tick(bot: &Client, state: &State) {
             Some(is_pull_trapdoor(BlockKind::from(state)))
         };
         let tab = bot.component::<azalea::local_player::TabList>().ok();
+        if let Some(tab) = &tab {
+            remember_names(&mut inner.known_names, &state.cfg.api.users, |u| {
+                tab.get(&u).map(|e| e.profile.name.as_str())
+            });
+        }
         let owner_online = |u: Uuid| tab.as_ref().is_some_and(|t| t.contains_key(&u));
         let forgotten = inner.registry.sweep(tick, trapdoor_ok, owner_online);
         drop(world);
@@ -921,6 +929,23 @@ fn record_outcome(registry: &mut Registry, trapdoor: BlockPos, outcome: Outcome)
     }
 }
 
+/// Record the current names of the API's users that are in the tab list.
+/// Holds one entry per user (a renamed user's old name is dropped).
+fn remember_names<'a>(
+    known: &mut HashMap<String, Uuid>,
+    users: &HashMap<Uuid, String>,
+    name_of: impl Fn(Uuid) -> Option<&'a str>,
+) {
+    for &u in users.keys() {
+        let Some(name) = name_of(u) else { continue };
+        let key = name.to_ascii_lowercase();
+        if known.get(&key) != Some(&u) {
+            known.retain(|_, v| *v != u);
+            known.insert(key, u);
+        }
+    }
+}
+
 /// Start the HTTP API once, if it's enabled.
 fn start_api(bot: &Client, state: &State) {
     let api = &state.cfg.api;
@@ -1024,7 +1049,10 @@ impl BotApi {
 
 impl api::Backend for BotApi {
     fn uuid_of(&self, name: &str) -> Option<Uuid> {
-        self.bot.player_uuid_by_username(name).ok().flatten()
+        self.bot.player_uuid_by_username(name).ok().flatten().or_else(|| {
+            let key = name.to_ascii_lowercase();
+            self.state.inner.lock().known_names.get(&key).copied()
+        })
     }
 
     fn status(&self, player: Uuid) -> Value {
@@ -1414,6 +1442,20 @@ async fn walk_home(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn names_of_api_users_are_remembered_one_each() {
+        let alice = Uuid::from_u128(1);
+        let users = HashMap::from([(alice, "pw".to_owned())]);
+        let mut known = HashMap::new();
+        remember_names(&mut known, &users, |u| (u == alice).then_some("Alice"));
+        // only users are looked up; a rename replaces the old name
+        remember_names(&mut known, &users, |_| Some("Mallory"));
+        assert_eq!(known.get("alice"), None, "the newest name wins");
+        assert_eq!(known.get("mallory"), Some(&alice));
+        remember_names(&mut known, &users, |_| None);
+        assert_eq!(known.len(), 1);
+    }
     use std::time::Duration;
 
     use super::*;
