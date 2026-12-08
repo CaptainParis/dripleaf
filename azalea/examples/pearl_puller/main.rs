@@ -925,7 +925,7 @@ fn under_limit(registry: &Registry, owner: Uuid, trapdoor: BlockPos, limit: usiz
 /// same thing). A pearl that never showed up can be dropped with `forget`.
 fn record_outcome(registry: &mut Registry, trapdoor: BlockPos, outcome: Outcome) {
     if outcome == Outcome::Pulled {
-        registry.remove_trapdoor(trapdoor);
+        registry.used(trapdoor);
     }
 }
 

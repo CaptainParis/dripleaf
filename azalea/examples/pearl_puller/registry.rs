@@ -138,6 +138,14 @@ impl Registry {
         }
     }
 
+    /// The pearl at `trapdoor` was pulled: drop the chamber, keeping its
+    /// label for the owner's next pearl there.
+    pub fn used(&mut self, trapdoor: BlockPos) -> Option<Chamber> {
+        let c = self.remove_trapdoor(trapdoor)?;
+        remember_label(&mut self.used_labels, &c);
+        Some(c)
+    }
+
     pub fn remove_trapdoor(&mut self, trapdoor: BlockPos) -> Option<Chamber> {
         let i = self.chambers.iter().position(|c| c.trapdoor == trapdoor)?;
         self.dirty = true;
@@ -195,12 +203,8 @@ impl Registry {
             let confirmed = c.removed_at.filter(|t| tick >= t + REMOVAL_CONFIRM_TICKS);
             let broken = trapdoor_ok(c.trapdoor) == Some(false);
             if broken || (confirmed.is_some() && owner_online(c.owner)) {
-                // a used pearl's chamber stays: remember its label for the next pearl
-                if let (false, Some(label)) = (broken, &c.label) {
-                    if used.len() >= USED_LABELS_CAP {
-                        used.pop_front();
-                    }
-                    used.push_back((c.owner, c.trapdoor, label.clone()));
+                if !broken {
+                    remember_label(used, c);
                 }
                 removed.push(c.clone());
                 return false;
@@ -250,6 +254,16 @@ impl Registry {
         self.dirty = true;
         true
     }
+}
+
+/// Keep a used chamber's label (the chamber stays, a new pearl may come).
+fn remember_label(used: &mut std::collections::VecDeque<(Uuid, BlockPos, String)>, c: &Chamber) {
+    let Some(label) = &c.label else { return };
+    used.retain(|(o, t, _)| (*o, *t) != (c.owner, c.trapdoor));
+    if used.len() >= USED_LABELS_CAP {
+        used.pop_front();
+    }
+    used.push_back((c.owner, c.trapdoor, label.clone()));
 }
 
 fn dist2(a: BlockPos, b: BlockPos) -> i64 {
@@ -413,6 +427,10 @@ mod tests {
         assert_eq!(r.chambers.last().unwrap().label.as_deref(), Some("stash"));
         // used once
         assert!(r.used_labels.is_empty());
+        // a pull ends the same way
+        r.used(BlockPos::new(2, 65, 0));
+        r.upsert(chamber(2, 1, 50));
+        assert_eq!(r.chambers.last().unwrap().label.as_deref(), Some("stash"));
     }
 
     #[test]
