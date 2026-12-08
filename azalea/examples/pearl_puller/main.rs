@@ -1372,7 +1372,8 @@ async fn run_job(bot: Client, state: State, job: Job) {
         // request may queue, and /status no longer says in_queue
         inner.running_job = None;
     }
-    if outcome == Outcome::Pulled && state.cfg.drop_pearls > 0 {
+    // nothing to hand over without pearls (no supply barrel, or it ran dry): no wait
+    if outcome == Outcome::Pulled && state.cfg.drop_pearls > 0 && supplies::pearls(&bot) > 0 {
         // the owner arrives at the chamber, next to the bot
         let drop = async {
             bot.wait_ticks(20).await;

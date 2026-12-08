@@ -412,8 +412,13 @@ idle:
   and golden apples.
 
 Restocking and eating only happen while no pull is queued or running and
-nobody is attached; an attach stops a trip where it is. Without a barrel
-the bot still drops and eats what it carries.
+nobody is attached; an attach stops a trip where it is.
+
+A barrel is optional: pulls never need one. Without it the bot drops and
+eats what it carries, and with no pearls left it skips the drop (a pull
+then ends without the one-second hand-over wait). On a Hard server give
+it some food so it can't starve over a long uptime: walking and healing
+slowly drain its food bar.
 
 ## Between pulls
 
