@@ -279,6 +279,19 @@ fn attach_active(bot: &Client, state: &State) -> bool {
 }
 
 /// Resolves at the first tick a person is attached (never, without attach).
+/// Resolves on the first tick a job is waiting in the queue.
+async fn job_queued(bot: Client, state: State) {
+    let mut ticks = bot.get_tick_broadcaster();
+    loop {
+        if !state.inner.lock().queue.is_empty() {
+            return;
+        }
+        if let Err(tokio::sync::broadcast::error::RecvError::Closed) = ticks.recv().await {
+            return std::future::pending().await;
+        }
+    }
+}
+
 async fn attach_started(bot: Client, state: State) {
     if state.attach.is_none() {
         return std::future::pending().await;
@@ -1355,8 +1368,14 @@ async fn run_job(bot: Client, state: State, job: Job) {
         // request may queue, and /status no longer says in_queue
         inner.running_job = None;
     }
-    // no pearls to hand over (no supply barrel, or it ran dry): no wait
-    if outcome == Outcome::Pulled && state.cfg.drop_pearls > 0 && supplies::pearls(&bot) > 0 {
+    // no pearls to hand over (no supply barrel, or it ran dry): no wait;
+    // someone else waiting goes first too: their pull beats a courtesy
+    let next_waiting = !state.inner.lock().queue.is_empty();
+    if outcome == Outcome::Pulled
+        && state.cfg.drop_pearls > 0
+        && !next_waiting
+        && supplies::pearls(&bot) > 0
+    {
         // the owner arrives at the chamber, next to the bot
         let drop = async {
             bot.wait_ticks(20).await;
@@ -1380,8 +1399,10 @@ async fn run_job(bot: Client, state: State, job: Job) {
     if let Some(home) = home_to_walk(outcome, home, more_jobs) {
         let walk = pull::goto_near(&bot, home, 1.5, Instant::now() + JOB_DEADLINE);
         let attached = attach_started(bot.clone(), state.clone());
-        match walk_home(walk, attached, || bot.stop_pathfinding()).await {
-            Home::Arrived => {}
+        // a request that comes in on the way starts from here, not from home
+        let queued = job_queued(bot.clone(), state.clone());
+        match walk_home(walk, attached, queued, || bot.stop_pathfinding()).await {
+            Home::Arrived | Home::NewJob => {}
             Home::Failed => println!("couldn't get back home to {home}"),
             Home::Attached => println!("a client attached: not walking home"),
         }
@@ -1461,22 +1482,26 @@ enum Home {
     /// pathfinder stopped (so it doesn't walk on under the client, or after
     /// the detach).
     Attached,
+    /// A new job came in on the way: the walk was dropped (and the
+    /// pathfinder stopped) so the job starts from where the bot is.
+    NewJob,
 }
 
-/// The walk home, cut by an attach like a job is.
+/// The walk home, cut by an attach like a job is, and by a new job.
 async fn walk_home(
     walk: impl Future<Output = bool>,
     attached: impl Future<Output = ()>,
+    queued: impl Future<Output = ()>,
     stop_pathfinding: impl FnOnce(),
 ) -> Home {
-    match pull::before_attach(walk, attached).await {
-        Some(true) => Home::Arrived,
-        Some(false) => Home::Failed,
-        None => {
-            stop_pathfinding();
-            Home::Attached
-        }
-    }
+    let home = tokio::select! {
+        biased;
+        () = attached => Home::Attached,
+        () = queued => Home::NewJob,
+        arrived = walk => return if arrived { Home::Arrived } else { Home::Failed },
+    };
+    stop_pathfinding();
+    home
 }
 
 #[cfg(test)]
@@ -1631,22 +1656,29 @@ mod tests {
         // stopped
         let walking = std::future::pending::<bool>();
         assert_eq!(
-            walk_home(walking, std::future::ready(()), stop).await,
+            walk_home(walking, std::future::ready(()), std::future::pending(), stop).await,
             Home::Attached
         );
         assert_eq!(stopped.get(), 1);
+        // a new job on the way: dropped too, so the job starts from here
+        let stop = || stopped.set(stopped.get() + 1);
+        assert_eq!(
+            walk_home(std::future::pending::<bool>(), std::future::pending(), std::future::ready(()), stop).await,
+            Home::NewJob
+        );
+        assert_eq!(stopped.get(), 2);
         // no attach: the walk's own result, the pathfinder left alone
         let stop = || stopped.set(stopped.get() + 1);
         assert_eq!(
-            walk_home(std::future::ready(true), std::future::pending(), stop).await,
+            walk_home(std::future::ready(true), std::future::pending(), std::future::pending(), stop).await,
             Home::Arrived
         );
         let stop = || stopped.set(stopped.get() + 1);
         assert_eq!(
-            walk_home(std::future::ready(false), std::future::pending(), stop).await,
+            walk_home(std::future::ready(false), std::future::pending(), std::future::pending(), stop).await,
             Home::Failed
         );
-        assert_eq!(stopped.get(), 1);
+        assert_eq!(stopped.get(), 2);
     }
 
     #[tokio::test]

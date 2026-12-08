@@ -177,7 +177,7 @@ impl Default for Config {
             auth: AuthMode::Offline,
             auth_cache: "azalea-auth.json".into(),
             home: None,
-            reach: 4.0,
+            reach: 4.5,
             whitelist: HashSet::new(),
             verify_ticks: 40,
             max_clicks: 4,

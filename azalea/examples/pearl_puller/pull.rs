@@ -52,6 +52,12 @@ pub const RETRY_AFTER_TICKS: u64 = 10;
 /// Server ticks the owner must stay online after their pearl was removed
 /// for it to count as our pull. Same pattern as the registry's delete rule.
 pub const OWNER_CONFIRM_TICKS: u64 = crate::registry::REMOVAL_CONFIRM_TICKS;
+/// Client ticks after the pearl's removal that also confirm the pull while
+/// the owner stays online. A logout removes the pearl and the owner's tab
+/// entry in the same server tick, so both arrive together: half a second is
+/// plenty, and it doesn't wait for the server's time update (sent every 20
+/// ticks), which made the confirmation take 1 to 2 s.
+pub const OWNER_CONFIRM_CLIENT_TICKS: u32 = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Outcome {
@@ -175,6 +181,8 @@ pub struct Verify<S> {
     pearl_gone: bool,
     /// The first server time received after the pearl was removed.
     removed_at: Option<u64>,
+    /// Client ticks seen since the pearl's removal.
+    ticks_since_removal: u32,
     owner_left: bool,
 }
 
@@ -193,6 +201,7 @@ impl<S: PartialEq + Copy> Verify<S> {
             server_time: None,
             pearl_gone: false,
             removed_at: None,
+            ticks_since_removal: 0,
             owner_left: false,
         }
     }
@@ -220,6 +229,13 @@ impl<S: PartialEq + Copy> Verify<S> {
         }
         if self.pearl_gone && self.removed_at.is_none() {
             self.removed_at = Some(game_time);
+        }
+    }
+
+    /// One client tick passed.
+    pub fn on_client_tick(&mut self) {
+        if self.pearl_gone {
+            self.ticks_since_removal = self.ticks_since_removal.saturating_add(1);
         }
     }
 
@@ -256,7 +272,8 @@ impl<S: PartialEq + Copy> Verify<S> {
             let confirmed = self
                 .removed_at
                 .zip(self.server_time)
-                .is_some_and(|(r, now)| now - r >= OWNER_CONFIRM_TICKS);
+                .is_some_and(|(r, now)| now - r >= OWNER_CONFIRM_TICKS)
+                || self.ticks_since_removal >= OWNER_CONFIRM_CLIENT_TICKS;
             return match (self.clicks, self.owner_left) {
                 (0, _) => Step::Done(Outcome::Failed(Reason::PearlMissing)),
                 (_, true) => Step::Done(Outcome::Failed(Reason::OwnerLeft)),
@@ -819,6 +836,7 @@ async fn click_and_confirm(
             }
         }
         verify.on_owner_online(online(bot, job.uuid));
+        verify.on_client_tick();
         let now = Instant::now();
         let elapsed = if now >= deadline {
             WALL_CAP
@@ -992,6 +1010,34 @@ mod tests {
         assert_eq!(v.poll(secs(2), Gate::Go), Step::Wait);
         v.on_server_time(1060);
         assert_eq!(v.poll(secs(2), Gate::Go), Step::Done(Outcome::Pulled));
+    }
+
+    /// Half a second of client ticks confirms it without waiting for the
+    /// server's next time update; a logout seen meanwhile still wins.
+    #[test]
+    fn removal_is_confirmed_after_ten_client_ticks() {
+        let mut v = removed_after_click();
+        v.on_owner_online(true);
+        for _ in 1..OWNER_CONFIRM_CLIENT_TICKS {
+            v.on_client_tick();
+        }
+        assert_eq!(v.poll(secs(1), Gate::Go), Step::Wait);
+        v.on_client_tick();
+        assert_eq!(v.poll(secs(1), Gate::Go), Step::Done(Outcome::Pulled));
+        let mut v = removed_after_click();
+        for _ in 0..OWNER_CONFIRM_CLIENT_TICKS {
+            v.on_client_tick();
+        }
+        v.on_owner_online(false);
+        assert_eq!(v.poll(secs(1), Gate::Go), failed(Reason::OwnerLeft));
+        // ticks before the removal don't count
+        let mut v = clicked_once();
+        for _ in 0..OWNER_CONFIRM_CLIENT_TICKS {
+            v.on_client_tick();
+        }
+        v.on_ack(6);
+        v.on_pearl_removed();
+        assert_eq!(v.poll(secs(1), Gate::Go), Step::Wait);
     }
 
     #[test]

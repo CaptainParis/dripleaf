@@ -86,7 +86,7 @@ A JSON file, every field optional:
   "auth": "offline",
   "auth_cache": "azalea-auth.json",
   "home": [100, 64, -20],
-  "reach": 4.0,
+  "reach": 4.5,
   "whitelist": ["069a79f4-44e9-4726-a5be-fca90e38aaf5"],
   "verify_ticks": 40,
   "max_clicks": 4,
@@ -158,8 +158,10 @@ A JSON file, every field optional:
   while the bot is offline). At most 86400, like `anti_afk.every_s` and
   `supplies.restock_every_s`.
 - `queue_cap` (1 to 256, default 8): jobs waiting at once.
-- `reach` (over 0, at most 6, default 4): how close the bot's eyes get to a
-  trapdoor or barrel.
+- `reach` (over 0, at most 6, default 4.5, vanilla's block reach): how
+  close the bot's eyes get to a trapdoor or barrel. A chamber already in
+  reach is clicked without a step, so park `home` within 4.5 blocks of
+  your chambers for the fastest pulls.
 - `max_clicks` (1 to 4, default 4): clicks per pull. The bot clicks again
   only after the server has acked the last click and the trapdoor it
   reports still hasn't moved 10 server ticks later, so a lagging server
@@ -167,7 +169,8 @@ A JSON file, every field optional:
   only arrives every 20 ticks and counting starts at the first update after
   the ack, so a retry really comes 20 to 40 server ticks after the ack.
 - `drop_pearls`: pearls the bot drops to you after a pull, so you can
-  stash a new one right away; 0 drops none.
+  stash a new one right away; 0 drops none. Skipped when another pull
+  is waiting, so that one starts at once.
 - `supplies`: see [Supplies](#supplies).
 - `pearl_limit`: chambers one player may have (0 is no limit). A pearl
   past the limit isn't saved and its owner is told so.
@@ -236,8 +239,10 @@ A JSON file, every field optional:
   `messages.reasons`: `owner_offline`, `unreachable`, `pearl_missing`,
   `disconnected`, `flipped`, `no_change`, `stuck`, `combat`, `owner_left`,
   `attached`, `expired`, `cancelled` (a cancel isn't whispered: you asked
-  for it). The HTTP API and webhooks keep their fixed English reasons,
-  so scripts reading them don't break.
+  for it). The HTTP API and webhooks don't use `messages`: their
+  reasons are the default English text, whatever `messages` says. Scripts
+  should go by the `reason` codes in `/status` (`owner_left`, ...), not
+  this text.
 
 ## HTTP API
 
@@ -419,6 +424,20 @@ eats what it carries, and with no pearls left it skips the drop (a pull
 then ends without the one-second hand-over wait). On a Hard server give
 it some food so it can't starve over a long uptime: walking and healing
 slowly drain its food bar.
+
+## Speed
+
+The bot clicks on the first client tick it can: an armed pull or a fired
+standby the moment the owner's pearl is back in its world, a plain pull as
+soon as it's in reach. To shave the rest:
+
+- Park `home` within `reach` (4.5) of your chambers: no walk at all.
+- Use Smart Standby (addon) or `/standby`: the bot already holds at the
+  chamber, so a pull is one click.
+- A pull that comes in while the bot walks home after the last one starts
+  from where it is.
+- "Pulled" is confirmed half a second after the pearl is gone (if its
+  owner is still online), which frees the bot for the next pull.
 
 ## Between pulls
 
