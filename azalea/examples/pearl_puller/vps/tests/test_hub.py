@@ -313,6 +313,36 @@ class HubTest(unittest.TestCase):
         finally:
             self.hub.open = deep
 
+    def test_malformed_requests_get_json(self):
+        import socket as so
+        for req in [b"GET / HTTP/9.9\r\n\r\n", b"GET /pearls\r\n\r\n", b"BREW /pull HTTP/1.1\r\n\r\n",
+                    b"GET / HTTP/1.1\r\nX: " + b"a" * 70000 + b"\r\n\r\n"]:
+            c = so.create_connection(("127.0.0.1", self.port))
+            c.settimeout(3)
+            c.sendall(req)
+            data = b""
+            try:
+                while True:
+                    x = c.recv(65536)
+                    if not x:
+                        break
+                    data += x
+            except (so.timeout, ConnectionResetError):
+                pass
+            c.close()
+            head, _, body = data.partition(b"\r\n\r\n")
+            self.assertIn(b"Content-Type: application/json", head, req[:20])
+            self.assertEqual(json.loads(body)["result"], "failed")
+
+    def test_config_of_the_wrong_shape_is_refused(self):
+        good = {"name": "a", "url": "http://127.0.0.1:1", "password": PW}
+        for cfg in [[], {"bind": 5, "peers": [good]}, {"bind": "127.0.0.1:1", "peers": [1]},
+                    {"bind": "127.0.0.1:1", "peers": [dict(good, name=5)]},
+                    {"bind": "127.0.0.1:1", "peers": [dict(good, password=["x" * 20])]}]:
+            with self.assertRaises(ValueError, msg=cfg):
+                hub.check_config(cfg)
+        hub.check_config({"bind": "127.0.0.1:1", "peers": [good]})
+
     def test_rate_limit(self):
         lim = hub.Limiter()
         self.assertTrue(all(lim.allow("auth", "ip", 0) for _ in range(10)))

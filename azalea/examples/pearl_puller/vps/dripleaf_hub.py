@@ -98,6 +98,8 @@ def tailnet_or_loopback(host):
 
 
 def check_config(cfg):
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("bind", ""), str):
+        raise ValueError("bind: loopback or Tailscale address:port")
     host, _, port = cfg.get("bind", "").rpartition(":")
     if not port.isdigit() or not tailnet_or_loopback(host):
         raise ValueError("bind: loopback or Tailscale address:port")
@@ -106,7 +108,11 @@ def check_config(cfg):
         raise ValueError("peers: at least one")
     names = set()
     for p in peers:
+        if not isinstance(p, dict):
+            raise ValueError("peers: each one {name, url, password}")
         name, url, pw = p.get("name", ""), p.get("url", ""), p.get("password", "")
+        if not all(isinstance(v, str) for v in (name, url, pw)):
+            raise ValueError(f"peer {name!r}: name, url and password are text")
         if not PEER_NAME.fullmatch(name) or name in names:
             raise ValueError(f"peer name {name!r}: 1-32 of A-Z a-z 0-9 _ . -, unique")
         names.add(name)
@@ -390,6 +396,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def reply(self, status, obj):
         data = b"" if obj is None else json.dumps(obj, separators=(",", ":")).encode()
+        # never an HTTP/0.9 answer (a bare body, no status or headers): a
+        # request line without a version, or a bad one on Python 3.8
+        self.request_version = "HTTP/1.0"
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
@@ -400,6 +409,11 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
         self.close_connection = True
 
+    def send_error(self, code, message=None, explain=None):
+        # a malformed request (bad request line, headers too long, unknown
+        # method) gets JSON with the usual headers too, never an HTML page
+        self.reply(code, {"result": "failed", "reason": "bad request"})
+
     def body(self):
         if self.headers.get("Transfer-Encoding"):
             return None
@@ -409,9 +423,10 @@ class Handler(BaseHTTPRequestHandler):
             return None
         if not 0 <= n <= MAX_BODY:
             return None
+        # deep nesting raises RecursionError (Python 3.8: well within MAX_BODY)
         try:
             v = json.loads(self.rfile.read(n) or b"{}")
-        except ValueError:
+        except (ValueError, RecursionError):
             return None
         return v if isinstance(v, dict) else None
 

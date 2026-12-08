@@ -36,6 +36,10 @@ if ! command -v python3 >/dev/null 2>&1; then
     "install the package python3 with your system's package manager, then run this again."
 fi
 
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null || fail \
+  "this server's Python 3 is older than 3.8, which the setup program needs." \
+  "use a newer Linux (Ubuntu 20.04, Debian 11 or later), or install python3.8 or newer."
+
 fetch() {
   if command -v curl >/dev/null 2>&1; then curl -fsSL "$1" -o "$2"
   elif command -v wget >/dev/null 2>&1; then wget -qO "$2" "$1"

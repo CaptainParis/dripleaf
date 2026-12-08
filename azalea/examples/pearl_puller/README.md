@@ -452,7 +452,10 @@ a second listener, `api.peer_bind`, on the VPS's Tailscale address (100.x,
 config refuses any other) with a random `api.peer_password`. That listener
 takes only the `peer` login, and the `peer` login works nowhere else. It
 writes `/opt/dripleaf/hub-peers.json` (secret: copy over SSH only). On the
-VPS that runs the hub: `sudo dripleaf-setup --hub --peers other-vps.json`.
+VPS that runs the hub: `sudo dripleaf-setup --hub --peers other-vps.json`
+(that VPS needs no bots of its own, and systemd 247 or newer). Peers are
+named `HOST.BOT`, the host part shortened to keep the name within 32
+characters.
 The hub (`vps/dripleaf_hub.py`, standard library, `dripleaf-hub.service`)
 runs as its own throwaway user (`DynamicUser`, config passed by systemd, the
 bots' folder hidden), listens on 127.0.0.1:8098; give players HTTPS with `sudo tailscale funnel
@@ -547,7 +550,8 @@ error after 2 s, three tries in all; any other answer is final.
 
 `vps/` has a setup program that turns the ZenithProxy pearl bots on a
 Linux VPS into Dripleaf pearl pullers (or adds new ones), and `dripleaf`,
-a small admin screen to watch and control them. One command, as root:
+a small admin screen to watch and control them (Python 3.8 or newer,
+standard library only; the installer checks). One command, as root:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/CaptainParis/dripleaf/main/azalea/examples/pearl_puller/vps/install.sh | sudo sh
@@ -593,7 +597,11 @@ bot's name to change it, or stop with nothing done. Then, per bot:
      stash, base or similar, or else where the bot logs in.
    Every generated config has `chat.public_commands: false` and whispers
    all answers (`reply_to` and `notify_to` `"whisper"`), the API on
-   `127.0.0.1` from port 8095 up with a random `admin_password`.
+   `127.0.0.1` from port 8095 up with a random `admin_password` (a port
+   whose peer port, 100 higher, is free too, for `--hub`). It has no
+   `supplies` section: a bot runs fully without a barrel (see
+   [Supplies](#supplies)); add `supplies.barrel` later with `e` in
+   `sudo dripleaf` if you want it to restock.
 3. **Backs up** ZenithProxy's settings (the files at the top of its folder,
    up to 20 MB each, and `plugins/`; not its program, logs or replays) to
    `/opt/dripleaf/backups/`, once.
@@ -710,6 +718,9 @@ python3 vps/tests/fake_zenith.py /tmp/fakevps
 python3 vps/dripleaf_setup.py --root /tmp/fakevps --dry-run --yes --no-network
 python3 vps/dripleaf_setup.py --root /tmp/fakevps --yes --no-network --binary path/to/pearl_puller
 ```
+
+`python3 -m unittest discover -s vps/tests` runs the setup (in test mode),
+hub and admin screen tests; none of them goes on the network.
 
 ## The admin screen
 

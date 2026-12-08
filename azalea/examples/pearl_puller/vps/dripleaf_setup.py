@@ -830,10 +830,12 @@ def used_ports(ctx):
 
 
 def next_port(ctx, taken):
+    """A free API port whose peer port (port + PEER_PORT_OFFSET, opened by
+    --hub) is free too."""
     port = FIRST_API_PORT
-    while port in taken:
+    while port in taken or port + PEER_PORT_OFFSET in taken:
         port += 1
-    taken.add(port)
+    taken.update((port, port + PEER_PORT_OFFSET))
     return port
 
 
@@ -1033,6 +1035,7 @@ def download_release(ctx, tag):
         member = next((m for m in t.getmembers()
                        if m.isfile() and os.path.basename(m.name) == "pearl_puller"), None)
         if member is None:
+            shutil.rmtree(tmp, ignore_errors=True)
             return None
         member.name = "pearl_puller"
         t.extract(member, tmp)
@@ -2091,8 +2094,9 @@ def convert(ctx, args):
 def plan_new(ctx, names, prev=None):
     """The questions for a new bot (prev: going through them again)."""
     p = prev or {}
-    default = p.get("name") or ("pearls" if "pearls" not in names else
-                                "pearls-%d" % (len(names) + 1))
+    default, n = p.get("name") or "pearls", 2
+    while default in names:
+        default, n = "pearls-%d" % n, n + 1
     name = ask_name(ctx, default, names)
     server = ask_server(ctx, p.get("server", ""))
     offline = not ask_yes(ctx, "Does the bot use a Microsoft (paid Minecraft) account?",
@@ -2243,7 +2247,7 @@ def tailscale_ip(ctx, args):
     return ips[0] if ips else None
 
 
-def hub_unit():
+def hub_unit(python="/usr/bin/python3"):
     return """[Unit]
 Description=Dripleaf hub (players' API for every bot)
 After=network-online.target tailscaled.service
@@ -2253,25 +2257,34 @@ Wants=network-online.target
 # its own throwaway user: it can't read the bots' passwords or tokens
 DynamicUser=yes
 LoadCredential=hub.json:/opt/dripleaf/hub.json
-ExecStart=/usr/bin/python3 -I /opt/dripleaf/bin/dripleaf_hub.py ${CREDENTIALS_DIRECTORY}/hub.json
+ExecStart={python} -I /opt/dripleaf/bin/dripleaf_hub.py ${{CREDENTIALS_DIRECTORY}}/hub.json
 Restart=always
 RestartSec=5
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
-InaccessiblePaths=/opt/dripleaf/bots
+# "-": a VPS that only runs the hub has no bots folder
+InaccessiblePaths=-/opt/dripleaf/bots
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
-RestrictAddressFamilies=AF_INET AF_INET6
+# AF_UNIX: name lookups that go through systemd-resolved or nscd
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 SystemCallFilter=@system-service
 CapabilityBoundingSet=
 MemoryMax=128M
 
 [Install]
 WantedBy=multi-user.target
-"""
+""".format(python=python)
+
+
+def peer_name(host, name):
+    """host.bot, at most 32 characters (the hub's limit): the host part is
+    shortened first, and left out if the bot's name alone is that long."""
+    room = 32 - len(name) - 1
+    return "%s.%s" % (host[:room], name) if room > 0 and host else name[:32]
 
 
 def hub(ctx, args):
@@ -2302,10 +2315,11 @@ def hub(ctx, args):
                 write_json(path, cfg, mode=0o600)
                 own(ctx, path)
             changed.append(name)
-        peers.append({"name": "%s.%s" % (host, name), "url": "http://" + want,
+        peers.append({"name": peer_name(host, name), "url": "http://" + want,
                       "password": api["peer_password"]})
-    if not peers:
-        raise Stop("no bots on this VPS.", "add one first: sudo dripleaf-setup --add")
+    if not peers and not args.peers:
+        raise Stop("no bots on this VPS.", "add one first: sudo dripleaf-setup --add, or "
+                   "run the hub here for other VPSes' bots: --hub --peers FILE")
     for name in ctx.state.get("bots", {}):
         cfg = load_json(os.path.join(ctx.bot_dir(name), "config.json"), {}) or {}
         bind = dig(cfg, "api", "bind")
@@ -2313,9 +2327,10 @@ def hub(ctx, args):
             raise Stop("bot %s uses port %d, the hub's port." % (name, HUB_PORT),
                        "change its api.bind port (e in sudo dripleaf), then rerun.")
     mine = os.path.join(ctx.opt, "hub-peers.json")
-    if not ctx.dry:
+    if peers and not ctx.dry:
         write_json(mine, peers, mode=0o600)
-    good("Peers: %s (%d bots). Secret: copy only over SSH." % (mine, len(peers)))
+    if peers:
+        good("Peers: %s (%d bots). Secret: copy only over SSH." % (mine, len(peers)))
     if changed:
         restart_when_idle(ctx, changed)
     if not ask_yes(ctx, "Run the hub on this VPS?", default=bool(args.peers)):
@@ -2328,12 +2343,14 @@ def hub(ctx, args):
         extra = load_json(f)
         if not isinstance(extra, list):
             raise Stop("%s isn't a hub-peers.json." % f, "copy the file again.")
+        if not all(isinstance(p, dict) for p in extra):
+            raise Stop("%s isn't a hub-peers.json." % f, "copy the file again.")
         for p in extra:
-            by_name[p.get("name", "")] = p
+            by_name[str(p.get("name", ""))] = p
     for p in peers:
         by_name[p["name"]] = p
     cfg = {"bind": "127.0.0.1:%d" % HUB_PORT,
-           "peers": sorted(by_name.values(), key=lambda p: p["name"])}
+           "peers": sorted(by_name.values(), key=lambda p: str(p.get("name", "")))}
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     try:
         import dripleaf_hub
@@ -2344,12 +2361,20 @@ def hub(ctx, args):
         dripleaf_hub.check_config(cfg)
     except ValueError as e:
         raise Stop("hub config: %s." % e, "fix the peers file, rerun.") from None
+    # LoadCredential= (how the hub gets its config) is systemd 247 or newer
+    version = re.match(r"systemd (\d+)", ctx.look(["systemctl", "--version"]) or "")
+    if version and int(version.group(1)) < 247:
+        raise Stop("the hub needs systemd 247 or newer; this server has %s."
+                   % version.group(1),
+                   "run the hub on a newer VPS (Ubuntu 22.04, Debian 12 or later) and "
+                   "copy this one's hub-peers.json there.")
     if ctx.dry:
         info("(dry run) would write %s with %d bots, start dripleaf-hub"
              % (path, len(cfg["peers"])))
         return
     write_json(path, cfg, mode=0o600)  # root's; systemd hands it to the hub
-    write_text(ctx.p("/etc/systemd/system/dripleaf-hub.service"), hub_unit())
+    write_text(ctx.p("/etc/systemd/system/dripleaf-hub.service"),
+               hub_unit(sys.executable if not ctx.test else "/usr/bin/python3"))
     systemctl(ctx, "daemon-reload")
     systemctl(ctx, "enable", "dripleaf-hub")
     systemctl(ctx, "restart", "dripleaf-hub")
