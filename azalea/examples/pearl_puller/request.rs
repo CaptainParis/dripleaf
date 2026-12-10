@@ -741,6 +741,7 @@ mod tests {
             pearl_uuid: Uuid::from_u128(100),
             label: None,
             seen_at: 0,
+            dimension: None,
             removed_at: None,
         });
         let t0 = Instant::now();

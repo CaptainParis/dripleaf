@@ -57,6 +57,9 @@ const ARM_WINDOW: Duration = Duration::from_secs(120);
 const MAX_ARMED: usize = 2;
 /// Players whose last pull's state is kept for the API.
 const MAX_PULL_STATES: usize = 512;
+/// No chamber sweep this long (10 s) after a login, respawn or dimension
+/// change: the new world's chunks and name are still coming in.
+const SWEEP_AFTER_WORLD_TICKS: u64 = 200;
 
 /// A player's latest pull or arm, for the API. Labels and states only,
 /// never coordinates.
@@ -97,6 +100,8 @@ impl PullState {
 #[derive(Default)]
 struct Inner {
     tick: u64,
+    /// The tick our world last changed (login, respawn, dimension change).
+    world_since: u64,
     /// Names of API users seen in the tab list (lowercase), so they can log
     /// in by name while offline: a rejoin arms before they are back.
     known_names: HashMap<String, Uuid>,
@@ -542,10 +547,11 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
     if let Some(text) = text {
         inner.session.on_text(&text, std::time::Instant::now());
     }
+    let tick = inner.tick;
     if new_world {
         inner.tracker.clear();
+        inner.world_since = tick;
     }
-    let tick = inner.tick;
     match packet {
         ClientboundGamePacket::AddEntity(p) if p.entity_type == EntityKind::EnderPearl => {
             let known = inner
@@ -619,7 +625,13 @@ fn on_tick(bot: &Client, state: &State) {
             });
         }
         let owner_online = |u: Uuid| tab.as_ref().is_some_and(|t| t.contains_key(&u));
-        let forgotten = inner.registry.sweep(tick, trapdoor_ok, owner_online);
+        let dimension = bot.world_name().ok().map(|w| w.to_string());
+        let forgotten = match dimension {
+            Some(dim) if tick >= inner.world_since + SWEEP_AFTER_WORLD_TICKS => {
+                inner.registry.sweep(tick, &dim, trapdoor_ok, owner_online)
+            }
+            _ => Vec::new(),
+        };
         drop(world);
         for c in forgotten {
             println!("forgot chamber at {} (owner {})", c.trapdoor, c.owner);
@@ -782,10 +794,12 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
         })
     };
     let Some(trapdoor) = trapdoor else { return };
+    let dimension = bot.world_name().ok().map(|w| w.to_string());
+    let dim = dimension.as_deref();
     inner.tracker.set_trapdoor(id, trapdoor);
     let owners = inner.tracker.owners_at(trapdoor);
     if owners == [detect::Owner::Unknown]
-        && let Some(owner) = inner.registry.adopt(trapdoor, pearl_uuid, pos)
+        && let Some(owner) = inner.registry.adopt(trapdoor, dim, pearl_uuid, pos)
     {
         inner.tracker.set_owner(id, owner);
         println!("found the imported pearl of {owner} at {trapdoor}");
@@ -812,6 +826,7 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
                 pearl_uuid,
                 label: None,
                 seen_at: unix_now(),
+                dimension: dimension.clone(),
                 removed_at: None,
             });
             if new {
@@ -830,8 +845,11 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
                 });
             }
         }
+        None if keeps_chamber(&inner.registry, trapdoor, dim, &owners) => {
+            println!("another pearl landed in the chamber at {trapdoor}: keeping its owner");
+        }
         None => {
-            if let Some(c) = inner.registry.remove_trapdoor(trapdoor) {
+            if let Some(c) = inner.registry.remove_trapdoor(trapdoor, dim) {
                 println!(
                     "chamber at {trapdoor} has pearls with mixed or unknown owners, ignoring it"
                 );
@@ -846,33 +864,93 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
     }
 }
 
+/// Whether a chamber on file at `trapdoor` stays although its pearls have
+/// mixed owners: its owner's pearl is still there, so someone else's pearl
+/// thrown in doesn't take it away.
+fn keeps_chamber(
+    registry: &Registry,
+    trapdoor: BlockPos,
+    dimension: Option<&str>,
+    owners: &[detect::Owner],
+) -> bool {
+    registry
+        .chambers
+        .iter()
+        .find(|c| c.is_at(trapdoor, dimension))
+        .is_some_and(|c| owners.contains(&detect::Owner::Known(c.owner)))
+}
+
+/// The sender's UUID and tab-list name: the packet's own UUID when it has
+/// one (it must be in the tab list), else the exact name. Not ignoring
+/// case: a plugin nickname like "bob" must not pass for "Bob".
+fn find_sender<'a>(
+    sender: Option<Uuid>,
+    name: &str,
+    mut tab: impl Iterator<Item = (Uuid, &'a str)>,
+) -> Option<(Uuid, String)> {
+    let found = match sender {
+        Some(u) => tab.find(|(t, _)| *t == u),
+        None => tab.find(|(_, n)| *n == name),
+    };
+    found.map(|(u, n)| (u, n.to_owned()))
+}
+
+/// A line with no sender we could read that still looks like a whisper
+/// with a command word in it: the server may use a whisper format we
+/// don't know.
+fn unknown_whisper(text: &str, words: &chat::Commands) -> bool {
+    // the bot's own whispers, echoed back
+    let echo = ["[me ->", "-> ", "You whisper", "To "];
+    if echo.iter().any(|e| text.starts_with(e)) {
+        return false;
+    }
+    let marked =
+        text.to_lowercase().contains("whisper") || text.contains("->") || text.contains("From ");
+    marked && text.split_whitespace().any(|w| words.word(w).is_some())
+}
+
 /// Say in the log why a command got no answer (at most once a minute per
 /// player), so an admin can see what's wrong without a reply in game.
 fn log_ignored(name: &str, why: &str) {
+    if throttled_once(name) {
+        println!("ignored a command from {name}: {why}");
+    }
+}
+
+/// True at most once a minute per key (for log lines).
+fn throttled_once(key: &str) -> bool {
     static SEEN: std::sync::Mutex<Option<HashMap<String, std::time::Instant>>> =
         std::sync::Mutex::new(None);
     let mut seen = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let seen = seen.get_or_insert_with(HashMap::new);
     let now = std::time::Instant::now();
     if seen
-        .get(name)
+        .get(key)
         .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(60))
     {
-        return;
+        return false;
     }
     if seen.len() > 500 {
         seen.clear();
     }
-    seen.insert(name.to_owned(), now);
-    println!("ignored a command from {name}: {why}");
+    seen.insert(key.to_owned(), now);
+    true
 }
 
 fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
     let public = !chat.is_whisper();
+    let words = &state.cfg.chat.commands;
     let (Some(name), content) = chat.split_sender_and_content() else {
+        let text = chat.content();
+        if matches!(chat, ChatPacket::System(_))
+            && unknown_whisper(&text, words)
+            && throttled_once("unknown format")
+        {
+            let start: String = text.chars().take(80).collect();
+            println!("ignored a whisper in a format I don't know: {start}");
+        }
         return;
     };
-    let words = &state.cfg.chat.commands;
     let content = if public {
         match state.cfg.chat.public_command(&content) {
             Some(command) => command.to_owned(),
@@ -901,16 +979,21 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
         );
         return;
     }
-    // unknown and non-whitelisted senders get no reply at all
-    let Some(uuid) = bot.player_uuid_by_username(&name).ok().flatten() else {
+    // unknown and non-whitelisted senders get no reply at all. A signed
+    // message's name may be a display name (a prefix, other case): its UUID
+    // says who sent it
+    let tab = bot.tab_list().unwrap_or_default();
+    let entries = tab
+        .values()
+        .map(|p| (p.profile.uuid, p.profile.name.as_str()));
+    let Some((uuid, name)) = find_sender(chat.sender_uuid(), &name, entries) else {
         log_ignored(&name, "not in the tab list");
         return;
     };
     if uuid == bot.uuid() {
         return;
     }
-    if chat.sender_uuid().is_some_and(|u| u != uuid) || (public && chat.sender_uuid() != Some(uuid))
-    {
+    if public && chat.sender_uuid() != Some(uuid) {
         log_ignored(&name, "the message's sender doesn't match the name");
         return;
     }
@@ -1022,9 +1105,16 @@ fn under_limit(registry: &Registry, owner: Uuid, trapdoor: BlockPos, limit: usiz
 /// stayed online: the chamber is empty. Every other outcome keeps it (an
 /// owner who left took the pearl with them; the registry's sweep sees the
 /// same thing). A pearl that never showed up can be dropped with `forget`.
-fn record_outcome(registry: &mut Registry, trapdoor: BlockPos, outcome: Outcome) {
+/// `dimension` is the bot's (it pulls where it stands): the chamber at the
+/// same spot in another world stays.
+fn record_outcome(
+    registry: &mut Registry,
+    trapdoor: BlockPos,
+    dimension: Option<&str>,
+    outcome: Outcome,
+) {
     if outcome == Outcome::Pulled {
-        registry.used(trapdoor);
+        registry.used(trapdoor, dimension);
     }
 }
 
@@ -1135,7 +1225,7 @@ impl BotApi {
                 .map(|()| api::Queued::Extended(ARM_WINDOW.as_secs()))
                 .map_err(Refusal::Denied),
             api::Kind::Pull => {
-                if !hold.fire() {
+                if waiting(inner, player) || !hold.fire() {
                     return Some(Err(Refusal::Denied(request::Deny::AlreadyQueued)));
                 }
                 let (tx, rx) = oneshot::channel();
@@ -1289,7 +1379,7 @@ impl api::Backend for BotApi {
         };
         let mut inner = self.state.inner.lock();
         let inner = &mut *inner;
-        if inner.running() == Some(player) {
+        if inner.running() == Some(player) || waiting(inner, player) {
             return Err(Refusal::Denied(request::Deny::AlreadyQueued));
         }
         let running_held = inner.running_job.as_ref().is_some_and(|j| j.hold.is_some());
@@ -1381,6 +1471,12 @@ impl api::Backend for BotApi {
         self.bot.chat(text);
         Ok(())
     }
+}
+
+/// Whether an API caller is still waiting on this player's job. A second
+/// request is refused then (409), so the first one keeps its answer.
+fn waiting(inner: &Inner, player: Uuid) -> bool {
+    inner.waiters.get(&player).is_some_and(|w| !w.is_closed())
 }
 
 /// Clears `busy` however the job ends, panics included (an API caller still
@@ -1492,7 +1588,13 @@ fn finish(
     {
         notify(bot, inner, attached, &name, &text);
     }
-    record_outcome(&mut inner.registry, job.trapdoor, outcome);
+    let dimension = bot.world_name().ok().map(|w| w.to_string());
+    record_outcome(
+        &mut inner.registry,
+        job.trapdoor,
+        dimension.as_deref(),
+        outcome,
+    );
     state.hooks.send(match outcome {
         Outcome::Pulled => Hook::PullDone {
             player: job.player.clone(),
@@ -1573,6 +1675,61 @@ async fn walk_home(
 mod tests {
 
     #[test]
+    fn a_strangers_pearl_doesnt_drop_your_chamber() {
+        let mut registry = Registry::default();
+        let td = BlockPos::new(0, 65, 0);
+        let (me, stranger) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        registry.upsert(Chamber {
+            pos: td.down(1),
+            trapdoor: td,
+            owner: me,
+            pearl_uuid: Uuid::from_u128(100),
+            label: None,
+            seen_at: 0,
+            dimension: None,
+            removed_at: None,
+        });
+        let known = detect::Owner::Known;
+        let unknown = detect::Owner::Unknown;
+        let both = [known(me), known(stranger)];
+        assert!(keeps_chamber(&registry, td, None, &both));
+        assert!(keeps_chamber(&registry, td, None, &[unknown, known(me)]));
+        // my pearl is gone: nothing to keep
+        let not_mine = [known(stranger), unknown];
+        assert!(!keeps_chamber(&registry, td, None, &not_mine));
+        assert!(!keeps_chamber(&registry, td.up(9), None, &both));
+    }
+
+    #[test]
+    fn senders_are_found_by_uuid_else_by_name() {
+        let (bob, eve) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let tab = [(bob, "Bob"), (eve, "bob_")];
+        let find = |sender, name| find_sender(sender, name, tab.iter().copied());
+        // a signed message: the UUID wins over a display name
+        assert_eq!(find(Some(bob), "[VIP] bob"), Some((bob, "Bob".to_owned())));
+        assert_eq!(find(Some(Uuid::from_u128(9)), "Bob"), None);
+        // no UUID (a system whisper): the exact name only
+        assert_eq!(find(None, "Bob"), Some((bob, "Bob".to_owned())));
+        assert_eq!(find(None, "bob_"), Some((eve, "bob_".to_owned())));
+        assert_eq!(find(None, "bob"), None, "a nickname differing in case");
+        assert_eq!(find(None, "carol"), None);
+    }
+
+    #[test]
+    fn whisper_like_lines_with_a_command_word_are_flagged() {
+        let words = chat::Commands::default();
+        assert!(unknown_whisper("Bob -> You: pull", &words));
+        assert!(unknown_whisper("Bob whispered to you: load base", &words));
+        assert!(unknown_whisper("From Bob: pull", &words));
+        assert!(!unknown_whisper("Bob -> You: hello", &words));
+        // the bot's own replies echoed back
+        assert!(!unknown_whisper("[me -> Bob] pull done", &words));
+        assert!(!unknown_whisper("You whisper to Bob: pearl saved", &words));
+        assert!(!unknown_whisper("To Bob: pull failed", &words));
+        assert!(!unknown_whisper("Restart soon, pull your stuff", &words));
+    }
+
+    #[test]
     fn names_of_api_users_are_remembered_one_each() {
         let alice = Uuid::from_u128(1);
         let users = HashMap::from([(alice, "pw".to_owned())]);
@@ -1604,6 +1761,7 @@ mod tests {
             pearl_uuid: pearl,
             label: None,
             seen_at: 0,
+            dimension: None,
             removed_at: None,
         });
 
@@ -1625,8 +1783,9 @@ mod tests {
             }
         }
         let outcome = outcome.unwrap();
-        record_outcome(&mut registry, trapdoor, outcome);
-        registry.sweep(100, |_| Some(true), |_| owner_stays);
+        record_outcome(&mut registry, trapdoor, None, outcome);
+        let overworld = registry::DEFAULT_DIMENSION;
+        registry.sweep(100, overworld, |_| Some(true), |_| owner_stays);
         (outcome, registry.chambers.len())
     }
 
@@ -1642,6 +1801,7 @@ mod tests {
                 pearl_uuid: Uuid::from_u128(100 + x as u128),
                 label: None,
                 seen_at: 0,
+                dimension: None,
                 removed_at: None,
             });
         }

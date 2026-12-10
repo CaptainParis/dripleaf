@@ -114,7 +114,7 @@ impl ChatPacket {
                 }
                 // hypixel whispers
                 if let Some(m) =
-                    regex!(r"^From (?:\[[^\]]+\] )(\w{1,16}): (.+)$").captures(&message)
+                    regex!(r"^From (?:\[[^\]]+\] )?(\w{1,16}): (.+)$").captures(&message)
                 {
                     // network-safe: groups 1 and 2 aren't optional, so a match
                     // has both
@@ -191,7 +191,12 @@ impl ChatPacket {
                 if p.overlay {
                     return false;
                 }
-                if regex!(r"^(-> me|\w{1,16} whispers: )").is_match(&message) {
+                // the whisper formats split_sender_and_content reads
+                if regex!(r"^(-> me|\w{1,16} whispers(?: to you)?: )").is_match(&message) {
+                    return true;
+                }
+                // essentials/cmi: [Name -> me] or [[Rank] Name -> me]
+                if regex!(r"^\[(?:\[[^\]]+?\] )?\w{1,16} -> me\] ").is_match(&message) {
                     return true;
                 }
                 // hypixel
@@ -260,3 +265,34 @@ pub enum ChatKind {
 // fn sign_message() -> MessageSignature {
 //     MessageSignature::default()
 // }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn whisper(message: &str) -> (bool, Option<String>) {
+        let p = ChatPacket::new(message);
+        (p.is_whisper(), p.sender())
+    }
+
+    #[test]
+    fn every_parsed_whisper_format_is_a_whisper() {
+        let bob = Some("Bob".to_owned());
+        assert_eq!(whisper("Bob whispers: pull"), (true, bob.clone()));
+        assert_eq!(whisper("Bob whispers to you: pull"), (true, bob.clone()));
+        assert_eq!(whisper("[Bob -> me] pull"), (true, bob.clone()));
+        assert_eq!(whisper("[[Admin] Bob -> me] pull"), (true, bob.clone()));
+        assert_eq!(whisper("From [MVP+] Bob: pull"), (true, bob.clone()));
+        assert_eq!(whisper("From Bob: pull"), (true, bob));
+    }
+
+    #[test]
+    fn public_formats_are_not_whispers() {
+        let bob = Some("Bob".to_owned());
+        assert_eq!(whisper("<Bob> pull"), (false, bob.clone()));
+        assert_eq!(whisper("<[Owner] Bob> pull"), (false, bob.clone()));
+        // vanilla /say
+        assert_eq!(whisper("[Bob] pull"), (false, bob));
+        assert!(!whisper("[Admin] [Bob -> me] pull").0);
+    }
+}

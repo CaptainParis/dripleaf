@@ -20,6 +20,8 @@ pub const NEAR_DISTANCE: f64 = 16.;
 /// back when they log in); the tab-list removal follows within the same
 /// tick, so by then we can tell the two apart.
 pub const REMOVAL_CONFIRM_TICKS: u64 = 20;
+/// The dimension of a chamber saved before chambers had one.
+pub const DEFAULT_DIMENSION: &str = "minecraft:overworld";
 
 /// A chamber is forgotten when its trapdoor is no longer a pullable
 /// trapdoor, when the server removes its pearl while the bot is near and the
@@ -34,9 +36,24 @@ pub struct Chamber {
     pub label: Option<String>,
     /// Unix seconds when this pearl was first registered here.
     pub seen_at: u64,
+    /// The dimension it's in, like `minecraft:overworld`. `None` (older
+    /// files) counts as the overworld.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimension: Option<String>,
     /// Tick when the server removed the pearl near us, not yet confirmed.
     #[serde(skip)]
     pub removed_at: Option<u64>,
+}
+
+impl Chamber {
+    /// Whether this is the chamber at `trapdoor` in `dimension`. No
+    /// dimension, on either side (older files), matches any.
+    pub fn is_at(&self, trapdoor: BlockPos, dimension: Option<&str>) -> bool {
+        self.trapdoor == trapdoor
+            && (self.dimension.is_none()
+                || dimension.is_none()
+                || self.dimension.as_deref() == dimension)
+    }
 }
 
 /// Labels kept for pearls that were used up, at most this many.
@@ -108,14 +125,19 @@ impl Registry {
         self.chambers
             .retain(|old| old.pearl_uuid != c.pearl_uuid || old.trapdoor == c.trapdoor);
         self.dirty |= self.chambers.len() != before;
+        let dimension = c.dimension.clone();
         match self
             .chambers
             .iter_mut()
-            .find(|old| old.trapdoor == c.trapdoor)
+            .find(|old| old.is_at(c.trapdoor, dimension.as_deref()))
         {
             Some(old) if old.owner == c.owner && old.pearl_uuid == c.pearl_uuid => {
                 if old.pos != c.pos {
                     old.pos = c.pos;
+                    self.dirty = true;
+                }
+                if c.dimension.is_some() && old.dimension != c.dimension {
+                    old.dimension = c.dimension;
                     self.dirty = true;
                 }
                 false
@@ -145,14 +167,22 @@ impl Registry {
 
     /// The pearl at `trapdoor` was pulled: drop the chamber, keeping its
     /// label for the owner's next pearl there.
-    pub fn used(&mut self, trapdoor: BlockPos) -> Option<Chamber> {
-        let c = self.remove_trapdoor(trapdoor)?;
+    pub fn used(&mut self, trapdoor: BlockPos, dimension: Option<&str>) -> Option<Chamber> {
+        let c = self.remove_trapdoor(trapdoor, dimension)?;
         remember_label(&mut self.used_labels, &c);
         Some(c)
     }
 
-    pub fn remove_trapdoor(&mut self, trapdoor: BlockPos) -> Option<Chamber> {
-        let i = self.chambers.iter().position(|c| c.trapdoor == trapdoor)?;
+    /// Drop the chamber at `trapdoor` in `dimension` (see [`Chamber::is_at`]).
+    pub fn remove_trapdoor(
+        &mut self,
+        trapdoor: BlockPos,
+        dimension: Option<&str>,
+    ) -> Option<Chamber> {
+        let i = self
+            .chambers
+            .iter()
+            .position(|c| c.is_at(trapdoor, dimension))?;
         self.dirty = true;
         Some(self.chambers.remove(i))
     }
@@ -160,14 +190,20 @@ impl Registry {
     /// An imported chamber (from another bot, by the installer) has no pearl
     /// UUID yet (nil). When the only pearl seen at its trapdoor has no known
     /// thrower, it's that chamber's pearl: record it and return the owner.
-    pub fn adopt(&mut self, trapdoor: BlockPos, pearl: Uuid, pos: BlockPos) -> Option<Uuid> {
+    pub fn adopt(
+        &mut self,
+        trapdoor: BlockPos,
+        dimension: Option<&str>,
+        pearl: Uuid,
+        pos: BlockPos,
+    ) -> Option<Uuid> {
         if self.chambers.iter().any(|c| c.pearl_uuid == pearl) {
             return None;
         }
         let c = self
             .chambers
             .iter_mut()
-            .find(|c| c.trapdoor == trapdoor && c.pearl_uuid.is_nil())?;
+            .find(|c| c.is_at(trapdoor, dimension) && c.pearl_uuid.is_nil())?;
         c.pearl_uuid = pearl;
         c.pos = pos;
         self.dirty = true;
@@ -196,15 +232,21 @@ impl Registry {
     /// loaded), and chambers whose pearl was removed at least
     /// [`REMOVAL_CONFIRM_TICKS`] ago while the owner is still online. A
     /// removal whose owner went offline was a logout: it's forgotten.
+    /// Only chambers in `dimension` (the bot's) are looked at: the same
+    /// coordinates in another world say nothing about them.
     pub fn sweep(
         &mut self,
         tick: u64,
+        dimension: &str,
         trapdoor_ok: impl Fn(BlockPos) -> Option<bool>,
         owner_online: impl Fn(Uuid) -> bool,
     ) -> Vec<Chamber> {
         let mut removed = Vec::new();
         let used = &mut self.used_labels;
         self.chambers.retain_mut(|c| {
+            if c.dimension.as_deref().unwrap_or(DEFAULT_DIMENSION) != dimension {
+                return true;
+            }
             let confirmed = c.removed_at.filter(|t| tick >= t + REMOVAL_CONFIRM_TICKS);
             let broken = trapdoor_ok(c.trapdoor) == Some(false);
             if broken || (confirmed.is_some() && owner_online(c.owner)) {
@@ -226,8 +268,14 @@ impl Registry {
     /// The owner's `forget [label]`: drop the chamber a `pull` with the same
     /// label would pick. Only ever the sender's own.
     pub fn forget(&mut self, owner: Uuid, label: Option<&str>, from: BlockPos) -> Option<Chamber> {
-        let trapdoor = self.choose(owner, label, from)?.trapdoor;
-        self.remove_trapdoor(trapdoor)
+        let c = self.choose(owner, label, from)?;
+        let (trapdoor, dimension) = (c.trapdoor, c.dimension.clone());
+        let i = self
+            .chambers
+            .iter()
+            .position(|c| c.trapdoor == trapdoor && c.dimension == dimension)?;
+        self.dirty = true;
+        Some(self.chambers.remove(i))
     }
 
     /// Pick the owner's nearest chamber, among those with that label if a
@@ -347,7 +395,19 @@ mod tests {
             pearl_uuid: Uuid::from_u128(pearl),
             label: None,
             seen_at: x as u64,
+            dimension: None,
             removed_at: None,
+        }
+    }
+
+    impl Registry {
+        fn sweep_ow(
+            &mut self,
+            tick: u64,
+            trapdoor_ok: impl Fn(BlockPos) -> Option<bool>,
+            owner_online: impl Fn(Uuid) -> bool,
+        ) -> Vec<Chamber> {
+            self.sweep(tick, DEFAULT_DIMENSION, trapdoor_ok, owner_online)
         }
     }
 
@@ -484,10 +544,82 @@ mod tests {
         let mut r = registry("trapdoor");
         r.upsert(chamber(0, 1, 100));
         r.upsert(chamber(5, 1, 101));
-        let removed = r.sweep(0, |p| if p.x == 0 { Some(false) } else { None }, |_| true);
+        let removed = r.sweep_ow(0, |p| if p.x == 0 { Some(false) } else { None }, |_| true);
         assert_eq!(removed.len(), 1);
         assert_eq!(r.chambers.len(), 1);
-        assert!(r.remove_trapdoor(BlockPos::new(5, 65, 0)).is_some());
+        assert!(r.remove_trapdoor(BlockPos::new(5, 65, 0), None).is_some());
+    }
+
+    #[test]
+    fn only_chambers_in_the_bots_dimension_are_swept() {
+        let mut r = registry("dimension");
+        let mut nether = chamber(0, 1, 100);
+        nether.dimension = Some("minecraft:the_nether".into());
+        r.upsert(nether);
+        r.upsert(chamber(5, 1, 101)); // an old one: the overworld
+        let broken = |_| Some(false);
+        // in the end, the same coordinates mean nothing
+        assert!(r.sweep(0, "minecraft:the_end", broken, |_| true).is_empty());
+        let gone = r.sweep(0, DEFAULT_DIMENSION, broken, |_| true);
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].trapdoor.x, 5);
+        let gone = r.sweep(0, "minecraft:the_nether", broken, |_| true);
+        assert_eq!(gone.len(), 1);
+        assert!(r.chambers.is_empty());
+    }
+
+    #[test]
+    fn the_same_coordinates_in_another_dimension_are_another_chamber() {
+        let mut r = registry("two_worlds");
+        let in_dim = |owner, pearl, dim: &str| {
+            let mut c = chamber(0, owner, pearl);
+            c.dimension = Some(dim.into());
+            c
+        };
+        let (ow, nether) = (DEFAULT_DIMENSION, "minecraft:the_nether");
+        assert!(r.upsert(in_dim(1, 100, ow)));
+        // not over the overworld one
+        assert!(r.upsert(in_dim(2, 200, nether)));
+        assert_eq!(r.chambers.len(), 2);
+        let td = BlockPos::new(0, 65, 0);
+        // a pull in the nether uses up the nether one only
+        let used = r.used(td, Some(nether)).unwrap();
+        assert_eq!(used.owner, Uuid::from_u128(2));
+        assert!(r.upsert(in_dim(2, 201, nether)));
+        let gone = r.remove_trapdoor(td, Some(nether)).unwrap();
+        assert_eq!(gone.owner, Uuid::from_u128(2));
+        assert!(r.remove_trapdoor(td, Some(nether)).is_none());
+        assert_eq!(r.chambers[0].owner, Uuid::from_u128(1));
+        // an imported chamber elsewhere doesn't take this world's pearl
+        let mut imported = in_dim(3, 0, nether);
+        imported.pearl_uuid = Uuid::nil();
+        r.chambers.push(imported);
+        let end = Some("minecraft:the_end");
+        assert_eq!(r.adopt(td, end, Uuid::from_u128(9), td), None);
+        let found = r.adopt(td, Some(nether), Uuid::from_u128(9), td);
+        assert_eq!(found, Some(Uuid::from_u128(3)));
+        // an old chamber with no dimension still matches anything
+        let mut r = registry("two_worlds_old");
+        r.upsert(chamber(0, 1, 100));
+        assert!(r.remove_trapdoor(td, Some(nether)).is_some());
+    }
+
+    #[test]
+    fn old_files_load_and_get_a_dimension() {
+        let mut r = registry("old_file");
+        let old = r#"[{"pos":[0,64,0],"trapdoor":[0,65,0],"owner":"00000000-0000-0000-0000-000000000001",
+            "pearl_uuid":"00000000-0000-0000-0000-000000000064","label":null,"seen_at":0}]"#;
+        fs::write(&r.path, old).unwrap();
+        r = Registry::load(r.path.clone()).unwrap();
+        assert_eq!(r.chambers[0].dimension, None);
+        let bytes = serde_json::to_string(&r.chambers).unwrap();
+        assert!(!bytes.contains("dimension"), "none isn't written");
+        // seen again from the overworld: stamped
+        let mut c = chamber(0, 1, 100);
+        c.dimension = Some(DEFAULT_DIMENSION.into());
+        assert!(!r.upsert(c));
+        assert!(r.dirty);
+        assert_eq!(r.chambers[0].dimension.as_deref(), Some(DEFAULT_DIMENSION));
     }
 
     #[test]
@@ -495,7 +627,7 @@ mod tests {
         // a pull that found no pearl changes nothing here
         let mut r = registry("missing");
         r.upsert(chamber(0, 1, 100));
-        assert!(r.sweep(1000, |_| Some(true), |_| true).is_empty());
+        assert!(r.sweep_ow(1000, |_| Some(true), |_| true).is_empty());
         assert_eq!(r.chambers.len(), 1);
     }
 
@@ -511,16 +643,16 @@ mod tests {
         let online = |u: Uuid| u != Uuid::from_u128(2);
         let ok = |_| Some(true);
         assert!(
-            r.sweep(10 + REMOVAL_CONFIRM_TICKS - 1, ok, online)
+            r.sweep_ow(10 + REMOVAL_CONFIRM_TICKS - 1, ok, online)
                 .is_empty()
         );
-        let removed = r.sweep(10 + REMOVAL_CONFIRM_TICKS, ok, online);
+        let removed = r.sweep_ow(10 + REMOVAL_CONFIRM_TICKS, ok, online);
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0].owner, Uuid::from_u128(1));
         // the logout removal is forgotten, not acted on later
         assert_eq!(r.chambers.len(), 2);
         assert!(r.chambers.iter().all(|c| c.removed_at.is_none()));
-        assert!(r.sweep(1000, ok, |_| true).is_empty());
+        assert!(r.sweep_ow(1000, ok, |_| true).is_empty());
     }
 
     #[test]
@@ -531,18 +663,18 @@ mod tests {
         assert!(r.set_label(Uuid::from_u128(1), "stash"));
         // pulled: removed while the owner stays online
         r.pearl_removed(Uuid::from_u128(20), 100, |_| true);
-        let gone = r.sweep(100 + REMOVAL_CONFIRM_TICKS, |_| Some(true), |_| true);
+        let gone = r.sweep_ow(100 + REMOVAL_CONFIRM_TICKS, |_| Some(true), |_| true);
         assert_eq!(gone.len(), 1);
         // someone else's pearl there doesn't get it; the owner's next one does
         r.upsert(chamber(2, 2, 30));
         assert_eq!(r.chambers.last().unwrap().label, None);
-        r.remove_trapdoor(BlockPos::new(2, 65, 0));
+        r.remove_trapdoor(BlockPos::new(2, 65, 0), None);
         r.upsert(chamber(2, 1, 40));
         assert_eq!(r.chambers.last().unwrap().label.as_deref(), Some("stash"));
         // used once
         assert!(r.used_labels.is_empty());
         // a pull ends the same way
-        r.used(BlockPos::new(2, 65, 0));
+        r.used(BlockPos::new(2, 65, 0), None);
         r.upsert(chamber(2, 1, 50));
         assert_eq!(r.chambers.last().unwrap().label.as_deref(), Some("stash"));
     }
@@ -552,7 +684,7 @@ mod tests {
         let mut r = registry("broken_label");
         r.upsert(chamber(1, 1, 10));
         assert!(r.set_label(Uuid::from_u128(1), "base"));
-        r.sweep(1, |_| Some(false), |_| true);
+        r.sweep_ow(1, |_| Some(false), |_| true);
         r.upsert(chamber(1, 1, 11));
         assert_eq!(r.chambers[0].label, None);
     }
@@ -586,22 +718,23 @@ mod tests {
             pearl_uuid: Uuid::nil(),
             label: Some("base".into()),
             seen_at: 0,
+            dimension: None,
             removed_at: None,
         });
         assert_eq!(
-            r.adopt(BlockPos::new(9, 9, 9), Uuid::from_u128(100), td),
+            r.adopt(BlockPos::new(9, 9, 9), None, Uuid::from_u128(100), td),
             None
         );
         let pos = BlockPos::new(0, 64, 0);
         assert_eq!(
-            r.adopt(td, Uuid::from_u128(100), pos),
+            r.adopt(td, None, Uuid::from_u128(100), pos),
             Some(Uuid::from_u128(1))
         );
         assert_eq!(r.chambers[0].pearl_uuid, Uuid::from_u128(100));
         assert_eq!(r.chambers[0].pos, pos);
         assert!(r.dirty);
         // adopted: a second unknown pearl there is not taken
-        assert_eq!(r.adopt(td, Uuid::from_u128(101), pos), None);
+        assert_eq!(r.adopt(td, None, Uuid::from_u128(101), pos), None);
         assert_eq!(r.chambers[0].label.as_deref(), Some("base"));
     }
 }

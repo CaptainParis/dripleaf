@@ -13,8 +13,17 @@ use uuid::Uuid;
 pub const SETTLE_TICKS: u64 = 100;
 /// How long to keep looking for a pearl's thrower before giving up (~2 s).
 pub const OWNER_LOOKUP_TICKS: u64 = 40;
-/// Hard cap on tracked pearls, so a pearl farm can't grow memory forever.
+/// A pearl not yet found in a chamber is looked at again this often.
+pub const SETTLE_RETRY_TICKS: u64 = 20;
+/// A pearl still in no chamber this long after it appeared (~30 s) is
+/// left alone.
+pub const SETTLE_GIVE_UP_TICKS: u64 = 600;
+/// Cap on tracked pearls not in a chamber, so a pearl farm can't grow
+/// memory forever. Pearls in chambers don't count, so a big base doesn't
+/// block new pearls.
 pub const MAX_TRACKED: usize = 256;
+/// Hard cap on all tracked pearls, those in chambers too.
+pub const MAX_TRACKED_ALL: usize = 4096;
 /// How far above or below the pearl a trapdoor may be.
 pub const COLUMN_RANGE: i32 = 5;
 
@@ -34,7 +43,8 @@ pub struct Pearl {
     pub owner: Owner,
     pub first_seen: u64,
     pub trapdoor: Option<BlockPos>,
-    settled: bool,
+    /// The tick of the last look for its chamber.
+    last_try: Option<u64>,
 }
 
 #[derive(Default)]
@@ -58,8 +68,11 @@ impl Tracker {
         tick: u64,
         lookup: impl Fn(i32) -> Option<Uuid>,
     ) -> bool {
-        if self.pearls.len() >= MAX_TRACKED && !self.pearls.contains_key(&id) {
-            return false;
+        if !self.pearls.contains_key(&id) {
+            let loose = self.pearls.values().filter(|p| p.trapdoor.is_none());
+            if self.pearls.len() >= MAX_TRACKED_ALL || loose.count() >= MAX_TRACKED {
+                return false;
+            }
         }
         let owner = match (known, thrower) {
             (Some(owner), _) => Owner::Known(owner),
@@ -71,7 +84,7 @@ impl Tracker {
             owner,
             first_seen: tick,
             trapdoor: None,
-            settled: false,
+            last_try: None,
         };
         self.pearls.insert(id, pearl);
         true
@@ -107,14 +120,23 @@ impl Tracker {
         }
     }
 
-    /// Pearls that have now been around for [`SETTLE_TICKS`]. Each pearl is
-    /// returned once, as `(entity id, pearl uuid)`.
+    /// Pearls to look for a chamber under, as `(entity id, pearl uuid)`:
+    /// first after [`SETTLE_TICKS`], then every [`SETTLE_RETRY_TICKS`]
+    /// until a trapdoor is found (a slow pearl may still be sinking) or
+    /// [`SETTLE_GIVE_UP_TICKS`] have passed.
     pub fn take_settled(&mut self, tick: u64) -> Vec<(i32, Uuid)> {
         let mut out = Vec::new();
         for (id, pearl) in &mut self.pearls {
-            let old_enough = tick.saturating_sub(pearl.first_seen) >= SETTLE_TICKS;
-            if old_enough && !pearl.settled && !matches!(pearl.owner, Owner::Pending(_)) {
-                pearl.settled = true;
+            let age = tick.saturating_sub(pearl.first_seen);
+            let due = pearl
+                .last_try
+                .is_none_or(|t| tick >= t + SETTLE_RETRY_TICKS);
+            if (SETTLE_TICKS..=SETTLE_GIVE_UP_TICKS).contains(&age)
+                && due
+                && pearl.trapdoor.is_none()
+                && !matches!(pearl.owner, Owner::Pending(_))
+            {
+                pearl.last_try = Some(tick);
                 out.push((*id, pearl.uuid));
             }
         }
@@ -241,6 +263,22 @@ mod tests {
     }
 
     #[test]
+    fn retried_until_a_trapdoor_is_found() {
+        let mut t = Tracker::default();
+        t.add(1, uuid(100), 7, None, 0, |_| Some(uuid(1)));
+        t.add(2, uuid(101), 7, None, 0, |_| Some(uuid(1)));
+        assert_eq!(t.take_settled(SETTLE_TICKS).len(), 2);
+        // no chamber found yet for either; 2 is in one now
+        t.set_trapdoor(2, BlockPos::new(0, 65, 0));
+        let again = SETTLE_TICKS + SETTLE_RETRY_TICKS;
+        assert!(t.take_settled(again - 1).is_empty());
+        assert_eq!(t.take_settled(again), vec![(1, uuid(100))]);
+        // until it gives up
+        assert_eq!(t.take_settled(SETTLE_GIVE_UP_TICKS), vec![(1, uuid(100))]);
+        assert!(t.take_settled(SETTLE_GIVE_UP_TICKS + 100).is_empty());
+    }
+
+    #[test]
     fn pending_owner_does_not_settle() {
         let mut t = Tracker::default();
         t.add(1, uuid(100), 7, None, 0, |_| None);
@@ -259,6 +297,24 @@ mod tests {
         t.clear();
         assert!(t.remove(1).is_none());
         assert!(t.add(-1, uuid(9999), 0, None, 0, |_| None));
+    }
+
+    #[test]
+    fn pearls_in_chambers_dont_fill_the_cap() {
+        let mut t = Tracker::default();
+        for i in 0..MAX_TRACKED as i32 {
+            assert!(t.add(i, uuid(i as u128), 0, None, 0, |_| None));
+            t.set_trapdoor(i, BlockPos::new(i, 65, 0));
+        }
+        // a big base: new pearls are still tracked
+        assert!(t.add(-1, uuid(9999), 0, None, 0, |_| None));
+        for i in MAX_TRACKED as i32..MAX_TRACKED_ALL as i32 - 1 {
+            assert!(t.add(i, uuid(i as u128), 0, None, 0, |_| None));
+            t.set_trapdoor(i, BlockPos::new(i, 65, 0));
+        }
+        // but not past the hard cap
+        assert_eq!(t.len(), MAX_TRACKED_ALL);
+        assert!(!t.add(-2, uuid(99999), 0, None, 0, |_| None));
     }
 
     #[test]
