@@ -810,6 +810,54 @@ def resolve_player(ctx, name, names, offline):
     return mojang_uuid(ctx, name)
 
 
+def pearl_plus_owners(folder):
+    """Owners of the Pearl+ plugin's auto-detected pearls ("auto-<hash>"
+    ids, which don't name anyone): {id: (owner uuid, alias, [x, y, z])}, from the
+    plugin's settings file (autoDetect.registered), wherever ZenithProxy
+    keeps it in its folder."""
+    out = {}
+    base = folder.rstrip("/").count("/")
+    for dirpath, dirnames, filenames in os.walk(folder):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")
+                       and d not in ("log", "logs", "replays", "maps", "launcher", "libs")]
+        if dirpath.count("/") - base >= 3:
+            dirnames[:] = []
+        for f in filenames:
+            path = os.path.join(dirpath, f)
+            try:
+                if not f.endswith(".json") or os.path.getsize(path) > 5 * 1024 * 1024:
+                    continue
+            except OSError:
+                continue
+            cfg = load_json(path)
+            reg = dig(cfg, "autoDetect", "registered")
+            allowed = dig(cfg, "autoLoad", "allowed")
+            if not isinstance(reg, dict) or not isinstance(allowed, dict):
+                continue
+            # only pearls the owner may still load: "pp deny" drops the
+            # player's allowed entry but keeps the registered record
+            ok = set()
+            for who, entries in allowed.items():
+                try:
+                    who = str(uuid.UUID(str(who)))
+                except ValueError:
+                    continue
+                for e in entries if isinstance(entries, list) else []:
+                    if isinstance(e, str) and e.strip():
+                        ok.add((who, e.strip().split("=", 1)[-1]))
+            for pid, rec in reg.items():
+                try:
+                    owner = str(uuid.UUID(str(rec.get("owner"))))
+                    pos = [int(rec["x"]), int(rec["y"]), int(rec["z"])]
+                except (AttributeError, ValueError, KeyError, TypeError):
+                    continue
+                if (owner, pid) not in ok:
+                    continue
+                alias = rec.get("alias")
+                out[pid] = (owner, alias if isinstance(alias, str) and alias else None, pos)
+    return out
+
+
 def import_pearls(ctx, z):
     """ZenithProxy pearl loader entries to imported chambers. Returns
     (chambers, skipped ids). The owner is the player the id names. Names on
@@ -817,8 +865,18 @@ def import_pearls(ctx, z):
     any other name could be a stranger's account (an id like "base" or
     "stash"), so the admin has to confirm it."""
     chambers, skipped = [], []
+    plus = pearl_plus_owners(z["folder"])
     for p in z["pearls"]:
         pid = p["id"].strip()
+        if pid in plus and plus[pid][2] == list(p["pos"]):
+            # recorded by the Pearl+ plugin when it saw the owner's pearl
+            # (and still allowed; same spot, as the plugin itself checks)
+            owner, label, _ = plus[pid]
+            chambers.append({
+                "pos": p["pos"], "trapdoor": p["pos"], "owner": owner, "pearl_uuid": NIL_UUID,
+                "label": label, "seen_at": int(time.time()),
+            })
+            continue
         m = re.match(r"^([A-Za-z0-9_]{1,16})[\s\-:/.]+([A-Za-z0-9_\-]{1,32})$", pid)
         # "Steve", or "Steve-base" / "Steve base": a name and a label
         tries = [(pid, None)] + ([(m.group(1), m.group(2))] if m else [])
