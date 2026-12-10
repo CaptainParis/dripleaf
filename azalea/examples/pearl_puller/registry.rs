@@ -247,11 +247,12 @@ impl Registry {
             .min_by_key(|c| dist2(c.trapdoor, from))
     }
 
-    /// The chamber a pull picks: as [`Self::choose`], but a label nobody
-    /// has still finds the owner's only chamber when it has no label
-    /// (players used to other pearl bots say `load <base>` for a pearl
-    /// thrown without naming it). Not for `forget`: a wrong name never
-    /// drops a pearl.
+    /// The chamber a pull picks: as [`Self::choose`], but a label no
+    /// chamber at all has still finds the owner's only chamber when it has
+    /// no label (players used to other pearl bots say `load <base>` for a
+    /// pearl thrown without naming it). Not when someone else's chamber has
+    /// that label: the player meant that one, which isn't theirs. Not for
+    /// `forget`: a wrong name never drops a pearl.
     pub fn choose_to_pull(
         &self,
         owner: Uuid,
@@ -261,7 +262,18 @@ impl Registry {
         self.choose(owner, label, from).or_else(|| {
             let mut mine = self.chambers.iter().filter(|c| c.owner == owner);
             match (mine.next(), mine.next()) {
-                (Some(only), None) if label.is_some() && only.label.is_none() => Some(only),
+                (Some(only), None)
+                    if only.label.is_none()
+                        && label.is_some_and(|want| {
+                            !self.chambers.iter().any(|c| {
+                                c.label
+                                    .as_deref()
+                                    .is_some_and(|l| l.eq_ignore_ascii_case(want))
+                            })
+                        }) =>
+                {
+                    Some(only)
+                }
                 _ => None,
             }
         })
@@ -424,7 +436,20 @@ mod tests {
         r.upsert(chamber(0, 1, 100));
         assert!(r.set_label(a, "base"));
         assert!(r.choose_to_pull(a, Some("crewbase"), from).is_none(), "named otherwise");
-        assert!(r.choose_to_pull(Uuid::from_u128(2), Some("crewbase"), from).is_none());
+        let mut r = registry("shared");
+        r.upsert(chamber(0, 1, 100));
+        r.upsert(chamber(7, 2, 101));
+        assert!(r.set_label(Uuid::from_u128(2), "crewbase"));
+        assert!(
+            r.choose_to_pull(a, Some("crewbase"), from).is_none(),
+            "someone else's crewbase: not a's own pearl"
+        );
+        assert_eq!(
+            r.choose_to_pull(Uuid::from_u128(2), Some("crewbase"), from)
+                .map(|c| c.trapdoor.x),
+            Some(7)
+        );
+        assert!(r.choose_to_pull(Uuid::from_u128(3), Some("crewbase"), from).is_none());
     }
 
     #[test]

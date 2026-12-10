@@ -921,6 +921,13 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
 
     let from = bot.position().map(BlockPos::from).unwrap_or_default();
     let mut inner = state.inner.lock();
+    // in public chat, someone with no pearls here gets no answer: anyone
+    // can say a command word there, and the replies would be spam
+    if public && !inner.registry.chambers.iter().any(|c| c.owner == uuid) {
+        drop(inner);
+        log_ignored(&name, "said in public chat, and they have no pearls here");
+        return;
+    }
     let now = std::time::Instant::now();
     inner.set_asked_public(&name, public);
     let answer = match cmd {

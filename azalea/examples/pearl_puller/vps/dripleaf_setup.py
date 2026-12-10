@@ -856,7 +856,8 @@ def pearl_plus_players(folder):
             continue
         found = True
         for key in ("allowed", "baseAccess"):
-            for who in (dig(cfg, "autoLoad", key, default={}) or {}):
+            listed = dig(cfg, "autoLoad", key, default={})
+            for who in listed if isinstance(listed, (dict, list)) else ():
                 try:
                     players.add(str(uuid.UUID(str(who))))
                 except ValueError:
@@ -1013,7 +1014,9 @@ def chat_config(public):
     """Live servers: commands and answers by whisper only; with public (bots
     that had Pearl+) commands in public chat too, answered where asked."""
     if public:
-        return {"public_commands": True, "reply_to": "same", "notify_to": "same"}
+        # only Pearl+'s word, so "home" or "tp" said in a chat never pulls
+        return {"public_commands": True, "reply_to": "same", "notify_to": "same",
+                "commands": {"pull": ["load"], "label": ["label"], "forget": ["forget"]}}
     return {"public_commands": False, "reply_to": "whisper", "notify_to": "whisper"}
 
 
@@ -2240,7 +2243,7 @@ def plan_zenith(ctx, z, names, prev=None):
         if whitelist:
             whitelist = sorted(set(whitelist) | set(plus))
         if prev is None:
-            info("Pearl+: its %d player%s can use the bot too; 'load <name>' works in "
+            info("Pearl+: its %d player%s can load their own pearls too; 'load <name>' works in "
                  "public chat and whispers, like Pearl+." % (len(plus), "" if len(plus) == 1 else "s"))
     webhooks = list(z["webhooks"])
     if webhooks:
@@ -2313,7 +2316,7 @@ def offer_pearl_plus(ctx, z, bot):
     chat = cfg.get("chat") if isinstance(cfg.get("chat"), dict) else {}
     wl = cfg.get("whitelist") if isinstance(cfg.get("whitelist"), list) else []
     missing = [u for u in plus if wl and u not in {str(w).lower() for w in wl}]
-    if chat.get("public_commands") and not missing:
+    if chat.get("public_commands") and not missing and "commands" in chat:
         rec["pearl_plus_asked"] = True
         ctx.save_state()
         return
