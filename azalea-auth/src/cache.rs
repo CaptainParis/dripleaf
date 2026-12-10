@@ -2,7 +2,8 @@
 
 use std::{
     io,
-    path::Path,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -11,8 +12,35 @@ use thiserror::Error;
 use tokio::{
     fs::{self, File},
     io::{AsyncReadExt, AsyncWriteExt},
+    sync::Mutex,
 };
-use tracing::{debug, trace};
+use tracing::{debug, warn};
+
+/// Seconds before its expiry that a value already counts as expired, so a
+/// token isn't used just as it runs out.
+pub const EXPIRY_MARGIN_SECS: u64 = 60;
+
+/// Held while changing a cache file, so bots in one process don't undo each
+/// other's changes.
+static WRITE_LOCK: Mutex<()> = Mutex::const_new(());
+
+/// Copies of cache files that didn't parse kept at most: `<file>.bad`, then
+/// `<file>.bad.1` and so on.
+const MAX_BAD_COPIES: usize = 5;
+
+fn with_suffix(file: &Path, suffix: &str) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+/// A temp file name next to `file` that no other write (in this process or
+/// another) uses.
+fn temp_path(file: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    with_suffix(file, &format!(".tmp{}-{n}", std::process::id()))
+}
 
 #[derive(Debug, Error)]
 pub enum CacheError {
@@ -58,6 +86,7 @@ impl<T> ExpiringValue<T> {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_secs()
+                + EXPIRY_MARGIN_SECS
     }
 
     /// Return the data if it's not expired, otherwise return `None`
@@ -93,9 +122,43 @@ async fn get_entire_cache(cache_file: &Path) -> Result<Vec<CachedAccount>, Cache
     }
     Ok(cache)
 }
-async fn set_entire_cache(cache_file: &Path, cache: Vec<CachedAccount>) -> Result<(), CacheError> {
-    trace!("saving cache: {:?}", cache);
+/// The cache for changing it: a file that doesn't parse is copied to the
+/// first free one of `<file>.bad`, `<file>.bad.1`, ... (at most
+/// [`MAX_BAD_COPIES`]) and counts as empty.
+async fn get_cache_for_write(cache_file: &Path) -> Result<Vec<CachedAccount>, CacheError> {
+    match get_entire_cache(cache_file).await {
+        Err(CacheError::Parse(e)) => {
+            let free = (0..MAX_BAD_COPIES)
+                .map(|i| match i {
+                    0 => with_suffix(cache_file, ".bad"),
+                    i => with_suffix(cache_file, &format!(".bad.{i}")),
+                })
+                .find(|bad| !bad.exists());
+            if let Some(bad) = free {
+                fs::copy(cache_file, &bad)
+                    .await
+                    .map_err(CacheError::Write)?;
+                warn!(
+                    "Cache file {} doesn't parse ({e}), kept a copy at {} and starting a new one",
+                    cache_file.display(),
+                    bad.display()
+                );
+            } else {
+                warn!(
+                    "Cache file {} doesn't parse ({e}), starting a new one \
+                    ({MAX_BAD_COPIES} bad copies kept already)",
+                    cache_file.display()
+                );
+            }
+            Ok(Vec::new())
+        }
+        r => r,
+    }
+}
 
+/// Writes the cache to a new file next to it (only the owner may read it)
+/// and renames that over it, so a crash never leaves it half written.
+async fn set_entire_cache(cache_file: &Path, cache: Vec<CachedAccount>) -> Result<(), CacheError> {
     if !cache_file.exists() {
         let cache_file_parent = cache_file
             .parent()
@@ -108,21 +171,50 @@ async fn set_entire_cache(cache_file: &Path, cache: Vec<CachedAccount>) -> Resul
             .await
             .map_err(CacheError::MkDir)?;
     }
-    let mut cache_file = File::create(cache_file).await.map_err(CacheError::Write)?;
     let cache = serde_json::to_string_pretty(&cache).map_err(CacheError::Parse)?;
-    cache_file
-        .write_all(cache.as_bytes())
-        .await
-        .map_err(CacheError::Write)?;
 
-    Ok(())
+    let tmp = &temp_path(cache_file);
+    // a leftover would keep its old mode
+    let _ = fs::remove_file(tmp).await;
+    let result = async {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut file = opts.open(tmp).await?;
+        file.write_all(cache.as_bytes()).await?;
+        file.sync_all().await?;
+        drop(file);
+        fs::rename(tmp, cache_file).await?;
+        // make the rename itself last
+        #[cfg(unix)]
+        if let Some(parent) = cache_file.parent()
+            && let Ok(dir) = File::open(if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            })
+            .await
+        {
+            let _ = dir.sync_all().await;
+        }
+        Ok(())
+    }
+    .await;
+    if result.is_err() {
+        let _ = fs::remove_file(tmp).await;
+    }
+    result.map_err(CacheError::Write)
 }
 
 /// Gets cached data for the given cache key.
 ///
 /// As a convention, the cache key is usually the email of the account.
 pub async fn get_account_in_cache(cache_file: &Path, cache_key: &str) -> Option<CachedAccount> {
-    let cache = get_entire_cache(cache_file).await.unwrap_or_default();
+    let cache = get_entire_cache(cache_file).await.unwrap_or_else(|e| {
+        warn!("{e} ({})", cache_file.display());
+        Vec::new()
+    });
     cache
         .into_iter()
         .find(|account| account.cache_key == cache_key)
@@ -133,14 +225,16 @@ pub async fn set_account_in_cache(
     cache_key: &str,
     account: CachedAccount,
 ) -> Result<(), CacheError> {
-    let mut cache = get_entire_cache(cache_file).await.unwrap_or_default();
+    let _lock = WRITE_LOCK.lock().await;
+    let mut cache = get_cache_for_write(cache_file).await?;
     cache.retain(|account| account.cache_key != cache_key);
     cache.push(account);
     set_entire_cache(cache_file, cache).await
 }
 
 pub async fn remove_account_in_cache(cache_file: &Path, cache_key: &str) -> Result<(), CacheError> {
-    let mut cache = get_entire_cache(cache_file).await.unwrap_or_default();
+    let _lock = WRITE_LOCK.lock().await;
+    let mut cache = get_cache_for_write(cache_file).await?;
     cache.retain(|account| account.cache_key != cache_key);
     set_entire_cache(cache_file, cache).await
 }
@@ -180,5 +274,137 @@ mod tests {
             "skins": [], "capes": []}}]"#;
         let v: Vec<CachedAccount> = serde_json::from_str(text).unwrap();
         assert!(v[0].client_id.is_none());
+    }
+
+    fn now() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    #[test]
+    fn expires_a_minute_early() {
+        let at = |expires_at| ExpiringValue {
+            expires_at,
+            data: (),
+        };
+        assert!(at(now() + 30).is_expired());
+        assert!(at(now() + 30).get().is_none());
+        assert!(!at(now() + 120).is_expired());
+    }
+
+    fn account(key: &str) -> CachedAccount {
+        let text = format!(
+            r#"{{"cache_key": "{key}", "msa": {{"expires_at": 1, "data": {{"token_type": "b",
+            "expires_in": 0, "scope": "s", "access_token": "", "refresh_token": "r",
+            "user_id": ""}}}}, "xbl": {{"expires_at": 1, "data": {{"token": "", "user_hash": ""}}}},
+          "mca": {{"expires_at": 1, "data": {{"username": "", "roles": [], "access_token": "",
+            "token_type": "", "expires_in": 0}}}},
+          "profile": {{"id": "00000000-0000-0000-0000-000000000000", "name": "n",
+            "skins": [], "capes": []}}}}"#
+        );
+        serde_json::from_str(&text).unwrap()
+    }
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("azalea-auth-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[tokio::test]
+    async fn write_is_atomic_and_private() {
+        let dir = temp_dir("write");
+        let file = dir.join("sub").join("cache.json");
+        set_account_in_cache(&file, "a", account("a"))
+            .await
+            .unwrap();
+        set_account_in_cache(&file, "b", account("b"))
+            .await
+            .unwrap();
+        assert_eq!(get_entire_cache(&file).await.unwrap().len(), 2);
+        assert!(get_account_in_cache(&file, "b").await.is_some());
+        // no temp file left behind
+        let names: Vec<_> = std::fs::read_dir(file.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["cache.json"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        remove_account_in_cache(&file, "a").await.unwrap();
+        assert_eq!(get_entire_cache(&file).await.unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bad_cache_is_kept_once() {
+        let dir = temp_dir("bad");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("cache.json");
+        let bad = dir.join("cache.json.bad");
+        std::fs::write(&file, "{ not json").unwrap();
+        assert!(get_account_in_cache(&file, "a").await.is_none());
+        set_account_in_cache(&file, "a", account("a"))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&bad).unwrap(), "{ not json");
+        assert_eq!(get_entire_cache(&file).await.unwrap().len(), 1);
+        // a second bad file goes to the next copy, the first is kept
+        std::fs::write(&file, "second").unwrap();
+        set_account_in_cache(&file, "a", account("a"))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&bad).unwrap(), "{ not json");
+        let bad1 = dir.join("cache.json.bad.1");
+        assert_eq!(std::fs::read_to_string(&bad1).unwrap(), "second");
+        // at most MAX_BAD_COPIES
+        for i in 0..MAX_BAD_COPIES + 2 {
+            std::fs::write(&file, format!("bad {i}")).unwrap();
+            set_account_in_cache(&file, "a", account("a"))
+                .await
+                .unwrap();
+        }
+        let copies = std::fs::read_dir(&dir).unwrap().count() - 1;
+        assert_eq!(copies, MAX_BAD_COPIES);
+        assert_eq!(get_entire_cache(&file).await.unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn temp_names_are_unique() {
+        let file = Path::new("/x/cache.json");
+        let a = temp_path(file);
+        let b = temp_path(file);
+        assert_ne!(a, b);
+        assert_eq!(a.parent(), file.parent());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_writes_keep_every_account() {
+        let dir = temp_dir("concurrent");
+        let file = dir.join("cache.json");
+        let tasks: Vec<_> = (0..16)
+            .map(|i| {
+                let file = file.clone();
+                tokio::spawn(async move {
+                    let key = format!("bot{i}");
+                    set_account_in_cache(&file, &key, account(&key)).await
+                })
+            })
+            .collect();
+        for t in tasks {
+            t.await.unwrap().unwrap();
+        }
+        let cache = get_entire_cache(&file).await.unwrap();
+        assert_eq!(cache.len(), 16);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

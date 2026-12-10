@@ -2,7 +2,6 @@ use chrono::{DateTime, Utc};
 pub use rsa::RsaPrivateKey;
 use serde::Deserialize;
 use thiserror::Error;
-use tracing::trace;
 
 #[derive(Debug, Error)]
 pub enum FetchCertificatesError {
@@ -45,7 +44,6 @@ pub async fn fetch_certificates_at(
         .error_for_status()?
         .json::<CertificatesResponse>()
         .await?;
-    trace!("{:?}", res);
 
     crate::steps::decode_certificates(res).map_err(FetchCertificatesError::Decode)
 }

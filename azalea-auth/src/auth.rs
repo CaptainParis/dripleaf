@@ -37,6 +37,9 @@ pub struct AuthOpts<'a> {
     pub client_id: Option<&'a str>,
     /// An override for the OAuth2 scope to authenticate with.
     pub scope: Option<&'a str>,
+    /// Get a new Minecraft token even if the cached one hasn't expired (for
+    /// when a server rejected it). The cached Microsoft token is still used.
+    pub force_refresh: bool,
 }
 
 #[derive(Debug, Error)]
@@ -81,6 +84,7 @@ pub async fn auth(cache_key: &str, opts: AuthOpts<'_>) -> Result<AuthResult, Aut
     };
 
     if let Some(account) = &cached_account
+        && !opts.force_refresh
         && !account.mca.is_expired()
     {
         // the minecraft auth data is cached and not expired, so we can just
@@ -97,7 +101,7 @@ pub async fn auth(cache_key: &str, opts: AuthOpts<'_>) -> Result<AuthResult, Aut
         let scope = opts.scope.unwrap_or(SCOPE);
 
         let client = reqwest::Client::new();
-        let (mut msa, mut client_id) = if let Some(account) = cached_account {
+        let (mut msa, mut client_id, rest) = if let Some(account) = cached_account {
             // a cache without the field predates it: it was made with the
             // caller's own client ID, or Switch when that's the launcher one
             // (which old caches never used)
@@ -106,12 +110,16 @@ pub async fn auth(cache_key: &str, opts: AuthOpts<'_>) -> Result<AuthResult, Aut
                 _ => CLIENT_ID,
             };
             let id = account.client_id.unwrap_or_else(|| old.to_owned());
-            (account.msa, id)
+            (
+                account.msa,
+                id,
+                Some((account.xbl, account.mca, account.profile)),
+            )
         } else {
             let msa =
                 interactive_get_ms_auth_token(&client, cache_key, Some(fresh_id), Some(scope))
                     .await?;
-            (msa, fresh_id.to_owned())
+            (msa, fresh_id.to_owned(), None)
         };
         if msa.is_expired() {
             trace!("refreshing Microsoft auth token");
@@ -123,9 +131,32 @@ pub async fn auth(cache_key: &str, opts: AuthOpts<'_>) -> Result<AuthResult, Aut
             )
             .await
             {
-                Ok(new_msa) => msa = new_msa,
-                Err(e) => {
-                    // can't refresh, ask the user to auth again
+                Ok(new_msa) => {
+                    msa = new_msa;
+                    // keep the new refresh token now, even if a later step
+                    // fails (the old one may not work any more)
+                    if let (Some(cache_file), Some((xbl, mca, profile))) = (&opts.cache_file, rest)
+                    {
+                        let mut mca = mca;
+                        mca.expires_at = 0;
+                        let account = CachedAccount {
+                            cache_key: cache_key.to_owned(),
+                            client_id: Some(client_id.clone()),
+                            msa: msa.clone(),
+                            xbl,
+                            mca,
+                            profile,
+                        };
+                        if let Err(e) =
+                            cache::set_account_in_cache(cache_file, cache_key, account).await
+                        {
+                            error!("{}", e);
+                        }
+                    }
+                }
+                Err(e) if e.needs_new_sign_in() => {
+                    // Microsoft turned the refresh down for good, ask the
+                    // user to auth again
                     error!("Error refreshing Microsoft auth token: {}", e);
                     msa = interactive_get_ms_auth_token(
                         &client,
@@ -136,11 +167,14 @@ pub async fn auth(cache_key: &str, opts: AuthOpts<'_>) -> Result<AuthResult, Aut
                     .await?;
                     client_id = fresh_id.to_owned();
                 }
+                // anything else (network, server trouble, rate limits) may
+                // pass: let the caller try again later rather than ask for a
+                // sign-in nobody may see
+                Err(e) => return Err(e.into()),
             }
         }
 
         let msa_token = &msa.data.access_token;
-        trace!("Got access token: {msa_token}");
 
         let res = if client_id == crate::sisu::JAVA_CLIENT_ID {
             get_minecraft_token_launcher(&client, msa_token, &client_id).await?
@@ -198,23 +232,12 @@ pub async fn get_minecraft_token(
 ) -> Result<MinecraftTokenResponse, AuthError> {
     let xbl_auth = auth_with_xbox_live(client, msa).await?;
 
-    let xsts_token = obtain_xsts_for_minecraft(
-        client,
-        &xbl_auth
-            .get()
-            .expect("Xbox Live auth token shouldn't have expired yet")
-            .token,
-    )
-    .await?;
+    let xsts_token = obtain_xsts_for_minecraft(client, &xbl_auth.data.token).await?;
 
     // Minecraft auth
     let mca = auth_with_minecraft(client, &xbl_auth.data.user_hash, &xsts_token).await?;
 
-    let minecraft_access_token: String = mca
-        .get()
-        .expect("Minecraft auth shouldn't have expired yet")
-        .access_token
-        .to_string();
+    let minecraft_access_token: String = mca.data.access_token.clone();
 
     Ok(MinecraftTokenResponse {
         mca,
@@ -290,13 +313,13 @@ pub struct XboxLiveAuthResponse {
 }
 
 /// Just the important data
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct XboxLiveAuth {
     pub token: String,
     pub user_hash: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MinecraftAuthResponse {
     pub username: String,
     pub roles: Vec<String>,
@@ -337,7 +360,57 @@ pub enum GetMicrosoftAuthTokenError {
     Http(#[from] reqwest::Error),
     #[error("Authentication timed out")]
     Timeout,
+    #[error("The sign-in was declined")]
+    Denied,
+    #[error("The sign-in code expired before it was used")]
+    Expired,
+    #[error("Microsoft refused the sign-in: {0}")]
+    Rejected(String),
 }
+
+/// What a device-code poll answer means.
+#[derive(Debug)]
+enum PollReply {
+    Token(AccessTokenResponse),
+    /// Not signed in yet: keep waiting.
+    Pending,
+    /// Polling too fast: wait 5 s longer between polls.
+    SlowDown,
+    Denied,
+    Expired,
+    /// An OAuth error that won't go away.
+    Rejected(String),
+    /// Not an OAuth answer (e.g. a server error page): try again.
+    Unknown(String),
+}
+
+/// The OAuth `error` code in an error answer, if it is one.
+fn oauth_error(body: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct OAuthError {
+        error: String,
+    }
+    serde_json::from_str::<OAuthError>(body)
+        .ok()
+        .map(|e| e.error)
+}
+
+fn classify_poll_reply(success: bool, body: &str) -> PollReply {
+    if success && let Ok(token) = serde_json::from_str::<AccessTokenResponse>(body) {
+        return PollReply::Token(token);
+    }
+    match oauth_error(body).as_deref() {
+        Some("authorization_pending") => PollReply::Pending,
+        Some("slow_down") => PollReply::SlowDown,
+        Some("access_denied" | "authorization_declined") => PollReply::Denied,
+        Some("expired_token" | "bad_verification_code") => PollReply::Expired,
+        Some(_) => PollReply::Rejected(crate::sisu::snippet(body)),
+        None => PollReply::Unknown(crate::sisu::snippet(body)),
+    }
+}
+
+/// Network errors in a row that end a device-code sign-in.
+const MAX_POLL_ERRORS: u32 = 5;
 
 /// Get the Microsoft link code that's shown to the user for logging into
 /// Microsoft.
@@ -406,35 +479,67 @@ pub async fn get_ms_auth_token(
     };
 
     let login_expires_at = Instant::now() + Duration::from_secs(res.expires_in);
+    let mut interval = res.interval;
+    let mut errors = 0;
 
     while Instant::now() < login_expires_at {
-        sleep(Duration::from_secs(res.interval)).await;
+        sleep(Duration::from_secs(interval)).await;
 
         trace!("Polling to check if user has logged in...");
-        let res = client
-            .post(format!(
-                "https://login.live.com/oauth20_token.srf?client_id={client_id}"
-            ))
-            .form(&[
-                ("client_id", client_id),
-                ("device_code", &res.device_code),
-                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-            ])
-            .send()
-            .await?
-            .json::<AccessTokenResponse>()
-            .await;
-        if let Ok(access_token_response) = res {
-            trace!("access_token_response: {:?}", access_token_response);
-            let expires_at =
-                SystemTime::now() + Duration::from_secs(access_token_response.expires_in);
-            return Ok(ExpiringValue {
-                data: access_token_response,
-                expires_at: expires_at
-                    .duration_since(UNIX_EPOCH)
-                    .expect("Time went backwards")
-                    .as_secs(),
-            });
+        let reply = async {
+            let reply = client
+                .post(format!(
+                    "https://login.live.com/oauth20_token.srf?client_id={client_id}"
+                ))
+                .form(&[
+                    ("client_id", client_id),
+                    ("device_code", &res.device_code),
+                    ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                ])
+                .send()
+                .await?;
+            let success = reply.status().is_success();
+            Ok::<_, reqwest::Error>((success, reply.text().await?))
+        }
+        .await;
+        let reply = match reply {
+            Ok((success, body)) => classify_poll_reply(success, &body),
+            Err(e) => {
+                errors += 1;
+                if errors >= MAX_POLL_ERRORS {
+                    return Err(e.into());
+                }
+                error!("Error checking the sign-in (trying again): {e}");
+                continue;
+            }
+        };
+        match reply {
+            PollReply::Token(access_token_response) => {
+                let expires_at =
+                    SystemTime::now() + Duration::from_secs(access_token_response.expires_in);
+                return Ok(ExpiringValue {
+                    data: access_token_response,
+                    expires_at: expires_at
+                        .duration_since(UNIX_EPOCH)
+                        .expect("Time went backwards")
+                        .as_secs(),
+                });
+            }
+            PollReply::Pending => errors = 0,
+            PollReply::SlowDown => {
+                errors = 0;
+                interval += 5;
+            }
+            PollReply::Denied => return Err(GetMicrosoftAuthTokenError::Denied),
+            PollReply::Expired => return Err(GetMicrosoftAuthTokenError::Expired),
+            PollReply::Rejected(body) => return Err(GetMicrosoftAuthTokenError::Rejected(body)),
+            PollReply::Unknown(body) => {
+                errors += 1;
+                if errors >= MAX_POLL_ERRORS {
+                    return Err(GetMicrosoftAuthTokenError::Rejected(body));
+                }
+                error!("Unexpected answer checking the sign-in (trying again): {body}");
+            }
         }
     }
 
@@ -452,7 +557,6 @@ pub async fn interactive_get_ms_auth_token(
     scope: Option<&str>,
 ) -> Result<ExpiringValue<AccessTokenResponse>, GetMicrosoftAuthTokenError> {
     let res = get_ms_link_code(client, client_id, scope).await?;
-    trace!("Device code response: {:?}", res);
     let verification_uri = &res.verification_uri;
     let user_code = &res.user_code;
     println!(
@@ -468,6 +572,27 @@ pub enum RefreshMicrosoftAuthTokenError {
     Http(#[from] reqwest::Error),
     #[error("Error parsing JSON: {0}")]
     Json(#[from] serde_json::Error),
+    /// Microsoft answered with an OAuth error.
+    #[error("Microsoft answered HTTP {status} ({error}): {body}")]
+    OAuth {
+        status: u16,
+        error: String,
+        body: String,
+    },
+}
+
+impl RefreshMicrosoftAuthTokenError {
+    /// Whether Microsoft turned the refresh down for good (a 400 OAuth error:
+    /// the token expired or was revoked, or the client or scope is wrong), so
+    /// only a new sign-in helps. Other errors (network, 5xx, 429, a 400
+    /// `temporarily_unavailable` or `slow_down`) may pass.
+    pub fn needs_new_sign_in(&self) -> bool {
+        matches!(
+            self,
+            Self::OAuth { status: 400, error, .. }
+                if error != "temporarily_unavailable" && error != "slow_down"
+        )
+    }
 }
 
 pub async fn refresh_ms_auth_token(
@@ -479,7 +604,7 @@ pub async fn refresh_ms_auth_token(
     let client_id = client_id.unwrap_or(CLIENT_ID);
     let scope = scope.unwrap_or(SCOPE);
 
-    let access_token_response_text = client
+    let res = client
         .post("https://login.live.com/oauth20_token.srf")
         .form(&[
             ("scope", scope),
@@ -488,9 +613,18 @@ pub async fn refresh_ms_auth_token(
             ("refresh_token", refresh_token),
         ])
         .send()
-        .await?
-        .text()
         .await?;
+    let status = res.status();
+    let access_token_response_text = res.text().await?;
+    if !status.is_success()
+        && let Some(error) = oauth_error(&access_token_response_text)
+    {
+        return Err(RefreshMicrosoftAuthTokenError::OAuth {
+            status: status.as_u16(),
+            error,
+            body: crate::sisu::snippet(&access_token_response_text),
+        });
+    }
     let access_token_response: AccessTokenResponse =
         serde_json::from_str(&access_token_response_text)?;
 
@@ -528,7 +662,6 @@ async fn auth_with_xbox_live(
         "TokenType": "JWT"
     });
     let payload = auth_json.to_string();
-    trace!("auth_json: {:#?}", auth_json);
     let res = client
         .post("https://user.auth.xboxlive.com/user/authenticate")
         .header("Content-Type", "application/json")
@@ -541,7 +674,6 @@ async fn auth_with_xbox_live(
         .await?
         .json::<XboxLiveAuthResponse>()
         .await?;
-    trace!("Xbox Live auth response: {:?}", res);
 
     // not_after looks like 2020-12-21T19:52:08.4463796Z
     let expires_at = DateTime::parse_from_rfc3339(&res.not_after)
@@ -582,7 +714,6 @@ async fn obtain_xsts_for_minecraft(
         .await?
         .json::<XboxLiveAuthResponse>()
         .await?;
-    trace!("Xbox Live auth response (for XSTS): {:?}", res);
 
     Ok(res.token)
 }
@@ -703,4 +834,87 @@ pub async fn get_profile(
     trace!("{:?}", res);
 
     Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn oauth(status: u16, error: &str) -> RefreshMicrosoftAuthTokenError {
+        RefreshMicrosoftAuthTokenError::OAuth {
+            status,
+            error: error.to_owned(),
+            body: String::new(),
+        }
+    }
+
+    #[test]
+    fn only_a_rejected_refresh_token_asks_to_sign_in() {
+        for e in [
+            "invalid_grant",
+            "interaction_required",
+            "invalid_client",
+            "unauthorized_client",
+            "invalid_scope",
+            "consent_required",
+            "invalid_request",
+        ] {
+            assert!(oauth(400, e).needs_new_sign_in(), "{e}");
+        }
+        assert!(!oauth(400, "temporarily_unavailable").needs_new_sign_in());
+        assert!(!oauth(400, "slow_down").needs_new_sign_in());
+        assert!(!oauth(429, "invalid_grant").needs_new_sign_in());
+        assert!(!oauth(500, "invalid_grant").needs_new_sign_in());
+        assert!(!oauth(503, "temporarily_unavailable").needs_new_sign_in());
+        let json = serde_json::from_str::<AccessTokenResponse>("<html>").unwrap_err();
+        assert!(!RefreshMicrosoftAuthTokenError::Json(json).needs_new_sign_in());
+    }
+
+    #[test]
+    fn oauth_error_reads_the_code() {
+        let body = r#"{"error":"invalid_grant","error_description":"The token has expired."}"#;
+        assert_eq!(oauth_error(body).as_deref(), Some("invalid_grant"));
+        assert_eq!(oauth_error("<html>502</html>"), None);
+        assert_eq!(oauth_error(r#"{"access_token":"x"}"#), None);
+    }
+
+    #[test]
+    fn poll_replies() {
+        let err = |e: &str| format!(r#"{{"error":"{e}","error_description":"d"}}"#);
+        let token = r#"{"token_type":"bearer","expires_in":3600,"scope":"s",
+            "access_token":"a","refresh_token":"r","user_id":"u"}"#;
+        assert!(matches!(
+            classify_poll_reply(true, token),
+            PollReply::Token(_)
+        ));
+        assert!(matches!(
+            classify_poll_reply(false, &err("authorization_pending")),
+            PollReply::Pending
+        ));
+        assert!(matches!(
+            classify_poll_reply(false, &err("slow_down")),
+            PollReply::SlowDown
+        ));
+        assert!(matches!(
+            classify_poll_reply(false, &err("access_denied")),
+            PollReply::Denied
+        ));
+        assert!(matches!(
+            classify_poll_reply(false, &err("expired_token")),
+            PollReply::Expired
+        ));
+        assert!(matches!(
+            classify_poll_reply(false, &err("invalid_client")),
+            PollReply::Rejected(_)
+        ));
+        assert!(matches!(
+            classify_poll_reply(false, "<html>502</html>"),
+            PollReply::Unknown(_)
+        ));
+        // a token-shaped body on an error status isn't taken
+        assert!(matches!(
+            classify_poll_reply(false, token),
+            PollReply::Unknown(_)
+        ));
+    }
 }

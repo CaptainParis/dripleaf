@@ -319,7 +319,8 @@ fn unix_now() -> u64 {
 
 /// The account from the config: offline, or Microsoft with the token cache
 /// in `auth_cache` (asking to log in on a web page if it has no token).
-async fn account(cfg: &Config) -> eyre::Result<Account> {
+/// `force` gets a new Minecraft token even if the cached one is still valid.
+async fn account(cfg: &Config, force: bool) -> eyre::Result<Account> {
     Ok(match cfg.auth {
         AuthMode::Offline => Account::offline(&cfg.account),
         AuthMode::Microsoft => {
@@ -328,6 +329,7 @@ async fn account(cfg: &Config) -> eyre::Result<Account> {
             let opts = azalea::account::microsoft::MicrosoftAccountOpts {
                 cache_file: Some(cfg.auth_cache.clone()),
                 client_id: Some(azalea::auth::sisu::JAVA_CLIENT_ID.to_owned()),
+                force_refresh: force,
                 ..Default::default()
             };
             Account::microsoft_with_opts(&cfg.account, opts).await?
@@ -358,7 +360,7 @@ async fn main() -> AppExit {
         println!("config ok");
         std::process::exit(0);
     }
-    let account = account(&cfg).await.unwrap_or_else(|e| {
+    let account = account(&cfg, flag("--login")).await.unwrap_or_else(|e| {
         eprintln!("can't log in as {}: {e}", cfg.account);
         std::process::exit(1);
     });

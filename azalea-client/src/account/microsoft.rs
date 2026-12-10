@@ -36,6 +36,8 @@ pub struct MicrosoftAccountOpts {
     pub client_id: Option<String>,
     /// An override for the OAuth2 scope to authenticate with.
     pub scope: Option<String>,
+    /// Get a new Minecraft token even if the cached one hasn't expired.
+    pub force_refresh: bool,
 }
 
 impl MicrosoftAccountOpts {
@@ -50,6 +52,7 @@ impl MicrosoftAccountOpts {
             cache_file,
             client_id: self.client_id.as_deref(),
             scope: self.scope.as_deref(),
+            force_refresh: self.force_refresh,
         }
     }
 }
@@ -60,6 +63,7 @@ fn default_account_opts(client_id: Option<&str>, scope: Option<&str>) -> Microso
         cache_file: Some(default_cache_file()),
         client_id: client_id.map(str::to_owned),
         scope: scope.map(str::to_owned),
+        force_refresh: false,
     }
 }
 
@@ -119,8 +123,12 @@ impl AccountTrait for MicrosoftAccount {
     }
     fn refresh(&self) -> BoxFuture<'_, Result<(), azalea_auth::AuthError>> {
         Box::pin(async {
-            let new_account =
-                MicrosoftAccount::new(&self.cache_key, self.auth_opts.clone()).await?;
+            // the server turned the token down, so the cached one won't do
+            let auth_opts = MicrosoftAccountOpts {
+                force_refresh: true,
+                ..self.auth_opts.clone()
+            };
+            let new_account = MicrosoftAccount::new(&self.cache_key, auth_opts).await?;
             let new_access_token = new_account.access_token().unwrap();
             *self.access_token.lock() = new_access_token;
             Ok(())
