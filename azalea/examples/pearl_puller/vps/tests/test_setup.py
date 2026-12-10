@@ -319,6 +319,27 @@ class SetupTest(unittest.TestCase):
         self.assertEqual(out.count("disable --now zenith@a.service"), 1, out)
         self.assertNotIn("zenith@.service", out)
 
+    def test_pearl_plus_bots_asked_once_more_for_plain_public_lines(self):
+        bot = self.opt("bots/b")
+        os.makedirs(bot, exist_ok=True)
+        path = os.path.join(bot, "config.json")
+        with open(path, "w") as f:
+            json.dump({"whitelist": [], "chat": {"public_commands": True,
+                                                 "commands": {"pull": ["load"]}}}, f)
+        ctx = self.ctx()
+        ctx.state["zenith"]["/root/zenith"] = {"pearl_plus_asked": True}
+        z = {"folder": "/root/zenith", "pearl_plus": []}
+        with mock.patch.object(setup, "ask_yes", lambda *a, **k: True), \
+                mock.patch.object(setup, "own", lambda *a: None), \
+                contextlib.redirect_stdout(io.StringIO()):
+            setup.offer_pearl_plus(ctx, z, "b")
+        with open(path) as f:
+            chat = json.load(f)["chat"]
+        self.assertTrue(chat["public_system_chat"])
+        self.assertEqual(ctx.state["zenith"]["/root/zenith"]["pearl_plus_asked"], 2)
+        with mock.patch.object(setup, "ask_yes", lambda *a, **k: self.fail("asked twice")):
+            setup.offer_pearl_plus(ctx, z, "b")
+
     def test_cron_line_turned_off_not_its_commented_copy(self):
         tab = os.path.join(self.root, "etc/crontab")
         os.makedirs(os.path.dirname(tab), exist_ok=True)

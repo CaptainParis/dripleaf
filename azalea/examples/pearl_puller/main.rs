@@ -971,11 +971,21 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
         return;
     };
     // in public chat only what the server sends as a player's own chat (with
-    // their UUID) counts: system and plugin messages can show any name
-    if public && !matches!(chat, ChatPacket::Player(_)) {
+    // their UUID) counts: system and plugin messages can show any name.
+    // Unless public_system_chat is on (2b2t, like Pearl+): then a plain
+    // "<Name> text" line counts, the name looked up in the tab list
+    let system_public = public && !matches!(chat, ChatPacket::Player(_));
+    if system_public
+        && state.cfg.chat.system_sender(&chat.message().to_string()) != Some(name.as_str())
+    {
         log_ignored(
             &name,
-            "the server sent it as a system message, not as the player's own chat",
+            if state.cfg.chat.public_system_chat {
+                "a system message that isn't a plain \"<Name> text\" line"
+            } else {
+                "the server sent it as a system message, not as the player's own chat \
+                 (chat.public_system_chat lets plain <Name> lines count)"
+            },
         );
         return;
     }
@@ -993,7 +1003,7 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
     if uuid == bot.uuid() {
         return;
     }
-    if public && chat.sender_uuid() != Some(uuid) {
+    if public && !system_public && chat.sender_uuid() != Some(uuid) {
         log_ignored(&name, "the message's sender doesn't match the name");
         return;
     }

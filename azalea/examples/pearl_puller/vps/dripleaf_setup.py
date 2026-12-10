@@ -1225,7 +1225,9 @@ def chat_config(public):
     that had Pearl+) commands in public chat too, answered where asked."""
     if public:
         # Pearl+'s word (and pull), so "home" or "tp" said in a chat never pulls
-        return {"public_commands": True, "reply_to": "same", "notify_to": "same",
+        # 2b2t sends public chat as plain "<Name> text" lines; Pearl+ took them
+        return {"public_commands": True, "public_system_chat": True,
+                "reply_to": "same", "notify_to": "same",
                 "commands": {"pull": ["load", "pull"], "label": ["label"], "forget": ["forget"]}}
     return {"public_commands": False, "reply_to": "whisper", "notify_to": "whisper"}
 
@@ -2561,10 +2563,11 @@ def offer_attach(ctx, z, bot):
 def offer_pearl_plus(ctx, z, bot):
     """Once per moved bot that had Pearl+: let its players use the bot
     (moves before this was offered let only ZenithProxy's whitelist in, by
-    whisper only, so Pearl+ players got no answer)."""
+    whisper only, so Pearl+ players got no answer). Asked again once for
+    bots set before plain public lines (2b2t) were taken."""
     rec = ctx.state["zenith"].setdefault(z["folder"], {})
     plus = z.get("pearl_plus")
-    if rec.get("pearl_plus_asked") or plus is None:
+    if rec.get("pearl_plus_asked") == 2 or plus is None:
         return
     path = os.path.join(ctx.bot_dir(bot), "config.json")
     cfg = load_json(path)
@@ -2573,14 +2576,26 @@ def offer_pearl_plus(ctx, z, bot):
     chat = cfg.get("chat") if isinstance(cfg.get("chat"), dict) else {}
     wl = cfg.get("whitelist") if isinstance(cfg.get("whitelist"), list) else []
     missing = [u for u in plus if wl and u not in {str(w).lower() for w in wl}]
-    if chat.get("public_commands") and not missing and "commands" in chat:
-        rec["pearl_plus_asked"] = True
+    if chat.get("public_commands") and chat.get("public_system_chat") and not missing \
+            and "commands" in chat:
+        rec["pearl_plus_asked"] = 2
         ctx.save_state()
         return
-    if ask_yes(ctx, "Let the Pearl+ players of %s use it (%d player%s, 'load <name>' in "
+    again = rec.get("pearl_plus_asked") is True and chat.get("public_commands")
+    if again:
+        question = ("Also take %s's public chat when the server sends it as plain <Name> "
+                    "lines (2b2t does; Pearl+ did)?" % bot)
+    else:
+        question = ("Let the Pearl+ players of %s use it (%d player%s, 'load <name>' in "
                     "public chat or whispers, like Pearl+)?" % (
-                        bot, len(plus), "" if len(plus) == 1 else "s")):
-        chat.update(chat_config(True))
+                        bot, len(plus), "" if len(plus) == 1 else "s"))
+    if ask_yes(ctx, question):
+        if again:
+            # keep the admin's own chat settings
+            chat["public_system_chat"] = True
+            chat.setdefault("commands", chat_config(True)["commands"])
+        else:
+            chat.update(chat_config(True))
         cfg["chat"] = chat
         if wl:
             cfg["whitelist"] = wl + missing
@@ -2589,7 +2604,7 @@ def offer_pearl_plus(ctx, z, bot):
             own(ctx, path)
         good("Pearl+ players set for %s; used after its next restart (r in sudo dripleaf; "
              "a bot in the server's queue goes to the back)." % bot)
-    rec["pearl_plus_asked"] = True
+    rec["pearl_plus_asked"] = 2
     ctx.save_state()
 
 

@@ -17,6 +17,14 @@ pub struct ChatConfig {
     /// only chat the server signs with the sender's UUID counts there, never
     /// system or plugin messages, so a nickname can't pass for a player.
     pub public_commands: bool,
+    /// Also take public commands the server sends as plain `<Name> text`
+    /// lines instead of signed player chat (2b2t does), the way ZenithProxy's
+    /// Pearl+ plugin does: the name is looked up in the tab list. Off by
+    /// default. Weaker than signed chat: a server or plugin message, a
+    /// nickname (`/nick`) or a chat bridge showing `<Name>` passes as that
+    /// player, who can still only load their own pearls. Turn it on only
+    /// where public chat isn't signed and names can't be changed (2b2t).
+    pub public_system_chat: bool,
     /// What a public command must start with (e.g. `!` for `!load base`).
     /// Whispers never need it.
     pub prefix: String,
@@ -61,6 +69,7 @@ impl Default for ChatConfig {
     fn default() -> Self {
         Self {
             public_commands: false,
+            public_system_chat: false,
             prefix: String::new(),
             reply_to: Target::Same,
             notify_to: Target::Same,
@@ -198,6 +207,19 @@ impl ChatConfig {
         content.trim_start().strip_prefix(self.prefix.as_str())
     }
 
+    /// The sender of a plain public line `<Name> text`, when
+    /// [`Self::public_system_chat`] is on.
+    pub fn system_sender<'a>(&self, text: &'a str) -> Option<&'a str> {
+        if !self.public_system_chat {
+            return None;
+        }
+        let rest = text.strip_prefix('<')?;
+        let (name, after) = rest.split_once("> ")?;
+        let ok = (1..=16).contains(&name.len())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        (ok && !after.is_empty()).then_some(name)
+    }
+
     fn tag(&self) -> String {
         let a = &self.anti_spam;
         let chars: Vec<char> = a.chars.chars().collect();
@@ -287,6 +309,19 @@ mod tests {
         assert_eq!(c.messages.pulled, "pulled");
         assert!(serde_json::from_str::<ChatConfig>(r#"{"reply_to": "loud"}"#).is_err());
         assert!(serde_json::from_str::<ChatConfig>(r#"{"messages": {"savd": ""}}"#).is_err());
+    }
+
+    #[test]
+    fn plain_public_lines_only_with_the_switch() {
+        let mut c = ChatConfig::default();
+        assert_eq!(c.system_sender("<Bob> load base"), None, "off by default");
+        c.public_system_chat = true;
+        assert_eq!(c.system_sender("<Bob> load base"), Some("Bob"));
+        assert_eq!(c.system_sender("<Bob_2> x"), Some("Bob_2"));
+        for bad in ["Bob: load", "<Bo b> load", "<> load", "<Bob>load", "<Bob> ",
+                    "[Admin] <Bob> load", " <Bob> load", "<ABCDEFGHIJKLMNOPQ> load"] {
+            assert_eq!(c.system_sender(bad), None, "{bad}");
+        }
     }
 
     #[test]

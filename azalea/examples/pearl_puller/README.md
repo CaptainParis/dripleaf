@@ -189,6 +189,14 @@ A JSON file, every field optional:
   plugin-formatted chat that arrives as a system message are ignored, so
   nobody can pass as you. Use it only on servers where display names can't
   be faked.
+- `public_system_chat`: on servers that send public chat as plain
+  `<Name> text` lines instead of signed player chat (2b2t does), also take
+  those, the name looked up in the tab list. This is what ZenithProxy's
+  Pearl+ plugin does. Off by default: a server or plugin message, a
+  nickname or a chat bridge showing `<Name>` passes as that player (who can
+  still only load their own pearls), so use it only where public chat isn't
+  signed and names can't be changed.
+  dripleaf-setup turns it on for bots that had Pearl+.
 - `prefix`: a public command must start with this, e.g. `"!"` for
   `!load base`. Whispers never need it. No spaces.
 - `reply_to`: where answers to commands go. `"same"` (default) answers
@@ -632,8 +640,9 @@ bot's name to change it, or stop with nothing done. Then, per bot:
      `{"format": "discord"}` webhooks;
    - the home: ZenithProxy saves none, so it offers a waypoint called home,
      stash, base or similar, or else where the bot logs in.
-   Every generated config has `chat.public_commands: false` and whispers
-   all answers (`reply_to` and `notify_to` `"whisper"`), the API on
+   Every generated config has `chat.public_commands: false` (bots that had
+   Pearl+: public commands and plain `<Name>` lines on, words `load` and
+   `pull` only, answers where asked) and whispers all answers (`reply_to` and `notify_to` `"whisper"`), the API on
    `127.0.0.1` from port 8095 up with a random `admin_password` (a port
    whose peer port, 100 higher, is free too, for `--hub`). It has no
    `supplies` section: a bot runs fully without a barrel (see
