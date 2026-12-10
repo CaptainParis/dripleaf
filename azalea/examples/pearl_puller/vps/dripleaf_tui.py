@@ -781,7 +781,7 @@ def info_rows(bot, reveal):
          "off (sudo dripleaf-setup --hub)", None),
         ("attach", "%s  (%s)" % (att.get("bind"), ", ".join(att.get("allow") or []) or
                                  "nobody allowed") if att else "off", None),
-        ("home", " ".join(map(str, cfg.get("home") or [])) or "where it logs in", None),
+        ("home", " ".join(map(str, cfg.get("home") or [])) or "its spot by the chambers at the first pull", None),
         ("players", "%d on the whitelist" % len(cfg.get("whitelist") or [])
          if cfg.get("whitelist") else "everyone", None),
         ("chat", "whisper only" if not (cfg.get("chat") or {}).get("public_commands")

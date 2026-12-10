@@ -151,7 +151,12 @@ A JSON file, every field optional:
   only checks the config and the chambers file. If the cached
   login ever stops working, the bot prints the same link in its log and
   waits.
-- `home`: where the bot waits; defaults to where it spawns.
+- `home`: where the bot waits and walks back to after a pull. Without it,
+  home is where the bot stands when it first goes out to pull, once it
+  stands near one of its chambers (not where it spawns: on a server with a
+  queue, like 2b2t, that's the queue). A home more than 100 blocks (in x or
+  z) from that spot and from every chamber is replaced by that spot, with a
+  log line: it would walk off after each pull.
 - `whitelist`: player UUIDs. If not empty, only these players may use the
   bot. Everyone can only ever pull their own chambers. Someone not on it
   gets no answer at all, not even `pearl saved` (the log says so: `... but

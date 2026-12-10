@@ -146,6 +146,9 @@ struct Inner {
     chat_seq: u64,
     /// The server list icon was asked for (once per process).
     icon_requested: bool,
+    /// Home was settled: the config's checked, or this spot taken (see
+    /// `settle_home`).
+    home_checked: bool,
     /// Each player's latest pull, for the API.
     pull_states: HashMap<Uuid, PullState>,
 }
@@ -437,9 +440,6 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
         }
         Event::Spawn => {
             let mut inner = state.inner.lock();
-            if inner.home.is_none() {
-                inner.home = bot.position().ok().map(BlockPos::from);
-            }
             if !inner.icon_requested {
                 inner.icon_requested = true;
                 drop(inner);
@@ -753,6 +753,10 @@ async fn restock(bot: Client, state: State) {
     } else {
         0
     };
+    if let Ok(here) = bot.position() {
+        let dim = bot.world_name().ok().map(|w| w.to_string());
+        settle_home(&mut state.inner.lock(), BlockPos::from(here), dim.as_deref());
+    }
     let trip = async {
         let got = supplies::restock(&bot, &cfg.supplies, want_pearls, cfg.reach, deadline).await;
         match got {
@@ -1525,6 +1529,10 @@ async fn run_job(bot: Client, state: State, job: Job) {
         Some(true) => "standby",
     };
     println!("{kind} for {} at {}", job.player, job.trapdoor);
+    if let Ok(here) = bot.position() {
+        let dim = bot.world_name().ok().map(|w| w.to_string());
+        settle_home(&mut state.inner.lock(), BlockPos::from(here), dim.as_deref());
+    }
     let phase = |p: pull::Phase| state.inner.lock().set_pull(job.uuid, None, p.key());
     let opts = pull::PullOpts {
         reach: state.cfg.reach,
@@ -1652,6 +1660,54 @@ fn finish(
     }
 }
 
+/// How far home may be from the bot's spot, or from a chamber.
+const HOME_MAX: i32 = 100;
+
+fn near_xz(a: BlockPos, b: BlockPos) -> bool {
+    (a.x - b.x).abs() <= HOME_MAX && (a.z - b.z).abs() <= HOME_MAX
+}
+
+/// Settles home once, the first time the bot goes out on a job or a
+/// restock, from where it stands then. Not at spawn: a server with a queue
+/// (2b2t) spawns it in the queue first, far from everything. Only once it
+/// stands near one of its chambers: with no home in the config,
+/// this spot is home; a configured home far from here and from every
+/// chamber (a far base's waypoint, the world spawn) would send it walking
+/// off after each pull, so this spot replaces it. Until then there is no
+/// walk home.
+fn settle_home(inner: &mut Inner, here: BlockPos, dimension: Option<&str>) {
+    if inner.home_checked {
+        return;
+    }
+    // chambers in this world only (one on file without a world counts)
+    let mut traps = inner
+        .registry
+        .chambers
+        .iter()
+        .filter(|c| {
+            c.dimension.is_none() || dimension.is_none() || c.dimension.as_deref() == dimension
+        })
+        .map(|c| c.trapdoor);
+    if !traps.clone().any(|t| near_xz(t, here)) {
+        return;
+    }
+    inner.home_checked = true;
+    match inner.home {
+        Some(home) if near_xz(home, here) || traps.any(|t| near_xz(t, home)) => {}
+        Some(home) => {
+            println!(
+                "home {home} is far from here and from every chamber: home is here, {here}, \
+                 instead (fix \"home\" in the config)"
+            );
+            inner.home = Some(here);
+        }
+        None => {
+            println!("home is here, {here}");
+            inner.home = Some(here);
+        }
+    }
+}
+
 /// Where to walk after a job: home, unless more jobs wait or an attach
 /// ended the job (the person has, or just had, the bot: no walk is started
 /// or re-issued for it).
@@ -1694,6 +1750,61 @@ async fn walk_home(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn home_settles_near_the_chambers_once() {
+        let chamber = |x: i32| Chamber {
+            pos: BlockPos::new(x, 64, 0),
+            trapdoor: BlockPos::new(x, 64, 0),
+            owner: Uuid::nil(),
+            pearl_uuid: Uuid::nil(),
+            label: None,
+            seen_at: 0,
+            dimension: None,
+            removed_at: None,
+        };
+        let queue = BlockPos::new(0, 63, 0);
+        let spot = BlockPos::new(1_000_005, 64, 3);
+        // no home in the config: not the queue spot, but the spot by the chambers
+        let mut inner = Inner::default();
+        inner.registry.chambers.push(chamber(1_000_000));
+        settle_home(&mut inner, queue, None);
+        assert_eq!(inner.home, None);
+        settle_home(&mut inner, spot, None);
+        assert_eq!(inner.home, Some(spot));
+        settle_home(&mut inner, BlockPos::new(1_000_050, 64, 0), None);
+        assert_eq!(inner.home, Some(spot), "only once");
+        // a configured home far from everything is replaced
+        let mut inner = Inner { home: Some(queue), ..Default::default() };
+        inner.registry.chambers.push(chamber(1_000_000));
+        settle_home(&mut inner, spot, None);
+        assert_eq!(inner.home, Some(spot));
+        // a configured home near a chamber stays, wherever the bot is
+        let home = BlockPos::new(1_000_002, 64, 0);
+        let mut inner = Inner { home: Some(home), ..Default::default() };
+        inner.registry.chambers.push(chamber(1_000_000));
+        settle_home(&mut inner, BlockPos::new(1_000_090, 64, 0), None);
+        assert_eq!(inner.home, Some(home));
+        // a configured home by the bot's spot stays, however far the chambers
+        let home = BlockPos::new(1_000_150, 64, 0);
+        let mut inner = Inner { home: Some(home), ..Default::default() };
+        inner.registry.chambers.push(chamber(1_000_000));
+        settle_home(&mut inner, BlockPos::new(1_000_090, 64, 0), None);
+        assert_eq!(inner.home, Some(home));
+        // a chamber in another world doesn't make the queue spot home
+        let mut inner = Inner::default();
+        let mut end = chamber(10);
+        end.dimension = Some("minecraft:the_end".into());
+        inner.registry.chambers.push(end);
+        settle_home(&mut inner, queue, Some("minecraft:overworld"));
+        assert_eq!(inner.home, None);
+        settle_home(&mut inner, queue, Some("minecraft:the_end"));
+        assert_eq!(inner.home, Some(queue));
+        // no chambers yet: nothing to go by, no home
+        let mut inner = Inner::default();
+        settle_home(&mut inner, queue, None);
+        assert_eq!(inner.home, None);
+    }
+
 
     #[test]
     fn a_strangers_pearl_doesnt_drop_your_chamber() {

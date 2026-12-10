@@ -237,7 +237,7 @@ def ask_pos(ctx, question, default=None):
             return None
         nums = re.findall(r"-?\d+", a)
         if len(nums) != 3:
-            info("Need 3 numbers, e.g. 100 64 -20 (none = login spot).")
+            info("Need 3 numbers, e.g. 100 64 -20 (none = its spot by the chambers).")
         elif not -64 <= int(nums[1]) <= 320:
             info("y must be -64..320, got %s." % nums[1])
         else:
@@ -2484,7 +2484,7 @@ def plan_zenith(ctx, z, names, prev=None):
     default = prev["home"] if prev else \
         [homes[0]["x"], homes[0]["y"], homes[0]["z"]] if homes else None
     home = ask_pos(ctx, "Home x y z (Enter = %s):" % ("suggestion" if default else
-                                                       "login spot"), default)
+                                                       "its spot by the chambers"), default)
     whitelist, players = [], []
     if z["whitelist"]:
         shown = ", ".join(e["name"] for e in z["whitelist"][:8])
@@ -2756,7 +2756,7 @@ def plan_new(ctx, names, prev=None):
     else:
         account = ask(ctx, "The account's email (only used to tell sign-ins apart):",
                       p.get("account") or name)
-    home = ask_pos(ctx, "Home x y z (Enter = login spot):", p.get("home"))
+    home = ask_pos(ctx, "Home x y z (Enter = its spot by the chambers):", p.get("home"))
     players, whitelist = ask_players(ctx, offline, p.get("players") or ())
     hook = ask_hook(ctx, p["webhooks"][0] if p.get("webhooks") else "")
     return {"name": name, "server": server, "offline": offline, "account": account,
