@@ -639,6 +639,12 @@ bot's name to change it, or stop with nothing done. Then, per bot:
    `supplies` section: a bot runs fully without a barrel (see
    [Supplies](#supplies)); add `supplies.barrel` later with `e` in
    `sudo dripleaf` if you want it to restock.
+   Pass-through: when ZenithProxy's own server was on with a whitelist (and
+   the account is a Microsoft one), it asks to keep it: an `attach` section
+   on ZenithProxy's port (`0.0.0.0`, `allow_public_bind`, `client_auth`
+   `online`) that lets the whitelisted players log in as the bot with a
+   Minecraft 1.21.4 client (see [Attach](#attach)). ZenithProxy that let
+   anyone in gets none.
 3. **Backs up** ZenithProxy's settings (the files at the top of its folder,
    up to 20 MB each, and `plugins/`; not its program, logs or replays) to
    `/opt/dripleaf/backups/`, once.

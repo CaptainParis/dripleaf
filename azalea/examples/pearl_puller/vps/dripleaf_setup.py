@@ -340,6 +340,9 @@ def show_plan(plan):
                                            len(plan["webhooks"]) == 1 else "s")
          if plan["webhooks"] else "no notices"),
     ]
+    if plan.get("attach"):
+        rows.append(("pass-thru", "port %d for %s" % (plan["attach"]["port"],
+                                                     ", ".join(plan["attach"]["names"][:8]))))
     if plan.get("folder"):
         n, skipped = len(plan.get("chambers") or []), plan.get("skipped") or []
         rows.append(("pearls", "%d taken over from ZenithProxy%s" % (
@@ -746,6 +749,10 @@ def read_zenith(folder, docker=None):
     port = dig(cfg, "client", "server", "port", default=25565)
     server = address if int(port or 25565) == 25565 else "%s:%s" % (address, port)
     wl = dig(cfg, "server", "extra", "whitelist", default={}) or {}
+    try:
+        proxy_port = int(dig(cfg, "server", "bind", "port", default=25565))
+    except (TypeError, ValueError):
+        proxy_port = None
     whitelist = []
     if wl.get("enable", True):
         for e in wl.get("whitelist", []) or []:
@@ -773,6 +780,10 @@ def read_zenith(folder, docker=None):
         "waypoints": waypoints,
         "webhooks": sorted(hooks),
         "discord_bot": bool(dig(cfg, "discord", "enable", default=False)),
+        # ZenithProxy's own server, for logging in as the bot ("pass-through")
+        "proxy_port": proxy_port if dig(cfg, "server", "enabled", default=True) is not False
+        and docker is None and proxy_port and 0 < proxy_port < 65536 else None,
+        "proxy_open": not wl.get("enable", True),
     }
 
 
@@ -962,9 +973,25 @@ def make_config(plan, port):
     }
     cfg["webhooks"] = [{"url": u, "format": "discord", "events": WEBHOOK_EVENTS}
                        for u in plan.get("webhooks", [])]
+    if plan.get("attach"):
+        # ZenithProxy's port and whitelist: only those players (online auth)
+        cfg["attach"] = attach_config(plan["attach"]["port"], plan["attach"]["allow"])
     # live servers: commands by whisper only, answers by whisper only
     cfg["chat"] = {"public_commands": False, "reply_to": "whisper", "notify_to": "whisper"}
     return cfg
+
+
+def attach_config(port, allow):
+    """Pass-through on ZenithProxy's port: only these players, checked with
+    Mojang (online auth)."""
+    ok = set()
+    for u in allow:
+        try:
+            ok.add(str(uuid.UUID(str(u))))
+        except ValueError:
+            pass  # one bad entry would stop the bot from starting
+    return {"bind": "0.0.0.0:%d" % port, "allow_public_bind": True,
+            "client_auth": "online", "allow": sorted(ok), "refresh": "on"}
 
 
 def masked(cfg):
@@ -1977,6 +2004,10 @@ def write_bot(ctx, name, plan, chambers, taken):
                    "fix it (e in sudo dripleaf) or move it away.")
     if cfg is not None:
         good("Config exists, kept: %s (%s)." % (name, cfg_path))
+        if plan.get("attach") and "attach" not in cfg and not ctx.dry:
+            cfg["attach"] = attach_config(plan["attach"]["port"], plan["attach"]["allow"])
+            write_json(cfg_path, cfg, mode=0o600)
+            good("Pass-through added to it (port %d)." % plan["attach"]["port"])
     else:
         cfg = make_config(plan, next_port(ctx, taken))
         if ctx.dry:
@@ -2173,14 +2204,52 @@ def plan_zenith(ctx, z, names, prev=None):
     else:
         hook = ask_hook(ctx, prev["webhooks"][0] if prev and prev["webhooks"] else "")
         webhooks = [hook] if hook else []
+    attach = None
+    if z.get("proxy_port") and not z["offline"]:
+        if z.get("proxy_open") or not z["whitelist"]:
+            if prev is None:
+                info("Pass-through: off (ZenithProxy let anyone log in as the bot; "
+                     "turn it on later in the bot's settings, see README Attach).")
+        elif ask_yes(ctx, "Pass-through on port %d (log in as the bot with Minecraft 1.21.4, "
+                          "for %s, like ZenithProxy)?" % (
+                              z["proxy_port"], ", ".join(e["name"] for e in z["whitelist"][:8])),
+                     default=bool(prev.get("attach")) if prev else True):
+            attach = {"port": z["proxy_port"],
+                      "allow": sorted({e["uuid"] for e in z["whitelist"]}),
+                      "names": [e["name"] for e in z["whitelist"]]}
     if prev is None:
         chambers, skipped = import_pearls(ctx, z)
     else:
         chambers, skipped = prev["chambers"], prev["skipped"]
-    return {"name": name, "folder": z["folder"], "offline": z["offline"], "account": account,
+    return {"name": name, "attach": attach, "folder": z["folder"], "offline": z["offline"],
+            "account": account,
             "expect": z["username"], "server": z["server"], "home": home,
             "whitelist": whitelist, "players": players, "webhooks": webhooks,
             "chambers": chambers, "skipped": skipped}
+
+
+def offer_attach(ctx, z, bot):
+    """Once per moved bot: pass-through from its old ZenithProxy (port and
+    whitelist) when the move didn't set it (moves before it was offered)."""
+    rec = ctx.state["zenith"].setdefault(z["folder"], {})
+    if rec.get("attach_asked") or z["offline"] or not z.get("proxy_port") \
+            or z.get("proxy_open") or not z["whitelist"]:
+        return
+    path = os.path.join(ctx.bot_dir(bot), "config.json")
+    cfg = load_json(path)
+    if not isinstance(cfg, dict) or "attach" in cfg:
+        return
+    if ask_yes(ctx, "Turn on pass-through for %s on port %d (log in as the bot with "
+                    "Minecraft 1.21.4, for %s, like its ZenithProxy)?" % (
+                        bot, z["proxy_port"], ", ".join(e["name"] for e in z["whitelist"][:8]))):
+        cfg["attach"] = attach_config(z["proxy_port"], sorted({e["uuid"] for e in z["whitelist"]}))
+        if not ctx.dry:
+            write_json(path, cfg, mode=0o600)
+            own(ctx, path)
+        good("Pass-through set for %s; used after its next restart (r in sudo dripleaf; "
+             "a bot in the server's queue goes to the back)." % bot)
+    rec["attach_asked"] = True
+    ctx.save_state()
 
 
 def convert(ctx, args):
@@ -2216,6 +2285,7 @@ def convert(ctx, args):
                     stop_zenith(ctx, z, bot, docker.get(f))
             else:
                 good("%s is already the Dripleaf bot '%s'." % (f, bot))
+            offer_attach(ctx, z, bot)
             continue
         info("- %s: account %s, server %s, %d saved pearl%s, %s"
              % (f, z["username"], z["server"], len(z["pearls"]),
