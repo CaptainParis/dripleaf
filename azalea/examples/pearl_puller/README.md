@@ -234,7 +234,7 @@ A JSON file, every field optional:
   | `pearls_one_left` | 1 pearl left | |
   | `pearls_left` | {count} pearls left | `{count}` |
   | `labelled` | newest chamber named {label} | `{label}` |
-  | `no_chamber` | no chamber of yours here | |
+  | `no_chamber` | you own no pearl here | |
   | `forgot` | forgot chamber {label} | `{label}` |
   | `unknown_chamber` | no chamber of yours by that name | |
   | `not_online` | you must be online | |

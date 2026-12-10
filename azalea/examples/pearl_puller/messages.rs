@@ -78,7 +78,7 @@ impl Default for Messages {
             pearls_one_left: s("1 pearl left"),
             pearls_left: s("{count} pearls left"),
             labelled: s("newest chamber named {label}"),
-            no_chamber: s("no chamber of yours here"),
+            no_chamber: s("you own no pearl here"),
             forgot: s("forgot chamber {label}"),
             unknown_chamber: s("no chamber of yours by that name"),
             not_online: s("you must be online"),
