@@ -1014,9 +1014,9 @@ def chat_config(public):
     """Live servers: commands and answers by whisper only; with public (bots
     that had Pearl+) commands in public chat too, answered where asked."""
     if public:
-        # only Pearl+'s word, so "home" or "tp" said in a chat never pulls
+        # Pearl+'s word (and pull), so "home" or "tp" said in a chat never pulls
         return {"public_commands": True, "reply_to": "same", "notify_to": "same",
-                "commands": {"pull": ["load"], "label": ["label"], "forget": ["forget"]}}
+                "commands": {"pull": ["load", "pull"], "label": ["label"], "forget": ["forget"]}}
     return {"public_commands": False, "reply_to": "whisper", "notify_to": "whisper"}
 
 
