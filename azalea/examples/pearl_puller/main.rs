@@ -323,8 +323,11 @@ async fn account(cfg: &Config) -> eyre::Result<Account> {
     Ok(match cfg.auth {
         AuthMode::Offline => Account::offline(&cfg.account),
         AuthMode::Microsoft => {
+            // new sign-ins are the Minecraft launcher's (like ZenithProxy's);
+            // a bot already signed in keeps the kind it has
             let opts = azalea::account::microsoft::MicrosoftAccountOpts {
                 cache_file: Some(cfg.auth_cache.clone()),
+                client_id: Some(azalea::auth::sisu::JAVA_CLIENT_ID.to_owned()),
                 ..Default::default()
             };
             Account::microsoft_with_opts(&cfg.account, opts).await?

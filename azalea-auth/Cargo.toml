@@ -17,6 +17,7 @@ reqwest = { workspace = true, optional = true, default-features = false, feature
     "rustls",
     "form",
 ] }
+ring = { version = "0.17", optional = true }
 rsa.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
@@ -31,7 +32,7 @@ tokio = { workspace = true, features = ["full"] }
 
 [features]
 default = ["online-mode"]
-online-mode = ["dep:reqwest"]
+online-mode = ["dep:reqwest", "dep:ring"]
 
 [lints]
 workspace = true

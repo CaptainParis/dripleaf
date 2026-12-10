@@ -10,6 +10,8 @@ pub mod endpoints;
 #[cfg(feature = "online-mode")]
 pub mod sessionserver;
 #[cfg(feature = "online-mode")]
+pub mod sisu;
+#[cfg(feature = "online-mode")]
 pub mod steps;
 #[cfg(feature = "online-mode")]
 pub use auth::*;

@@ -1708,6 +1708,8 @@ def stop_zenith(ctx, z, name, docker):
 def ms_login(ctx, name, expect=None):
     """Sign a bot in to Microsoft: show the link and code, wait for it."""
     folder = ctx.bot_dir(name)
+    cfg = load_json(os.path.join(folder, "config.json"), {}) or {}
+    cache = os.path.join(folder, cfg.get("auth_cache", "azalea-auth.json"))
     if ctx.dry or ctx.test:
         info("(%s) would ask you to sign in to Microsoft for %s"
              % ("dry run" if ctx.dry else "test mode", name))
@@ -1741,13 +1743,85 @@ def ms_login(ctx, name, expect=None):
             if expect and expect != "Unknown" and account.lower() != expect.lower():
                 note("You signed in as %s, but ZenithProxy used %s." % (account, expect))
                 if not ask_yes(ctx, "Use %s for this bot anyway?" % account, default=False):
-                    os.unlink(os.path.join(folder, "azalea-auth.json"))
+                    os.unlink(cache)
                     continue
             good("Signed in as %s." % account)
             return account
+        if is_placeholder(cache):
+            # ZenithProxy's sign-in was renewed but Xbox or Minecraft said no:
+            # drop the copy, so the next try shows a link
+            os.unlink(cache)
+            note("ZenithProxy's sign-in didn't work for the bot; sign in with a link instead.")
+            continue
         if not ask_yes(ctx, "Signing in didn't work. Try again?"):
             raise Stop("the bot '%s' isn't signed in." % name,
                        "run sudo dripleaf-setup --login %s when you're ready." % name)
+
+
+JAVA_CLIENT_ID = "00000000402b5328"  # the Minecraft launcher's; ZenithProxy's default
+MSA_SCOPE = "service::user.auth.xboxlive.com::MBI_SSL"
+
+
+def zenith_refresh_token(folder):
+    """ZenithProxy's Microsoft refresh key from its mc_auth_cache.json, when
+    it's a Minecraft-launcher sign-in the bot can renew. Else None."""
+    cache = load_json(os.path.join(folder, "mc_auth_cache.json"))
+    if not isinstance(cache, dict):
+        return None
+    app = cache.get("msaApplicationConfig")
+    tok = cache.get("msaToken")
+    if not isinstance(app, dict) or not isinstance(tok, dict):
+        return None
+    if app.get("clientId") != JAVA_CLIENT_ID or app.get("environment", "LIVE") != "LIVE":
+        return None
+    refresh = tok.get("refreshToken")
+    return refresh if isinstance(refresh, str) and refresh else None
+
+
+def placeholder_login(account, refresh):
+    """An azalea-auth.json entry with only the refresh key: everything else
+    is expired, so the bot renews it on its first start."""
+    return [{
+        "cache_key": account,
+        "client_id": JAVA_CLIENT_ID,
+        "msa": {"expires_at": 0, "data": {
+            "token_type": "bearer", "expires_in": 0, "scope": MSA_SCOPE,
+            "access_token": "", "refresh_token": refresh, "user_id": ""}},
+        "xbl": {"expires_at": 0, "data": {"token": "", "user_hash": ""}},
+        "mca": {"expires_at": 0, "data": {
+            "username": "", "roles": [], "access_token": "", "token_type": "Bearer",
+            "expires_in": 0}},
+        "profile": {"id": "00000000-0000-0000-0000-000000000000", "name": "",
+                    "skins": [], "capes": []},
+    }]
+
+
+def is_placeholder(path):
+    cache = load_json(path)
+    return isinstance(cache, list) and any(
+        isinstance(e, dict) and isinstance(e.get("profile"), dict)
+        and not e["profile"].get("name") for e in cache)
+
+
+def sign_in_from_zenith(ctx, z, name, cfg, expect):
+    """Sign the bot in with ZenithProxy's own sign-in (copied, never shown):
+    no link to open. Falls back to the link when it can't be used. Renewing
+    may replace ZenithProxy's saved key at Microsoft: going back to
+    ZenithProxy later can need a new ZenithProxy sign-in."""
+    if ctx.dry or ctx.test or cfg.get("auth") != "microsoft":
+        return ms_login(ctx, name, expect)
+    refresh = zenith_refresh_token(z["folder"])
+    path = os.path.join(ctx.bot_dir(name), cfg.get("auth_cache", "azalea-auth.json"))
+    if refresh and not os.path.exists(path):
+        info("Using ZenithProxy's sign-in (falls back to a link if it doesn't work).")
+        write_json(path, placeholder_login(cfg.get("account"), refresh), mode=0o600)
+        own(ctx, path)
+    try:
+        return ms_login(ctx, name, expect)
+    finally:
+        # never leave the copy behind unused: logged_in() would trust it
+        if is_placeholder(path):
+            os.unlink(path)
 
 
 def logged_in(ctx, name, cfg):
@@ -2073,7 +2147,7 @@ def convert(ctx, args):
         cfg, imported = write_bot(ctx, name, plan, plan["chambers"], taken)
         # sign in before stopping ZenithProxy, so the bot is down only briefly
         if not logged_in(ctx, name, cfg):
-            ms_login(ctx, name, plan["expect"])
+            sign_in_from_zenith(ctx, z, name, cfg, plan["expect"])
         stop_zenith(ctx, z, name, docker.get(z["folder"]))
         start_bot(ctx, name)
         ctx.state["zenith"][z["folder"]]["bot"] = name

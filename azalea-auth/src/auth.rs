@@ -60,6 +60,8 @@ pub enum AuthError {
     GetMinecraftAuthToken(#[from] MinecraftAuthError),
     #[error("Error authenticating with Xbox Live: {0}")]
     GetXboxLiveAuth(#[from] XboxLiveAuthError),
+    #[error("Error signing in to Xbox (launcher sign-in): {0}")]
+    Sisu(#[from] crate::sisu::SisuError),
 }
 
 /// Authenticate with Microsoft. If the data isn't cached, the user will be
@@ -89,22 +91,35 @@ pub async fn auth(cache_key: &str, opts: AuthOpts<'_>) -> Result<AuthResult, Aut
             profile: account.profile.clone(),
         })
     } else {
-        let client_id = opts.client_id.unwrap_or(CLIENT_ID);
+        // a new sign-in uses the asked client ID; a cached one keeps the ID
+        // it was made with (caches from before this field are Switch ones)
+        let fresh_id = opts.client_id.unwrap_or(CLIENT_ID);
         let scope = opts.scope.unwrap_or(SCOPE);
 
         let client = reqwest::Client::new();
-        let mut msa = if let Some(account) = cached_account {
-            account.msa
+        let (mut msa, mut client_id) = if let Some(account) = cached_account {
+            // a cache without the field predates it: it was made with the
+            // caller's own client ID, or Switch when that's the launcher one
+            // (which old caches never used)
+            let old = match opts.client_id {
+                Some(id) if id != crate::sisu::JAVA_CLIENT_ID => id,
+                _ => CLIENT_ID,
+            };
+            let id = account.client_id.unwrap_or_else(|| old.to_owned());
+            (account.msa, id)
         } else {
-            interactive_get_ms_auth_token(&client, cache_key, Some(client_id), Some(scope)).await?
+            let msa =
+                interactive_get_ms_auth_token(&client, cache_key, Some(fresh_id), Some(scope))
+                    .await?;
+            (msa, fresh_id.to_owned())
         };
         if msa.is_expired() {
             trace!("refreshing Microsoft auth token");
             match refresh_ms_auth_token(
                 &client,
                 &msa.data.refresh_token,
-                opts.client_id,
-                opts.scope,
+                Some(&client_id),
+                Some(scope),
             )
             .await
             {
@@ -115,10 +130,11 @@ pub async fn auth(cache_key: &str, opts: AuthOpts<'_>) -> Result<AuthResult, Aut
                     msa = interactive_get_ms_auth_token(
                         &client,
                         cache_key,
-                        Some(client_id),
+                        Some(fresh_id),
                         Some(scope),
                     )
                     .await?;
+                    client_id = fresh_id.to_owned();
                 }
             }
         }
@@ -126,7 +142,11 @@ pub async fn auth(cache_key: &str, opts: AuthOpts<'_>) -> Result<AuthResult, Aut
         let msa_token = &msa.data.access_token;
         trace!("Got access token: {msa_token}");
 
-        let res = get_minecraft_token(&client, msa_token).await?;
+        let res = if client_id == crate::sisu::JAVA_CLIENT_ID {
+            get_minecraft_token_launcher(&client, msa_token, &client_id).await?
+        } else {
+            get_minecraft_token(&client, msa_token).await?
+        };
 
         if opts.check_ownership {
             let has_game = check_ownership(&client, &res.minecraft_access_token).await?;
@@ -143,6 +163,7 @@ pub async fn auth(cache_key: &str, opts: AuthOpts<'_>) -> Result<AuthResult, Aut
                 cache_key,
                 CachedAccount {
                     cache_key: cache_key.to_owned(),
+                    client_id: Some(client_id),
                     mca: res.mca,
                     msa,
                     xbl: res.xbl,
@@ -198,6 +219,31 @@ pub async fn get_minecraft_token(
     Ok(MinecraftTokenResponse {
         mca,
         xbl: xbl_auth,
+        minecraft_access_token,
+    })
+}
+
+/// Like [`get_minecraft_token`], for a Microsoft token from the Minecraft
+/// launcher's title client ID ([`crate::sisu::JAVA_CLIENT_ID`]): the Xbox
+/// step is the signed device token + SISU sign-in the launcher does.
+pub async fn get_minecraft_token_launcher(
+    client: &reqwest::Client,
+    msa: &str,
+    client_id: &str,
+) -> Result<MinecraftTokenResponse, AuthError> {
+    let xsts = crate::sisu::xsts_for_minecraft(client, msa, client_id).await?;
+    let mca = auth_with_minecraft(client, &xsts.user_hash, &xsts.token).await?;
+    let minecraft_access_token = mca.data.access_token.clone();
+    let xbl = ExpiringValue {
+        expires_at: mca.expires_at,
+        data: XboxLiveAuth {
+            token: xsts.token,
+            user_hash: xsts.user_hash,
+        },
+    };
+    Ok(MinecraftTokenResponse {
+        mca,
+        xbl,
         minecraft_access_token,
     })
 }
@@ -545,6 +591,11 @@ async fn obtain_xsts_for_minecraft(
 pub enum MinecraftAuthError {
     #[error("Http error: {0}")]
     Http(#[from] reqwest::Error),
+    /// Minecraft said no: its status and the start of its answer.
+    #[error("Minecraft answered HTTP {status}: {body}")]
+    Status { status: u16, body: String },
+    #[error("unexpected answer from Minecraft: {0}")]
+    Decode(String),
 }
 
 async fn auth_with_minecraft(
@@ -559,10 +610,17 @@ async fn auth_with_minecraft(
             "identityToken": format!("XBL3.0 x={user_hash};{xsts_token}")
         }))
         .send()
-        .await?
-        .json::<MinecraftAuthResponse>()
         .await?;
-    trace!("{:?}", res);
+    let status = res.status();
+    let text = res.text().await?;
+    if !status.is_success() {
+        return Err(MinecraftAuthError::Status {
+            status: status.as_u16(),
+            body: crate::sisu::snippet(&text),
+        });
+    }
+    let res: MinecraftAuthResponse =
+        serde_json::from_str(&text).map_err(|e| MinecraftAuthError::Decode(e.to_string()))?;
 
     let expires_at = SystemTime::now() + Duration::from_secs(res.expires_in);
     Ok(ExpiringValue {
