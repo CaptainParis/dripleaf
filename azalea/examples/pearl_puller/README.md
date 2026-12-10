@@ -153,7 +153,10 @@ A JSON file, every field optional:
   waits.
 - `home`: where the bot waits; defaults to where it spawns.
 - `whitelist`: player UUIDs. If not empty, only these players may use the
-  bot. Everyone can only ever pull their own chambers.
+  bot. Everyone can only ever pull their own chambers. Someone not on it
+  gets no answer at all, not even `pearl saved` (the log says so: `... but
+  they aren't on the whitelist`, `ignored a command from ...`). This list is
+  only for using the bot; it doesn't control who joins anything.
 - `cooldown_s`: per-player time between requests (wall-clock: it runs on
   while the bot is offline). At most 86400, like `anti_afk.every_s` and
   `supplies.restock_every_s`.

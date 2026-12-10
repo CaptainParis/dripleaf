@@ -831,9 +831,18 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
             });
             if new {
                 let owner_name = pull::name_of(bot, owner);
-                println!("a pearl of {owner} is saved at {trapdoor}");
+                let allowed = whitelisted(&state.cfg.whitelist, owner);
+                println!(
+                    "a pearl of {} ({owner}) is saved at {trapdoor}{}",
+                    owner_name.as_deref().unwrap_or("?"),
+                    if allowed {
+                        ""
+                    } else {
+                        ", but they aren't on the whitelist: no message, and the bot ignores them"
+                    }
+                );
                 if let Some(name) = &owner_name
-                    && whitelisted(&state.cfg.whitelist, owner)
+                    && allowed
                 {
                     let message = &state.cfg.chat.messages.saved;
                     notify(bot, inner, attach_active(bot, state), name, message);
@@ -1072,16 +1081,18 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
                 });
             }
             // after this pull: the owner's other chambers
-            let left = inner
+            let mine = inner
                 .registry
                 .chambers
                 .iter()
                 .filter(|c| c.owner == uuid)
                 .count();
-            let left = m.left(left.saturating_sub(1));
+            let left = m.left(mine.saturating_sub(1));
             match queued {
                 Ok(1) if !inner.busy => messages::fill(&m.on_my_way, &[("left", &left)]),
                 Ok(n) => messages::fill(&m.queued, &[("place", &n), ("left", &left)]),
+                // no label asked, or no chambers at all: "by that name" would mislead
+                Err(Refusal::NoChamber) if label.is_none() || mine == 0 => m.no_chamber.clone(),
                 Err(refusal) => m.refusal(&refusal),
             }
         }
