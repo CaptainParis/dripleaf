@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -59,6 +60,23 @@ class TuiTest(unittest.TestCase):
             rows = tui.wrap("héllo 漢字 " * 30, width)
             self.assertTrue(rows)
         self.assertEqual(tui.wrap("abcdef", 4), ["abcd", "  ef"])
+
+    def test_bots_only_root_can_read_say_sudo(self):
+        home = os.path.join(self.tmp, "home")
+        bot = os.path.join(home, "bots", "one")
+        os.makedirs(bot)
+        if os.geteuid() == 0:
+            self.skipTest("root can read everything")
+        with mock.patch.object(tui.os, "geteuid", lambda: 1000):
+            self.assertFalse(tui.needs_sudo(home, []))
+            os.chmod(bot, 0)  # like 0750 dripleaf:dripleaf for someone else
+            try:
+                self.assertEqual(tui.find_bots(home, []), [])  # its config looks missing
+                self.assertTrue(tui.needs_sudo(home, []))
+            finally:
+                os.chmod(bot, 0o755)
+        with mock.patch.object(tui.os, "geteuid", lambda: 0):
+            self.assertFalse(tui.needs_sudo(home, []))
 
 
 if __name__ == "__main__":

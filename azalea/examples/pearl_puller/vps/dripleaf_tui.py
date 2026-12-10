@@ -316,6 +316,26 @@ def find_bots(home, extra):
     return bots
 
 
+def needs_sudo(home, bots):
+    """Not root, and there are bots we can't see: the bot folders are only
+    for root and the bots' user, so their configs look missing."""
+    if os.geteuid() == 0:
+        return False
+    if any(not os.access(b.config, os.R_OK) for b in bots):
+        return True
+    folder = os.path.join(home, "bots")
+    if os.path.realpath(home) == "/opt/dripleaf" and os.path.isdir(folder):
+        return True
+    try:
+        names = os.listdir(folder)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return any(os.path.isdir(os.path.join(folder, n)) and
+               not os.access(os.path.join(folder, n), os.R_OK | os.X_OK) for n in names)
+
+
 # ------------------------------------------------------------------ actions
 
 
@@ -1069,9 +1089,8 @@ def main(argv=None):
         SYSTEMCTL[:] = ["systemctl", "--user"]
         JOURNAL[:] = ["journalctl", "--user-unit"]
     bots = find_bots(ARGS.home, ARGS.bot)
-    unreadable = [b for b in bots if not os.access(b.config, os.R_OK)]
-    if unreadable:
-        print("Can't read bot configs. Run: sudo dripleaf")
+    if needs_sudo(ARGS.home, bots):
+        print("Can't read the bots without root. Run: sudo dripleaf")
         return 1
     if ARGS.once:
         for b in bots:

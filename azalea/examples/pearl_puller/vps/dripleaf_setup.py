@@ -544,7 +544,37 @@ def find_zenith_folders(ctx):
                 # keep looking inside: a home folder with stray ZenithProxy
                 # files can hold the real installs (~/zenith_a, ~/zenith_b)
     found += [os.path.realpath(d) for d in ctx.search if os.path.isdir(d) and is_zenith(d)]
-    return outer_dropped(sorted(set(found)))
+    return shared_dropped(ctx, outer_dropped(sorted(set(found))))
+
+
+def home_folders():
+    """Every user's home folder (from /etc/passwd)."""
+    try:
+        import pwd
+        return {os.path.normpath(u.pw_dir) for u in pwd.getpwall() if u.pw_dir}
+    except ImportError:
+        return set()
+
+
+def is_shared_folder(ctx, folder):
+    """A home folder (/root, /home/<user>, any user's home) or /, /opt,
+    /srv, /home: other programs live there too, so it can't be taken as a
+    ZenithProxy install (its services, cron lines and Java would match)."""
+    real = os.path.normpath(ctx.real(folder))
+    return real in ("/", "/root", "/home", "/opt", "/srv") or \
+        re.match(r"^/home/[^/]+$", real) is not None or real in home_folders()
+
+
+def shared_dropped(ctx, found):
+    keep = []
+    for f in found:
+        if is_shared_folder(ctx, f):
+            note("Skipped %s: ZenithProxy is right in a home or system folder. Move it into "
+                 "its own folder (like %s/zenith), then run this again."
+                 % (ctx.real(f), ctx.real(f).rstrip("/")))
+        else:
+            keep.append(f)
+    return keep
 
 
 def outer_dropped(found):
@@ -575,15 +605,16 @@ def adopt_halfway(ctx, folders):
             continue
         hits = [f for f in folders if inside(f, outer)
                 and not ctx.state["zenith"].get(f, {}).get("name")
-                and read_zenith(f)["username"].lower() == str(cfg.get("account", "")).lower()]
+                and (read_zenith_or_skip(f, quiet=True) or {}).get("username", "").lower()
+                == str(cfg.get("account", "")).lower()]
         if len(hits) == 1:
             # the bot never ran: set its settings aside (made from the
             # skipped folder's files), so the move writes them fresh from the
             # real install; a sign-in already there is kept
             if not ctx.dry:
                 folder = ctx.bot_dir(name)
-                for f in ("config.json", cfg.get("chambers_file") or "chambers.json"):
-                    path = os.path.join(folder, f)
+                for path in (os.path.join(folder, "config.json"),
+                             bot_file(ctx, name, cfg, "chambers_file", "chambers.json")):
                     if os.path.isfile(path):
                         os.replace(path, path + ".halfway")
             ctx.state["zenith"].setdefault(hits[0], {})["name"] = name
@@ -646,10 +677,166 @@ def unit_files_for(ctx, folder):
     return sorted(set(out))
 
 
+NEVER_DISABLE = ("cron", "crond", "cronie", "anacron", "ssh", "sshd", "supervisor",
+                 "supervisord", "rc-local", "containerd", "docker", "dbus", "snapd")
+
+
+def unit_file_name(unit):
+    """The file a unit comes from: zenith@a.service from zenith@.service."""
+    m = re.match(r"^([^@]+@)[^@]*(\.service)$", unit)
+    return m.group(1) + m.group(2) if m else unit
+
+
+def shared_unit(unit):
+    """A system service that starts many things (cron, ssh, supervisor...):
+    a ZenithProxy started from cron or a script lives in its group too."""
+    base = unit_file_name(unit)
+    base = base[:-len(".service")] if base.endswith(".service") else base
+    return base.rstrip("@") in NEVER_DISABLE or base.startswith(("getty", "systemd-"))
+
+
+def template_instances(ctx, unit):
+    """The enabled zenith@x.service units of a template zenith@.service."""
+    out = set()
+    top = ctx.p("/etc/systemd/system")
+    for d in sorted(os.listdir(top)) if os.path.isdir(top) else []:
+        if d.endswith(".wants") and os.path.isdir(os.path.join(top, d)):
+            out.update(f for f in os.listdir(os.path.join(top, d))
+                       if f != unit and unit_file_name(f) == unit)
+    return sorted(out)
+
+
+def only_this_zenith(ctx, unit, procs, mine):
+    """An admin-made unit (in /etc/systemd/system, not a link to a packaged
+    one) whose every process is this ZenithProxy or a shell / screen / tmux
+    above it: turning it off turns off nothing else."""
+    path = os.path.join(ctx.p("/etc/systemd/system"), unit_file_name(unit))
+    if shared_unit(unit) or not os.path.isfile(path):
+        return False
+    target = os.path.realpath(path)
+    if any(inside(target, d) or inside(target, ctx.p(d)) for d in ("/lib", "/usr/lib")):
+        return False
+    ok = {p["pid"] for p in mine}
+    for p in mine:
+        for pid in ancestors(p["pid"], procs)[1:]:
+            a = procs.get(pid)
+            if a and (os.path.basename(a["exe"] or a["comm"]) in SHELLS
+                      or a["comm"].lower().startswith(("screen", "tmux"))):
+                ok.add(pid)
+    group = re.compile(r"/%s(/|$)" % re.escape(unit), re.M)
+    return all(p["pid"] in ok for p in procs.values() if group.search(p["cgroup"]))
+
+
+# script lines that are part of starting ZenithProxy
+ZENITH_START = re.compile(r"(^|[\s/'\"])(launch(\.sh)?|launcher\.py|launcher-py\.zip|"
+                          r"ZenithProxy[^\s/]*\.jar)([\s'\";&|)]|$)")
+# harmless whatever follows (writes to /proc, /sys, /etc are caught below)
+SETUP_LINE = re.compile(r"^(cd|export|set|sleep|ulimit|umask|exit|echo|printf|trap|for|done|fi|"
+                        r"true|wait|tee)(\s|$)")
+# the rest of the line is a command of its own, judged the same way
+WRAPPER = re.compile(r"^(do|then|else|exec|nohup|screen|tmux|while|until|if|!)(\s+|$)")
+# a plain variable line (JAVA_OPTS="-Xmx2G -Xms1G")
+VAR_LINE = re.compile(r"""^(export\s+)?[A-Za-z_][A-Za-z0-9_]*=("[^"]*"|'[^']*'|\S*)$""")
+# a line that changes the system: never "part of starting ZenithProxy"
+# anywhere in a line: a hidden command, or a write to the system's files
+SYSTEM_WRITE = re.compile(r"\$\(|`|(^|\s)tee(\s+-\S+)*\s+/(proc|sys|etc|dev)/|>\s*/(proc|sys|etc|dev)/")
+SYSTEM_JOB = re.compile(r"(^|\s)(iptables\S*|ip6tables\S*|nft\S*|mount|umount|ufw|firewall-cmd|"
+                        r"sysctl|modprobe|swapon|ip|route|chmod|chown|rm|mkdir|cp|mv|ln|"
+                        r"systemctl|service|docker|apt|apt-get|dnf|yum)(\s|$)")
+
+
+def start_lines(ctx, path):
+    """The unit's start commands, with the text of a script they run (also
+    `bash script.sh`): [(line, read)], read = a script it runs was read."""
+    try:
+        text = open(path, errors="replace").read()
+    except OSError:
+        return []
+    lines = []
+    for line in text.splitlines():
+        key, _, value = line.strip().partition("=")
+        if key.strip() not in ("ExecStart", "ExecStartPre", "ExecStartPost"):
+            continue
+        words = value.split()
+        if not words:
+            continue
+        at = len(lines)
+        lines.append((value.strip(), False))
+        exe = words[0].lstrip("-@+!:")
+        if os.path.basename(exe) in SHELLS:
+            args = [w for w in words[1:] if not w.startswith("-")]
+            exe = args[0] if args else ""
+        script = ctx.p(exe) if exe.startswith("/") else ""
+        try:
+            if script and os.path.isfile(script) and os.path.getsize(script) < 64 * 1024:
+                with open(script, "rb") as f:
+                    body = f.read()
+                if b"\0" not in body:
+                    lines[at] = (lines[at][0], True)
+                    lines.extend((l, False) for l in body.decode("utf-8", "replace").splitlines())
+        except OSError:
+            pass
+    return lines
+
+
+def confirm_unit_off(ctx, unit, folder):
+    """A unit found only through ZenithProxy's processes: show what it runs
+    and ask. Suggested yes only when it does nothing but start ZenithProxy (a
+    boot unit that also sets firewall rules or mounts a disk would stop
+    those too)."""
+    path = os.path.join(ctx.p("/etc/systemd/system"), unit_file_name(unit))
+    found = [(l.strip(), read) for l, read in start_lines(ctx, path)]
+    found = [(l, read) for l, read in found if l and not l.startswith("#")]
+    lines = [l for l, _ in found]
+    names = {folder.rstrip("/"), ctx.real(folder).rstrip("/")}
+
+    def part_of_start(line):
+        # "cd /root/zenith && ./launch": every part must be
+        if SYSTEM_WRITE.search(line):
+            return False
+        parts = re.split(r"&&|\|\|?|;", line)
+        if len(parts) > 1:
+            return all(not p.strip() or part_of_start(p.strip()) for p in parts)
+        # "/bin/sleep 10" counts as "sleep 10"
+        first, _, rest = line.lstrip("-@+:").partition(" ")
+        bare = (os.path.basename(first) + " " + rest).strip()
+        wrapped = WRAPPER.match(bare)
+        if wrapped:
+            rest = bare[wrapped.end():].strip()
+            return not rest or part_of_start(rest)
+        if re.match(r"^(chmod|chown)\s", bare):
+            # "chmod +x launch": only ZenithProxy's own files
+            words = bare.split()
+            args = [a for a in words[1:] if not a.startswith("-")]
+            if words[0] == "chmod":
+                targets = [a for a in args
+                           if not re.match(r"^([0-7]{3,4}|[ugoa]*[=+-][rwxXst]+)$", a)]
+            else:
+                targets = args[1:]  # past the owner
+            return bool(targets) and all(ZENITH_START.search(" " + a) or about_zenith(a)
+                                         for a in targets)
+        if SYSTEM_JOB.search(bare):
+            return False
+        return SETUP_LINE.match(bare) or VAR_LINE.match(bare) or ZENITH_START.search(line) \
+            or about_zenith(line)
+
+    def about_zenith(line):
+        return any(re.search(re.escape(n) + r"(/|[\s'\";&|)]|$)", line) for n in names)
+    only = bool(found) and all(read or part_of_start(l) for l, read in found)
+    say("")
+    info("Service %s starts this ZenithProxy. It runs:" % unit)
+    for l in lines[:12]:
+        info("  " + l[:100])
+    if len(lines) > 12:
+        info("  ... (%d more lines)" % (len(lines) - 12))
+    return ask_yes(ctx, "Turn off %s? Anything else it does at boot stops too." % unit,
+                   default=only)
+
+
 def names_folder(word, folder):
     """`word` is the folder itself or one of ZenithProxy's files in it (a
     unit for /root/zenith-old or /root/other.sh doesn't count)."""
-    word = os.path.normpath(word.lstrip("-@"))
+    word = os.path.normpath(word.lstrip("-@+!"))
     if word == folder.rstrip("/"):
         return True
     return inside(word, folder) and (os.path.basename(word) in ZENITH_FILES
@@ -659,7 +846,8 @@ def names_folder(word, folder):
 def mentions_folder(line, folder):
     """The folder appears in the line as a whole path (not /root/zenith2
     for /root/zenith)."""
-    return re.search(r"(?<![\w.\-/])%s(?![\w.\-])" % re.escape(folder.rstrip("/")),
+    # a path may start with systemd's -, @, + or ! (ExecStart=-/root/zenith/launch)
+    return re.search(r"(?:^|[^\w.\-/])[-@+!]*%s(?![\w.\-])" % re.escape(folder.rstrip("/")),
                      line) is not None
 
 
@@ -743,14 +931,24 @@ def dig(cfg, *keys, default=None):
 def read_zenith(folder, docker=None):
     """What we take over from one ZenithProxy install."""
     cfg = load_json(os.path.join(folder, "config.json"), {})
+    if not isinstance(cfg, dict):
+        cfg = {}
     auth = cfg.get("authentication", {}) if isinstance(cfg.get("authentication"), dict) else {}
     kind = str(auth.get("accountType", "device_code")).lower()
-    username = auth.get("username") or "Unknown"
-    email = auth.get("email") or ""
+    username = auth.get("username")
+    username = username if isinstance(username, str) and username else "Unknown"
+    email = auth.get("email")
+    email = email if isinstance(email, str) else ""
     address = dig(cfg, "client", "server", "address", default="2b2t.org")
-    port = dig(cfg, "client", "server", "port", default=25565)
-    server = address if int(port or 25565) == 25565 else "%s:%s" % (address, port)
+    address = address if isinstance(address, str) and address else "2b2t.org"
+    try:
+        port = int(dig(cfg, "client", "server", "port", default=25565) or 25565)
+    except (TypeError, ValueError):
+        port = 25565
+    server = address if port == 25565 else "%s:%s" % (address, port)
     wl = dig(cfg, "server", "extra", "whitelist", default={}) or {}
+    if not isinstance(wl, dict):
+        wl = {}
     try:
         proxy_port = int(dig(cfg, "server", "bind", "port", default=25565))
     except (TypeError, ValueError):
@@ -758,14 +956,14 @@ def read_zenith(folder, docker=None):
     whitelist = []
     if wl.get("enable", True):
         for e in wl.get("whitelist", []) or []:
-            if isinstance(e, dict) and e.get("uuid"):
-                whitelist.append({"name": e.get("username", "?"), "uuid": e["uuid"]})
+            if isinstance(e, dict) and isinstance(e.get("uuid"), str) and e["uuid"]:
+                whitelist.append({"name": str(e.get("username", "?")), "uuid": e["uuid"]})
     pearls = []
     for p in dig(cfg, "client", "extra", "pearlLoader", "pearls", default=[]) or []:
         if isinstance(p, dict) and all(isinstance(p.get(k), int) for k in "xyz"):
             pearls.append({"id": str(p.get("id", "")), "pos": [p["x"], p["y"], p["z"]]})
     waypoints = [w for w in dig(cfg, "client", "extra", "waypoints", "waypoints", default=[]) or []
-                 if isinstance(w, dict)]
+                 if isinstance(w, dict) and all(isinstance(w.get(k), int) for k in "xyz")]
     hooks = set(DISCORD_HOOK.findall(json.dumps(cfg)))
     for e in (docker or {}).get("env", []):
         hooks.update(DISCORD_HOOK.findall(e))
@@ -790,6 +988,18 @@ def read_zenith(folder, docker=None):
         # in public chat or whispers
         "pearl_plus": pearl_plus_players(folder),
     }
+
+
+def read_zenith_or_skip(folder, docker=None, quiet=False):
+    """read_zenith, or None (with a note) when its config.json has odd
+    values we can't use: that folder is skipped, the others go on."""
+    try:
+        return read_zenith(folder, docker)
+    except (TypeError, ValueError, KeyError, AttributeError) as e:
+        if not quiet:
+            note("Skipped %s: its config.json has values I can't read (%s)."
+                 % (folder, type(e).__name__))
+        return None
 
 
 def offline_uuid(name):
@@ -1554,17 +1764,21 @@ def busy_reason(st):
 
 
 def runs_old_program(ctx, name):
-    """The bot's process started before the installed program was: it
-    restarts to use the new one."""
+    """The bot's process runs another file than the installed program (the
+    program was replaced since it started): it restarts to use the new one."""
     if ctx.test:
         return getattr(ctx, "program_changed", False) or \
             name in ctx.state.get("restart_pending", [])
     pid = (ctx.look(["systemctl", "show", "-p", "MainPID", "--value",
                      "dripleaf-%s" % name]) or "0").strip()
+    if not pid.isdigit() or pid == "0":
+        return False
     try:
-        return pid != "0" and os.stat("/proc/%s" % pid).st_mtime < \
-            os.stat(binary(ctx)).st_mtime
-    except (OSError, ValueError):
+        if os.readlink("/proc/%s/exe" % pid).endswith(" (deleted)"):
+            return True
+        running, installed = os.stat("/proc/%s/exe" % pid), os.stat(binary(ctx))
+        return (running.st_ino, running.st_dev) != (installed.st_ino, installed.st_dev)
+    except OSError:
         return False
 
 
@@ -1807,9 +2021,16 @@ def stop_zenith(ctx, z, name, docker):
         if docker["running"]:
             info("Stopping container %s..." % c)
             ctx.change(["docker", "stop", "-t", "30", c], stdout=subprocess.DEVNULL)
-    for unit in unit_files_for(ctx, folder):
-        info("Disabling service %s..." % unit)
-        systemctl(ctx, "disable", "--now", unit)
+    kept, done = set(), set()
+    found = unit_files_for(ctx, folder)  # they name the folder: trusted, wherever they are
+    for unit in found:
+        for u in template_instances(ctx, unit) if unit.endswith("@.service") else [unit]:
+            if shared_unit(u):
+                kept.add(u)
+                continue
+            info("Disabling service %s..." % u)
+            systemctl(ctx, "disable", "--now", u)
+            done.add(u)
     for path, line in cron_lines_for(ctx, folder):
         info("Disabling autostart in %s: %s" % (path, line.strip()))
         if ctx.dry:
@@ -1817,21 +2038,42 @@ def stop_zenith(ctx, z, name, docker):
         saved = os.path.join(backup, "cron-" + ctx.real(path).strip("/").replace("/", "_"))
         if not os.path.exists(saved):
             shutil.copy2(path, saved)
-        text = open(path).read()
-        text = text.replace(line, "# turned off by dripleaf-setup: " + line, 1)
+        # only the live line itself, not a commented copy of it
+        text = "".join("# turned off by dripleaf-setup: " + ln if ln.rstrip("\r\n") == line
+                       else ln for ln in open(path).read().splitlines(True))
         if ctx.test or not inside(path, "/var/spool/cron"):
             write_text(path, text, mode=os.stat(path).st_mode & 0o777)
         else:
             user = os.path.basename(path)
-            subprocess.run(["crontab", "-u", user, "-"], input=text, universal_newlines=True)
+            r = subprocess.run(["crontab", "-u", user, "-"], input=text,
+                               universal_newlines=True, stderr=subprocess.PIPE)
+            if r.returncode != 0:
+                raise Stop("I couldn't turn off ZenithProxy's autostart in %s's crontab (%s)."
+                           % (user, (r.stderr or "").strip() or "crontab failed"),
+                           "comment out this line with: sudo crontab -u %s -e\n  %s"
+                           % (user, line.strip()))
     procs = all_procs()
     mine = zenith_procs(folder, procs, ctx.self_pids)
     managers = {manager_of(p, procs) for p in mine}
     # a service that runs it through a script of its own (not found above)
     for kind, unit in sorted(managers):
-        if kind == "systemd" and unit not in unit_files_for(ctx, folder):
+        if kind != "systemd" or unit in done:
+            continue
+        if not shared_unit(unit) and unit_file_name(unit) in found or \
+                only_this_zenith(ctx, unit, procs, mine) and \
+                confirm_unit_off(ctx, unit, folder):
             info("Disabling service %s (runs this ZenithProxy)..." % unit)
             systemctl(ctx, "disable", "--now", unit)
+        else:
+            kept.add(unit)
+    for unit in sorted(kept):
+        if shared_unit(unit):
+            note("ZenithProxy was started from cron or a script (its autostart line is "
+                 "handled separately); not turning off %s." % unit)
+        else:
+            note("Service %s stays on; only ZenithProxy is stopped. Take ZenithProxy out of "
+                 "it, or it may start again at the next reboot and fight the bot for the "
+                 "account." % unit)
     for user in sorted({u for kind, u in managers if kind == "pm2"}):
         # pm2 would start it again: stop it in pm2 (as the user who runs pm2) and save
         note("%s runs under pm2: stopping it there too." % folder)
@@ -1875,11 +2117,26 @@ def stop_zenith(ctx, z, name, docker):
     good("ZenithProxy %s stopped (files untouched)." % folder)
 
 
+def bot_file(ctx, name, cfg, key, default):
+    """A file the bot's config names (auth_cache, chambers_file). The bot's
+    user can edit that config, so only a plain file name in its folder."""
+    value = cfg.get(key) or default
+    if not isinstance(value, str) or value == "." or "/" in value or ".." in value:
+        note("The bot '%s' has an odd %s in its config.json; using %s." % (name, key, default))
+        value = default
+    return os.path.join(ctx.bot_dir(name), value)
+
+
+def auth_cache(ctx, name, cfg):
+    """The bot's sign-in file."""
+    return bot_file(ctx, name, cfg, "auth_cache", "azalea-auth.json")
+
+
 def ms_login(ctx, name, expect=None):
     """Sign a bot in to Microsoft: show the link and code, wait for it."""
     folder = ctx.bot_dir(name)
     cfg = load_json(os.path.join(folder, "config.json"), {}) or {}
-    cache = os.path.join(folder, cfg.get("auth_cache", "azalea-auth.json"))
+    cache = auth_cache(ctx, name, cfg)
     if ctx.dry or ctx.test:
         info("(%s) would ask you to sign in to Microsoft for %s"
              % ("dry run" if ctx.dry else "test mode", name))
@@ -2009,7 +2266,7 @@ def sign_in_from_zenith(ctx, z, name, cfg, expect):
     if ctx.dry or ctx.test or cfg.get("auth") != "microsoft":
         return ms_login(ctx, name, expect)
     zl = zenith_login(z["folder"])
-    path = os.path.join(ctx.bot_dir(name), cfg.get("auth_cache", "azalea-auth.json"))
+    path = auth_cache(ctx, name, cfg)
     if zl and not os.path.exists(path):
         info("Using ZenithProxy's sign-in (falls back to a link if it doesn't work).")
         write_json(path, placeholder_login(cfg.get("account"), zl), mode=0o600)
@@ -2025,7 +2282,7 @@ def sign_in_from_zenith(ctx, z, name, cfg, expect):
 def logged_in(ctx, name, cfg):
     if cfg.get("auth") != "microsoft":
         return True
-    cache = load_json(os.path.join(ctx.bot_dir(name), cfg.get("auth_cache", "azalea-auth.json")))
+    cache = load_json(auth_cache(ctx, name, cfg))
     return isinstance(cache, list) and any(
         isinstance(e, dict) and e.get("cache_key") == cfg.get("account") for e in cache)
 
@@ -2057,7 +2314,7 @@ def write_bot(ctx, name, plan, chambers, taken):
             write_json(cfg_path, cfg, mode=0o600)
             good("Config written: %s." % name)
     if chambers:
-        path = os.path.join(folder, cfg.get("chambers_file", "chambers.json"))
+        path = bot_file(ctx, name, cfg, "chambers_file", "chambers.json")
         have = load_json(path, [])
         if not isinstance(have, list):
             raise Stop("%s is damaged." % path,
@@ -2339,7 +2596,8 @@ def offer_pearl_plus(ctx, z, bot):
 def convert(ctx, args):
     step("Find ZenithProxy")
     docker = docker_zeniths(ctx)
-    folders = outer_dropped(sorted(set(find_zenith_folders(ctx)) | set(docker)))
+    folders = outer_dropped(sorted(set(find_zenith_folders(ctx))
+                                   | set(shared_dropped(ctx, sorted(docker)))))
     adopt_halfway(ctx, folders)
     procs = all_procs()
     done = {f: r for f, r in ctx.state["zenith"].items() if r.get("bot")}
@@ -2351,7 +2609,9 @@ def convert(ctx, args):
         return
     todo = []
     for f in folders:
-        z = read_zenith(f, docker.get(f))
+        z = read_zenith_or_skip(f, docker.get(f))
+        if z is None:
+            continue
         running = zenith_procs(f, procs, ctx.self_pids)
         how = sorted({manager_of(p, procs)[0] for p in running})
         if f in docker:
@@ -2517,7 +2777,7 @@ def relogin(ctx, name):
     was_running = service_active(ctx, name)
     if was_running:
         systemctl(ctx, "stop", "dripleaf-%s" % name)
-    cache = os.path.join(ctx.bot_dir(name), cfg.get("auth_cache", "azalea-auth.json"))
+    cache = auth_cache(ctx, name, cfg)
     moved = os.path.exists(cache) and not ctx.dry
     if moved:
         os.replace(cache, cache + ".old")

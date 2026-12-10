@@ -189,6 +189,202 @@ class SetupTest(unittest.TestCase):
         self.assertEqual(code, 130)
         self.assertIn("Safe to rerun", out)
 
+    def ctx(self):
+        return setup.Ctx(types.SimpleNamespace(root=self.root, dry_run=False, yes=True,
+                                               no_network=True, search=[], repo=None,
+                                               ref=None))
+
+    def zenith(self, folder, cfg=None):
+        d = os.path.join(self.root, folder.lstrip("/"))
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "config.json"), "w") as f:
+            json.dump(cfg or {"authentication": {"accountType": "offline", "username": "Z"}}, f)
+        open(os.path.join(d, "launch"), "w").close()
+        return d
+
+    def test_home_or_system_folder_is_not_an_install(self):
+        for top in ("/root", "/home/bob", "/opt", "/srv"):
+            self.zenith(top)
+        inner = self.zenith("/srv/zenith")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            found = setup.find_zenith_folders(self.ctx())
+        self.assertEqual(found, [os.path.realpath(inner)])
+        self.assertIn("Skipped /root: ZenithProxy is right in a home", out.getvalue())
+        self.assertIn("Skipped /home/bob:", out.getvalue())
+
+    def stop(self, cgroup, others=()):
+        """stop_zenith on a java in `cgroup`, under a sh wrapper in the same
+        group, beside `others` (more processes in that group)."""
+        folder = self.zenith("/root/zenith")
+        os.makedirs(self.opt("backups"), exist_ok=True)
+        sh = {"pid": 4241, "ppid": 1, "comm": "start.sh", "cmd": ["/bin/sh", "/usr/local/start.sh"],
+              "cwd": "/", "exe": "/usr/bin/sh", "cgroup": cgroup, "uid": 0}
+        proc = {"pid": 4242, "ppid": 4241, "comm": "java", "cmd": ["java"],
+                "cwd": "/root/zenith", "exe": "/usr/bin/java", "cgroup": cgroup, "uid": 0}
+        procs = {p["pid"]: p for p in [sh, proc] + [dict(p, cgroup=cgroup) for p in others]}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), \
+                mock.patch.object(setup, "all_procs", lambda: procs), \
+                mock.patch.object(setup, "zenith_procs", lambda *a: [proc]):
+            setup.stop_zenith(self.ctx(), {"folder": folder}, "z", None)
+        return out.getvalue()
+
+    def unit(self, path, text):
+        path = os.path.join(self.root, path.lstrip("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write("[Service]\n" + text)
+        return path
+
+    def test_a_cron_started_zenith_does_not_turn_off_cron(self):
+        out = self.stop("0::/system.slice/cron.service\n")
+        self.assertNotIn("disable", out)
+        self.assertIn("started from cron or a script (its autostart line is handled "
+                      "separately); not turning off cron.service", out)
+        self.assertIn("kill -TERM 4242", out)
+
+    def test_an_admin_made_unit_for_the_folder_is_turned_off(self):
+        self.unit("/etc/systemd/system/zen.service",
+                  "WorkingDirectory=/root/zenith\nExecStart=/usr/bin/java -jar x.jar\n")
+        out = self.stop("0::/system.slice/zen.service\n")
+        self.assertIn("disable --now zen.service", out)
+
+    def test_a_packaged_place_unit_naming_the_folder_is_turned_off(self):
+        # in /lib, and ExecStart with systemd's "-" (failure ignored) prefix
+        self.unit("/lib/systemd/system/zen.service", "ExecStart=-/root/zenith/launch\n")
+        out = self.stop("0::/system.slice/zen.service\n")
+        self.assertEqual(out.count("disable --now zen.service"), 1, out)
+        self.assertTrue(setup.mentions_folder("ExecStartPre=-/root/zenith/x", "/root/zenith"))
+        self.assertTrue(setup.mentions_folder("ExecStart=!@/root/zenith/x", "/root/zenith"))
+        self.assertFalse(setup.mentions_folder("a-/root/zenith", "/root/zenith"))
+        self.assertFalse(setup.mentions_folder("-/root/zenith2", "/root/zenith"))
+
+    def script(self, text):
+        path = os.path.join(self.root, "usr/local/start.sh")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\n" + text)
+
+    def test_a_wrapper_script_unit_only_when_it_runs_nothing_else(self):
+        self.unit("/etc/systemd/system/zw.service", "ExecStart=/usr/local/start.sh\n")
+        self.script("cd /root/zenith\nexport JAVA_OPTS=-Xmx2G\nexec screen -DmS zenith ./launch\n")
+        out = self.stop("0::/system.slice/zw.service\n")
+        self.assertIn("disable --now zw.service", out)
+        web = {"pid": 5000, "ppid": 1, "comm": "nginx", "cmd": ["nginx"], "cwd": "/",
+               "exe": "/usr/sbin/nginx", "uid": 0}
+        out = self.stop("0::/system.slice/zw.service\n", others=[web])
+        self.assertNotIn("disable", out)
+        self.assertIn("Service zw.service stays on", out)
+
+    def test_common_wrappers_are_suggested_off(self):
+        self.unit("/etc/systemd/system/zw.service",
+                  "ExecStartPre=/bin/sleep 10\nExecStart=/bin/bash /usr/local/start.sh\n")
+        for body in ("cd /root/zenith\nwhile true; do ./launch; sleep 5; done\n",
+                     "echo starting\ncd /root/zenith\ntmux new -d -s zenith './launch'\n",
+                     "exec /root/zenith/launch\n",
+                     "cd /root/zenith && screen -dmS zenith ./launch\n",
+                     'JAVA_OPTS="-Xmx2G -Xms1G"\ntrap "" HUP\ncd /root/zenith\nchmod +x launch\n'
+                     './launch 2>&1 | tee log.txt\n',
+                     "tmux new-session -d -s zenith -c /root/zenith\n"
+                     "tmux send-keys -t zenith ./launch Enter\n"):
+            self.script(body)
+            out = self.stop("0::/system.slice/zw.service\n")
+            self.assertIn("disable --now zw.service", out, body)
+
+    def test_a_boot_unit_that_does_other_jobs_stays_on(self):
+        self.unit("/etc/systemd/system/zw.service", "ExecStart=/usr/local/start.sh\n")
+        for job in ("iptables -A INPUT -p tcp --dport 25565 -j ACCEPT\n",
+                    "echo 1 > /proc/sys/net/ipv4/ip_forward\n",
+                    "if ! mountpoint -q /mnt; then mount /mnt; fi\n",
+                    "mount /dev/sdb1 /root/zenith\n",
+                    "set-fan-speed 3\n",
+                    "if [ -x /root/net.sh ]; then /root/net.sh; fi\n",
+                    "exec /usr/local/bin/other-job &\n",
+                    "echo never | tee /sys/kernel/mm/transparent_hugepage/enabled\n",
+                    "echo x | iptables-restore\n",
+                    "echo 1.2.3.4 h | tee --append /etc/hosts\n",
+                    'X="$(mount /dev/sdb /mnt)"\n'):
+            self.script(job + "cd /root/zenith && screen -dmS zenith ./launch\n")
+            out = self.stop("0::/system.slice/zw.service\n")
+            self.assertNotIn("disable", out, job)
+            self.assertIn("kill -TERM 4242", out)
+
+    def test_a_template_unit_turns_off_its_instance(self):
+        self.unit("/etc/systemd/system/zenith@.service", "WorkingDirectory=/root/zenith\n")
+        wants = os.path.join(self.root, "etc/systemd/system/multi-user.target.wants")
+        os.makedirs(wants)
+        os.symlink("../zenith@.service", os.path.join(wants, "zenith@a.service"))
+        out = self.stop("0::/system.slice/system-zenith.slice/zenith@a.service\n")
+        self.assertEqual(out.count("disable --now zenith@a.service"), 1, out)
+        self.assertNotIn("zenith@.service", out)
+
+    def test_cron_line_turned_off_not_its_commented_copy(self):
+        tab = os.path.join(self.root, "etc/crontab")
+        os.makedirs(os.path.dirname(tab), exist_ok=True)
+        with open(tab, "w") as f:
+            f.write("#@reboot /root/zenith/launch\n@reboot /root/zenith/launch\n")
+        self.stop("")
+        self.assertEqual(read(tab), "#@reboot /root/zenith/launch\n"
+                         "# turned off by dripleaf-setup: @reboot /root/zenith/launch\n")
+
+    def test_odd_zenith_config_values(self):
+        odd = self.zenith("/root/odd", {
+            "authentication": {"accountType": "offline", "username": 123, "email": 5},
+            "client": {"server": {"address": "a.example", "port": "abc"},
+                       "extra": {"waypoints": {"waypoints": [{"id": "home", "y": 1, "z": 2}]}}},
+            "server": {"extra": {"whitelist": [1]}}})
+        z = setup.read_zenith_or_skip(odd)
+        self.assertEqual((z["username"], z["server"], z["waypoints"]), ("Unknown", "a.example", []))
+        bad = self.zenith("/root/bad", {"authentication": {}, "client": {
+            "extra": {"pearlLoader": {"pearls": 5}}}})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertIsNone(setup.read_zenith_or_skip(bad))
+        self.assertIn("Skipped", out.getvalue())
+
+    def test_auth_cache_stays_in_the_bot_folder(self):
+        ctx = self.ctx()
+        with contextlib.redirect_stdout(io.StringIO()):
+            for bad in ("/etc/shadow", "../x", "..", "a/b", 5):
+                self.assertEqual(setup.auth_cache(ctx, "b", {"auth_cache": bad}),
+                                 os.path.join(ctx.bot_dir("b"), "azalea-auth.json"), bad)
+        self.assertEqual(setup.auth_cache(ctx, "b", {"auth_cache": "mine.json"}),
+                         os.path.join(ctx.bot_dir("b"), "mine.json"))
+
+    def test_chambers_file_stays_in_the_bot_folder(self):
+        ctx = self.ctx()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            for bad in ("/etc/shadow", "../x", "a/b", 5):
+                self.assertEqual(setup.bot_file(ctx, "b", {"chambers_file": bad},
+                                                "chambers_file", "chambers.json"),
+                                 os.path.join(ctx.bot_dir("b"), "chambers.json"), bad)
+        self.assertIn("odd chambers_file", out.getvalue())
+        self.assertEqual(setup.bot_file(ctx, "b", {"chambers_file": "c.json"},
+                                        "chambers_file", "chambers.json"),
+                         os.path.join(ctx.bot_dir("b"), "c.json"))
+        # the halfway-move rename of a bot's files keeps to its folder too
+        bot = ctx.bot_dir("b")
+        os.makedirs(bot)
+        with open(os.path.join(bot, "config.json"), "w") as f:
+            json.dump({"account": "Z", "chambers_file": "../../../outside.json"}, f)
+        outside = os.path.join(self.root, "outside.json")
+        open(outside, "w").close()
+        ctx.state["zenith"][os.path.join(self.root, "x")] = {"name": "b"}
+        inner = self.zenith("/x/zenith")
+        with contextlib.redirect_stdout(io.StringIO()):
+            setup.adopt_halfway(ctx, [inner])
+        self.assertTrue(os.path.exists(outside))
+        self.assertTrue(os.path.exists(os.path.join(bot, "config.json.halfway")))
+
+    def test_old_program_from_the_running_file(self):
+        ctx = types.SimpleNamespace(test=False, look=lambda cmd: "%d\n" % os.getpid())
+        with mock.patch.object(setup, "binary", lambda c: os.path.realpath("/proc/self/exe")):
+            self.assertFalse(setup.runs_old_program(ctx, "b"))
+        with mock.patch.object(setup, "binary", lambda c: self.program):
+            self.assertTrue(setup.runs_old_program(ctx, "b"))
+
     def test_install_sh(self):
         sh = os.path.join(HERE, "..", "install.sh")
         self.assertEqual(subprocess.run(["sh", "-n", sh]).returncode, 0)
