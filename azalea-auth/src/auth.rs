@@ -603,14 +603,27 @@ async fn auth_with_minecraft(
     user_hash: &str,
     xsts_token: &str,
 ) -> Result<ExpiringValue<MinecraftAuthResponse>, MinecraftAuthError> {
-    let res = client
-        .post("https://api.minecraftservices.com/authentication/login_with_xbox")
-        .header("Accept", "application/json")
-        .json(&json!({
-            "identityToken": format!("XBL3.0 x={user_hash};{xsts_token}")
-        }))
-        .send()
-        .await?;
+    // Minecraft limits these per address: on "too many" wait what it asks
+    // (at most 2 minutes) and try once more
+    let mut tries = 0;
+    let res = loop {
+        let res = login_with_xbox(client, user_hash, xsts_token).await?;
+        tries += 1;
+        if res.status().as_u16() != 429 || tries > 1 {
+            break res;
+        }
+        let wait = res
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(60);
+        if wait > 120 {
+            break res;
+        }
+        println!("Minecraft says too many sign-ins; waiting {wait} s, then trying once more");
+        sleep(Duration::from_secs(wait)).await;
+    };
     let status = res.status();
     let text = res.text().await?;
     if !status.is_success() {
@@ -628,6 +641,21 @@ async fn auth_with_minecraft(
         // to seconds since epoch
         expires_at: expires_at.duration_since(UNIX_EPOCH).unwrap().as_secs(),
     })
+}
+
+async fn login_with_xbox(
+    client: &reqwest::Client,
+    user_hash: &str,
+    xsts_token: &str,
+) -> Result<reqwest::Response, reqwest::Error> {
+    client
+        .post("https://api.minecraftservices.com/authentication/login_with_xbox")
+        .header("Accept", "application/json")
+        .json(&json!({
+            "identityToken": format!("XBL3.0 x={user_hash};{xsts_token}")
+        }))
+        .send()
+        .await
 }
 
 #[derive(Debug, Error)]

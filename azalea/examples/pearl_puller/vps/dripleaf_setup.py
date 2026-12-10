@@ -1723,8 +1723,10 @@ def ms_login(ctx, name, expect=None):
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 universal_newlines=True, bufsize=1)
         account = None
+        too_many = False
         for raw in proc.stdout:
             line = re.sub(r"\x1b\[[0-9;]*m", "", raw).strip()
+            too_many = too_many or "HTTP 429" in line
             m = re.search(r"Go to (\S+)", line)
             if m:
                 say("    1. Open this link on any device:")
@@ -1747,6 +1749,14 @@ def ms_login(ctx, name, expect=None):
                     continue
             good("Signed in as %s." % account)
             return account
+        if too_many:
+            # Minecraft limits sign-ins per server address: another try now
+            # only keeps the limit going
+            if is_placeholder(cache):
+                os.unlink(cache)
+            raise Stop("Minecraft says too many sign-ins from this server right now.",
+                       "wait about an hour, then run: sudo dripleaf-setup "
+                       "(ZenithProxy keeps running meanwhile).")
         if is_placeholder(cache):
             # ZenithProxy's sign-in was renewed but Xbox or Minecraft said no:
             # drop the copy, so the next try shows a link
@@ -1762,9 +1772,10 @@ JAVA_CLIENT_ID = "00000000402b5328"  # the Minecraft launcher's; ZenithProxy's d
 MSA_SCOPE = "service::user.auth.xboxlive.com::MBI_SSL"
 
 
-def zenith_refresh_token(folder):
-    """ZenithProxy's Microsoft refresh key from its mc_auth_cache.json, when
-    it's a Minecraft-launcher sign-in the bot can renew. Else None."""
+def zenith_login(folder):
+    """ZenithProxy's sign-in from its mc_auth_cache.json, when it's a
+    Minecraft-launcher one the bot can renew: its Microsoft refresh key, and
+    its Minecraft login and profile when those are still good. Else None."""
     cache = load_json(os.path.join(folder, "mc_auth_cache.json"))
     if not isinstance(cache, dict):
         return None
@@ -1775,24 +1786,41 @@ def zenith_refresh_token(folder):
     if app.get("clientId") != JAVA_CLIENT_ID or app.get("environment", "LIVE") != "LIVE":
         return None
     refresh = tok.get("refreshToken")
-    return refresh if isinstance(refresh, str) and refresh else None
+    if not isinstance(refresh, str) or not refresh:
+        return None
+    out = {"refresh": refresh}
+    mc = cache.get("minecraftToken")
+    prof = cache.get("minecraftProfile")
+    if isinstance(mc, dict) and isinstance(prof, dict):
+        token, ends = mc.get("token"), mc.get("expireTimeMs")
+        pid, pname = prof.get("id"), prof.get("name")
+        # used only with 10+ minutes left, and given up 5 minutes early
+        if (isinstance(token, str) and token and isinstance(ends, (int, float))
+                and ends / 1000 - time.time() > 600
+                and isinstance(pid, str) and isinstance(pname, str) and pname):
+            out.update(mc_token=token, mc_ends=int(ends / 1000) - 300,
+                       profile_id=pid, profile_name=pname)
+    return out
 
 
-def placeholder_login(account, refresh):
-    """An azalea-auth.json entry with only the refresh key: everything else
-    is expired, so the bot renews it on its first start."""
+def placeholder_login(account, z):
+    """An azalea-auth.json entry from ZenithProxy's sign-in (zenith_login).
+    With ZenithProxy's Minecraft login the bot starts on it as is (no
+    Minecraft sign-in until it runs out, so no rate limit now); without it,
+    everything but the refresh key is expired and the bot renews it."""
+    mc = "mc_token" in z
     return [{
         "cache_key": account,
         "client_id": JAVA_CLIENT_ID,
         "msa": {"expires_at": 0, "data": {
             "token_type": "bearer", "expires_in": 0, "scope": MSA_SCOPE,
-            "access_token": "", "refresh_token": refresh, "user_id": ""}},
+            "access_token": "", "refresh_token": z["refresh"], "user_id": ""}},
         "xbl": {"expires_at": 0, "data": {"token": "", "user_hash": ""}},
-        "mca": {"expires_at": 0, "data": {
-            "username": "", "roles": [], "access_token": "", "token_type": "Bearer",
-            "expires_in": 0}},
-        "profile": {"id": "00000000-0000-0000-0000-000000000000", "name": "",
-                    "skins": [], "capes": []},
+        "mca": {"expires_at": z["mc_ends"] if mc else 0, "data": {
+            "username": "", "roles": [], "access_token": z["mc_token"] if mc else "",
+            "token_type": "Bearer", "expires_in": 0}},
+        "profile": {"id": z["profile_id"] if mc else "00000000-0000-0000-0000-000000000000",
+                    "name": z["profile_name"] if mc else "", "skins": [], "capes": []},
     }]
 
 
@@ -1810,11 +1838,11 @@ def sign_in_from_zenith(ctx, z, name, cfg, expect):
     ZenithProxy later can need a new ZenithProxy sign-in."""
     if ctx.dry or ctx.test or cfg.get("auth") != "microsoft":
         return ms_login(ctx, name, expect)
-    refresh = zenith_refresh_token(z["folder"])
+    zl = zenith_login(z["folder"])
     path = os.path.join(ctx.bot_dir(name), cfg.get("auth_cache", "azalea-auth.json"))
-    if refresh and not os.path.exists(path):
+    if zl and not os.path.exists(path):
         info("Using ZenithProxy's sign-in (falls back to a link if it doesn't work).")
-        write_json(path, placeholder_login(cfg.get("account"), refresh), mode=0o600)
+        write_json(path, placeholder_login(cfg.get("account"), zl), mode=0o600)
         own(ctx, path)
     try:
         return ms_login(ctx, name, expect)
