@@ -2193,7 +2193,7 @@ def convert(ctx, args):
         info("start bot.")
         if ask_yes(ctx, "Go ahead?"):
             break
-        raw = ask(ctx, "Bot to change (Enter = quit, nothing changed):", "").strip()
+        raw = ask(ctx, "Bot to change or leave out (Enter = quit, nothing changed):", "").strip()
         if not raw:
             info("Nothing changed.")
             return
@@ -2204,6 +2204,13 @@ def convert(ctx, args):
                  % (which, ", ".join(p["name"] for _, p in plans)))
             continue
         i = hit[0]
+        if ask_yes(ctx, "Leave %s out of this move? (its ZenithProxy keeps running)" % which,
+                   default=False):
+            del plans[i]
+            if not plans:
+                info("Nothing moved.")
+                return
+            continue
         z, old_plan = plans[i]
         others = names | {p["name"] for j, (_, p) in enumerate(plans) if j != i}
         plan = plan_zenith(ctx, z, others, old_plan)
