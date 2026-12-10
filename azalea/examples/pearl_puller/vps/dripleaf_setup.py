@@ -536,9 +536,55 @@ def find_zenith_folders(ctx):
                 dirnames[:] = []
             if "config.json" in filenames and is_zenith(dirpath):
                 found.append(os.path.realpath(dirpath))
-                dirnames[:] = []
-    found += [d for d in ctx.search if os.path.isdir(d) and is_zenith(d)]
-    return sorted(set(found))
+                # keep looking inside: a home folder with stray ZenithProxy
+                # files can hold the real installs (~/zenith_a, ~/zenith_b)
+    found += [os.path.realpath(d) for d in ctx.search if os.path.isdir(d) and is_zenith(d)]
+    return outer_dropped(sorted(set(found)))
+
+
+def outer_dropped(found):
+    """Drop a found folder that holds other found ones: it's a home folder
+    with leftover ZenithProxy files, not an install. Its processes would be
+    every ZenithProxy under it, so treating it as one would stop them all."""
+    keep = []
+    for f in found:
+        inner = [g for g in found if g != f and inside(g, f)]
+        if inner:
+            info("Skipped %s: it holds other ZenithProxy folders (%s)."
+                 % (f, ", ".join(os.path.basename(g) for g in inner)))
+        else:
+            keep.append(f)
+    return keep
+
+
+def adopt_halfway(ctx, folders):
+    """A move that stopped halfway for a folder now skipped (outer_dropped)
+    left a bot folder: hand its name to the inner install with the same
+    account, so that move carries on in it instead of making name-2."""
+    for outer, rec in list(ctx.state["zenith"].items()):
+        name = rec.get("name")
+        if outer in folders or rec.get("bot") or not name or name in ctx.state["bots"]:
+            continue
+        cfg = load_json(os.path.join(ctx.bot_dir(name), "config.json"))
+        if not isinstance(cfg, dict):
+            continue
+        hits = [f for f in folders if inside(f, outer)
+                and not ctx.state["zenith"].get(f, {}).get("name")
+                and read_zenith(f)["username"].lower() == str(cfg.get("account", "")).lower()]
+        if len(hits) == 1:
+            # the bot never ran: set its settings aside (made from the
+            # skipped folder's files), so the move writes them fresh from the
+            # real install; a sign-in already there is kept
+            if not ctx.dry:
+                folder = ctx.bot_dir(name)
+                for f in ("config.json", cfg.get("chambers_file") or "chambers.json"):
+                    path = os.path.join(folder, f)
+                    if os.path.isfile(path):
+                        os.replace(path, path + ".halfway")
+            ctx.state["zenith"].setdefault(hits[0], {})["name"] = name
+            rec.pop("name", None)
+            info("The unfinished move of '%s' carries on from %s." % (name, hits[0]))
+    ctx.save_state()
 
 
 def docker_zeniths(ctx):
@@ -2082,7 +2128,8 @@ def plan_zenith(ctx, z, names, prev=None):
 def convert(ctx, args):
     step("Find ZenithProxy")
     docker = docker_zeniths(ctx)
-    folders = sorted(set(find_zenith_folders(ctx)) | set(docker))
+    folders = outer_dropped(sorted(set(find_zenith_folders(ctx)) | set(docker)))
+    adopt_halfway(ctx, folders)
     procs = all_procs()
     done = {f: r for f, r in ctx.state["zenith"].items() if r.get("bot")}
     if not folders:
