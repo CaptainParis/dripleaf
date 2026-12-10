@@ -247,6 +247,26 @@ impl Registry {
             .min_by_key(|c| dist2(c.trapdoor, from))
     }
 
+    /// The chamber a pull picks: as [`Self::choose`], but a label nobody
+    /// has still finds the owner's only chamber when it has no label
+    /// (players used to other pearl bots say `load <base>` for a pearl
+    /// thrown without naming it). Not for `forget`: a wrong name never
+    /// drops a pearl.
+    pub fn choose_to_pull(
+        &self,
+        owner: Uuid,
+        label: Option<&str>,
+        from: BlockPos,
+    ) -> Option<&Chamber> {
+        self.choose(owner, label, from).or_else(|| {
+            let mut mine = self.chambers.iter().filter(|c| c.owner == owner);
+            match (mine.next(), mine.next()) {
+                (Some(only), None) if label.is_some() && only.label.is_none() => Some(only),
+                _ => None,
+            }
+        })
+    }
+
     /// Label the owner's newest chamber. Returns false if they have none.
     pub fn set_label(&mut self, owner: Uuid, label: &str) -> bool {
         let newest = self
@@ -388,6 +408,23 @@ mod tests {
         r.upsert(moved.clone());
         assert_eq!(r.chambers, [moved]);
         assert!(r.dirty);
+    }
+
+    #[test]
+    fn a_label_finds_the_only_unnamed_chamber() {
+        let mut r = registry("only");
+        let a = Uuid::from_u128(1);
+        r.upsert(chamber(0, 1, 100));
+        let from = BlockPos::new(0, 0, 0);
+        assert!(r.choose_to_pull(a, Some("crewbase"), from).is_some(), "only one, unnamed");
+        assert!(r.choose(a, Some("crewbase"), from).is_none(), "forget stays strict");
+        r.upsert(chamber(5, 1, 101));
+        assert!(r.choose_to_pull(a, Some("crewbase"), from).is_none(), "two: can't guess");
+        let mut r = registry("named");
+        r.upsert(chamber(0, 1, 100));
+        assert!(r.set_label(a, "base"));
+        assert!(r.choose_to_pull(a, Some("crewbase"), from).is_none(), "named otherwise");
+        assert!(r.choose_to_pull(Uuid::from_u128(2), Some("crewbase"), from).is_none());
     }
 
     #[test]

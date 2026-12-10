@@ -343,6 +343,8 @@ def show_plan(plan):
     if plan.get("attach"):
         rows.append(("pass-thru", "port %d for %s" % (plan["attach"]["port"],
                                                      ", ".join(plan["attach"]["names"][:8]))))
+    if plan.get("public_chat"):
+        rows.append(("commands", "whispers and public chat (like Pearl+)"))
     if plan.get("folder"):
         n, skipped = len(plan.get("chambers") or []), plan.get("skipped") or []
         rows.append(("pearls", "%d taken over from ZenithProxy%s" % (
@@ -784,6 +786,9 @@ def read_zenith(folder, docker=None):
         "proxy_port": proxy_port if dig(cfg, "server", "enabled", default=True) is not False
         and docker is None and proxy_port and 0 < proxy_port < 65536 else None,
         "proxy_open": not wl.get("enable", True),
+        # the Pearl+ plugin's players (None: no Pearl+), who say "load <base>"
+        # in public chat or whispers
+        "pearl_plus": pearl_plus_players(folder),
     }
 
 
@@ -821,12 +826,9 @@ def resolve_player(ctx, name, names, offline):
     return mojang_uuid(ctx, name)
 
 
-def pearl_plus_owners(folder):
-    """Owners of the Pearl+ plugin's auto-detected pearls ("auto-<hash>"
-    ids, which don't name anyone): {id: (owner uuid, alias, [x, y, z])}, from the
-    plugin's settings file (autoDetect.registered), wherever ZenithProxy
-    keeps it in its folder."""
-    out = {}
+def pearl_plus_configs(folder):
+    """The Pearl+ plugin's settings files (with autoLoad.allowed), wherever
+    ZenithProxy keeps them in its folder."""
     base = folder.rstrip("/").count("/")
     for dirpath, dirnames, filenames in os.walk(folder):
         dirnames[:] = [d for d in dirnames if not d.startswith(".")
@@ -841,31 +843,58 @@ def pearl_plus_owners(folder):
             except OSError:
                 continue
             cfg = load_json(path)
-            reg = dig(cfg, "autoDetect", "registered")
-            allowed = dig(cfg, "autoLoad", "allowed")
-            if not isinstance(reg, dict) or not isinstance(allowed, dict):
-                continue
-            # only pearls the owner may still load: "pp deny" drops the
-            # player's allowed entry but keeps the registered record
-            ok = set()
-            for who, entries in allowed.items():
+            if isinstance(dig(cfg, "autoLoad", "allowed"), dict):
+                yield cfg
+
+
+def pearl_plus_players(folder):
+    """The players the Pearl+ plugin lets load pearls (pp allow, base
+    access): sorted UUIDs, or None when the plugin isn't there or is off."""
+    found, players = False, set()
+    for cfg in pearl_plus_configs(folder):
+        if dig(cfg, "autoLoad", "enabled", default=True) is False:
+            continue
+        found = True
+        for key in ("allowed", "baseAccess"):
+            for who in (dig(cfg, "autoLoad", key, default={}) or {}):
                 try:
-                    who = str(uuid.UUID(str(who)))
+                    players.add(str(uuid.UUID(str(who))))
                 except ValueError:
-                    continue
-                for e in entries if isinstance(entries, list) else []:
-                    if isinstance(e, str) and e.strip():
-                        ok.add((who, e.strip().split("=", 1)[-1]))
-            for pid, rec in reg.items():
-                try:
-                    owner = str(uuid.UUID(str(rec.get("owner"))))
-                    pos = [int(rec["x"]), int(rec["y"]), int(rec["z"])]
-                except (AttributeError, ValueError, KeyError, TypeError):
-                    continue
-                if (owner, pid) not in ok:
-                    continue
-                alias = rec.get("alias")
-                out[pid] = (owner, alias if isinstance(alias, str) and alias else None, pos)
+                    pass
+    return sorted(players) if found else None
+
+
+def pearl_plus_owners(folder):
+    """Owners of the Pearl+ plugin's auto-detected pearls ("auto-<hash>"
+    ids, which don't name anyone): {id: (owner uuid, alias, [x, y, z])}, from the
+    plugin's settings file (autoDetect.registered)."""
+    out = {}
+    for cfg in pearl_plus_configs(folder):
+        reg = dig(cfg, "autoDetect", "registered")
+        allowed = dig(cfg, "autoLoad", "allowed")
+        if not isinstance(reg, dict):
+            continue
+        # only pearls the owner may still load: "pp deny" drops the
+        # player's allowed entry but keeps the registered record
+        ok = set()
+        for who, entries in allowed.items():
+            try:
+                who = str(uuid.UUID(str(who)))
+            except ValueError:
+                continue
+            for e in entries if isinstance(entries, list) else []:
+                if isinstance(e, str) and e.strip():
+                    ok.add((who, e.strip().split("=", 1)[-1]))
+        for pid, rec in reg.items():
+            try:
+                owner = str(uuid.UUID(str(rec.get("owner"))))
+                pos = [int(rec["x"]), int(rec["y"]), int(rec["z"])]
+            except (AttributeError, ValueError, KeyError, TypeError):
+                continue
+            if (owner, pid) not in ok:
+                continue
+            alias = rec.get("alias")
+            out[pid] = (owner, alias if isinstance(alias, str) and alias else None, pos)
     return out
 
 
@@ -976,9 +1005,16 @@ def make_config(plan, port):
     if plan.get("attach"):
         # ZenithProxy's port and whitelist: only those players (online auth)
         cfg["attach"] = attach_config(plan["attach"]["port"], plan["attach"]["allow"])
-    # live servers: commands by whisper only, answers by whisper only
-    cfg["chat"] = {"public_commands": False, "reply_to": "whisper", "notify_to": "whisper"}
+    cfg["chat"] = chat_config(plan.get("public_chat"))
     return cfg
+
+
+def chat_config(public):
+    """Live servers: commands and answers by whisper only; with public (bots
+    that had Pearl+) commands in public chat too, answered where asked."""
+    if public:
+        return {"public_commands": True, "reply_to": "same", "notify_to": "same"}
+    return {"public_commands": False, "reply_to": "whisper", "notify_to": "whisper"}
 
 
 def attach_config(port, allow):
@@ -2197,6 +2233,15 @@ def plan_zenith(ctx, z, names, prev=None):
             players = [e["name"] for e in z["whitelist"]]
     elif prev is None:
         info("Players: everyone (no whitelist in ZenithProxy).")
+    plus = z.get("pearl_plus")
+    if plus is not None:
+        # Pearl+ players weren't on ZenithProxy's whitelist, and they say
+        # "load <base>" in public chat
+        if whitelist:
+            whitelist = sorted(set(whitelist) | set(plus))
+        if prev is None:
+            info("Pearl+: its %d player%s can use the bot too; 'load <name>' works in "
+                 "public chat and whispers, like Pearl+." % (len(plus), "" if len(plus) == 1 else "s"))
     webhooks = list(z["webhooks"])
     if webhooks:
         if prev is None:
@@ -2225,6 +2270,7 @@ def plan_zenith(ctx, z, names, prev=None):
             "account": account,
             "expect": z["username"], "server": z["server"], "home": home,
             "whitelist": whitelist, "players": players, "webhooks": webhooks,
+            "public_chat": plus is not None,
             "chambers": chambers, "skipped": skipped}
 
 
@@ -2249,6 +2295,41 @@ def offer_attach(ctx, z, bot):
         good("Pass-through set for %s; used after its next restart (r in sudo dripleaf; "
              "a bot in the server's queue goes to the back)." % bot)
     rec["attach_asked"] = True
+    ctx.save_state()
+
+
+def offer_pearl_plus(ctx, z, bot):
+    """Once per moved bot that had Pearl+: let its players use the bot
+    (moves before this was offered let only ZenithProxy's whitelist in, by
+    whisper only, so Pearl+ players got no answer)."""
+    rec = ctx.state["zenith"].setdefault(z["folder"], {})
+    plus = z.get("pearl_plus")
+    if rec.get("pearl_plus_asked") or plus is None:
+        return
+    path = os.path.join(ctx.bot_dir(bot), "config.json")
+    cfg = load_json(path)
+    if not isinstance(cfg, dict):
+        return
+    chat = cfg.get("chat") if isinstance(cfg.get("chat"), dict) else {}
+    wl = cfg.get("whitelist") if isinstance(cfg.get("whitelist"), list) else []
+    missing = [u for u in plus if wl and u not in {str(w).lower() for w in wl}]
+    if chat.get("public_commands") and not missing:
+        rec["pearl_plus_asked"] = True
+        ctx.save_state()
+        return
+    if ask_yes(ctx, "Let the Pearl+ players of %s use it (%d player%s, 'load <name>' in "
+                    "public chat or whispers, like Pearl+)?" % (
+                        bot, len(plus), "" if len(plus) == 1 else "s")):
+        chat.update(chat_config(True))
+        cfg["chat"] = chat
+        if wl:
+            cfg["whitelist"] = wl + missing
+        if not ctx.dry:
+            write_json(path, cfg, mode=0o600)
+            own(ctx, path)
+        good("Pearl+ players set for %s; used after its next restart (r in sudo dripleaf; "
+             "a bot in the server's queue goes to the back)." % bot)
+    rec["pearl_plus_asked"] = True
     ctx.save_state()
 
 
@@ -2286,6 +2367,7 @@ def convert(ctx, args):
             else:
                 good("%s is already the Dripleaf bot '%s'." % (f, bot))
             offer_attach(ctx, z, bot)
+            offer_pearl_plus(ctx, z, bot)
             continue
         info("- %s: account %s, server %s, %d saved pearl%s, %s"
              % (f, z["username"], z["server"], len(z["pearls"]),

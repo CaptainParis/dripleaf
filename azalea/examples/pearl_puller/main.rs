@@ -378,6 +378,19 @@ async fn main() -> AppExit {
         chat: cfg.chat.clone(),
         ..Default::default()
     };
+    println!(
+        "{} chambers known; commands by whisper{}; {}",
+        inner.registry.chambers.len(),
+        if cfg.chat.public_commands {
+            format!(" or in public chat (prefix {:?})", cfg.chat.prefix)
+        } else {
+            " only (public chat off)".to_owned()
+        },
+        match cfg.whitelist.len() {
+            0 => "anyone may pull their own pearls".to_owned(),
+            n => format!("only {n} whitelisted players may use the bot"),
+        }
+    );
     let server = cfg.server.clone();
     let attach = cfg.attach.as_ref().map(config::AttachConfig::plugin);
     let state = State {
@@ -831,36 +844,76 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
     }
 }
 
-fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
-    let public = !chat.is_whisper();
-    // in public chat only what the server sends as a player's own chat (with
-    // their UUID) counts: system and plugin messages can show any name
-    if public && !matches!(chat, ChatPacket::Player(_)) {
+/// Say in the log why a command got no answer (at most once a minute per
+/// player), so an admin can see what's wrong without a reply in game.
+fn log_ignored(name: &str, why: &str) {
+    static SEEN: std::sync::Mutex<Option<HashMap<String, std::time::Instant>>> =
+        std::sync::Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let seen = seen.get_or_insert_with(HashMap::new);
+    let now = std::time::Instant::now();
+    if seen
+        .get(name)
+        .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(60))
+    {
         return;
     }
+    if seen.len() > 500 {
+        seen.clear();
+    }
+    seen.insert(name.to_owned(), now);
+    println!("ignored a command from {name}: {why}");
+}
+
+fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
+    let public = !chat.is_whisper();
     let (Some(name), content) = chat.split_sender_and_content() else {
         return;
     };
+    let words = &state.cfg.chat.commands;
     let content = if public {
         match state.cfg.chat.public_command(&content) {
             Some(command) => command.to_owned(),
-            None => return,
+            None => {
+                if !state.cfg.chat.public_commands && request::parse(&content, words).is_some() {
+                    log_ignored(
+                        &name,
+                        "it was said in public chat and public commands are off (chat.public_commands)",
+                    );
+                }
+                return;
+            }
         }
     } else {
         content
     };
-    let Some(cmd) = request::parse(&content, &state.cfg.chat.commands) else {
+    let Some(cmd) = request::parse(&content, words) else {
         return;
     };
+    // in public chat only what the server sends as a player's own chat (with
+    // their UUID) counts: system and plugin messages can show any name
+    if public && !matches!(chat, ChatPacket::Player(_)) {
+        log_ignored(
+            &name,
+            "the server sent it as a system message, not as the player's own chat",
+        );
+        return;
+    }
     // unknown and non-whitelisted senders get no reply at all
     let Some(uuid) = bot.player_uuid_by_username(&name).ok().flatten() else {
+        log_ignored(&name, "not in the tab list");
         return;
     };
-    if uuid == bot.uuid()
-        || chat.sender_uuid().is_some_and(|u| u != uuid)
-        || (public && chat.sender_uuid() != Some(uuid))
-        || !whitelisted(&state.cfg.whitelist, uuid)
+    if uuid == bot.uuid() {
+        return;
+    }
+    if chat.sender_uuid().is_some_and(|u| u != uuid) || (public && chat.sender_uuid() != Some(uuid))
     {
+        log_ignored(&name, "the message's sender doesn't match the name");
+        return;
+    }
+    if !whitelisted(&state.cfg.whitelist, uuid) {
+        log_ignored(&name, "not on the bot's whitelist");
         return;
     }
     let public_reply = state.cfg.chat.reply_to.public(public);

@@ -126,7 +126,7 @@ pub fn request_pull(
     hold: Option<Arc<Hold>>,
 ) -> Result<usize, Refusal> {
     let c = registry
-        .choose(player, label, from)
+        .choose_to_pull(player, label, from)
         .ok_or(Refusal::NoChamber)?;
     let job = Job {
         player: name,
