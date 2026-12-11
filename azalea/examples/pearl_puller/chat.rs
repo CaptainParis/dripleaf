@@ -28,12 +28,12 @@ pub struct ChatConfig {
     /// What a public command must start with (e.g. `!` for `!load base`).
     /// Whispers never need it.
     pub prefix: String,
-    /// Where answers to commands go: `"same"` (where the command came
-    /// from), `"whisper"` or `"public"`.
+    /// Where answers to commands go: `"whisper"` (default), `"same"` (where
+    /// the command came from) or `"public"`.
     pub reply_to: Target,
     /// Where messages the bot sends unasked go (pearl saved, pull result):
-    /// `"same"` (where the player's last command came from, else a
-    /// whisper), `"whisper"` or `"public"`.
+    /// `"whisper"` (default), `"same"` (where the player's last command came
+    /// from, else a whisper) or `"public"`.
     pub notify_to: Target,
     /// How a whisper is sent, e.g. `/w {player} {message}`.
     pub whisper_format: String,
@@ -47,8 +47,8 @@ pub struct ChatConfig {
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Target {
-    #[default]
     Same,
+    #[default]
     Whisper,
     Public,
 }
@@ -71,8 +71,8 @@ impl Default for ChatConfig {
             public_commands: false,
             public_system_chat: false,
             prefix: String::new(),
-            reply_to: Target::Same,
-            notify_to: Target::Same,
+            reply_to: Target::Whisper,
+            notify_to: Target::Whisper,
             whisper_format: "/msg {player} {message}".to_owned(),
             public_format: "{player}, {message}".to_owned(),
             anti_spam: AntiSpam::default(),
@@ -297,6 +297,10 @@ mod tests {
     fn targets_and_whisper_format() {
         assert!(Target::Same.public(true) && !Target::Same.public(false));
         assert!(!Target::Whisper.public(true) && Target::Public.public(false));
+        let d = ChatConfig::default();
+        assert_eq!((d.reply_to, d.notify_to), (Target::Whisper, Target::Whisper));
+        let d: ChatConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!((d.reply_to, d.notify_to), (Target::Whisper, Target::Whisper));
         let c: ChatConfig = serde_json::from_str(
             r#"{"reply_to": "public", "notify_to": "whisper", "whisper_format": "/w {player} {message}",
                 "messages": {"saved": "saved!", "reasons": {"stuck": "lag"}}}"#,

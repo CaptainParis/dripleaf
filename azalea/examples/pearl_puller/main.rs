@@ -915,6 +915,30 @@ fn unknown_whisper(text: &str, words: &chat::Commands) -> bool {
     marked && text.split_whitespace().any(|w| words.word(w).is_some())
 }
 
+/// A public `pull <word>` whose word names none of the player's chambers,
+/// from a player with more than one: chat, not a command.
+fn public_word_is_talk(registry: &Registry, owner: Uuid, word: &str, from: BlockPos) -> bool {
+    let mine = registry.chambers.iter().filter(|c| c.owner == owner).count();
+    mine > 1 && registry.choose(owner, Some(word), from).is_none()
+}
+
+/// Whether a request with `label` means the held job at `held`: no label,
+/// or a word that names none of the player's chambers (the hold already
+/// picked one), or a label whose chamber is the held one.
+fn label_fits_held(
+    registry: &Registry,
+    player: Uuid,
+    label: Option<&str>,
+    from: BlockPos,
+    held: BlockPos,
+) -> bool {
+    label.is_none_or(|l| {
+        registry
+            .choose(player, Some(l), from)
+            .is_none_or(|c| c.trapdoor == held)
+    })
+}
+
 /// Say in the log why a command got no answer (at most once a minute per
 /// player), so an admin can see what's wrong without a reply in game.
 fn log_ignored(name: &str, why: &str) {
@@ -1027,6 +1051,19 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
     if public && !inner.registry.chambers.iter().any(|c| c.owner == uuid) {
         drop(inner);
         log_ignored(&name, "said in public chat, and they have no pearls here");
+        return;
+    }
+    // in public chat, "pull up" or "load it" is talk, not a command: a word
+    // that names none of their chambers only pulls when they have just one
+    if let Command::Pull(Some(label)) = &cmd
+        && public
+        && public_word_is_talk(&inner.registry, uuid, label, from)
+    {
+        drop(inner);
+        log_ignored(
+            &name,
+            "said in public chat with a word that names none of their chambers, and they have more than one",
+        );
         return;
     }
     let now = std::time::Instant::now();
@@ -1226,13 +1263,7 @@ impl BotApi {
         if h.cancelled || h.clicking {
             return None;
         }
-        let same = label.is_none_or(|l| {
-            inner
-                .registry
-                .choose(player, Some(l), from)
-                .is_some_and(|c| c.trapdoor == job.trapdoor)
-        });
-        if !same {
+        if !label_fits_held(&inner.registry, player, label, from, job.trapdoor) {
             return Some(Err(Refusal::Denied(request::Deny::AlreadyQueued)));
         }
         Some(match kind {
@@ -1747,6 +1778,62 @@ async fn walk_home(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_public_unknown_word_is_talk_with_more_than_one_chamber() {
+        let me = Uuid::from_u128(1);
+        let chamber = |x: i32, label: Option<&str>| Chamber {
+            pos: BlockPos::new(x, 64, 0),
+            trapdoor: BlockPos::new(x, 65, 0),
+            owner: me,
+            pearl_uuid: Uuid::from_u128(x as u128 + 10),
+            label: label.map(str::to_owned),
+            seen_at: 0,
+            dimension: None,
+            removed_at: None,
+        };
+        let from = BlockPos::new(0, 64, 0);
+        let mut r = Registry::default();
+        assert!(!public_word_is_talk(&r, me, "up", from), "none: refused as before");
+        r.chambers.push(chamber(0, None));
+        assert!(!public_word_is_talk(&r, me, "up", from), "one: pulls it");
+        r.chambers.push(chamber(4, Some("base")));
+        assert!(public_word_is_talk(&r, me, "up", from));
+        assert!(!public_word_is_talk(&r, me, "Base", from), "a real label");
+        // another player's chambers don't count as theirs
+        let mut r = Registry::default();
+        r.chambers.push(chamber(0, None));
+        let mut other = chamber(8, None);
+        other.owner = Uuid::from_u128(2);
+        r.chambers.push(other);
+        assert!(!public_word_is_talk(&r, me, "up", from));
+    }
+
+    #[test]
+    fn a_held_job_takes_no_label_an_unknown_word_or_its_own_label() {
+        let me = Uuid::from_u128(1);
+        let chamber = |x: i32, label: Option<&str>| Chamber {
+            pos: BlockPos::new(x, 64, 0),
+            trapdoor: BlockPos::new(x, 65, 0),
+            owner: me,
+            pearl_uuid: Uuid::from_u128(x as u128 + 10),
+            label: label.map(str::to_owned),
+            seen_at: 0,
+            dimension: None,
+            removed_at: None,
+        };
+        let mut r = Registry::default();
+        r.chambers.push(chamber(0, None));
+        r.chambers.push(chamber(4, Some("base")));
+        // held: the far one; the bot stands by the near one now
+        let held = BlockPos::new(4, 65, 0);
+        let from = BlockPos::new(0, 64, 0);
+        assert!(label_fits_held(&r, me, None, from, held));
+        assert!(label_fits_held(&r, me, Some("pls"), from, held), "unknown word");
+        assert!(label_fits_held(&r, me, Some("BASE"), from, held));
+        r.chambers[0].label = Some("farm".into());
+        assert!(!label_fits_held(&r, me, Some("farm"), from, held), "another chamber");
+    }
+
     #[test]
     fn home_settles_near_the_chambers_once() {
         let chamber = |x: i32| Chamber {

@@ -298,36 +298,19 @@ impl Registry {
             .min_by_key(|c| dist2(c.trapdoor, from))
     }
 
-    /// The chamber a pull picks: as [`Self::choose`], but a label no
-    /// chamber at all has still finds the owner's only chamber when it has
-    /// no label (players used to other pearl bots say `load <base>` for a
-    /// pearl thrown without naming it). Not when someone else's chamber has
-    /// that label: the player meant that one, which isn't theirs. Not for
-    /// `forget`: a wrong name never drops a pearl.
+    /// The chamber a pull picks: as [`Self::choose`], but a label none of
+    /// the owner's chambers has picks their nearest one (players used to
+    /// other pearl bots say `load <base>`, `load pls` and the like; they can
+    /// only ever pull their own pearls). Not for `forget`: a wrong name never
+    /// drops a pearl.
     pub fn choose_to_pull(
         &self,
         owner: Uuid,
         label: Option<&str>,
         from: BlockPos,
     ) -> Option<&Chamber> {
-        self.choose(owner, label, from).or_else(|| {
-            let mut mine = self.chambers.iter().filter(|c| c.owner == owner);
-            match (mine.next(), mine.next()) {
-                (Some(only), None)
-                    if only.label.is_none()
-                        && label.is_some_and(|want| {
-                            !self.chambers.iter().any(|c| {
-                                c.label
-                                    .as_deref()
-                                    .is_some_and(|l| l.eq_ignore_ascii_case(want))
-                            })
-                        }) =>
-                {
-                    Some(only)
-                }
-                _ => None,
-            }
-        })
+        self.choose(owner, label, from)
+            .or_else(|| self.choose(owner, None, from))
     }
 
     /// Label the owner's newest chamber. Returns false if they have none.
@@ -486,7 +469,7 @@ mod tests {
     }
 
     #[test]
-    fn a_label_finds_the_only_unnamed_chamber() {
+    fn an_unknown_label_pulls_the_nearest_own_chamber() {
         let mut r = registry("only");
         let a = Uuid::from_u128(1);
         r.upsert(chamber(0, 1, 100));
@@ -494,24 +477,26 @@ mod tests {
         assert!(r.choose_to_pull(a, Some("crewbase"), from).is_some(), "only one, unnamed");
         assert!(r.choose(a, Some("crewbase"), from).is_none(), "forget stays strict");
         r.upsert(chamber(5, 1, 101));
-        assert!(r.choose_to_pull(a, Some("crewbase"), from).is_none(), "two: can't guess");
+        let x = |c: Option<&Chamber>| c.map(|c| c.trapdoor.x);
+        assert_eq!(x(r.choose_to_pull(a, Some("pls"), from)), Some(0), "two: nearest");
+        let far = BlockPos::new(5, 0, 0);
+        assert_eq!(x(r.choose_to_pull(a, Some("pls"), far)), Some(5));
         let mut r = registry("named");
         r.upsert(chamber(0, 1, 100));
+        r.upsert(chamber(5, 1, 101));
         assert!(r.set_label(a, "base"));
-        assert!(r.choose_to_pull(a, Some("crewbase"), from).is_none(), "named otherwise");
+        assert_eq!(x(r.choose_to_pull(a, Some("BASE"), from)), Some(5), "the label wins");
+        assert_eq!(x(r.choose_to_pull(a, Some("crewbase"), from)), Some(0), "named otherwise");
         let mut r = registry("shared");
         r.upsert(chamber(0, 1, 100));
         r.upsert(chamber(7, 2, 101));
         assert!(r.set_label(Uuid::from_u128(2), "crewbase"));
-        assert!(
-            r.choose_to_pull(a, Some("crewbase"), from).is_none(),
-            "someone else's crewbase: not a's own pearl"
-        );
         assert_eq!(
-            r.choose_to_pull(Uuid::from_u128(2), Some("crewbase"), from)
-                .map(|c| c.trapdoor.x),
-            Some(7)
+            x(r.choose_to_pull(a, Some("crewbase"), from)),
+            Some(0),
+            "someone else's crewbase: a gets their own pearl"
         );
+        assert_eq!(x(r.choose_to_pull(Uuid::from_u128(2), Some("crewbase"), from)), Some(7));
         assert!(r.choose_to_pull(Uuid::from_u128(3), Some("crewbase"), from).is_none());
     }
 

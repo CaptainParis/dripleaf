@@ -29,7 +29,7 @@ pub struct Messages {
     pub no_chamber: String,
     /// Answer to `forget`. `{label}` (empty if it had none). Never coordinates.
     pub forgot: String,
-    /// `pull`/`forget` named a chamber the player doesn't have.
+    /// `forget` named a chamber the player doesn't have.
     pub unknown_chamber: String,
     pub not_online: String,
     /// A person is attached to the bot.
@@ -80,7 +80,7 @@ impl Default for Messages {
             labelled: s("newest chamber named {label}"),
             no_chamber: s("you own no pearl here"),
             forgot: s("forgot chamber {label}"),
-            unknown_chamber: s("no chamber of yours by that name"),
+            unknown_chamber: s("you have no pearl by that name"),
             not_online: s("you must be online"),
             busy: s("busy"),
             pull_cooldown: s("wait {seconds}s"),
@@ -134,7 +134,6 @@ impl Messages {
         match r {
             Refusal::NotOnline => self.not_online.clone(),
             Refusal::NoChamber => self.no_chamber.clone(),
-            Refusal::UnknownChamber => self.unknown_chamber.clone(),
             Refusal::Busy => self.busy.clone(),
             Refusal::Denied(Deny::Cooldown(sec)) => fill(&self.pull_cooldown, &[("seconds", sec)]),
             Refusal::Denied(Deny::AlreadyQueued) => self.already_queued.clone(),
@@ -200,7 +199,6 @@ mod tests {
         for r in [
             Refusal::NotOnline,
             Refusal::NoChamber,
-            Refusal::UnknownChamber,
             Refusal::Busy,
             Refusal::Denied(Deny::Cooldown(7)),
             Refusal::Denied(Deny::AlreadyQueued),

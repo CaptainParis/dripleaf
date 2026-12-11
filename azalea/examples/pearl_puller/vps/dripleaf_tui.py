@@ -47,7 +47,7 @@ MESSAGES = [
     ("labelled", "newest chamber named {label}"),
     ("no_chamber", "you own no pearl here"),
     ("forgot", "forgot chamber {label}"),
-    ("unknown_chamber", "no chamber of yours by that name"),
+    ("unknown_chamber", "you have no pearl by that name"),
     ("not_online", "you must be online"),
     ("busy", "busy"),
     ("pull_cooldown", "wait {seconds}s"),

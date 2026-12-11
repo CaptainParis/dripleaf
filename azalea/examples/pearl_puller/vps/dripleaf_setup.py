@@ -1222,12 +1222,13 @@ def make_config(plan, port):
 
 def chat_config(public):
     """Live servers: commands and answers by whisper only; with public (bots
-    that had Pearl+) commands in public chat too, answered where asked."""
+    that had Pearl+) commands in public chat too, still answered by whisper
+    (one way for every message, no bot spam in public chat)."""
     if public:
         # Pearl+'s word (and pull), so "home" or "tp" said in a chat never pulls
         # 2b2t sends public chat as plain "<Name> text" lines; Pearl+ took them
         return {"public_commands": True, "public_system_chat": True,
-                "reply_to": "same", "notify_to": "same",
+                "reply_to": "whisper", "notify_to": "whisper",
                 "commands": {"pull": ["load", "pull"], "label": ["label"], "forget": ["forget"]}}
     return {"public_commands": False, "reply_to": "whisper", "notify_to": "whisper"}
 

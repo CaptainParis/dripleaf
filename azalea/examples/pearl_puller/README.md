@@ -20,7 +20,12 @@ nickname plugins can make anyone look like anyone there; see
 - `pull` pulls your nearest chamber (`load`, `pearl`, `tp`, `teleport`,
   `warp` and `home` work too). The bot answers `on my way, 2 pearls
   left` (or `on my way, last pearl`).
-- `pull <label>` pulls your nearest chamber with that label.
+- `pull <label>` pulls your nearest chamber with that label. A word that
+  names none of your chambers (`load pls`, `load base` for an unnamed
+  pearl) pulls your nearest one; in public chat only when you have just one
+  chamber (so `pull up` said to a friend doesn't spend a pearl), else it's
+  ignored. Over the API the same: an unknown label pulls the nearest. The
+  hub (`--hub`) still needs the exact label to find the bot.
 - `label <name>` names your newest chamber (`name` and `set` work too), so
   `name base` and then `load base` pulls that one.
 - `forget [label]` drops your nearest chamber (with that label).
@@ -115,8 +120,8 @@ A JSON file, every field optional:
   "chat": {
     "public_commands": false,
     "prefix": "",
-    "reply_to": "same",
-    "notify_to": "same",
+    "reply_to": "whisper",
+    "notify_to": "whisper",
     "whisper_format": "/msg {player} {message}",
     "public_format": "{player}, {message}",
     "anti_spam": {
@@ -207,13 +212,14 @@ A JSON file, every field optional:
   dripleaf-setup turns it on for bots that had Pearl+.
 - `prefix`: a public command must start with this, e.g. `"!"` for
   `!load base`. Whispers never need it. No spaces.
-- `reply_to`: where answers to commands go. `"same"` (default) answers
-  where the command came from, `"whisper"` always whispers, `"public"`
-  always says it in public chat, even for a whispered command.
+- `reply_to`: where answers to commands go. `"whisper"` (default) always
+  whispers, even for a command said in public chat, `"same"` answers
+  where the command came from, `"public"` always says it in public chat.
 - `notify_to`: where the messages nobody asked for right then go (pearl
-  saved, pull done or failed, pearl limit). `"same"` (default) follows
-  the player's last command, and whispers if they haven't sent one yet;
-  `"whisper"`; `"public"`.
+  saved, pull done or failed, pearl limit). `"whisper"` (default);
+  `"same"` follows the player's last command, and whispers if they
+  haven't sent one yet (so one player can get some messages by whisper
+  and some in public); `"public"`.
 - `whisper_format`: how the bot whispers: a command with `{player}` and
   `{message}`, e.g. `"/w {player} {message}"` or `"/tell {player}
   {message}"` for servers where `/msg` is taken.
@@ -241,7 +247,7 @@ A JSON file, every field optional:
   | `labelled` | newest chamber named {label} | `{label}` |
   | `no_chamber` | you own no pearl here | |
   | `forgot` | forgot chamber {label} | `{label}` |
-  | `unknown_chamber` | no chamber of yours by that name | |
+  | `unknown_chamber` | you have no pearl by that name (`forget`) | |
   | `not_online` | you must be online | |
   | `busy` | busy | |
   | `pull_cooldown` | wait {seconds}s | `{seconds}` |
@@ -650,7 +656,7 @@ bot's name to change it, or stop with nothing done. Then, per bot:
      stash, base or similar, or else where the bot logs in.
    Every generated config has `chat.public_commands: false` (bots that had
    Pearl+: public commands and plain `<Name>` lines on, words `load` and
-   `pull` only, answers where asked) and whispers all answers (`reply_to` and `notify_to` `"whisper"`), the API on
+   `pull` only) and whispers all answers (`reply_to` and `notify_to` `"whisper"`), the API on
    `127.0.0.1` from port 8095 up with a random `admin_password` (a port
    whose peer port, 100 higher, is free too, for `--hub`). It has no
    `supplies` section: a bot runs fully without a barrel (see
