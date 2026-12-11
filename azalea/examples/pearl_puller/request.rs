@@ -76,7 +76,10 @@ impl fmt::Display for Deny {
 #[derive(Debug, PartialEq)]
 pub enum Refusal {
     NotOnline,
+    /// The player has no chamber here at all.
     NoChamber,
+    /// They have chambers, but none by the label they asked for.
+    UnknownChamber,
     Denied(Deny),
     /// A person is attached to the bot: no pulls until they detach.
     Busy,
@@ -87,7 +90,7 @@ impl Refusal {
     pub fn status(&self) -> u16 {
         match self {
             Refusal::NotOnline | Refusal::Denied(Deny::AlreadyQueued | Deny::HoldLimit) => 409,
-            Refusal::NoChamber => 404,
+            Refusal::NoChamber | Refusal::UnknownChamber => 404,
             Refusal::Denied(Deny::Cooldown(_) | Deny::TooSoon) => 429,
             Refusal::Denied(Deny::QueueFull | Deny::TooManyArmed) | Refusal::Busy => 503,
         }
@@ -98,7 +101,8 @@ impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Refusal::NotOnline => write!(f, "you must be online"),
-            Refusal::NoChamber => write!(f, "no chamber of yours by that name"),
+            Refusal::NoChamber => write!(f, "you own no pearl here"),
+            Refusal::UnknownChamber => write!(f, "no chamber of yours by that name"),
             Refusal::Denied(deny) => deny.fmt(f),
             Refusal::Busy => write!(f, "busy"),
         }
@@ -127,7 +131,13 @@ pub fn request_pull(
 ) -> Result<usize, Refusal> {
     let c = registry
         .choose_to_pull(player, label, from)
-        .ok_or(Refusal::NoChamber)?;
+        .ok_or_else(|| {
+            if registry.chambers.iter().any(|c| c.owner == player) {
+                Refusal::UnknownChamber
+            } else {
+                Refusal::NoChamber
+            }
+        })?;
     let job = Job {
         player: name,
         uuid: player,
@@ -764,5 +774,24 @@ mod tests {
         assert_eq!(cooling.unwrap_err().status(), 429);
         assert_eq!(Refusal::Denied(Deny::QueueFull).status(), 503);
         assert_eq!(Refusal::NotOnline.status(), 409);
+        // a label from someone with no chambers: none here; from an owner
+        // whose chambers have other labels (and someone else's has it): by name
+        let none = request_pull(&registry, &mut q, other_req, Some("base"), from, t0, None);
+        assert_eq!(none, Err(Refusal::NoChamber));
+        registry.upsert(Chamber {
+            pos: BlockPos::new(9, 64, 0),
+            trapdoor: BlockPos::new(9, 65, 0),
+            owner: other,
+            pearl_uuid: Uuid::from_u128(200),
+            label: Some("base".into()),
+            seen_at: 0,
+            dimension: None,
+            removed_at: None,
+        });
+        let me_req = (me, "me".to_owned());
+        let later = t0 + secs(60.);
+        let named = request_pull(&registry, &mut q, me_req, Some("base"), from, later, None);
+        assert_eq!(named, Err(Refusal::UnknownChamber));
+        assert_eq!(named.unwrap_err().status(), 404);
     }
 }

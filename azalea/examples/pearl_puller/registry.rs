@@ -49,10 +49,13 @@ impl Chamber {
     /// Whether this is the chamber at `trapdoor` in `dimension`. No
     /// dimension, on either side (older files), matches any.
     pub fn is_at(&self, trapdoor: BlockPos, dimension: Option<&str>) -> bool {
-        self.trapdoor == trapdoor
-            && (self.dimension.is_none()
-                || dimension.is_none()
-                || self.dimension.as_deref() == dimension)
+        self.trapdoor == trapdoor && self.in_dimension(dimension)
+    }
+
+    /// Whether this chamber is in `dimension`. No dimension, on either side
+    /// (older files), matches any.
+    pub fn in_dimension(&self, dimension: Option<&str>) -> bool {
+        self.dimension.is_none() || dimension.is_none() || self.dimension.as_deref() == dimension
     }
 }
 

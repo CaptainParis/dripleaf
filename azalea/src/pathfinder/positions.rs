@@ -132,24 +132,7 @@ impl Hash for RelBlockPos {
     }
 }
 
-/// A chunk section position for the pathfinder's caches.
-///
-/// x and z are full `i32`s: as `i16`s (an earlier version, to fit in 64
-/// bits) they wrapped past 32767 chunks, about 524,000 blocks out, and the
-/// pathfinder then read the wrong chunks (or none) and found no path.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub struct SmallChunkSectionPos {
-    pub y: i32,
-    pub x: i32,
-    pub z: i32,
-}
-impl From<BlockPos> for SmallChunkSectionPos {
-    #[inline]
-    fn from(pos: BlockPos) -> Self {
-        Self {
-            x: pos.x >> 4,
-            y: pos.y >> 4,
-            z: pos.z >> 4,
-        }
-    }
-}
+/// The pathfinder's caches key sections by azalea-core's position (full
+/// `i32`s: an older 64-bit packing with `i16` x and z wrapped past 32767
+/// chunks, about 524,000 blocks out, and the pathfinder then found no path).
+pub type SmallChunkSectionPos = azalea_core::position::ChunkSectionPos;

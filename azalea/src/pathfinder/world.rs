@@ -167,7 +167,7 @@ impl CachedWorld {
             return None;
         }
 
-        let chunk_pos = ChunkPos::new(section_pos.x, section_pos.z);
+        let chunk_pos = ChunkPos::from(section_pos);
         let section_index =
             azalea_world::chunk::section_index(section_pos.y * 16, self.min_y) as usize;
 

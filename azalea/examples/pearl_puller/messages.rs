@@ -133,7 +133,8 @@ impl Messages {
     pub fn refusal(&self, r: &Refusal) -> String {
         match r {
             Refusal::NotOnline => self.not_online.clone(),
-            Refusal::NoChamber => self.unknown_chamber.clone(),
+            Refusal::NoChamber => self.no_chamber.clone(),
+            Refusal::UnknownChamber => self.unknown_chamber.clone(),
             Refusal::Busy => self.busy.clone(),
             Refusal::Denied(Deny::Cooldown(sec)) => fill(&self.pull_cooldown, &[("seconds", sec)]),
             Refusal::Denied(Deny::AlreadyQueued) => self.already_queued.clone(),
@@ -199,6 +200,7 @@ mod tests {
         for r in [
             Refusal::NotOnline,
             Refusal::NoChamber,
+            Refusal::UnknownChamber,
             Refusal::Busy,
             Refusal::Denied(Deny::Cooldown(7)),
             Refusal::Denied(Deny::AlreadyQueued),
