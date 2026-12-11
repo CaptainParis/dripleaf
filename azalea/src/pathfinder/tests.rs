@@ -109,6 +109,29 @@ fn test_simple_forward() {
     assert_simulation_reaches(&mut simulation, 20, BlockPos::new(0, 71, 1));
 }
 
+/// Over 32767 chunks out (2b2t bases sit a million blocks out) the
+/// pathfinder's section positions used to wrap and it found no path at all.
+#[test]
+fn test_walk_a_million_blocks_out() {
+    for (x, z) in [(1_059_242, 261_160), (-1_059_242, -261_160), (600_000, -600_000)] {
+        let mut partial_chunks = PartialChunkStorage::default();
+        partial_chunks.update_view_center(ChunkPos::from(&BlockPos::new(x, 70, z)));
+        let mut simulation = setup_blockposgoal_simulation(
+            &mut partial_chunks,
+            BlockPos::new(x, 71, z),
+            BlockPos::new(x + 3, 71, z + 1),
+            &[
+                BlockPos::new(x, 70, z),
+                BlockPos::new(x + 1, 70, z),
+                BlockPos::new(x + 2, 70, z),
+                BlockPos::new(x + 2, 70, z + 1),
+                BlockPos::new(x + 3, 70, z + 1),
+            ],
+        );
+        assert_simulation_reaches(&mut simulation, 60, BlockPos::new(x + 3, 71, z + 1));
+    }
+}
+
 #[test]
 fn test_double_diagonal_with_walls() {
     let mut partial_chunks = PartialChunkStorage::default();
