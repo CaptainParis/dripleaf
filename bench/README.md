@@ -8,9 +8,9 @@ Benchmarks that compare three builds of the bot library:
 | `upstream-26.2` | azalea at commit `0d38e0dc`, the commit Dripleaf forked from | 26.2 |
 | `dripleaf` | Dripleaf: the fork point moved back to 1.21.4, plus its fixes | 1.21.4 |
 
-The same bench code runs against all three. The only per-build code is a
-small adapter (`src/adapter_0_11.rs` for azalea 0.11, `src/adapter_0_16.rs`
-for the two newer trees), because the API changed between 0.11 and 0.16.
+The same bench code runs against all three. Only a small adapter differs per build
+(`src/adapter_0_11.rs` for azalea 0.11, `src/adapter_0_16.rs` for the two newer trees),
+because the API changed between 0.11 and 0.16.
 
 ## What is measured
 
@@ -69,14 +69,13 @@ kicks), with 1 account and with 5 (`ZENITH_N`), for four rows:
 - `zenith-native`: ZenithProxy's GraalVM native build, one process per
   account, with `-Xmx225M` as its launcher does.
 
-The Dripleaf rows measure themselves as in the server run. The Zenith rows
-are driven by `scripts/external.py`, which runs the same phases and RCON
-commands and reads RSS and CPU time of the Zenith processes from `/proc`
-(summed over the processes). For the JVM build it also reads the heap from a
-GC log. Zenith reconnects by itself after a kick (`autoReconnect`, 1 s
-delay); a cycle ends when RCON `list` shows every account again, as above.
-With 1 account the loop runs 100 kicks (`ZENITH_RECONNECTS_1`), with more
-accounts 30 (`ZENITH_RECONNECTS_N`).
+The Dripleaf rows measure themselves as in the server run. `scripts/external.py` drives the
+Zenith rows through the same phases and RCON commands and reads RSS and CPU time of the
+Zenith processes from `/proc` (summed over the processes). For the JVM build it also reads
+the heap from a GC log. Zenith reconnects by itself after a kick (`autoReconnect`, 1 s
+delay). A cycle ends when RCON `list` shows every account again, as above. With 1 account
+the loop runs 100 kicks (`ZENITH_RECONNECTS_1`), with more accounts 30
+(`ZENITH_RECONNECTS_N`).
 
 **Passthrough handover.** A scripted client (`src/attach_client.rs`, a plain
 1.21.4 protocol client on the dripleaf tree's protocol crate) joins the proxy
@@ -91,31 +90,27 @@ client also joins the server directly, as a reference for what vanilla sends
 (`direct`). The rows are `direct`, `proxy` (the bench binary with the proxy,
 1 account), `zenith-java` and `zenith-native`.
 
-Zenith's configuration is in `zenith/` (an offline account, the local
-server, no Discord, no database, no plugins, no auto-update, no update or
-queue checks, offline clients allowed, whitelist and spectators off, the
-modules that act on their own turned off, skylight sent as the server sent
-it). None of Zenith's features for one particular public server are used.
+Zenith's configuration is in `zenith/`: an offline account, the local server, no Discord, no
+database, no plugins, no auto-update, no update or queue checks, offline clients allowed,
+whitelist and spectators off, the modules that act on their own turned off, skylight sent
+as the server sent it. None of Zenith's features for one particular public server are used.
 
-**Network.** Every run of this step (the server, Zenith, the bots and the
-client) runs in a new network namespace that has only loopback
-(`unshare -rn`). Before each run, `scripts/external.py netcheck` tries
-outbound connections from inside and the run stops unless they all fail; its
-output is kept next to the results (`*.netcheck`).
+**Network.** Every run of this step (the server, Zenith, the bots and the client) runs in a
+new network namespace that has only loopback (`unshare -rn`). Before each run,
+`scripts/external.py netcheck` tries outbound connections from inside, and the run stops
+unless they all fail. Its output is kept next to the results (`*.netcheck`).
 
 ### Micro benches
 
 Two kinds:
 
-- `benches/shared.rs` in this crate: the same code for every build (a few
-  lines differ per API). One simulated client ticked 200 times, and decoding
-  chunk sections from the same 1.21.4 bytes (not on 26.2, whose format
-  differs).
-- Each tree's own Criterion benches (physics, pathfinder, chunks, crypto, and
-  on the newer trees also packet reading and block states), run in that tree
-  with its own toolchain and profile. These files differ between trees, and
-  the results page says which; where they differ the numbers are not the same
-  work.
+- `benches/shared.rs` in this crate: the same code for every build (a few lines differ per
+  API). One simulated client ticked 200 times, and decoding chunk sections from the same
+  1.21.4 bytes (not on 26.2, whose format differs).
+- Each tree's own Criterion benches (physics, pathfinder, chunks, crypto, and on the newer
+  trees also packet reading and block states), run in that tree with its own toolchain and
+  profile. These files differ between trees, so where they differ the numbers are not the
+  same work. The results page says which.
 
 ## How to run
 
@@ -164,19 +159,17 @@ The server needs RCON on and offline mode. Never point it at a public server.
 
 On a 32-thread desktop that was also doing other work:
 
-- building the three bench binaries: a few minutes per build the first time
-- micro benches: about 40 minutes (part of it compiling each tree's benches)
-- world generation: about 8 minutes for both versions
-- server runs: about 1 hour 50 minutes for three builds and two repeats.
-  A 20-bot run takes about 10 minutes (the 0.11 one about 24 minutes, because
-  its bots get disconnected and rejoin several times per cycle, see the
-  results), a 1-bot run about 4 minutes.
-- the `zenith` step: about 2 hours 40 minutes (16 steady-state runs of 5 to
-  12 minutes and 8 attach runs of about 3 minutes), plus any wait for
-  `SERVER_LOCK` if set
+- Building the three bench binaries: a few minutes per build the first time.
+- Micro benches: about 40 minutes (part of it compiling each tree's benches).
+- World generation: about 8 minutes for both versions.
+- Server runs: about 1 hour 50 minutes for three builds and two repeats. A 20-bot run takes
+  about 10 minutes (the 0.11 one about 24 minutes, because its bots get disconnected and
+  rejoin several times per cycle, see the results). A 1-bot run takes about 4 minutes.
+- The `zenith` step: about 2 hours 40 minutes (16 steady-state runs of 5 to 12 minutes and 8
+  attach runs of about 3 minutes), plus any wait for `SERVER_LOCK`.
 
-`RESUME=1 ./run.sh server` (or `zenith`) keeps finished server runs, so an
-interrupted run continues where it stopped.
+`RESUME=1 ./run.sh server` (or `zenith`) keeps finished server runs, so an interrupted run
+continues where it stopped.
 
 ## Notes on reading the numbers
 
