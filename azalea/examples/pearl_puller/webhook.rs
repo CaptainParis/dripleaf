@@ -107,7 +107,7 @@ pub enum Event {
         uuid: Uuid,
         /// 1 is next.
         place: usize,
-        /// `whisper` or `api`.
+        /// `whisper`, `public_chat` or `api`.
         via: &'static str,
     },
     PullDone {
@@ -119,7 +119,10 @@ pub enum Event {
         player: String,
         uuid: Uuid,
         trapdoor: BlockPos,
-        reason: String,
+        /// A stable key, like `owner_left` or `pearl_missing`.
+        reason: &'static str,
+        /// The reason in words.
+        message: &'static str,
     },
     ChamberAdded {
         owner: Uuid,
@@ -204,9 +207,9 @@ impl fmt::Display for Text<'_> {
             Event::PullFailed {
                 player,
                 trapdoor,
-                reason,
+                message,
                 ..
-            } => write!(f, "pull for {player}{} {reason}", at(trapdoor)),
+            } => write!(f, "pull for {player}{} failed: {message}", at(trapdoor)),
             Event::ChamberAdded {
                 owner,
                 owner_name,
@@ -405,6 +408,22 @@ mod tests {
         assert!(v.get("trapdoor").is_none());
         let d = e.body(Format::Discord, 0, false);
         assert!(!d["content"].as_str().unwrap().contains("64"), "{d}");
+    }
+
+    #[test]
+    fn a_failed_pull_has_a_key_and_a_message() {
+        let e = Event::PullFailed {
+            player: "Notch".into(),
+            uuid: Uuid::from_u128(1),
+            trapdoor: BlockPos::new(1, 64, -2),
+            reason: "owner_left",
+            message: "you left",
+        };
+        let v = e.body(Format::Json, 1, false);
+        assert_eq!(v["reason"], "owner_left");
+        assert_eq!(v["message"], "you left");
+        let d = e.body(Format::Discord, 1, false);
+        assert!(d["content"].as_str().unwrap().ends_with("failed: you left"), "{d}");
     }
 
     #[test]

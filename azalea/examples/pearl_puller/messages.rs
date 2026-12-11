@@ -27,6 +27,11 @@ pub struct Messages {
     pub labelled: String,
     /// `label` from someone with no chamber.
     pub no_chamber: String,
+    /// `label` with a name that isn't 1 to 32 letters, digits, `-` or `_`.
+    pub bad_label: String,
+    /// `pull` from someone whose chambers are all in another world than the
+    /// bot's.
+    pub other_world: String,
     /// Answer to `forget`. `{label}` (empty if it had none). Never coordinates.
     pub forgot: String,
     /// `forget` named a chamber the player doesn't have.
@@ -46,6 +51,9 @@ pub struct Messages {
     /// been pulled!`. `{player}`. Empty (the default): nothing. The only
     /// thing the bot says in public unless `reply_to`/`notify_to` say so.
     pub pulled_public: String,
+    /// Seconds to wait before saying `pulled_public` (0, the default: at
+    /// once, 0 to 3600). Dropped if the bot disconnects meanwhile.
+    pub public_after_pull_delay_s: f64,
     /// Any failed pull. `{reason}` is one of `reasons`.
     pub failed: String,
     pub reasons: Reasons,
@@ -65,6 +73,8 @@ pub struct Reasons {
     pub owner_left: String,
     pub attached: String,
     pub expired: String,
+    /// A standby ran out without being fired.
+    pub standby_expired: String,
     pub cancelled: String,
 }
 
@@ -84,6 +94,8 @@ impl Default for Messages {
             pearls_left: s("{count} pearls left"),
             labelled: s("newest chamber named {label}"),
             no_chamber: s("you own no pearl here"),
+            bad_label: s("a name is 1 to 32 letters, digits, - or _"),
+            other_world: s("your pearls are in another world"),
             forgot: s("forgot chamber {label}"),
             unknown_chamber: s("you have no pearl by that name"),
             not_online: s("you must be online"),
@@ -94,6 +106,7 @@ impl Default for Messages {
             reply_cooldown: s("cooldown {seconds}s"),
             pulled: s("pulled"),
             pulled_public: String::new(),
+            public_after_pull_delay_s: 0.0,
             failed: s("failed: {reason}"),
             reasons: Reasons::default(),
         }
@@ -114,6 +127,7 @@ impl Default for Reasons {
             owner_left: s("you left"),
             attached: s("bot is being controlled"),
             expired: s("you didn't rejoin in time"),
+            standby_expired: s("your standby ran out"),
             cancelled: s("cancelled"),
         }
     }
@@ -140,6 +154,7 @@ impl Messages {
         match r {
             Refusal::NotOnline => self.not_online.clone(),
             Refusal::NoChamber => self.no_chamber.clone(),
+            Refusal::OtherWorld => self.other_world.clone(),
             Refusal::Busy => self.busy.clone(),
             Refusal::Denied(Deny::AlreadyQueued) => self.already_queued.clone(),
             Refusal::Denied(Deny::QueueFull | Deny::TooManyArmed) => self.queue_full.clone(),
@@ -164,6 +179,7 @@ impl Messages {
                 Reason::OwnerLeft => &r.owner_left,
                 Reason::Attached => &r.attached,
                 Reason::Expired => &r.expired,
+                Reason::StandbyExpired => &r.standby_expired,
                 Reason::Cancelled => &r.cancelled,
             },
         };
@@ -192,6 +208,7 @@ mod tests {
             Reason::OwnerLeft,
             Reason::Attached,
             Reason::Expired,
+            Reason::StandbyExpired,
             Reason::Cancelled,
         ];
         for o in all
@@ -204,6 +221,7 @@ mod tests {
         for r in [
             Refusal::NotOnline,
             Refusal::NoChamber,
+            Refusal::OtherWorld,
             Refusal::Busy,
             Refusal::Denied(Deny::AlreadyQueued),
             Refusal::Denied(Deny::QueueFull),

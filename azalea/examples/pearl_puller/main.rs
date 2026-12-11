@@ -38,7 +38,7 @@ use config::{AuthMode, Config};
 use detect::{Tracker, find_trapdoor, is_pull_trapdoor, single_owner};
 use parking_lot::Mutex;
 use pull::Outcome;
-use registry::{Chamber, NEAR_DISTANCE, Registry};
+use registry::{Chamber, LabelError, NEAR_DISTANCE, Registry};
 use request::{
     Command, Hold, Job, Outbox, Queue, Refusal, Replies, not_attached, request_pull, whitelisted,
 };
@@ -61,6 +61,61 @@ const MAX_PULL_STATES: usize = 512;
 /// change: the new world's chunks and name are still coming in.
 const SWEEP_AFTER_WORLD_TICKS: u64 = 200;
 
+/// The wait before the first reconnect, doubled for each quick disconnect
+/// in a row up to [`RECONNECT_MAX`].
+const RECONNECT_BASE: Duration = Duration::from_secs(5);
+const RECONNECT_MAX: Duration = Duration::from_secs(600);
+/// A session this long was a real one: the next wait starts over.
+const STABLE_SESSION: Duration = Duration::from_secs(300);
+
+/// How long to wait before rejoining: short at first, longer while the
+/// server keeps dropping us (a ban, a full queue, a restart loop).
+#[derive(Default)]
+struct Backoff {
+    /// Disconnects in a row after a session shorter than [`STABLE_SESSION`]
+    /// (or no session at all).
+    quick: u32,
+    logged_in: Option<std::time::Instant>,
+}
+
+impl Backoff {
+    fn logged_in(&mut self, now: std::time::Instant) {
+        self.logged_in = Some(now);
+    }
+
+    /// The wait after a disconnect (or a failed connection) at `now`.
+    fn down(&mut self, now: std::time::Instant) -> Duration {
+        let stable = self
+            .logged_in
+            .take()
+            .is_some_and(|t| now.duration_since(t) >= STABLE_SESSION);
+        self.quick = if stable { 1 } else { self.quick.saturating_add(1) };
+        let shift = (self.quick - 1).min(16);
+        (RECONNECT_BASE * 2u32.pow(shift)).min(RECONNECT_MAX)
+    }
+}
+
+/// Make azalea's pending rejoin wait `delay` instead of its fixed one.
+fn set_reconnect_delay(bot: &Client, delay: Duration) {
+    let mut ecs = bot.ecs.write();
+    let after = ecs.get_mut::<azalea::auto_reconnect::InternalReconnectAfter>(bot.entity);
+    if let Some(mut after) = after {
+        after.instant = std::time::Instant::now() + delay;
+    }
+}
+
+/// Longest wait between restock trips that keep failing or gain nothing.
+const RESTOCK_WAIT_MAX: Duration = Duration::from_secs(3600);
+/// The wait before eating again after a try that didn't fill the bar, and
+/// its cap.
+const EAT_WAIT: Duration = Duration::from_secs(10);
+const EAT_WAIT_MAX: Duration = Duration::from_secs(300);
+
+/// `base` doubled once per failure in a row, up to `max`.
+fn retry_wait(base: Duration, fails: u32, max: Duration) -> Duration {
+    base.saturating_mul(2u32.saturating_pow(fails.min(16))).min(max)
+}
+
 /// A player's latest pull or arm, for the API. Labels and states only,
 /// never coordinates.
 #[derive(Clone, Debug)]
@@ -71,7 +126,7 @@ struct PullState {
     /// `queued`, `walking`, `ready`, `pulling`, `pulled`, `failed` or
     /// `expired`.
     state: &'static str,
-    reason: Option<&'static str>,
+    reason: Option<pull::Reason>,
     updated: u64,
 }
 
@@ -88,7 +143,8 @@ impl PullState {
             "kind": kind,
             "label": self.label,
             "state": self.state,
-            "reason": self.reason,
+            "reason": self.reason.map(pull::Reason::key),
+            "message": self.reason.map(|r| Outcome::Failed(r).text()),
             "expires_in": hold
                 .filter(|_| matches!(self.state, "queued" | "walking" | "ready"))
                 .map(|h| h.until.saturating_duration_since(now).as_secs()),
@@ -117,7 +173,7 @@ struct Inner {
     waiters: HashMap<Uuid, oneshot::Sender<Outcome>>,
     /// Each player's last failure, until a pull works (pruned with
     /// `pull_states`).
-    last_failure: HashMap<Uuid, &'static str>,
+    last_failure: HashMap<Uuid, pull::Reason>,
     /// The last job's player, outcome and Unix time (the admin's status).
     last_pull: Option<(String, Outcome, u64)>,
     /// Pulls done and failed since the bot started.
@@ -131,6 +187,12 @@ struct Inner {
     outbox: Outbox,
     /// No restock trip before this (an empty barrel isn't visited each tick).
     next_restock: Option<std::time::Instant>,
+    /// Restock trips in a row that failed or brought nothing.
+    restock_fails: u32,
+    /// No eating before this, and the tries in a row that didn't fill the
+    /// bar.
+    next_eat: Option<std::time::Instant>,
+    eat_fails: u32,
     /// When the arm last swung (anti-AFK).
     last_swing: Option<std::time::Instant>,
     /// How replies are written (a copy of the config's).
@@ -148,6 +210,9 @@ struct Inner {
     icon_requested: bool,
     /// Each player's latest pull, for the API.
     pull_states: HashMap<Uuid, PullState>,
+    backoff: Backoff,
+    /// A chambers file write is running.
+    saving: bool,
 }
 
 /// Tell `player` something they didn't just ask for (pearl saved, pull
@@ -158,6 +223,15 @@ fn notify(bot: &Client, inner: &mut Inner, attached: bool, player: &str, text: &
         .notify_to
         .public(inner.asked_public.contains(player));
     tell(bot, inner, attached, player, text, public);
+}
+
+/// Say `text` in public chat as it is (no `public_format`), with the
+/// anti-spam tag if it's on.
+fn announce(bot: &Client, inner: &mut Inner, attached: bool, text: &str) {
+    let line = inner.chat.announce(text);
+    if let Some(msg) = inner.outbox.send(attached, line) {
+        bot.chat(msg);
+    }
 }
 
 /// Answer `player` by whisper or in public chat (as `chat` formats it),
@@ -283,7 +357,6 @@ fn attach_active(bot: &Client, state: &State) -> bool {
             .is_ok_and(|c| *c != Controller::Bot)
 }
 
-/// Resolves at the first tick a person is attached (never, without attach).
 /// Resolves on the first tick a job is waiting in the queue.
 async fn job_queued(bot: Client, state: State) {
     let mut ticks = bot.get_tick_broadcaster();
@@ -297,6 +370,7 @@ async fn job_queued(bot: Client, state: State) {
     }
 }
 
+/// Resolves at the first tick a person is attached (never, without attach).
 async fn attach_started(bot: Client, state: State) {
     if state.attach.is_none() {
         return std::future::pending().await;
@@ -342,7 +416,7 @@ async fn account(cfg: &Config, force: bool) -> eyre::Result<Account> {
     })
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> AppExit {
     // pearl_puller [config.json] [--check | --login]
     let (flags, paths): (Vec<String>, Vec<String>) =
@@ -356,6 +430,23 @@ async fn main() -> AppExit {
         eprintln!("bad config: {e}");
         std::process::exit(1);
     });
+    if paths.is_empty() {
+        println!(
+            "no config file given: running with the defaults (server {}, offline account {})",
+            cfg.server, cfg.account
+        );
+    }
+    for w in &cfg.warnings {
+        eprintln!("warning: config: {w}");
+    }
+    let local = cfg.server == "localhost" || cfg.server.starts_with("127.");
+    if local && cfg.auth == AuthMode::Offline && !flag("--check") {
+        eprintln!(
+            "warning: the server is {} and the account is offline: fine for testing, but a \
+             real server needs \"server\" (and usually \"auth\": \"microsoft\") in the config",
+            cfg.server
+        );
+    }
     if flag("--check") {
         // the config and the chambers file, nothing else
         if let Err(e) = Registry::load(cfg.chambers_file.clone()) {
@@ -397,6 +488,13 @@ async fn main() -> AppExit {
             n => format!("only {n} whitelisted players may use the bot"),
         }
     );
+    if cfg.chat.public_commands && cfg.chat.prefix.is_empty() {
+        eprintln!(
+            "warning: chat.public_commands is on with no chat.prefix: any public line that \
+             starts with a pull word (like \"home\" or \"tp\") is a command; set chat.prefix \
+             (like \"!\")"
+        );
+    }
     let server = cfg.server.clone();
     let attach = cfg.attach.as_ref().map(config::AttachConfig::plugin);
     let state = State {
@@ -429,6 +527,7 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
             let mut inner = state.inner.lock();
             inner.online_since = Some(unix_now());
             inner.session.connected(std::time::Instant::now());
+            inner.backoff.logged_in(std::time::Instant::now());
             drop(inner);
             state.hooks.send(Hook::Connected {
                 bot: bot.username(),
@@ -453,13 +552,25 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
             inner.online_since = None;
             inner.session.disconnected();
             update_server_list(&bot, &state, &mut inner);
+            let wait = inner.backoff.down(std::time::Instant::now());
+            drop(inner);
+            println!("disconnected: rejoining in {}s", wait.as_secs());
+            set_reconnect_delay(&bot, wait);
+        }
+        Event::ConnectionFailed(e) => {
+            let wait = state.inner.lock().backoff.down(std::time::Instant::now());
+            println!("couldn't connect ({e}): retrying in {}s", wait.as_secs());
+            set_reconnect_delay(&bot, wait);
         }
         Event::Packet(packet) => on_packet(&bot, &state, &packet),
         Event::Tick => on_tick(&bot, &state),
         Event::Chat(chat) => {
             let mut text = chat.message().to_string();
+            let feeds_queue = is_server_line(&chat, &text);
             let mut inner = state.inner.lock();
-            inner.session.on_text(&text, std::time::Instant::now());
+            if feeds_queue {
+                inner.session.on_text(&text, std::time::Instant::now());
+            }
             // a server may send huge system messages: keep the start
             text.truncate(text.floor_char_boundary(CHAT_LINE_BYTES));
             inner.chat_seq += 1;
@@ -474,6 +585,19 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
         _ => {}
     }
     Ok(())
+}
+
+/// Whether a chat line may tell the queue state (`Position in queue`,
+/// `Connected to the server`): only a system line that isn't a player's
+/// (`<Name> Position in queue: 1`), since anyone can say it in chat. The
+/// action bar and the tab list header have their own path (packets).
+fn is_server_line(chat: &ChatPacket, text: &str) -> bool {
+    let ChatPacket::System(p) = chat else {
+        return false;
+    };
+    !p.overlay
+        && (server_list::queue_position(text).is_some() || text.contains("Connected to the server"))
+        && chat.split_sender_and_content().0.is_none()
 }
 
 /// The listener's server list text: name, online time, queue (as
@@ -609,28 +733,35 @@ fn on_tick(bot: &Client, state: &State) {
         let expired = inner.queue.take_expired(std::time::Instant::now());
         if !expired.is_empty() {
             let attached = attach_active(bot, state);
-            let outcome = Outcome::Failed(pull::Reason::Expired);
             for job in expired {
+                let standby = job.hold.as_ref().is_some_and(|h| h.get().standby);
+                let outcome = Outcome::Failed(pull::Reason::ran_out(standby));
                 println!("pull for {}: {outcome:?} (queued)", job.player);
                 finish(bot, state, &mut inner, attached, &job, outcome);
             }
         }
         update_server_list(bot, state, &mut inner);
+        // everything from the bot (its ECS lock) first, the world's lock
+        // last: holding the two the other way round can deadlock with the
+        // ECS writer that takes the world's lock
+        let dimension = bot.world_name().ok().map(|w| w.to_string());
+        let online: HashSet<Uuid> = bot
+            .component::<azalea::local_player::TabList>()
+            .map(|tab| {
+                remember_names(&mut inner.known_names, &state.cfg.api.users, |u| {
+                    tab.get(&u).map(|e| e.profile.name.as_str())
+                });
+                tab.keys().copied().collect()
+            })
+            .unwrap_or_default();
+        let owner_online = |u: Uuid| online.contains(&u);
         let world = bot.world().ok();
-        // one read lock for the whole sweep
+        // one read lock for the whole sweep, nothing from the bot under it
         let world = world.as_ref().map(|w| w.read());
         let trapdoor_ok = |pos: BlockPos| {
             let state = world.as_ref()?.get_block_state(pos)?;
             Some(is_pull_trapdoor(BlockKind::from(state)))
         };
-        let tab = bot.component::<azalea::local_player::TabList>().ok();
-        if let Some(tab) = &tab {
-            remember_names(&mut inner.known_names, &state.cfg.api.users, |u| {
-                tab.get(&u).map(|e| e.profile.name.as_str())
-            });
-        }
-        let owner_online = |u: Uuid| tab.as_ref().is_some_and(|t| t.contains_key(&u));
-        let dimension = bot.world_name().ok().map(|w| w.to_string());
         let forgotten = match dimension {
             Some(dim) if tick >= inner.world_since + SWEEP_AFTER_WORLD_TICKS => {
                 inner.registry.sweep(tick, &dim, trapdoor_ok, owner_online)
@@ -656,10 +787,14 @@ fn on_tick(bot: &Client, state: &State) {
                 why,
             });
         }
-        save = inner.registry.take_save().unwrap_or_else(|e| {
-            eprintln!("couldn't save chambers: {e}");
-            None
-        });
+        // one write at a time: a slow one isn't overtaken by the next
+        if !inner.saving {
+            save = inner.registry.take_save().unwrap_or_else(|e| {
+                eprintln!("couldn't save chambers: {e}");
+                None
+            });
+            inner.saving = save.is_some();
+        }
     }
 
     let active = attach_active(bot, state);
@@ -690,11 +825,18 @@ fn on_tick(bot: &Client, state: &State) {
         idle::equip_totem(bot);
     }
     drop(inner);
-    if let Some(save) = save
-        && let Err(e) = save.write()
-    {
-        eprintln!("couldn't save chambers: {e}");
-        state.inner.lock().registry.mark_dirty();
+    if let Some(save) = save {
+        // the write syncs to disk: not on the event task
+        let inner = state.inner.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = save.write();
+            let mut inner = inner.lock();
+            inner.saving = false;
+            if let Err(e) = result {
+                eprintln!("couldn't save chambers: {e}");
+                inner.registry.mark_dirty();
+            }
+        });
     }
 }
 
@@ -721,30 +863,79 @@ fn idle_tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
     if cfg.auto_look.enabled && tick.is_multiple_of(10) {
         idle::look_at_player(bot, cfg.auto_look.range);
     }
+    // pushed or knocked away from home while idle: walk back (once a minute)
+    if tick.is_multiple_of(DRIFT_CHECK_TICKS)
+        && let Some(home) = inner.home
+        && let Ok(here) = bot.position()
+    {
+        let away = here.distance_to(home.center());
+        if away > cfg.reach && away <= f64::from(HOME_MAX) {
+            println!("{away:.0} blocks from home {home}: walking back");
+            inner.busy = true;
+            tokio::spawn(walk_home_idle(bot.clone(), state.clone(), home));
+            return;
+        }
+    }
     if tick.is_multiple_of(20) {
         let cfg = &state.cfg.supplies;
         let now = std::time::Instant::now();
-        if supplies::wants_to_eat(bot, cfg) {
+        if inner.next_eat.is_none_or(|t| now >= t) && supplies::wants_to_eat(bot, cfg) {
             inner.busy = true;
             tokio::spawn(eat(bot.clone(), state.clone()));
         } else if inner.next_restock.is_none_or(|t| now >= t)
             && supplies::wants_restock(bot, cfg, state.cfg.drop_pearls)
         {
-            inner.next_restock = Some(now + Duration::from_secs(cfg.restock_every_s));
+            let every = Duration::from_secs(cfg.restock_every_s);
+            let wait = retry_wait(every, inner.restock_fails, RESTOCK_WAIT_MAX);
+            inner.next_restock = Some(now + wait);
             inner.busy = true;
             tokio::spawn(restock(bot.clone(), state.clone()));
         }
     }
 }
 
+/// Ticks between two checks that the idle bot is still at home (1 minute).
+const DRIFT_CHECK_TICKS: u64 = 1200;
+
+/// The walk back home after drifting, cut short by an attach or a pull.
+async fn walk_home_idle(bot: Client, state: State, home: BlockPos) {
+    let _busy = BusyGuard(state.inner.clone());
+    let walk = pull::goto_near(&bot, home, 1.5, Instant::now() + JOB_DEADLINE);
+    let attached = attach_started(bot.clone(), state.clone());
+    let queued = job_queued(bot.clone(), state.clone());
+    match walk_home(walk, attached, queued, || bot.stop_pathfinding()).await {
+        Home::Failed => println!("couldn't get back home to {home}"),
+        Home::Arrived | Home::NewJob | Home::Attached => {}
+    }
+}
+
 async fn eat(bot: Client, state: State) {
     let _busy = BusyGuard(state.inner.clone());
-    let ate = pull::before_attach(
-        supplies::eat(&bot),
-        attach_started(bot.clone(), state.clone()),
-    );
-    if ate.await == Some(false) {
-        println!("tried to eat, but the food bar didn't go up");
+    // an attach or a pull that comes in ends it
+    let stop = async {
+        tokio::select! {
+            () = attach_started(bot.clone(), state.clone()) => {}
+            () = job_queued(bot.clone(), state.clone()) => {}
+        }
+    };
+    let ate = pull::before_attach(supplies::eat(&bot), stop);
+    let ate = ate.await;
+    let mut inner = state.inner.lock();
+    match ate {
+        Some(false) => {
+            let wait = retry_wait(EAT_WAIT, inner.eat_fails, EAT_WAIT_MAX);
+            inner.eat_fails = inner.eat_fails.saturating_add(1);
+            inner.next_eat = Some(std::time::Instant::now() + wait);
+            println!(
+                "tried to eat, but the food bar didn't go up: not again for {}s",
+                wait.as_secs()
+            );
+        }
+        Some(true) => {
+            inner.eat_fails = 0;
+            inner.next_eat = None;
+        }
+        None => {}
     }
 }
 
@@ -759,25 +950,45 @@ async fn restock(bot: Client, state: State) {
         0
     };
     settle_home_here(&bot, &state);
+    let before = (supplies::pearls(&bot), supplies::food(&bot));
+    // Some(false): failed or nothing gained
     let trip = async {
         let got = supplies::restock(&bot, &cfg.supplies, want_pearls, cfg.reach, deadline).await;
-        match got {
-            Ok((pearls, food)) => println!("restocked: {pearls} pearls, {food} food"),
-            Err(why) => println!("restock failed: {why}"),
-        }
+        let gained = match got {
+            Ok((pearls, food)) => {
+                println!("restocked: {pearls} pearls, {food} food");
+                pearls > before.0 || food > before.1
+            }
+            Err(why) => {
+                println!("restock failed: {why}");
+                false
+            }
+        };
         let home = state.inner.lock().home;
         if let Some(home) = home
             && !pull::goto_near(&bot, home, 1.5, deadline).await
         {
             println!("couldn't get back home to {home}");
         }
+        gained
     };
-    if pull::before_attach(trip, attach_started(bot.clone(), state.clone()))
-        .await
-        .is_none()
-    {
-        bot.stop_pathfinding();
-        println!("a client attached: restock stopped");
+    // a person attaching, or a pull asked for, ends the trip
+    let stop = async {
+        tokio::select! {
+            () = attach_started(bot.clone(), state.clone()) => {}
+            () = job_queued(bot.clone(), state.clone()) => {}
+        }
+    };
+    let gained = pull::before_attach(trip, stop).await;
+    let mut inner = state.inner.lock();
+    match gained {
+        Some(true) => inner.restock_fails = 0,
+        Some(false) => inner.restock_fails = inner.restock_fails.saturating_add(1),
+        None => {
+            drop(inner);
+            bot.stop_pathfinding();
+            println!("a client attached or a pull came in: restock stopped");
+        }
     }
 }
 
@@ -914,21 +1125,34 @@ fn find_sender<'a>(
 /// with a command word in it: the server may use a whisper format we
 /// don't know.
 fn unknown_whisper(text: &str, words: &chat::Commands) -> bool {
+    // most lines are neither: no copy of the text, nothing long
+    if text.len() > CHAT_LINE_BYTES {
+        return false;
+    }
     // the bot's own whispers, echoed back
     let echo = ["[me ->", "-> ", "You whisper", "To "];
     if echo.iter().any(|e| text.starts_with(e)) {
         return false;
     }
-    let marked =
-        text.to_lowercase().contains("whisper") || text.contains("->") || text.contains("From ");
+    let marked = text.contains("->")
+        || text.contains("From ")
+        || text
+            .as_bytes()
+            .windows(7)
+            .any(|w| w.eq_ignore_ascii_case(b"whisper"));
     marked && text.split_whitespace().any(|w| words.word(w).is_some())
 }
 
 /// A public `pull <word>` whose word names none of the player's chambers,
 /// from a player with more than one: chat, not a command.
-fn public_word_is_talk(registry: &Registry, owner: Uuid, word: &str, from: BlockPos) -> bool {
-    let mine = registry.chambers.iter().filter(|c| c.owner == owner).count();
-    mine > 1 && registry.choose(owner, Some(word), from).is_none()
+fn public_word_is_talk(
+    registry: &Registry,
+    owner: Uuid,
+    word: &str,
+    (from, dimension): (BlockPos, Option<&str>),
+) -> bool {
+    let mine = registry.count_in(owner, dimension);
+    mine > 1 && registry.choose(owner, Some(word), from, dimension).is_none()
 }
 
 /// Whether a request with `label` means the held job at `held`: no label,
@@ -938,14 +1162,19 @@ fn label_fits_held(
     registry: &Registry,
     player: Uuid,
     label: Option<&str>,
-    from: BlockPos,
+    (from, dimension): (BlockPos, Option<&str>),
     held: BlockPos,
 ) -> bool {
     label.is_none_or(|l| {
         registry
-            .choose(player, Some(l), from)
+            .choose(player, Some(l), from, dimension)
             .is_none_or(|c| c.trapdoor == held)
     })
+}
+
+/// A chat line the bot sent itself: its UUID, or its own name.
+fn is_own_line(sender: Option<Uuid>, name: &str, (uuid, own): (Uuid, &str)) -> bool {
+    sender == Some(uuid) || name == own
 }
 
 /// Say in the log why a command got no answer (at most once a minute per
@@ -977,9 +1206,10 @@ fn throttled_once(key: &str) -> bool {
 }
 
 fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
-    let public = !chat.is_whisper();
     let words = &state.cfg.chat.commands;
-    let (Some(name), content) = chat.split_sender_and_content() else {
+    let strict = state.cfg.chat.strict;
+    let (name, content, public) = chat::split(chat);
+    let (Some(name), content) = (name, content) else {
         let text = chat.content();
         if matches!(chat, ChatPacket::System(_))
             && unknown_whisper(&text, words)
@@ -990,11 +1220,15 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
         }
         return;
     };
+    // the bot's own lines echoed back: nothing to log or answer
+    if is_own_line(chat.sender_uuid(), &name, (bot.uuid(), &bot.username())) {
+        return;
+    }
     let content = if public {
         match state.cfg.chat.public_command(&content) {
             Some(command) => command.to_owned(),
             None => {
-                if !state.cfg.chat.public_commands && request::parse(&content, words).is_some() {
+                if !state.cfg.chat.public_commands && request::parse(&content, words, strict).is_some() {
                     log_ignored(
                         &name,
                         "it was said in public chat and public commands are off (chat.public_commands)",
@@ -1006,9 +1240,15 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
     } else {
         content
     };
-    let Some(cmd) = request::parse(&content, words) else {
+    let Some(cmd) = request::parse(&content, words, strict) else {
         return;
     };
+    // public chat is for pulling: naming and forgetting chambers are
+    // whisper commands (a stray "set"/"name" line must not change anything)
+    if public && !matches!(cmd, Command::Pull(_)) {
+        log_ignored(&name, "label and forget only work by whisper");
+        return;
+    }
     // in public chat only what the server sends as a player's own chat (with
     // their UUID) counts: system and plugin messages can show any name.
     // Unless public_system_chat is on (2b2t, like Pearl+): then a plain
@@ -1031,11 +1271,17 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
     // unknown and non-whitelisted senders get no reply at all. A signed
     // message's name may be a display name (a prefix, other case): its UUID
     // says who sent it
-    let tab = bot.tab_list().unwrap_or_default();
-    let entries = tab
-        .values()
-        .map(|p| (p.profile.uuid, p.profile.name.as_str()));
-    let Some((uuid, name)) = find_sender(chat.sender_uuid(), &name, entries) else {
+    // the tab list is read in place, and the ECS lock let go at once
+    let found = bot
+        .component::<azalea::local_player::TabList>()
+        .ok()
+        .and_then(|tab| {
+            let entries = tab
+                .values()
+                .map(|p| (p.profile.uuid, p.profile.name.as_str()));
+            find_sender(chat.sender_uuid(), &name, entries)
+        });
+    let Some((uuid, name)) = found else {
         log_ignored(&name, "not in the tab list");
         return;
     };
@@ -1054,10 +1300,12 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
     let m = &state.cfg.chat.messages;
 
     let from = bot.position().map(BlockPos::from).unwrap_or_default();
+    let dimension = bot.world_name().ok().map(|w| w.to_string());
+    let dim = dimension.as_deref();
     let mut inner = state.inner.lock();
     // in public chat, someone with no pearls here gets no answer: anyone
     // can say a command word there, and the replies would be spam
-    if public && !inner.registry.chambers.iter().any(|c| c.owner == uuid) {
+    if public && inner.registry.count_in(uuid, dim) == 0 {
         drop(inner);
         log_ignored(&name, "said in public chat, and they have no pearls here");
         return;
@@ -1066,7 +1314,7 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
     // that names none of their chambers only pulls when they have just one
     if let Command::Pull(Some(label)) = &cmd
         && public
-        && public_word_is_talk(&inner.registry, uuid, label, from)
+        && public_word_is_talk(&inner.registry, uuid, label, (from, dim))
     {
         drop(inner);
         log_ignored(
@@ -1077,12 +1325,13 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
     }
     let now = std::time::Instant::now();
     inner.set_asked_public(&name, public);
-    let answer = match cmd {
-        Command::Label(label) => match inner.registry.set_label(uuid, &label) {
-            true => messages::fill(&m.labelled, &[("label", &label)]),
-            false => m.no_chamber.clone(),
+    let (kind, answer) = match cmd {
+        Command::Label(label) => match inner.registry.set_label(uuid, &label, dim) {
+            Ok(()) => ("labelled", messages::fill(&m.labelled, &[("label", &label)])),
+            Err(LabelError::Invalid) => ("refused", m.bad_label.clone()),
+            Err(LabelError::NoChamber) => ("refused", m.no_chamber.clone()),
         },
-        Command::Forget(label) => match inner.registry.forget(uuid, label.as_deref(), from) {
+        Command::Forget(label) => match inner.registry.forget(uuid, label.as_deref(), from, dim) {
             Some(c) => {
                 let label = c.label.clone().unwrap_or_default();
                 state.hooks.send(Hook::ChamberForgotten {
@@ -1091,56 +1340,65 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
                     label: c.label,
                     why: "forget",
                 });
-                messages::fill(&m.forgot, &[("label", &label), ("pos", &"")])
+                ("forgot", messages::fill(&m.forgot, &[("label", &label), ("pos", &"")]))
             }
-            None => m.unknown_chamber.clone(),
+            None => ("refused", m.unknown_chamber.clone()),
         },
+        Command::Pull(Some(label))
+            if state.cfg.chat.unknown_label == chat::UnknownLabel::Refuse
+                && inner.registry.choose(uuid, Some(&label), from, dim).is_none() =>
+        {
+            ("refused", m.unknown_chamber.clone())
+        }
         Command::Pull(label) => {
             let inner = &mut *inner;
             let player = (uuid, name.clone());
-            let running = inner.running() == Some(uuid);
-            let queued = not_attached(attach_active(bot, state)).and_then(|()| {
-                if running {
+            let busy = usize::from(inner.busy);
+            // the place in line (a running job counts), and whether it is
+            // their own standby or armed pull that was fired
+            let placed = not_attached(attach_active(bot, state)).and_then(|()| {
+                if let Some(held) = held_job(inner, uuid, label.as_deref(), (from, dim)) {
+                    let (place, hold) = held?;
+                    return if hold.fire() {
+                        Ok((place, true))
+                    } else {
+                        Err(Refusal::Denied(request::Deny::AlreadyQueued))
+                    };
+                }
+                if inner.running() == Some(uuid) {
                     return Err(Refusal::Denied(request::Deny::AlreadyQueued));
                 }
-                request_pull(
-                    &inner.registry,
-                    &mut inner.queue,
-                    player,
-                    label.as_deref(),
-                    from,
-                    now,
-                    None,
-                )
+                let label = label.as_deref();
+                let (registry, queue) = (&inner.registry, &mut inner.queue);
+                request_pull(registry, queue, player, label, (from, dim), now, None)
+                    .map(|n| (n + busy, false))
             });
-            if let Ok(n) = queued {
+            if let Ok((place, false)) = placed {
                 let job = inner.queue.last().cloned();
                 inner.set_pull(uuid, job.as_ref(), "queued");
                 state.hooks.send(Hook::PullQueued {
                     player: name.clone(),
                     uuid,
-                    place: n + usize::from(inner.busy),
+                    place,
                     via: if public { "public_chat" } else { "whisper" },
                 });
             }
-            // after this pull: the owner's other chambers
-            let left = inner
-                .registry
-                .chambers
-                .iter()
-                .filter(|c| c.owner == uuid)
-                .count();
+            // after this pull: the owner's other chambers here
+            let left = inner.registry.count_in(uuid, dim);
             let left = m.left(left.saturating_sub(1));
-            match queued {
-                Ok(1) if !inner.busy => messages::fill(&m.on_my_way, &[("left", &left)]),
-                Ok(n) => messages::fill(&m.queued, &[("place", &n), ("left", &left)]),
-                Err(refusal) => m.refusal(&refusal),
+            match placed {
+                Ok((1, _)) => ("on_my_way", messages::fill(&m.on_my_way, &[("left", &left)])),
+                Ok((place, _)) => (
+                    "queued",
+                    messages::fill(&m.queued, &[("place", &place), ("left", &left)]),
+                ),
+                Err(refusal) => ("refused", m.refusal(&refusal)),
             }
         }
     };
-    // one answer per cooldown, then nothing until it's over (the command
-    // itself still works)
-    if inner.replies.reply(uuid, now) {
+    // one answer of a kind per cooldown, then nothing until it's over (the
+    // command itself still works); an empty answer isn't one
+    if !answer.is_empty() && inner.replies.reply(uuid, kind, now) {
         tell(
             bot,
             &mut inner,
@@ -1243,34 +1501,49 @@ struct BotApi {
     state: State,
 }
 
+/// `player`'s armed pull or standby that is queued or running and hasn't
+/// clicked yet: its place (counting the running job) and hold. `None`: the
+/// player holds nothing, go on as usual. A `label` naming another chamber is
+/// refused like a second request.
+fn held_job(
+    inner: &Inner,
+    player: Uuid,
+    label: Option<&str>,
+    at: (BlockPos, Option<&str>),
+) -> Option<Result<(usize, Arc<Hold>), Refusal>> {
+    let busy = usize::from(inner.busy);
+    let (place, job) = match &inner.running_job {
+        Some(j) if j.uuid == player => (1, j),
+        _ => inner.queue.find(player).map(|(i, j)| (i + busy, j))?,
+    };
+    let hold = job.hold.clone()?;
+    let h = hold.get();
+    if h.cancelled || h.clicking {
+        return None;
+    }
+    if !label_fits_held(&inner.registry, player, label, at, job.trapdoor) {
+        return Some(Err(Refusal::Denied(request::Deny::AlreadyQueued)));
+    }
+    Some(Ok((place, hold)))
+}
+
 impl BotApi {
-    /// A request from a player whose armed pull or standby is queued or
-    /// running and hasn't clicked yet: `/arm` and `/standby` extend it,
-    /// `/pull` fires it (no cooldown, no "already queued"). `None`: the
-    /// player holds nothing, go on as usual. A `label` naming another
-    /// chamber is refused like a second request.
+    /// A request from a player with a hold (see [`held_job`]): `/arm` and
+    /// `/standby` extend it, `/pull` fires it (no cooldown, no "already
+    /// queued").
     fn held(
         &self,
         inner: &mut Inner,
         player: Uuid,
         label: Option<&str>,
         kind: api::Kind,
-        from: BlockPos,
+        at: (BlockPos, Option<&str>),
         now: std::time::Instant,
     ) -> Option<Result<api::Queued, Refusal>> {
-        let busy = usize::from(inner.busy);
-        let (place, job) = match &inner.running_job {
-            Some(j) if j.uuid == player => (1, j),
-            _ => inner.queue.find(player).map(|(i, j)| (i + busy, j))?,
+        let (place, hold) = match held_job(inner, player, label, at)? {
+            Ok(held) => held,
+            Err(refusal) => return Some(Err(refusal)),
         };
-        let hold = job.hold.clone()?;
-        let h = hold.get();
-        if h.cancelled || h.clicking {
-            return None;
-        }
-        if !label_fits_held(&inner.registry, player, label, from, job.trapdoor) {
-            return Some(Err(Refusal::Denied(request::Deny::AlreadyQueued)));
-        }
         Some(match kind {
             api::Kind::Arm | api::Kind::Standby => hold
                 .extend(now, ARM_WINDOW)
@@ -1307,7 +1580,11 @@ impl api::Backend for BotApi {
             "attached": attach_active(&self.bot, &self.state),
             "in_queue": inner.queue.contains(player) || inner.running() == Some(player),
             "queue_len": inner.queue.len(),
-            "last_failure": inner.last_failure.get(&player),
+            "last_failure": inner.last_failure.get(&player).map(|r| r.key()),
+            "last_failure_message": inner
+                .last_failure
+                .get(&player)
+                .map(|&r| Outcome::Failed(r).text()),
             "pull": inner.pull_states.get(&player).map(PullState::json),
         })
     }
@@ -1367,7 +1644,11 @@ impl api::Backend for BotApi {
                 "result": if *outcome == Outcome::Pulled { "pulled" } else { "failed" },
                 "reason": match outcome {
                     Outcome::Pulled => None,
-                    Outcome::Failed(_) => Some(outcome.message().trim_start_matches("failed: ")),
+                    Outcome::Failed(r) => Some(r.key()),
+                },
+                "message": match outcome {
+                    Outcome::Pulled => None,
+                    Outcome::Failed(_) => Some(outcome.text()),
                 },
                 "time": time,
             })
@@ -1415,10 +1696,12 @@ impl api::Backend for BotApi {
         }
         not_attached(attach_active(&self.bot, &self.state))?;
         let from = self.bot.position().map(BlockPos::from).unwrap_or_default();
+        let dimension = self.bot.world_name().ok().map(|w| w.to_string());
+        let at = (from, dimension.as_deref());
         let now = std::time::Instant::now();
         {
             let mut inner = self.state.inner.lock();
-            if let Some(queued) = self.held(&mut inner, player, label.as_deref(), kind, from, now) {
+            if let Some(queued) = self.held(&mut inner, player, label.as_deref(), kind, at, now) {
                 return queued;
             }
         }
@@ -1444,7 +1727,7 @@ impl api::Backend for BotApi {
             &mut inner.queue,
             (player, name.clone()),
             label.as_deref(),
-            from,
+            at,
             now,
             hold,
         )?;
@@ -1486,7 +1769,7 @@ impl api::Backend for BotApi {
         println!("pull for {}: {outcome:?} (queued)", job.player);
         inner.set_pull(player, None, "failed");
         if let Some(p) = inner.pull_states.get_mut(&player) {
-            p.reason = Some(pull::Reason::Cancelled.key());
+            p.reason = Some(pull::Reason::Cancelled);
         }
         if let Some(waiter) = inner.waiters.remove(&player) {
             let _ = waiter.send(outcome);
@@ -1495,7 +1778,8 @@ impl api::Backend for BotApi {
             player: job.player,
             uuid: player,
             trapdoor: job.trapdoor,
-            reason: outcome.message().to_owned(),
+            reason: pull::Reason::Cancelled.key(),
+            message: outcome.text(),
         });
         true
     }
@@ -1644,9 +1928,20 @@ fn finish(
     let public = &state.cfg.chat.messages.pulled_public;
     if outcome == Outcome::Pulled && !public.is_empty() {
         let text = messages::fill(public, &[("player", &job.player)]);
-        let line = inner.chat.announce(&text);
-        if let Some(msg) = inner.outbox.send(attached, line) {
-            bot.chat(msg);
+        let delay = state.cfg.chat.messages.public_after_pull_delay_s;
+        if delay > 0.0 {
+            let (bot, state, session) = (bot.clone(), state.clone(), inner.online_since);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs_f64(delay)).await;
+                let attached = attach_active(&bot, &state);
+                let mut inner = state.inner.lock();
+                // a disconnect (or a new login) in between drops the line
+                if inner.online_since.is_some() && inner.online_since == session {
+                    announce(&bot, &mut inner, attached, &text);
+                }
+            });
+        } else {
+            announce(bot, inner, attached, &text);
         }
     }
     let dimension = bot.world_name().ok().map(|w| w.to_string());
@@ -1662,22 +1957,25 @@ fn finish(
             uuid: job.uuid,
             trapdoor: job.trapdoor,
         },
-        Outcome::Failed(_) => Hook::PullFailed {
+        Outcome::Failed(r) => Hook::PullFailed {
             player: job.player.clone(),
             uuid: job.uuid,
             trapdoor: job.trapdoor,
-            reason: outcome.message().to_owned(),
+            reason: r.key(),
+            message: outcome.text(),
         },
     });
     match outcome {
         Outcome::Pulled => inner.last_failure.remove(&job.uuid),
-        Outcome::Failed(_) => inner.last_failure.insert(job.uuid, outcome.message()),
+        Outcome::Failed(r) => inner.last_failure.insert(job.uuid, r),
     };
     inner.last_pull = Some((job.player.clone(), outcome, unix_now()));
     let (done, reason) = match outcome {
         Outcome::Pulled => ("pulled", None),
-        Outcome::Failed(pull::Reason::Expired) => ("expired", Some("expired")),
-        Outcome::Failed(r) => ("failed", Some(r.key())),
+        Outcome::Failed(r @ (pull::Reason::Expired | pull::Reason::StandbyExpired)) => {
+            ("expired", Some(r))
+        }
+        Outcome::Failed(r) => ("failed", Some(r)),
     };
     inner.set_pull(job.uuid, None, done);
     if let Some(p) = inner.pull_states.get_mut(&job.uuid) {
@@ -1792,6 +2090,64 @@ async fn walk_home(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_held_job_is_found_with_its_place_and_fires_once() {
+        let me = Uuid::from_u128(1);
+        let at = (BlockPos::new(0, 64, 0), None);
+        let job = |uuid: Uuid, hold| Job {
+            player: "p".into(),
+            uuid,
+            trapdoor: BlockPos::new(0, 65, 0),
+            pearl_uuid: Uuid::nil(),
+            label: None,
+            hold,
+        };
+        let mut inner = Inner {
+            queue: Queue::new(4),
+            ..Default::default()
+        };
+        assert!(held_job(&inner, me, None, at).is_none(), "holds nothing");
+        let hold = Hold::new(std::time::Instant::now(), ARM_WINDOW, true);
+        let (queue, other) = (&mut inner.queue, Uuid::from_u128(2));
+        queue.push(job(other, None), std::time::Instant::now()).unwrap();
+        queue.push(job(me, Some(hold.clone())), std::time::Instant::now()).unwrap();
+        // a running job counts in the place, as in the API's and the hook's
+        inner.busy = true;
+        let (place, h) = held_job(&inner, me, None, at).unwrap().unwrap();
+        assert_eq!(place, 3);
+        assert!(h.fire() && hold.get().fire);
+        assert!(!hold.get().cancelled);
+        assert!(held_job(&inner, other, None, at).is_none(), "no hold");
+    }
+
+    #[test]
+    fn retries_wait_longer_up_to_a_cap() {
+        let s = Duration::from_secs;
+        assert_eq!(retry_wait(s(60), 0, RESTOCK_WAIT_MAX), s(60));
+        assert_eq!(retry_wait(s(60), 2, RESTOCK_WAIT_MAX), s(240));
+        assert_eq!(retry_wait(s(60), 30, RESTOCK_WAIT_MAX), RESTOCK_WAIT_MAX);
+        assert_eq!(retry_wait(EAT_WAIT, 9, EAT_WAIT_MAX), EAT_WAIT_MAX);
+    }
+
+    #[test]
+    fn reconnect_waits_double_until_a_session_holds() {
+        let t0 = std::time::Instant::now();
+        let mut b = Backoff::default();
+        let secs = |s: u64| Duration::from_secs(s);
+        // connection failures and short sessions: 5, 10, 20 ... capped
+        assert_eq!(b.down(t0), secs(5));
+        assert_eq!(b.down(t0), secs(10));
+        b.logged_in(t0);
+        assert_eq!(b.down(t0 + secs(30)), secs(20), "a quick session counts");
+        let waits: Vec<_> = (0..10).map(|_| b.down(t0)).collect();
+        assert_eq!(waits.last(), Some(&RECONNECT_MAX));
+        assert!(waits.windows(2).all(|w| w[0] <= w[1]));
+        // a stable session starts over
+        b.logged_in(t0);
+        assert_eq!(b.down(t0 + STABLE_SESSION), secs(5));
+        assert_eq!(b.down(t0 + STABLE_SESSION), secs(10));
+    }
+
+    #[test]
     fn a_public_unknown_word_is_talk_with_more_than_one_chamber() {
         let me = Uuid::from_u128(1);
         let chamber = |x: i32, label: Option<&str>| Chamber {
@@ -1806,19 +2162,19 @@ mod tests {
         };
         let from = BlockPos::new(0, 64, 0);
         let mut r = Registry::default();
-        assert!(!public_word_is_talk(&r, me, "up", from), "none: refused as before");
+        assert!(!public_word_is_talk(&r, me, "up", (from, None)), "none: refused as before");
         r.chambers.push(chamber(0, None));
-        assert!(!public_word_is_talk(&r, me, "up", from), "one: pulls it");
+        assert!(!public_word_is_talk(&r, me, "up", (from, None)), "one: pulls it");
         r.chambers.push(chamber(4, Some("base")));
-        assert!(public_word_is_talk(&r, me, "up", from));
-        assert!(!public_word_is_talk(&r, me, "Base", from), "a real label");
+        assert!(public_word_is_talk(&r, me, "up", (from, None)));
+        assert!(!public_word_is_talk(&r, me, "Base", (from, None)), "a real label");
         // another player's chambers don't count as theirs
         let mut r = Registry::default();
         r.chambers.push(chamber(0, None));
         let mut other = chamber(8, None);
         other.owner = Uuid::from_u128(2);
         r.chambers.push(other);
-        assert!(!public_word_is_talk(&r, me, "up", from));
+        assert!(!public_word_is_talk(&r, me, "up", (from, None)));
     }
 
     #[test]
@@ -1840,11 +2196,11 @@ mod tests {
         // held: the far one; the bot stands by the near one now
         let held = BlockPos::new(4, 65, 0);
         let from = BlockPos::new(0, 64, 0);
-        assert!(label_fits_held(&r, me, None, from, held));
-        assert!(label_fits_held(&r, me, Some("pls"), from, held), "unknown word");
-        assert!(label_fits_held(&r, me, Some("BASE"), from, held));
+        assert!(label_fits_held(&r, me, None, (from, None), held));
+        assert!(label_fits_held(&r, me, Some("pls"), (from, None), held), "unknown word");
+        assert!(label_fits_held(&r, me, Some("BASE"), (from, None), held));
         r.chambers[0].label = Some("farm".into());
-        assert!(!label_fits_held(&r, me, Some("farm"), from, held), "another chamber");
+        assert!(!label_fits_held(&r, me, Some("farm"), (from, None), held), "another chamber");
     }
 
     #[test]
@@ -1958,6 +2314,205 @@ mod tests {
         assert!(!unknown_whisper("You whisper to Bob: pearl saved", &words));
         assert!(!unknown_whisper("To Bob: pull failed", &words));
         assert!(!unknown_whisper("Restart soon, pull your stuff", &words));
+    }
+
+    /// What the bot makes of one chat line, following `on_chat`'s text steps:
+    /// who said it, whether it was public, and the command. Lines here are
+    /// system text; signed player chat takes the same steps.
+    fn heard(cfg: &chat::ChatConfig, line: &str) -> Option<(String, bool, Command)> {
+        let packet = ChatPacket::new(line);
+        let (name, content, public) = chat::split(&packet);
+        let name = name?;
+        let content = if public {
+            cfg.public_command(&content)?.to_owned()
+        } else {
+            content
+        };
+        let cmd = request::parse(&content, &cfg.commands, cfg.strict)?;
+        if public {
+            if !matches!(cmd, Command::Pull(_)) {
+                return None;
+            }
+            if cfg.system_sender(&packet.message().to_string()) != Some(name.as_str()) {
+                return None;
+            }
+        }
+        Some((name, public, cmd))
+    }
+
+    fn pull(label: Option<&str>) -> Command {
+        Command::Pull(label.map(str::to_owned))
+    }
+
+    // The tests below follow ZenithProxy's Pearl+ plugin (LoadInput.parse and
+    // its README) input by input. A difference on purpose says so.
+
+    #[test]
+    fn pearlplus_whisper_forms_are_understood() {
+        let cfg = chat::ChatConfig::default();
+        for line in [
+            "Bob whispers to you: load",
+            "Bob whispers: load",
+            "[Bob -> me] load",
+            "[[Admin] Bob -> me] load",
+            "From Bob: load",
+            "From [MVP+] Bob: load",
+        ] {
+            assert_eq!(heard(&cfg, line), Some(("Bob".into(), false, pull(None))), "{line}");
+        }
+        assert_eq!(
+            heard(&cfg, "Bob whispers to you: load Spawn"),
+            Some(("Bob".into(), false, pull(Some("Spawn"))))
+        );
+        // vanilla-ish and plugin forms
+        for line in ["Bob -> me: load", "Bob whispered to you: load"] {
+            assert_eq!(heard(&cfg, line), Some(("Bob".into(), false, pull(None))), "{line}");
+        }
+        // public chat can't spoof them, signed-style or plain
+        assert_eq!(heard(&cfg, "<Eve> Bob -> me: load"), None);
+    }
+
+    #[test]
+    fn pearlplus_keyword_is_case_blind_and_space_blind() {
+        let cfg = chat::ChatConfig::default();
+        for (text, label) in [
+            ("load", None),
+            ("LOAD", None),
+            ("LoAd", None),
+            ("  load  ", None),
+            ("load Spawn", Some("Spawn")),
+            ("  LoAd   SpAwN  ", Some("SpAwN")),
+        ] {
+            let line = format!("Bob whispers: {text}");
+            assert_eq!(heard(&cfg, &line), Some(("Bob".into(), false, pull(label))), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn pearlplus_command_boundary_is_exact() {
+        let cfg = chat::ChatConfig::default();
+        for text in ["loader", "loading Spawn", "!load Spawn", "load,", "unload", "reload Spawn", "loa"] {
+            assert_eq!(heard(&cfg, &format!("Bob whispers: {text}")), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn pearlplus_trailing_text_needs_strict_off() {
+        // Pearl+ takes "load Spawn xk3j9" in public chat always, and in
+        // whispers with `pp strict off`. Here it is `chat.strict: false`,
+        // for both; by default "load it up please" is not a pull.
+        let mut cfg = chat::ChatConfig::default();
+        cfg.public_commands = true;
+        cfg.public_system_chat = true;
+        let lines = [
+            "Bob whispers: load Spawn xk3j9",
+            "Bob whispers: load Spawn random trailing noise",
+            "<Bob> load Spawn xk3j9",
+        ];
+        for line in lines {
+            assert_eq!(heard(&cfg, line), None, "{line}");
+        }
+        cfg.strict = false;
+        for (line, public) in [(lines[0], false), (lines[1], false), (lines[2], true)] {
+            assert_eq!(
+                heard(&cfg, line),
+                Some(("Bob".into(), public, pull(Some("Spawn")))),
+                "{line}"
+            );
+        }
+        assert_eq!(heard(&cfg, "Bob whispers: load"), Some(("Bob".into(), false, pull(None))));
+        assert_eq!(heard(&cfg, "Bob whispers: label a b"), None, "label stays exact");
+    }
+
+    #[test]
+    fn pearlplus_public_forms_need_the_switches() {
+        let mut cfg = chat::ChatConfig::default();
+        // Pearl+ listens to public chat whenever it is on; we need both
+        // switches, because plain "<Name>" lines can be faked
+        assert_eq!(heard(&cfg, "<Bob> load Spawn"), None, "public_commands off");
+        cfg.public_commands = true;
+        assert_eq!(heard(&cfg, "<Bob> load Spawn"), None, "public_system_chat off");
+        cfg.public_system_chat = true;
+        let bob = |label| Some(("Bob".to_owned(), true, pull(label)));
+        assert_eq!(heard(&cfg, "<Bob> load"), bob(None));
+        assert_eq!(heard(&cfg, "<Bob> load Spawn"), bob(Some("Spawn")));
+        assert_eq!(heard(&cfg, "<Bob> LOAD spawn"), bob(Some("spawn")));
+        // no prefix needed (Pearl+ 1.1.8 takes none); "!load" is not a command
+        // there either, but with chat.prefix "!" it is one here
+        assert_eq!(heard(&cfg, "<Bob> !load Spawn"), None);
+        cfg.prefix = "!".into();
+        assert_eq!(heard(&cfg, "<Bob> !load Spawn"), bob(Some("Spawn")));
+        assert_eq!(heard(&cfg, "<Bob> load Spawn"), None, "prefix required once set");
+        cfg.prefix.clear();
+        // a ranked name counts too, the name after the rank is the sender
+        assert_eq!(heard(&cfg, "<[VIP] Bob> load"), bob(None));
+        assert_eq!(heard(&cfg, "<[VIP] Bob> load Spawn"), bob(Some("Spawn")));
+        assert_eq!(heard(&cfg, "<[VIP] Eve> <Bob> load"), None);
+        // someone else's name inside the text can't pass for the sender
+        assert_eq!(heard(&cfg, "<Eve> <Bob> load"), None);
+    }
+
+    #[test]
+    fn pearlplus_has_no_public_label_or_forget_and_no_yes_no() {
+        let mut cfg = chat::ChatConfig::default();
+        cfg.public_commands = true;
+        cfg.public_system_chat = true;
+        // label and forget are whisper-only here (Pearl+ has neither)
+        assert_eq!(heard(&cfg, "<Bob> label base"), None);
+        assert_eq!(heard(&cfg, "<Bob> forget"), None);
+        assert!(heard(&cfg, "Bob whispers: label base").is_some());
+        assert!(heard(&cfg, "Bob whispers: forget").is_some());
+        // Pearl+ asks "do you need a pearl?" and takes yes/no; the bot drops
+        // pearls by itself (drop_pearls), so those words are not commands
+        for line in ["Bob whispers: yes", "Bob whispers: no", "<Bob> yes"] {
+            assert_eq!(heard(&cfg, line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn pearlplus_keyword_selection_differs_for_an_unknown_word() {
+        // Pearl+ refuses a keyword the player wasn't given; here a word that
+        // names none of their chambers pulls the nearest one (they can only
+        // pull their own), but in public chat with several chambers it is
+        // talk, not a command
+        let me = Uuid::from_u128(1);
+        let chamber = |x: i32, label: Option<&str>| Chamber {
+            pos: BlockPos::new(x, 64, 0),
+            trapdoor: BlockPos::new(x, 65, 0),
+            owner: me,
+            pearl_uuid: Uuid::from_u128(100 + x as u128),
+            label: label.map(str::to_owned),
+            seen_at: x as u64,
+            dimension: None,
+            removed_at: None,
+        };
+        let mut r = Registry::default();
+        r.chambers = vec![chamber(5, None), chamber(30, Some("Spawn"))];
+        let at = (BlockPos::new(0, 64, 0), None);
+        let picked = |label| r.choose_to_pull(me, label, at.0, at.1).map(|c| c.trapdoor.x);
+        assert_eq!(picked(None), Some(5), "bare load: the nearest");
+        assert_eq!(picked(Some("spawn")), Some(30), "keyword is case-blind");
+        assert_eq!(picked(Some("Forbidden")), Some(5), "unknown word: the nearest");
+        assert!(public_word_is_talk(&r, me, "Forbidden", at));
+        assert!(!public_word_is_talk(&r, me, "Spawn", at));
+        // chat.unknown_label "refuse": the word must name a chamber
+        assert!(r.choose(me, Some("Forbidden"), at.0, at.1).is_none());
+        assert_eq!(r.choose(me, Some("spawn"), at.0, at.1).map(|c| c.trapdoor.x), Some(30));
+        let c: chat::ChatConfig = serde_json::from_str(r#"{"unknown_label": "refuse"}"#).unwrap();
+        assert_eq!(c.unknown_label, chat::UnknownLabel::Refuse);
+        assert_eq!(chat::ChatConfig::default().unknown_label, chat::UnknownLabel::Nearest);
+        assert!(serde_json::from_str::<chat::ChatConfig>(r#"{"unknown_label": "x"}"#).is_err());
+        r.chambers.pop();
+        assert!(!public_word_is_talk(&r, me, "Forbidden", at), "one chamber: pulls it");
+    }
+
+    #[test]
+    fn the_bots_own_lines_are_not_commands_from_others() {
+        let me = Uuid::from_u128(7);
+        assert!(is_own_line(Some(me), "Anything", (me, "Bot")));
+        assert!(is_own_line(None, "Bot", (me, "Bot")));
+        assert!(!is_own_line(None, "Bob", (me, "Bot")));
+        assert!(!is_own_line(Some(Uuid::from_u128(8)), "Bob", (me, "Bot")));
     }
 
     #[test]

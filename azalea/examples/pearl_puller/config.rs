@@ -69,6 +69,10 @@ pub struct Config {
     pub auto_kill: AutoKill,
     /// Command words, public chat commands, anti-spam.
     pub chat: ChatConfig,
+    /// Things worth telling the admin at startup (old keys that were
+    /// mapped). Not a setting.
+    #[serde(skip)]
+    pub warnings: Vec<String>,
 }
 
 /// Where a vanilla 1.21.4 client can attach to the bot and take it over.
@@ -195,6 +199,7 @@ impl Default for Config {
             auto_totem: true,
             auto_kill: AutoKill::default(),
             chat: ChatConfig::default(),
+            warnings: Vec::new(),
         }
     }
 }
@@ -204,16 +209,64 @@ const MAX_QUEUE: usize = 256;
 /// The longest cooldown or interval, in seconds.
 const MAX_SECONDS: u64 = 86_400;
 
+/// Keys that older versions read: still accepted, mapped to where the
+/// setting lives now, with a warning. Returns the warnings.
+fn migrate_old_keys(root: &mut serde_json::Value) -> Vec<String> {
+    use serde_json::{Map, Value};
+    fn sub<'a>(map: &'a mut Map<String, Value>, key: &str) -> Option<&'a mut Map<String, Value>> {
+        map.entry(key)
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+    }
+    let mut warnings = Vec::new();
+    let Some(root) = root.as_object_mut() else {
+        return warnings;
+    };
+    if let Some(on) = root.remove("public_chat") {
+        warnings.push("\"public_chat\" is now \"chat.public_commands\"".to_owned());
+        if let Some(chat) = sub(root, "chat") {
+            chat.entry("public_commands").or_insert(on);
+        }
+    }
+    if let Some(text) = root.remove("saved_message") {
+        warnings.push("\"saved_message\" is now \"chat.messages.saved\"".to_owned());
+        let messages = sub(root, "chat").and_then(|c| sub(c, "messages"));
+        if let Some(messages) = messages {
+            messages.entry("saved").or_insert(text);
+        }
+    }
+    if let Some(chat) = root.get_mut("chat").and_then(Value::as_object_mut)
+        && let Some(on) = chat.remove("reply_public")
+    {
+        warnings.push("\"chat.reply_public\" is now \"chat.reply_to\": \"public\"".to_owned());
+        if on == Value::Bool(true) {
+            chat.entry("reply_to").or_insert(Value::String("public".to_owned()));
+        }
+    }
+    warnings
+}
+
 impl Config {
+    /// The config in `path`, or the defaults without one. Errors name the
+    /// file.
     pub fn load(path: Option<&str>) -> eyre::Result<Self> {
         let Some(path) = path else {
             return Ok(Self::default());
         };
-        Self::parse(&fs::read_to_string(path)?)
+        let json = fs::read_to_string(path).map_err(|e| eyre::eyre!("can't read {path}: {e}"))?;
+        Self::parse(&json).map_err(|e| eyre::eyre!("{path}: {e}"))
     }
 
     pub fn parse(json: &str) -> eyre::Result<Self> {
-        let mut config: Self = serde_json::from_str(json)?;
+        let mut value: serde_json::Value = serde_json::from_str(json)?;
+        let warnings = migrate_old_keys(&mut value);
+        // the text parse gives the line and column of a mistake
+        let mut config: Self = if warnings.is_empty() {
+            serde_json::from_str(json)?
+        } else {
+            serde_json::from_value(value)?
+        };
+        config.warnings = warnings;
         config.auto_kill.check().map_err(|e| eyre::eyre!(e))?;
         if !(1..=4).contains(&config.max_clicks) {
             eyre::bail!("max_clicks must be 1 to 4, not {}", config.max_clicks);
@@ -243,7 +296,8 @@ impl Config {
         {
             eyre::bail!("the API is enabled but has no users or an empty password");
         }
-        if api.enabled && !api.allow_public_bind {
+        // an empty bind is no local listener (the peer one may be all there is)
+        if api.enabled && !api.allow_public_bind && !api.bind.is_empty() {
             let addr: std::net::SocketAddr = api
                 .bind
                 .parse()
@@ -265,6 +319,14 @@ impl Config {
             if !inside {
                 eyre::bail!("{key} must be a file name inside the bot's folder, without ..");
             }
+        }
+        if api.enabled && api.bind.is_empty() && api.peer_bind.is_empty() {
+            eyre::bail!("the API is enabled but api.bind and api.peer_bind are both empty");
+        }
+        if api.enabled && !api.peer_password.is_empty() && api.peer_bind.is_empty() {
+            eyre::bail!(
+                "api.peer_password is set but api.peer_bind is empty: nothing would listen"
+            );
         }
         if !api.peer_bind.is_empty() {
             let addr: std::net::SocketAddr = api
@@ -313,8 +375,7 @@ mod tests {
         assert_eq!(c.api.bind, "127.0.0.1:8095");
         assert!(Config::parse(r#"{"typo": 1}"#).is_err());
         // public commands are chat.public_commands, off by default
-        assert!(Config::parse(r#"{"public_chat": true}"#).is_err());
-        assert!(!c.chat.public_commands);
+        assert!(!c.chat.public_commands && c.warnings.is_empty());
         let c = Config::parse(
             r#"{"chat": {"public_commands": true, "prefix": "!",
                          "anti_spam": {"enabled": true, "format": " {{}}"},
@@ -324,6 +385,41 @@ mod tests {
         assert!(c.chat.public_commands && c.chat.anti_spam.enabled);
         assert_eq!(c.chat.commands.pull, ["load"]);
         assert!(Config::parse(r#"{"chat": {"anti_spam": {"format": "x"}}}"#).is_err());
+    }
+
+    #[test]
+    fn old_keys_are_mapped_with_a_warning() {
+        let c = Config::parse(
+            r#"{"public_chat": true, "saved_message": "kept",
+                "chat": {"reply_public": true, "prefix": "!"}}"#,
+        )
+        .unwrap();
+        assert!(c.chat.public_commands);
+        assert_eq!(c.chat.messages.saved, "kept");
+        assert_eq!(c.chat.reply_to, crate::chat::Target::Public);
+        assert_eq!(c.chat.prefix, "!");
+        assert_eq!(c.warnings.len(), 3);
+        // a new key wins over the old one; unknown keys still fail
+        let c = Config::parse(r#"{"public_chat": true, "chat": {"public_commands": false}}"#)
+            .unwrap();
+        assert!(!c.chat.public_commands);
+        assert!(Config::parse(r#"{"public_chat": true, "typo": 1}"#).is_err());
+        // old message keys are still accepted in chat.messages
+        let c = Config::parse(
+            r#"{"chat": {"messages": {"pull_cooldown": "wait", "reply_cooldown": "x"}}}"#,
+        );
+        assert!(c.is_ok());
+    }
+
+    #[test]
+    fn errors_name_the_file() {
+        let e = Config::load(Some("/nonexistent/pp.json")).err().unwrap();
+        assert!(e.to_string().contains("/nonexistent/pp.json"), "{e}");
+        let path = std::env::temp_dir().join(format!("pp_cfg_{}.json", std::process::id()));
+        fs::write(&path, r#"{"reach": 99}"#).unwrap();
+        let e = Config::load(path.to_str()).err().unwrap();
+        let _ = fs::remove_file(&path);
+        assert!(e.to_string().contains("pp_cfg_") && e.to_string().contains("reach"), "{e}");
     }
 
     #[test]
@@ -481,5 +577,15 @@ mod tests {
         assert!(api("100.64.0.1:8095", false).is_ok());
         assert!(api("0.0.0.0:8095", false).is_err());
         assert!(api("0.0.0.0:8095", true).is_ok());
+        // no local listener is allowed when the peer one is there
+        let peer = r#""peer_bind": "100.101.102.103:8097", "peer_password": "0123456789abcdef""#;
+        let only_peer = format!(r#"{{"api": {{"enabled": true, "bind": "", {peer}}}}}"#);
+        assert!(Config::parse(&only_peer).is_ok());
+        // but not none at all, and a peer password needs its listener
+        let none = r#"{"api": {"enabled": true, "bind": "", "admin_password": "x"}}"#;
+        assert!(Config::parse(none).is_err());
+        let no_listener = r#"{"api": {"enabled": true, "admin_password": "x",
+                                      "peer_password": "0123456789abcdef"}}"#;
+        assert!(Config::parse(no_listener).is_err());
     }
 }

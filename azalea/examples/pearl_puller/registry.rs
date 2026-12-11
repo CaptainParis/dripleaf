@@ -303,9 +303,16 @@ impl Registry {
     }
 
     /// The owner's `forget [label]`: drop the chamber a `pull` with the same
-    /// label would pick. Only ever the sender's own.
-    pub fn forget(&mut self, owner: Uuid, label: Option<&str>, from: BlockPos) -> Option<Chamber> {
-        let c = self.choose(owner, label, from)?;
+    /// label would pick. Only ever the sender's own, in the bot's
+    /// `dimension`.
+    pub fn forget(
+        &mut self,
+        owner: Uuid,
+        label: Option<&str>,
+        from: BlockPos,
+        dimension: Option<&str>,
+    ) -> Option<Chamber> {
+        let c = self.choose(owner, label, from, dimension)?;
         let (trapdoor, dimension) = (c.trapdoor, c.dimension.clone());
         let i = self
             .chambers
@@ -315,9 +322,16 @@ impl Registry {
         Some(self.chambers.remove(i))
     }
 
-    /// Pick the owner's nearest chamber, among those with that label if a
-    /// label is given.
-    pub fn choose(&self, owner: Uuid, label: Option<&str>, from: BlockPos) -> Option<&Chamber> {
+    /// Pick the owner's nearest chamber in `dimension` (the bot's: it can
+    /// only pull where it stands), among those with that label if a label
+    /// is given.
+    pub fn choose(
+        &self,
+        owner: Uuid,
+        label: Option<&str>,
+        from: BlockPos,
+        dimension: Option<&str>,
+    ) -> Option<&Chamber> {
         let label_ok = |c: &&Chamber| {
             label.is_none_or(|want| {
                 c.label
@@ -327,7 +341,7 @@ impl Registry {
         };
         self.chambers
             .iter()
-            .filter(|c| c.owner == owner)
+            .filter(|c| c.owner == owner && c.in_dimension(dimension))
             .filter(label_ok)
             .min_by_key(|c| dist2(c.trapdoor, from))
     }
@@ -342,23 +356,61 @@ impl Registry {
         owner: Uuid,
         label: Option<&str>,
         from: BlockPos,
+        dimension: Option<&str>,
     ) -> Option<&Chamber> {
-        self.choose(owner, label, from)
-            .or_else(|| self.choose(owner, None, from))
+        self.choose(owner, label, from, dimension)
+            .or_else(|| self.choose(owner, None, from, dimension))
     }
 
-    /// Label the owner's newest chamber. Returns false if they have none.
-    pub fn set_label(&mut self, owner: Uuid, label: &str) -> bool {
+    /// How many chambers `owner` has in `dimension`.
+    pub fn count_in(&self, owner: Uuid, dimension: Option<&str>) -> usize {
+        self.chambers
+            .iter()
+            .filter(|c| c.owner == owner && c.in_dimension(dimension))
+            .count()
+    }
+
+    /// Whether `owner` has a chamber in any dimension.
+    pub fn owns_any(&self, owner: Uuid) -> bool {
+        self.chambers.iter().any(|c| c.owner == owner)
+    }
+
+    /// Label the owner's newest chamber in `dimension`. Fails if the label
+    /// isn't one the API takes ([`valid_label`]) or the owner has none there.
+    pub fn set_label(
+        &mut self,
+        owner: Uuid,
+        label: &str,
+        dimension: Option<&str>,
+    ) -> Result<(), LabelError> {
+        if !valid_label(label) {
+            return Err(LabelError::Invalid);
+        }
         let newest = self
             .chambers
             .iter_mut()
-            .filter(|c| c.owner == owner)
+            .filter(|c| c.owner == owner && c.in_dimension(dimension))
             .max_by_key(|c| c.seen_at);
-        let Some(c) = newest else { return false };
+        let Some(c) = newest else {
+            return Err(LabelError::NoChamber);
+        };
         c.label = Some(label.to_owned());
         self.dirty = true;
-        true
+        Ok(())
     }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum LabelError {
+    Invalid,
+    NoChamber,
+}
+
+/// A label the API can pass in a URL: 1 to 32 of letters, digits, `_`, `-`.
+pub fn valid_label(l: &str) -> bool {
+    (1..=32).contains(&l.len())
+        && l.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
 }
 
 /// The chambers file's contents, to write with [`Save::write`].
@@ -524,42 +576,105 @@ mod tests {
         let a = Uuid::from_u128(1);
         r.upsert(chamber(0, 1, 100));
         let from = BlockPos::new(0, 0, 0);
-        assert!(r.choose_to_pull(a, Some("crewbase"), from).is_some(), "only one, unnamed");
-        assert!(r.choose(a, Some("crewbase"), from).is_none(), "forget stays strict");
+        assert!(r.choose_to_pull(a, Some("crewbase"), from, None).is_some(), "only one, unnamed");
+        assert!(r.choose(a, Some("crewbase"), from, None).is_none(), "forget stays strict");
         r.upsert(chamber(5, 1, 101));
         let x = |c: Option<&Chamber>| c.map(|c| c.trapdoor.x);
-        assert_eq!(x(r.choose_to_pull(a, Some("pls"), from)), Some(0), "two: nearest");
+        assert_eq!(x(r.choose_to_pull(a, Some("pls"), from, None)), Some(0), "two: nearest");
         let far = BlockPos::new(5, 0, 0);
-        assert_eq!(x(r.choose_to_pull(a, Some("pls"), far)), Some(5));
+        assert_eq!(x(r.choose_to_pull(a, Some("pls"), far, None)), Some(5));
         let mut r = registry("named");
         r.upsert(chamber(0, 1, 100));
         r.upsert(chamber(5, 1, 101));
-        assert!(r.set_label(a, "base"));
-        assert_eq!(x(r.choose_to_pull(a, Some("BASE"), from)), Some(5), "the label wins");
-        assert_eq!(x(r.choose_to_pull(a, Some("crewbase"), from)), Some(0), "named otherwise");
+        assert_eq!(r.set_label(a, "base", None), Ok(()));
+        assert_eq!(x(r.choose_to_pull(a, Some("BASE"), from, None)), Some(5), "the label wins");
+        let crew = x(r.choose_to_pull(a, Some("crewbase"), from, None));
+        assert_eq!(crew, Some(0), "named otherwise");
         let mut r = registry("shared");
         r.upsert(chamber(0, 1, 100));
         r.upsert(chamber(7, 2, 101));
-        assert!(r.set_label(Uuid::from_u128(2), "crewbase"));
+        assert_eq!(r.set_label(Uuid::from_u128(2), "crewbase", None), Ok(()));
         assert_eq!(
-            x(r.choose_to_pull(a, Some("crewbase"), from)),
+            x(r.choose_to_pull(a, Some("crewbase"), from, None)),
             Some(0),
             "someone else's crewbase: a gets their own pearl"
         );
-        assert_eq!(x(r.choose_to_pull(Uuid::from_u128(2), Some("crewbase"), from)), Some(7));
-        assert!(r.choose_to_pull(Uuid::from_u128(3), Some("crewbase"), from).is_none());
+        assert_eq!(x(r.choose_to_pull(Uuid::from_u128(2), Some("crewbase"), from, None)), Some(7));
+        assert!(r.choose_to_pull(Uuid::from_u128(3), Some("crewbase"), from, None).is_none());
     }
 
     #[test]
     fn new_pearl_same_owner_keeps_label() {
         let mut r = registry("label");
         assert!(r.upsert(chamber(0, 1, 100)), "new chamber");
-        assert!(r.set_label(Uuid::from_u128(1), "base"));
+        assert_eq!(r.set_label(Uuid::from_u128(1), "base", None), Ok(()));
         assert!(r.upsert(chamber(0, 1, 101)), "same owner, new pearl");
         assert!(!r.upsert(chamber(0, 1, 101)), "seen again");
         assert_eq!(r.chambers[0].label.as_deref(), Some("base"));
         assert!(r.upsert(chamber(0, 2, 102)), "new owner");
         assert_eq!(r.chambers[0].label, None);
+    }
+
+    #[test]
+    fn choice_keeps_to_the_bots_dimension() {
+        let mut r = registry("choose_dim");
+        let me = Uuid::from_u128(1);
+        let origin = BlockPos::new(0, 64, 0);
+        let end = Some("minecraft:the_end");
+        let ow = Some("minecraft:overworld");
+        let mut near = chamber(1, 1, 100);
+        near.dimension = end.map(str::to_owned);
+        let mut far = chamber(50, 1, 101);
+        far.dimension = ow.map(str::to_owned);
+        let legacy = chamber(80, 1, 102);
+        r.upsert(near);
+        r.upsert(far);
+        r.upsert(legacy);
+        // the nearest is in the End; the bot is in the overworld
+        assert_eq!(r.choose(me, None, origin, ow).unwrap().trapdoor.x, 50);
+        assert_eq!(r.choose_to_pull(me, Some("x"), origin, end).unwrap().trapdoor.x, 1);
+        // a chamber with no dimension counts anywhere; no bot dimension too
+        assert_eq!(r.count_in(me, ow), 2);
+        assert_eq!(r.count_in(me, None), 3);
+        assert!(r.forget(me, None, origin, Some("minecraft:the_nether")).unwrap().trapdoor.x == 80);
+        assert!(r.forget(me, None, origin, Some("minecraft:the_nether")).is_none());
+        assert!(r.owns_any(me));
+    }
+
+    #[test]
+    fn a_label_goes_to_the_newest_chamber_in_the_bots_dimension() {
+        let mut r = registry("label_dim");
+        let me = Uuid::from_u128(1);
+        let mut end = chamber(9, 1, 101);
+        end.dimension = Some("minecraft:the_end".into());
+        r.upsert(chamber(0, 1, 100));
+        r.upsert(end);
+        // the End one is newer, but the bot is in the overworld
+        let ow = Some("minecraft:overworld");
+        assert_eq!(r.set_label(me, "home", ow), Ok(()));
+        assert_eq!(r.chambers[0].label.as_deref(), Some("home"));
+        assert_eq!(r.chambers[1].label, None);
+        let nether = Some("minecraft:the_nether");
+        assert_eq!(r.set_label(me, "x", nether), Ok(()), "no dimension on the old one");
+        let mut r = registry("label_dim2");
+        let mut end = chamber(9, 1, 101);
+        end.dimension = Some("minecraft:the_end".into());
+        r.upsert(end);
+        assert_eq!(r.set_label(me, "x", ow), Err(LabelError::NoChamber));
+    }
+
+    #[test]
+    fn labels_follow_the_api_rule() {
+        let mut r = registry("label_rule");
+        let me = Uuid::from_u128(1);
+        assert_eq!(r.set_label(me, "base", None), Err(LabelError::NoChamber));
+        r.upsert(chamber(0, 1, 100));
+        for bad in ["", "a b", "x".repeat(33).as_str(), "caf\u{e9}", "a/b", "a?b"] {
+            assert_eq!(r.set_label(me, bad, None), Err(LabelError::Invalid), "{bad:?}");
+        }
+        assert_eq!(r.chambers[0].label, None);
+        assert_eq!(r.set_label(me, "Base_2-b", None), Ok(()));
+        assert_eq!(r.chambers[0].label.as_deref(), Some("Base_2-b"));
     }
 
     #[test]
@@ -569,12 +684,12 @@ mod tests {
         r.upsert(chamber(1, 2, 101)); // someone else's, nearest
         r.upsert(chamber(20, 1, 102));
         r.upsert(chamber(40, 1, 103));
-        r.set_label(me, "far");
+        r.set_label(me, "far", None).unwrap();
         let origin = BlockPos::new(0, 64, 0);
-        assert_eq!(r.choose(me, None, origin).unwrap().trapdoor.x, 20);
-        assert_eq!(r.choose(me, Some("FAR"), origin).unwrap().trapdoor.x, 40);
-        assert!(r.choose(me, Some("nope"), origin).is_none());
-        assert!(r.choose(Uuid::from_u128(9), None, origin).is_none());
+        assert_eq!(r.choose(me, None, origin, None).unwrap().trapdoor.x, 20);
+        assert_eq!(r.choose(me, Some("FAR"), origin, None).unwrap().trapdoor.x, 40);
+        assert!(r.choose(me, Some("nope"), origin, None).is_none());
+        assert!(r.choose(Uuid::from_u128(9), None, origin, None).is_none());
     }
 
     #[test]
@@ -698,7 +813,7 @@ mod tests {
         let mut r = registry("back");
         r.upsert(chamber(0, 1, 100));
         r.upsert(chamber(5, 2, 101));
-        assert!(r.set_label(Uuid::from_u128(1), "base"));
+        assert_eq!(r.set_label(Uuid::from_u128(1), "base", None), Ok(()));
         // both pearls go while the tab list still shows the owners (a late
         // logout looks like this)
         r.pearl_removed(Uuid::from_u128(100), 10, |_| true);
@@ -730,7 +845,7 @@ mod tests {
         let mut r = registry("used_label");
         r.upsert(chamber(1, 1, 10));
         r.upsert(chamber(2, 1, 20));
-        assert!(r.set_label(Uuid::from_u128(1), "stash"));
+        assert_eq!(r.set_label(Uuid::from_u128(1), "stash", None), Ok(()));
         // pulled: removed while the owner stays online
         r.pearl_removed(Uuid::from_u128(20), 100, |_| true);
         let gone = r.sweep_ow(100 + REMOVAL_CONFIRM_TICKS, |_| Some(true), |_| true);
@@ -753,7 +868,7 @@ mod tests {
     fn a_broken_chamber_forgets_its_label() {
         let mut r = registry("broken_label");
         r.upsert(chamber(1, 1, 10));
-        assert!(r.set_label(Uuid::from_u128(1), "base"));
+        assert_eq!(r.set_label(Uuid::from_u128(1), "base", None), Ok(()));
         r.sweep_ow(1, |_| Some(false), |_| true);
         r.upsert(chamber(1, 1, 11));
         assert_eq!(r.chambers[0].label, None);
@@ -766,13 +881,13 @@ mod tests {
         r.upsert(chamber(0, 2, 100));
         r.upsert(chamber(5, 1, 101));
         r.upsert(chamber(9, 1, 102));
-        r.set_label(me, "far");
+        r.set_label(me, "far", None).unwrap();
         let origin = BlockPos::new(0, 64, 0);
-        assert!(r.forget(Uuid::from_u128(3), None, origin).is_none());
-        assert!(r.forget(other, Some("far"), origin).is_none());
-        assert_eq!(r.forget(me, Some("far"), origin).unwrap().trapdoor.x, 9);
-        assert_eq!(r.forget(me, None, origin).unwrap().trapdoor.x, 5);
-        assert!(r.forget(me, None, origin).is_none());
+        assert!(r.forget(Uuid::from_u128(3), None, origin, None).is_none());
+        assert!(r.forget(other, Some("far"), origin, None).is_none());
+        assert_eq!(r.forget(me, Some("far"), origin, None).unwrap().trapdoor.x, 9);
+        assert_eq!(r.forget(me, None, origin, None).unwrap().trapdoor.x, 5);
+        assert!(r.forget(me, None, origin, None).is_none());
         assert_eq!(r.chambers.len(), 1);
         assert_eq!(r.chambers[0].owner, other);
     }

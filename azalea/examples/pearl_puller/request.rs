@@ -26,11 +26,13 @@ pub enum Command {
     Forget(Option<String>),
 }
 
-pub fn parse(content: &str, words_for: &Commands) -> Option<Command> {
+/// `strict` false lets a pull carry trailing words (`load base xk3j9`): the
+/// first is the label, the rest ignored. Label and forget stay exact.
+pub fn parse(content: &str, words_for: &Commands, strict: bool) -> Option<Command> {
     let mut words = content.split_whitespace();
     let cmd = words_for.word(words.next()?)?;
     let arg = words.next().map(str::to_owned);
-    if words.next().is_some() {
+    if words.next().is_some() && (strict || cmd != Word::Pull) {
         return None;
     }
     match cmd {
@@ -58,6 +60,19 @@ pub enum Deny {
     HoldLimit,
 }
 
+impl Deny {
+    /// Stable name for the API.
+    pub fn key(&self) -> &'static str {
+        match self {
+            Deny::AlreadyQueued => "already_queued",
+            Deny::QueueFull => "queue_full",
+            Deny::TooManyArmed => "too_many_holds",
+            Deny::TooSoon => "too_soon",
+            Deny::HoldLimit => "hold_limit",
+        }
+    }
+}
+
 impl fmt::Display for Deny {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
@@ -76,17 +91,30 @@ pub enum Refusal {
     NotOnline,
     /// The player has no chamber here at all.
     NoChamber,
+    /// The player's chambers are all in another world than the bot's.
+    OtherWorld,
     Denied(Deny),
     /// A person is attached to the bot: no pulls until they detach.
     Busy,
 }
 
 impl Refusal {
+    /// Stable name for the API.
+    pub fn key(&self) -> &'static str {
+        match self {
+            Refusal::NotOnline => "not_online",
+            Refusal::NoChamber => "no_chamber",
+            Refusal::OtherWorld => "other_world",
+            Refusal::Denied(deny) => deny.key(),
+            Refusal::Busy => "busy",
+        }
+    }
+
     /// The HTTP status the API answers with.
     pub fn status(&self) -> u16 {
         match self {
             Refusal::NotOnline | Refusal::Denied(Deny::AlreadyQueued | Deny::HoldLimit) => 409,
-            Refusal::NoChamber => 404,
+            Refusal::NoChamber | Refusal::OtherWorld => 404,
             Refusal::Denied(Deny::TooSoon) => 429,
             Refusal::Denied(Deny::QueueFull | Deny::TooManyArmed) | Refusal::Busy => 503,
         }
@@ -98,6 +126,7 @@ impl fmt::Display for Refusal {
         match self {
             Refusal::NotOnline => write!(f, "you must be online"),
             Refusal::NoChamber => write!(f, "you own no pearl here"),
+            Refusal::OtherWorld => write!(f, "your pearls are in another world"),
             Refusal::Denied(deny) => deny.fmt(f),
             Refusal::Busy => write!(f, "busy"),
         }
@@ -120,13 +149,18 @@ pub fn request_pull(
     queue: &mut Queue,
     (player, name): (Uuid, String),
     label: Option<&str>,
-    from: BlockPos,
+    (from, dimension): (BlockPos, Option<&str>),
     now: Instant,
     hold: Option<Arc<Hold>>,
 ) -> Result<usize, Refusal> {
+    // the bot pulls where it stands: chambers elsewhere can't be reached
     let c = registry
-        .choose_to_pull(player, label, from)
-        .ok_or(Refusal::NoChamber)?;
+        .choose_to_pull(player, label, from, dimension)
+        .ok_or(if registry.owns_any(player) {
+            Refusal::OtherWorld
+        } else {
+            Refusal::NoChamber
+        })?;
     let job = Job {
         player: name,
         uuid: player,
@@ -340,12 +374,14 @@ impl Queue {
     }
 }
 
-/// At most one command reply per player per cooldown, so nobody can make
-/// the bot spam (and get it kicked for spam); a command inside the cooldown
-/// still works, it just gets no answer. Wall-clock time.
+/// At most one reply of each kind per player per cooldown, so nobody can
+/// make the bot spam (and get it kicked for spam); a command inside the
+/// cooldown still works, it just gets no answer. Different kinds don't
+/// block each other: "named" and then "on my way" are both said. Wall-clock
+/// time.
 #[derive(Default)]
 pub struct Replies {
-    last: HashMap<Uuid, Instant>,
+    last: HashMap<(Uuid, &'static str), Instant>,
     cooldown: Duration,
 }
 
@@ -357,16 +393,17 @@ impl Replies {
         }
     }
 
-    /// Whether `player` gets an answer now.
-    pub fn reply(&mut self, player: Uuid, now: Instant) -> bool {
+    /// Whether `player` gets an answer of this `kind` now.
+    pub fn reply(&mut self, player: Uuid, kind: &'static str, now: Instant) -> bool {
         if self.last.len() >= PRUNE_AT {
             let cooldown = self.cooldown;
             self.last.retain(|_, t| now < *t + cooldown);
         }
-        if self.last.get(&player).is_some_and(|&last| now < last + self.cooldown) {
+        let key = (player, kind);
+        if self.last.get(&key).is_some_and(|&last| now < last + self.cooldown) {
             return false;
         }
-        self.last.insert(player, now);
+        self.last.insert(key, now);
         true
     }
 }
@@ -543,44 +580,49 @@ mod tests {
     #[test]
     fn parses_commands() {
         assert_eq!(
-            parse("pull", &Commands::default()),
+            parse("pull", &Commands::default(), true),
             Some(Command::Pull(None))
         );
         assert_eq!(
-            parse("  PULL base ", &Commands::default()),
+            parse("  PULL base ", &Commands::default(), true),
             Some(Command::Pull(Some("base".into())))
         );
         assert_eq!(
-            parse("label home", &Commands::default()),
+            parse("label home", &Commands::default(), true),
             Some(Command::Label("home".into()))
         );
         for alias in ["pearl", "tp", "teleport", "warp", "home", "load"] {
             assert_eq!(
-                parse(alias, &Commands::default()),
+                parse(alias, &Commands::default(), true),
                 Some(Command::Pull(None)),
                 "{alias}"
             );
         }
         assert_eq!(
-            parse("load base", &Commands::default()),
+            parse("load base", &Commands::default(), true),
             Some(Command::Pull(Some("base".into())))
         );
         assert_eq!(
-            parse("name base", &Commands::default()),
+            parse("name base", &Commands::default(), true),
             Some(Command::Label("base".into()))
         );
-        assert_eq!(parse("label", &Commands::default()), None);
+        assert_eq!(parse("label", &Commands::default(), true), None);
         assert_eq!(
-            parse("forget", &Commands::default()),
+            parse("forget", &Commands::default(), true),
             Some(Command::Forget(None))
         );
         assert_eq!(
-            parse("forget old", &Commands::default()),
+            parse("forget old", &Commands::default(), true),
             Some(Command::Forget(Some("old".into())))
         );
-        assert_eq!(parse("pull a b", &Commands::default()), None);
-        assert_eq!(parse("hello", &Commands::default()), None);
-        assert_eq!(parse("", &Commands::default()), None);
+        assert_eq!(parse("pull a b", &Commands::default(), true), None);
+        let loose = |t| parse(t, &Commands::default(), false);
+        assert_eq!(loose("pull a b c"), Some(Command::Pull(Some("a".into()))));
+        assert_eq!(loose("pull"), Some(Command::Pull(None)));
+        assert_eq!(loose("label a b"), None, "label stays exact");
+        assert_eq!(loose("forget a b"), None, "forget stays exact");
+        assert_eq!(parse("hello", &Commands::default(), true), None);
+        assert_eq!(parse("", &Commands::default(), true), None);
     }
 
     #[test]
@@ -621,19 +663,22 @@ mod tests {
         assert_eq!(q.push(job(1), t0), Ok(1));
     }
 
-    /// One reply per cooldown per player, then nothing until it's over (so
-    /// it can't be used to make the bot spam).
+    /// One reply of a kind per cooldown per player, then nothing until it's
+    /// over (so it can't be used to make the bot spam); other kinds go on.
     #[test]
     fn one_reply_per_cooldown() {
         let t0 = Instant::now();
         let mut r = Replies::new(secs(10.));
         let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        assert!(r.reply(a, t0));
-        assert!(!r.reply(a, t0 + secs(0.05)));
-        assert!(!r.reply(a, t0 + secs(9.9)));
-        assert!(r.reply(b, t0 + secs(1.)));
-        assert!(r.reply(a, t0 + secs(10.)));
-        assert!(!r.reply(a, t0 + secs(13.2)));
+        assert!(r.reply(a, "pull", t0));
+        assert!(!r.reply(a, "pull", t0 + secs(0.05)));
+        assert!(!r.reply(a, "pull", t0 + secs(9.9)));
+        assert!(r.reply(b, "pull", t0 + secs(1.)));
+        assert!(r.reply(a, "pull", t0 + secs(10.)));
+        assert!(!r.reply(a, "pull", t0 + secs(13.2)));
+        // another kind of answer isn't held back by the first
+        assert!(r.reply(a, "label", t0 + secs(13.3)));
+        assert!(!r.reply(a, "label", t0 + secs(14.)));
     }
 
     /// The reply table drops players whose cooldown is over, so it doesn't
@@ -643,12 +688,12 @@ mod tests {
         let t0 = Instant::now();
         let mut r = Replies::new(secs(10.));
         for n in 0..PRUNE_AT as u128 {
-            r.reply(Uuid::from_u128(n), t0);
+            r.reply(Uuid::from_u128(n), "pull", t0);
         }
         let later = t0 + secs(11.);
-        assert!(r.reply(Uuid::from_u128(9999), later));
+        assert!(r.reply(Uuid::from_u128(9999), "pull", later));
         assert_eq!(r.last.len(), 1);
-        assert!(!r.reply(Uuid::from_u128(9999), later));
+        assert!(!r.reply(Uuid::from_u128(9999), "pull", later));
     }
 
     #[test]
@@ -671,25 +716,26 @@ mod tests {
         let from = BlockPos::new(0, 64, 0);
         let other_req = (other, "other".to_owned());
         let me_req = (me, "me".to_owned());
-        let r = request_pull(&registry, &mut q, other_req.clone(), None, from, t0, None);
+        let r = request_pull(&registry, &mut q, other_req.clone(), None, (from, None), t0, None);
         assert_eq!(r, Err(Refusal::NoChamber));
         assert_eq!(r.unwrap_err().status(), 404);
         assert_eq!(
-            request_pull(&registry, &mut q, me_req.clone(), None, from, t0, None),
+            request_pull(&registry, &mut q, me_req.clone(), None, (from, None), t0, None),
             Ok(1)
         );
         assert!(q.contains(me) && q.len() == 1);
-        let again = request_pull(&registry, &mut q, me_req.clone(), None, from, t0, None);
+        let again = request_pull(&registry, &mut q, me_req.clone(), None, (from, None), t0, None);
         assert_eq!(again.unwrap_err().status(), 409);
         q.pop();
-        let at_once = request_pull(&registry, &mut q, me_req, None, from, t0 + secs(1.), None);
+        let soon = t0 + secs(1.);
+        let at_once = request_pull(&registry, &mut q, me_req, None, (from, None), soon, None);
         assert_eq!(at_once, Ok(1), "no cooldown between pulls");
         q.pop();
         assert_eq!(Refusal::Denied(Deny::QueueFull).status(), 503);
         assert_eq!(Refusal::NotOnline.status(), 409);
         // a label from someone with no chambers: none here; from an owner
         // whose chambers have other labels (and someone else's has it): theirs
-        let none = request_pull(&registry, &mut q, other_req, Some("base"), from, t0, None);
+        let none = request_pull(&registry, &mut q, other_req, Some("base"), (from, None), t0, None);
         assert_eq!(none, Err(Refusal::NoChamber));
         registry.upsert(Chamber {
             pos: BlockPos::new(9, 64, 0),
@@ -703,8 +749,20 @@ mod tests {
         });
         let me_req = (me, "me".to_owned());
         let later = t0 + secs(60.);
-        let named = request_pull(&registry, &mut q, me_req, Some("base"), from, later, None);
+        let label = Some("base");
+        let named = request_pull(&registry, &mut q, me_req, label, (from, None), later, None);
         assert_eq!(named, Ok(1));
         assert_eq!(q.last().map(|j| j.trapdoor.x), Some(0));
+        // chambers only in another world: a refusal of its own
+        q.pop();
+        let end = Some("minecraft:the_end");
+        let mut elsewhere = Registry::default();
+        let mut c = registry.chambers[0].clone();
+        c.dimension = Some("minecraft:overworld".into());
+        elsewhere.upsert(c);
+        let me_req = (me, "me".to_owned());
+        let r = request_pull(&elsewhere, &mut q, me_req, None, (from, end), t0, None);
+        assert_eq!(r, Err(Refusal::OtherWorld));
+        assert_eq!(r.unwrap_err().status(), 404);
     }
 }

@@ -89,8 +89,22 @@ pub enum Reason {
     /// An armed pull: the owner didn't join (or their pearl didn't show up)
     /// before the arm ran out.
     Expired,
+    /// A standby that was never fired ran out.
+    StandbyExpired,
     /// The owner cancelled their armed pull or standby before it clicked.
     Cancelled,
+}
+
+impl Reason {
+    /// How a hold that ran out ends: a standby nobody fired, or an armed
+    /// pull whose owner didn't come.
+    pub fn ran_out(standby: bool) -> Self {
+        if standby {
+            Reason::StandbyExpired
+        } else {
+            Reason::Expired
+        }
+    }
 }
 
 /// Where a running job is, for the API's status.
@@ -128,12 +142,18 @@ impl Reason {
             Reason::OwnerLeft => "owner_left",
             Reason::Attached => "attached",
             Reason::Expired => "expired",
+            Reason::StandbyExpired => "standby_expired",
             Reason::Cancelled => "cancelled",
         }
     }
 }
 
 impl Outcome {
+    /// The reason in words, without the `failed: ` of [`Self::message`].
+    pub fn text(self) -> &'static str {
+        self.message().trim_start_matches("failed: ")
+    }
+
     pub fn message(self) -> &'static str {
         match self {
             Outcome::Pulled => "pulled",
@@ -149,6 +169,7 @@ impl Outcome {
                 Reason::OwnerLeft => "failed: you left",
                 Reason::Attached => "failed: bot is being controlled",
                 Reason::Expired => "failed: you didn't rejoin in time",
+                Reason::StandbyExpired => "failed: your standby ran out",
                 Reason::Cancelled => "failed: cancelled",
             },
         }
@@ -319,6 +340,9 @@ impl<S: PartialEq + Copy> Verify<S> {
     }
 }
 
+/// The most real time to wait for it (the server's time updates may not
+/// come).
+const PEARL_WAIT: Duration = Duration::from_secs(15);
 /// Server ticks to wait for a pearl that isn't in our world when we arrive.
 pub const ARRIVAL_WAIT_TICKS: u64 = 40;
 
@@ -438,6 +462,14 @@ impl ServerView {
 /// Walk somewhere within `reach` of `pos`. False if we didn't get there by
 /// the deadline.
 pub async fn goto_near(bot: &Client, pos: BlockPos, reach: f64, deadline: Instant) -> bool {
+    let in_reach = |bot: &Client, slack: f64| {
+        bot.eye_position()
+            .is_ok_and(|eye| eye.distance_to(pos.center()) <= reach + slack)
+    };
+    // already there: starting the pathfinder costs a tick or two
+    if in_reach(bot, 0.0) {
+        return true;
+    }
     let goal = WithinReach { pos, reach };
     // never break or place blocks on the way: the chamber, its glass and
     // the floor around it are the owner's
@@ -451,8 +483,7 @@ pub async fn goto_near(bot: &Client, pos: BlockPos, reach: f64, deadline: Instan
         bot.stop_pathfinding();
         return false;
     }
-    bot.eye_position()
-        .is_ok_and(|eye| eye.distance_to(pos.center()) <= reach + 0.5)
+    in_reach(bot, 0.5)
 }
 
 /// Standing where the eyes are within `reach` of the block's centre. Unlike
@@ -530,21 +561,43 @@ impl Hooks<'_> {
     }
 }
 
-/// Walk to the chamber, stopping while the combat hook says pause.
+/// Resolves on the first tick our world is no longer the one of
+/// `generation` (or the connection is gone).
+async fn world_changed(bot: &Client, server: &Mutex<ServerView>, generation: u64) {
+    let mut ticks = bot.get_tick_broadcaster();
+    loop {
+        if server.lock().generation != generation {
+            return;
+        }
+        if let Err(RecvError::Closed) = ticks.recv().await {
+            return;
+        }
+    }
+}
+
+/// Walk to the chamber, stopping while the combat hook says pause. Fails
+/// `Disconnected` if our world changes on the way.
 async fn walk(
     bot: &Client,
     hooks: &Hooks<'_>,
+    generation: u64,
     reach: f64,
     deadline: Instant,
 ) -> Result<(), Reason> {
     let mut ticks = bot.get_tick_broadcaster();
     let mut gate = hooks.check(Moment::BeforeWalk).max(hooks.tick());
     loop {
+        if hooks.server.lock().generation != generation {
+            return Err(Reason::Disconnected);
+        }
         while gate == Gate::Pause {
             let next = tokio::time::timeout_at(deadline, ticks.recv()).await;
             match next {
                 Err(_) => return Err(Reason::Stuck),
                 Ok(Err(RecvError::Closed)) => return Err(Reason::Disconnected),
+                Ok(_) if hooks.server.lock().generation != generation => {
+                    return Err(Reason::Disconnected);
+                }
                 Ok(_) => gate = hooks.tick(),
             }
         }
@@ -559,6 +612,10 @@ async fn walk(
                 bot.stop_pathfinding();
                 gate = g;
             }
+            () = world_changed(bot, hooks.server, generation) => {
+                bot.stop_pathfinding();
+                return Err(Reason::Disconnected);
+            }
         }
     }
 }
@@ -569,8 +626,9 @@ async fn wait_for_pearl(
     job: &Job,
     server: &Mutex<ServerView>,
     generation: u64,
-    deadline: Instant,
 ) -> Result<MinecraftEntityId, Reason> {
+    // its own time: the walk may have used up the job's deadline
+    let deadline = Instant::now() + PEARL_WAIT;
     let mut ticks = bot.get_tick_broadcaster();
     let mut wait = ArrivalWait::new(server.lock().game_time);
     loop {
@@ -632,7 +690,7 @@ async fn wait_for_owner(
             return Err(Reason::Cancelled);
         }
         if std::time::Instant::now() >= h.until {
-            return Err(Reason::Expired);
+            return Err(Reason::ran_out(h.standby));
         }
         let online = online(bot, job.uuid);
         if h.standby && !online {
@@ -728,8 +786,9 @@ pub async fn run(
     if hold.is_some_and(|h| h.get().cancelled) {
         return Failed(Reason::Cancelled);
     }
-    if hold.is_some_and(expired) {
-        return Failed(Reason::Expired);
+    let ran_out = |h: &Hold| Reason::ran_out(h.get().standby);
+    if let Some(h) = hold.filter(|h| expired(h)) {
+        return Failed(ran_out(h));
     }
     if hold.is_none() && !online(bot) {
         return Failed(Reason::OwnerOffline);
@@ -737,25 +796,25 @@ pub async fn run(
     phase(Phase::Walking);
     let walked = match hold {
         Some(h) => tokio::select! {
-            walked = walk(bot, &hooks, opts.reach, deadline) => walked,
+            walked = walk(bot, &hooks, generation, opts.reach, deadline) => walked,
             () = cancelled(bot, h) => {
                 bot.stop_pathfinding();
                 Err(Reason::Cancelled)
             }
         },
-        None => walk(bot, &hooks, opts.reach, deadline).await,
+        None => walk(bot, &hooks, generation, opts.reach, deadline).await,
     };
     if let Err(reason) = walked {
         let lost = reason == Reason::Stuck || reason == Reason::Unreachable;
-        if lost && hold.is_some_and(expired) {
-            return Failed(Reason::Expired);
+        if let Some(h) = hold.filter(|h| lost && expired(h)) {
+            return Failed(ran_out(h));
         }
         return Failed(reason);
     }
     phase(Phase::Ready);
     let pearl = match hold {
         Some(h) => wait_for_owner(bot, job, h, &hooks, generation).await,
-        None => wait_for_pearl(bot, job, server, generation, deadline).await,
+        None => wait_for_pearl(bot, job, server, generation).await,
     };
     let pearl = match pearl {
         Ok(pearl) => pearl,

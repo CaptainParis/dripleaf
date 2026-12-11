@@ -5,6 +5,8 @@
 use rand::RngExt;
 use serde::Deserialize;
 
+use azalea::client_chat::ChatPacket;
+
 use crate::messages::Messages;
 
 /// The most a chat message may hold (vanilla's limit).
@@ -25,6 +27,17 @@ pub struct ChatConfig {
     /// player, who can still only load their own pearls. Turn it on only
     /// where public chat isn't signed and names can't be changed (2b2t).
     pub public_system_chat: bool,
+    /// A command is exactly `word [label]` (default). Off: trailing words
+    /// after `load [label]` are ignored (the first is the label), by whisper
+    /// and in public, so players can add random text to dodge a repeated
+    /// message filter, as with Pearl+ `strict off`. `label` and `forget` stay
+    /// exact.
+    pub strict: bool,
+    /// A `pull` word that names none of the player's chambers: `"nearest"`
+    /// (default) pulls their nearest, `"refuse"` answers with
+    /// `messages.unknown_chamber` and pulls nothing, as Pearl+ does for an
+    /// unassigned keyword. With `"refuse"` a pull needs a label that exists.
+    pub unknown_label: UnknownLabel,
     /// What a public command must start with (e.g. `!` for `!load base`).
     /// Whispers never need it.
     pub prefix: String,
@@ -53,6 +66,41 @@ pub enum Target {
     Public,
 }
 
+/// Who said what in a chat packet, and whether it was public: the library's
+/// split, plus two whisper lines it doesn't know (`Bob -> me: text` and
+/// `Bob whispered to you: text`). Only a system line that starts with the
+/// name counts, as with the other whisper forms: public chat, which comes
+/// as signed player chat or a `<Name>` line, can't produce them.
+pub fn split(packet: &ChatPacket) -> (Option<String>, String, bool) {
+    let public = !packet.is_whisper();
+    let (name, content) = packet.split_sender_and_content();
+    if name.is_none()
+        && let ChatPacket::System(p) = packet
+        && !p.overlay
+        && let Some((n, text)) = extra_whisper(&content)
+    {
+        return (Some(n.to_owned()), text.to_owned(), false);
+    }
+    (name, content, public)
+}
+
+fn extra_whisper(line: &str) -> Option<(&str, &str)> {
+    let end = line.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(line.len());
+    let (name, rest) = line.split_at(end);
+    let text = rest
+        .strip_prefix(" -> me: ")
+        .or_else(|| rest.strip_prefix(" whispered to you: "))?;
+    ((1..=16).contains(&name.len()) && !text.is_empty()).then_some((name, text))
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UnknownLabel {
+    #[default]
+    Nearest,
+    Refuse,
+}
+
 impl Target {
     /// Whether to answer in public chat, for a player whose command (or
     /// last command) came from public chat or not.
@@ -70,6 +118,8 @@ impl Default for ChatConfig {
         Self {
             public_commands: false,
             public_system_chat: false,
+            strict: true,
+            unknown_label: UnknownLabel::Nearest,
             prefix: String::new(),
             reply_to: Target::Whisper,
             notify_to: Target::Whisper,
@@ -173,6 +223,9 @@ impl ChatConfig {
         if self.messages.pulled_public.trim_start().starts_with('/') {
             return Err("chat.messages.pulled_public is said in public chat: it can't be a command".to_owned());
         }
+        if !(0.0..=3600.0).contains(&self.messages.public_after_pull_delay_s) {
+            return Err("chat.messages.public_after_pull_delay_s must be 0 to 3600".to_owned());
+        }
         if !self.public_format.contains("{message}") {
             return Err("chat.public_format must contain {message}".to_owned());
         }
@@ -210,13 +263,20 @@ impl ChatConfig {
         content.trim_start().strip_prefix(self.prefix.as_str())
     }
 
-    /// The sender of a plain public line `<Name> text`, when
+    /// The sender of a plain public line `<Name> text` (or `<[Rank] Name>
+    /// text`), when
     /// [`Self::public_system_chat`] is on.
     pub fn system_sender<'a>(&self, text: &'a str) -> Option<&'a str> {
         if !self.public_system_chat {
             return None;
         }
-        let rest = text.strip_prefix('<')?;
+        let mut rest = text.strip_prefix('<')?;
+        // a rank before the name: `<[VIP] Bob> text`
+        if rest.starts_with('[')
+            && let Some((_, after_rank)) = rest.split_once("] ")
+        {
+            rest = after_rank;
+        }
         let (name, after) = rest.split_once("> ")?;
         let ok = (1..=16).contains(&name.len())
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
@@ -305,6 +365,11 @@ mod tests {
         let mut c = ChatConfig::default();
         c.messages.pulled_public = " /kill".into();
         assert!(c.check().is_err(), "a public line can't be a command");
+        c.messages.public_after_pull_delay_s = -1.0;
+        assert!(c.check().is_err(), "a negative delay");
+        c.messages.public_after_pull_delay_s = f64::NAN;
+        assert!(c.check().is_err());
+        c.messages.public_after_pull_delay_s = 2.5;
         c.messages.pulled_public = "Member of divinity has been pulled!".into();
         assert!(c.check().is_ok());
         assert_eq!(c.announce("Member of divinity has been pulled!"), "Member of divinity has been pulled!");
@@ -340,14 +405,45 @@ mod tests {
     }
 
     #[test]
+    fn the_public_line_delay_defaults_to_none() {
+        assert_eq!(ChatConfig::default().messages.public_after_pull_delay_s, 0.0);
+        let c: ChatConfig =
+            serde_json::from_str(r#"{"messages": {"public_after_pull_delay_s": 1.5}}"#).unwrap();
+        assert_eq!(c.messages.public_after_pull_delay_s, 1.5);
+        assert!(c.check().is_ok());
+    }
+
+    #[test]
+    fn more_whisper_forms_come_from_system_lines_only() {
+        let heard = |l: &str| split(&ChatPacket::new(l));
+        let said = |n: &str, t: &str| (Some(n.to_owned()), t.to_owned(), false);
+        assert_eq!(heard("Bob -> me: load base"), said("Bob", "load base"));
+        assert_eq!(heard("Bob_1 whispered to you: load"), said("Bob_1", "load"));
+        // the library's own forms are untouched
+        assert_eq!(heard("Bob whispers: load"), said("Bob", "load"));
+        // not a whisper: public chat, a longer name, no text, other words
+        for bad in ["<Eve> Bob -> me: load", "[Eve] Bob -> me: load", "Bob -> me: ",
+                    "Bob -> you: load", "ABCDEFGHIJKLMNOPQ -> me: load", "x Bob -> me: load",
+                    "Bob  -> me: load", "-> me: load"] {
+            let (name, _, public) = heard(bad);
+            assert!(name.as_deref() != Some("Bob") || public, "{bad}");
+            assert!(!name.as_deref().is_some_and(|n| n.len() > 16), "{bad}");
+        }
+        assert_eq!(heard("<Eve> Bob -> me: load").0.as_deref(), Some("Eve"));
+        assert_eq!(heard("hello").0, None);
+    }
+
+    #[test]
     fn plain_public_lines_only_with_the_switch() {
         let mut c = ChatConfig::default();
         assert_eq!(c.system_sender("<Bob> load base"), None, "off by default");
         c.public_system_chat = true;
         assert_eq!(c.system_sender("<Bob> load base"), Some("Bob"));
         assert_eq!(c.system_sender("<Bob_2> x"), Some("Bob_2"));
+        assert_eq!(c.system_sender("<[VIP] Bob> load"), Some("Bob"));
+        assert_eq!(c.system_sender("<[Owner] [VIP] Bob> load"), None, "one rank only");
         for bad in ["Bob: load", "<Bo b> load", "<> load", "<Bob>load", "<Bob> ",
-                    "[Admin] <Bob> load", " <Bob> load", "<ABCDEFGHIJKLMNOPQ> load"] {
+                    "[Admin] <Bob> load", " <Bob> load", "<[VIP]Bob> load", "<[VIP] > load", "<[VIP] Bo b> load", "<ABCDEFGHIJKLMNOPQ> load"] {
             assert_eq!(c.system_sender(bad), None, "{bad}");
         }
     }

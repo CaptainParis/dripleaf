@@ -23,7 +23,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::{pull::Outcome, request::Refusal};
+use crate::{pull::Outcome, registry::valid_label, request::Refusal};
 
 const MAX_HEAD: usize = 8 * 1024;
 const MAX_BODY: usize = 1024;
@@ -340,12 +340,6 @@ fn param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
         .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
 }
 
-fn valid_label(l: &str) -> bool {
-    (1..=32).contains(&l.len())
-        && l.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-}
-
 fn valid_name(n: &str) -> bool {
     (1..=16).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
@@ -388,10 +382,10 @@ pub async fn route(
         (Login::Peer, "GET", "/info") => return (200, backend.info().to_string()),
         (Login::Peer, ..) => {
             let Some(player) = param(query, "player").and_then(|p| p.parse::<Uuid>().ok()) else {
-                return (400, failed("player=UUID"));
+                return (400, failed("bad_request", "player=UUID"));
             };
             if !crate::request::whitelisted(&auth.whitelist, player) {
-                return (403, failed("not on the whitelist"));
+                return (403, failed("not_whitelisted", "not on the whitelist"));
             }
             player
         }
@@ -399,7 +393,7 @@ pub async fn route(
         (Login::Admin, "GET", "/chambers") => return (200, backend.all_chambers().to_string()),
         // the admin has no pearls; detach is handled below
         (Login::Admin, "POST", "/pull" | "/arm" | "/standby" | "/cancel") => {
-            return (403, failed("the admin can't pull"));
+            return (403, failed("admin_cannot_pull", "the admin can't pull"));
         }
         (Login::Admin, "GET", "/chat") => {
             let after = param(query, "after")
@@ -409,11 +403,11 @@ pub async fn route(
         }
         (Login::Admin, "POST", "/chat") => {
             let Some(text) = chat_text(&req.body) else {
-                return (400, failed("1 to 256 characters, one line"));
+                return (400, failed("bad_text", "1 to 256 characters, one line"));
             };
             return match backend.send_chat(text) {
                 Ok(()) => (200, json!({"result": "sent"}).to_string()),
-                Err(why) => (409, failed(why)),
+                Err(why) => (409, failed("bot_offline", why)),
             };
         }
         (Login::Admin, ..) => Uuid::nil(),
@@ -422,25 +416,25 @@ pub async fn route(
     let peer_login = login == Login::Peer;
     let act = req.method == "POST" && matches!(path, "/pull" | "/arm" | "/standby" | "/cancel");
     if act && !auth.acts.lock().allow(player, now) {
-        return (429, failed("slow down"));
+        return (429, failed("slow_down", "slow down"));
     }
     match (req.method.as_str(), path) {
         ("GET", "/status") => (200, backend.status(player).to_string()),
         ("GET", "/chambers") => (200, backend.chambers(player).to_string()),
         ("POST", "/cancel") => match backend.cancel(player) {
             true => (200, json!({"result": "cancelled"}).to_string()),
-            false => (409, failed("nothing to cancel")),
+            false => (409, failed("nothing_to_cancel", "nothing to cancel")),
         },
         ("POST", "/pull" | "/arm" | "/standby") => {
             let label = param(query, "label");
             if label.is_some_and(|l| !valid_label(l)) {
-                return (400, failed("bad label"));
+                return (400, failed("bad_label", "bad label"));
             }
             // only a peer names an offline player (a player logs in as
             // themselves)
             let name = param(query, "name").filter(|_| peer_login);
             if name.is_some_and(|n| !valid_name(n)) {
-                return (400, failed("bad name"));
+                return (400, failed("bad_name", "bad name"));
             }
             let kind = match path {
                 "/arm" => Kind::Arm,
@@ -461,8 +455,8 @@ pub async fn route(
         }
         ("POST", "/detach") if !peer_login => match backend.detach() {
             Some(true) => (200, json!({"result": "detached"}).to_string()),
-            Some(false) => (409, failed("nobody is attached")),
-            None => (404, failed("attach is off")),
+            Some(false) => (409, failed("not_attached", "nobody is attached")),
+            None => (404, failed("attach_off", "attach is off")),
         },
         (_, "/status" | "/chambers" | "/pull" | "/arm" | "/standby" | "/cancel" | "/detach") => {
             (405, String::new())
@@ -471,8 +465,9 @@ pub async fn route(
     }
 }
 
-fn failed(reason: &str) -> String {
-    json!({"result": "failed", "reason": reason}).to_string()
+/// A failure's body: `reason` is a stable key, `message` says it in words.
+fn failed(reason: &str, message: &str) -> String {
+    json!({"result": "failed", "reason": reason, "message": message}).to_string()
 }
 
 /// Queue a pull, arm or standby, or extend or fire the player's hold. With
@@ -491,7 +486,10 @@ async fn pull(
             let body = json!({"result": "extended", "expires_in": expires_in});
             return (202, body.to_string());
         }
-        Err(refusal) => return (refusal.status(), failed(&refusal.to_string())),
+        Err(refusal) => {
+            let body = failed(refusal.key(), &refusal.to_string());
+            return (refusal.status(), body);
+        }
     };
     let Some(per_job) = wait else {
         let result = match kind {
@@ -504,12 +502,10 @@ async fn pull(
     let jobs = u32::try_from(jobs).unwrap_or(u32::MAX);
     match timeout(per_job.saturating_mul(jobs), outcome).await {
         Ok(Ok(Outcome::Pulled)) => (200, json!({"result": "pulled"}).to_string()),
-        Ok(Ok(outcome)) => (
-            200,
-            failed(outcome.message().trim_start_matches("failed: ")),
-        ),
-        Ok(Err(_)) => (500, failed("the job was dropped")),
-        Err(_) => (504, failed("timed out waiting for the job")),
+        // the result, not the request, failed: 409 like a refused one
+        Ok(Ok(done @ Outcome::Failed(reason))) => (409, failed(reason.key(), done.text())),
+        Ok(Err(_)) => (500, failed("job_dropped", "the job was dropped")),
+        Err(_) => (504, failed("timeout", "timed out waiting for the job")),
     }
 }
 
@@ -547,6 +543,13 @@ pub async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
         _ => "",
+    };
+    // an error always has a JSON body, like the ones the routes build
+    let body = if body.is_empty() && status >= 400 {
+        let key = reason.to_ascii_lowercase().replace(' ', "_");
+        failed(if key.is_empty() { "error" } else { &key }, reason)
+    } else {
+        body
     };
     let challenge = if status == 401 {
         "WWW-Authenticate: Basic realm=\"pearl_puller\"\r\n"
@@ -946,10 +949,11 @@ mod tests {
     #[tokio::test]
     async fn routes_need_auth_first() {
         let b = Fake::default();
-        assert_eq!(call("GET", "/status", None, &b).await, (401, String::new()));
+        let denied = call("GET", "/status", None, &b).await;
+        assert_eq!(denied, (401, failed("unauthorized", "Unauthorized")), "JSON, not empty");
         assert_eq!(call("GET", "/nope", None, &b).await.0, 401);
         let bob = Some(basic(&BOB.to_string(), "bobpw"));
-        assert_eq!(call("GET", "/status", bob, &b).await, (403, String::new()));
+        assert_eq!(call("GET", "/status", bob, &b).await.0, 403);
         let alice = || Some(basic("alice", "pw"));
         assert_eq!(call("GET", "/nope", alice(), &b).await.0, 404);
         assert_eq!(call("GET", "/pull", alice(), &b).await.0, 405);
@@ -984,7 +988,7 @@ mod tests {
 
         *b.next.lock() = Some(Ok(Outcome::Failed(Reason::OwnerLeft)));
         let left = call("POST", "/pull", alice(), &b).await;
-        assert_eq!(left, (200, failed("you left")));
+        assert_eq!(left, (409, failed("owner_left", "you left")));
         assert_eq!(b.labels.lock().last(), Some(&None));
 
         *b.next.lock() = Some(Err(Refusal::Denied(Deny::QueueFull)));
@@ -1001,13 +1005,13 @@ mod tests {
         *b.next.lock() = Some(Err(Refusal::Busy));
         assert_eq!(
             call("POST", "/pull", alice(), &b).await,
-            (503, failed("busy"))
+            (503, failed("busy", "busy"))
         );
         // a job cut short by an attach
         *b.next.lock() = Some(Ok(Outcome::Failed(Reason::Attached)));
         assert_eq!(
             call("POST", "/pull", alice(), &b).await,
-            (200, failed("bot is being controlled"))
+            (409, failed("attached", "bot is being controlled"))
         );
     }
 
@@ -1024,7 +1028,7 @@ mod tests {
         );
         assert_eq!(
             call("POST", "/detach", alice(), &b).await,
-            (404, failed("attach is off"))
+            (404, failed("attach_off", "attach is off"))
         );
         *b.attached.lock() = Some(true);
         assert_eq!(call("GET", "/detach", alice(), &b).await.0, 405);
@@ -1034,7 +1038,7 @@ mod tests {
         );
         assert_eq!(
             call("POST", "/detach", alice(), &b).await,
-            (409, failed("nobody is attached"))
+            (409, failed("not_attached", "nobody is attached"))
         );
     }
 
@@ -1206,7 +1210,7 @@ mod tests {
         let (status, body) = call("POST", "/cancel", alice(), &b).await;
         assert_eq!((status, body.as_str()), (200, r#"{"result":"cancelled"}"#));
         let (status, body) = call("POST", "/cancel", alice(), &b).await;
-        assert_eq!((status, body), (409, failed("nothing to cancel")));
+        assert_eq!((status, body), (409, failed("nothing_to_cancel", "nothing to cancel")));
         assert_eq!(call("GET", "/cancel", alice(), &b).await.0, 405);
         assert_eq!(call("GET", "/standby", alice(), &b).await.0, 405);
         // bad labels never reach the bot
@@ -1217,10 +1221,10 @@ mod tests {
         // refusals from the hold limits
         *b.next.lock() = Some(Err(Refusal::Denied(Deny::TooSoon)));
         let (status, body) = call("POST", "/standby", alice(), &b).await;
-        assert_eq!((status, body), (429, failed("too soon")));
+        assert_eq!((status, body), (429, failed("too_soon", "too soon")));
         *b.next.lock() = Some(Err(Refusal::Denied(Deny::HoldLimit)));
         let (status, body) = call("POST", "/arm", alice(), &b).await;
-        assert_eq!((status, body), (409, failed("hold limit")));
+        assert_eq!((status, body), (409, failed("hold_limit", "hold limit")));
         // the admin has nothing to hold or cancel
         let admin = || Some(basic("admin", "adminpw"));
         assert_eq!(call("POST", "/standby", admin(), &b).await.0, 403);
@@ -1257,7 +1261,7 @@ mod tests {
             let raw = format!("POST /pull HTTP/1.1\r\nAuthorization: {auth}\r\n{header}\r\n\r\n");
             assert_eq!(
                 exchange(raw.as_bytes(), &b).await,
-                (403, String::new()),
+                (403, failed("forbidden", "Forbidden")),
                 "{header}"
             );
         }
@@ -1320,7 +1324,7 @@ mod tests {
             statuses.push(exchange_from(raw.as_bytes(), None, &a, &b).await);
         }
         assert!(statuses[..MAX_ACTS as usize].iter().all(|s| s.0 == 200));
-        assert_eq!(statuses.last().unwrap(), &(429, failed("slow down")));
+        assert_eq!(statuses.last().unwrap(), &(429, failed("slow_down", "slow down")));
         // reads aren't acts
         let raw = format!(
             "GET /status HTTP/1.1\r\nAuthorization: {}\r\n\r\n",
