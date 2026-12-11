@@ -80,9 +80,20 @@ pub fn block_entity_kind(block: BlockKind) -> Option<BlockEntityKind> {
     })
 }
 
-/// The block entity kind of a block state.
+/// The block entity kind of a block state, by a table indexed by state id
+/// (built once: the per-block name match ran for every block of a chunk).
 pub fn state_block_entity_kind(state: BlockState) -> Option<BlockEntityKind> {
-    block_entity_kind(BlockKind::from(state))
+    static TABLE: std::sync::OnceLock<Vec<Option<BlockEntityKind>>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        (0..=BlockState::MAX_STATE)
+            .map(|id| {
+                BlockState::try_from(id)
+                    .ok()
+                    .and_then(|s| block_entity_kind(BlockKind::from(s)))
+            })
+            .collect()
+    });
+    table.get(usize::from(state.id())).copied().flatten()
 }
 
 /// Kinds whose chunk-packet data is empty in vanilla 1.21.4 (their block
@@ -288,6 +299,19 @@ mod tests {
     use azalea::registry::Registry;
 
     use super::*;
+
+    /// The table gives what the name match gives, for every state.
+    #[test]
+    fn the_state_table_matches_the_name_match() {
+        for id in 0..=BlockState::MAX_STATE {
+            let s = BlockState::try_from(id).unwrap();
+            assert_eq!(
+                state_block_entity_kind(s),
+                block_entity_kind(BlockKind::from(s)),
+                "state {id}"
+            );
+        }
+    }
 
     /// Every block of the 1.21.4 registry against the table: the counts per
     /// kind are vanilla's `BlockEntityType` lists (12 woods with signs and

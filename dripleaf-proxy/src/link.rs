@@ -272,11 +272,20 @@ mod tests {
     /// declaring more than the cap is an error before inflating.
     #[test]
     fn an_inflation_bomb_is_refused_before_inflating() {
-        let (mut link, mut client, mut tx) = pair();
+        let (mut link, mut client, _tx) = pair();
         let bomb = vec![0u8; 8 << 20];
+        // the best level, as an attacker would: the codec's own is fast
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        std::io::Write::write_all(&mut z, &bomb).unwrap();
+        let mut payload = Vec::new();
+        azalea_buf::AzBufVar::azalea_write_var(&(bomb.len() as u32), &mut payload).unwrap();
+        payload.extend(z.finish().unwrap());
+        let mut frame = Vec::new();
+        azalea_buf::AzBufVar::azalea_write_var(&(payload.len() as u32), &mut frame).unwrap();
+        frame.extend(payload);
         let mut wire = Vec::new();
         for _ in 0..31 {
-            wire.extend(tx.encode(&bomb));
+            wire.extend_from_slice(&frame);
         }
         assert!(wire.len() < 31 * 16 * 1024, "{} wire bytes", wire.len());
         client.write_all(&wire).unwrap();

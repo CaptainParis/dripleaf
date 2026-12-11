@@ -61,7 +61,9 @@ pub struct AttachConfig {
     #[serde(default)]
     pub allow: Option<PathBuf>,
     #[serde(default = "default_threshold")]
-    pub compression_threshold: u32,
+    /// Compression threshold toward the client; `None` (`null`): off, cheaper
+    /// for a client on the same machine.
+    pub compression_threshold: Option<u32>,
     /// Bind outside loopback and private ranges (off by default).
     #[serde(default)]
     pub allow_public_bind: bool,
@@ -91,8 +93,8 @@ fn default_refresh_max_per_10min() -> u32 {
 fn yes() -> bool {
     true
 }
-fn default_threshold() -> u32 {
-    DEFAULT_COMPRESSION_THRESHOLD
+fn default_threshold() -> Option<u32> {
+    Some(DEFAULT_COMPRESSION_THRESHOLD)
 }
 
 impl Default for AttachConfig {
@@ -102,7 +104,7 @@ impl Default for AttachConfig {
             bind: None,
             client_auth: ClientAuth::Online,
             allow: None,
-            compression_threshold: DEFAULT_COMPRESSION_THRESHOLD,
+            compression_threshold: Some(DEFAULT_COMPRESSION_THRESHOLD),
             allow_public_bind: false,
             refresh: RefreshMode::On,
             refresh_view_distance: DEFAULT_REFRESH_VIEW_DISTANCE,
@@ -361,7 +363,7 @@ mod tests {
         .unwrap();
         assert!(c.enabled);
         assert_eq!(c.client_auth, ClientAuth::Offline);
-        assert_eq!(c.compression_threshold, 256);
+        assert_eq!(c.compression_threshold, Some(256));
         assert!(serde_json::from_value::<AttachConfig>(serde_json::json!({"bnd": 1})).is_err());
     }
 }

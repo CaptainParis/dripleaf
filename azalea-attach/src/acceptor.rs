@@ -294,9 +294,19 @@ async fn accept_loop(tl: TcpListener, l: Arc<Listener>, shared: Arc<Shared>) {
         let l = l.clone();
         let shared = shared.clone();
         tokio::spawn(async move {
+            // gives the pre-auth slot back even if `serve` panics
+            let _slot = PreAuth(&l, ip);
             let _ = tokio::time::timeout(LOGIN_DEADLINE, serve(stream, peer, &l, &shared)).await;
-            l.limits.lock().leave(ip);
         });
+    }
+}
+
+/// A pre-auth slot of `ip`, given back on drop.
+struct PreAuth<'a>(&'a Listener, IpAddr);
+
+impl Drop for PreAuth<'_> {
+    fn drop(&mut self) {
+        self.0.limits.lock().leave(self.1);
     }
 }
 
@@ -385,7 +395,7 @@ async fn serve(mut s: TcpStream, peer: SocketAddr, l: &Listener, shared: &Shared
     };
     let claimed = Some((hello.name.clone(), hello.profile_id));
     let allow_path = &l.cfg.allow;
-    let uuid = match l.cfg.client_auth {
+    let (uuid, name) = match l.cfg.client_auth {
         ClientAuth::Offline => {
             let u = azalea_crypto::offline::generate_uuid(&hello.name);
             if !allow::allowed(allow_path, u) {
@@ -401,7 +411,7 @@ async fn serve(mut s: TcpStream, peer: SocketAddr, l: &Listener, shared: &Shared
                 .await;
                 return None;
             }
-            u
+            (u, hello.name.clone())
         }
         ClientAuth::Online => {
             // the claim is only a pre-check: strangers never cost a Mojang call
@@ -481,7 +491,8 @@ async fn serve(mut s: TcpStream, peer: SocketAddr, l: &Listener, shared: &Shared
                         .await;
                         return None;
                     }
-                    profile.uuid
+                    // the verified name, not the one the client sent
+                    (profile.uuid, profile.name)
                 }
                 Joined::No => {
                     refuse(
@@ -513,24 +524,32 @@ async fn serve(mut s: TcpStream, peer: SocketAddr, l: &Listener, shared: &Shared
             }
         }
     };
-    let reservation = match l.port.admit(uuid, &hello.name) {
+    let reservation = match l.port.admit(uuid, &name) {
         Ok(r) => r,
         Err(text) => {
             refuse(&mut s, &mut c, &ctx, "admission", text, claimed, Some(uuid)).await;
             return None;
         }
     };
-    let profile = l.port.status().profile?;
+    let Some(profile) = l.port.status().profile else {
+        disconnect(
+            &mut s,
+            &mut c,
+            "The bot is not in a session, try again later.",
+        )
+        .await;
+        return None;
+    };
     let threshold = l.cfg.compression_threshold;
     write(
         &mut s,
         &mut c,
         ClientboundLoginPacket::LoginCompression(ClientboundLoginCompression {
-            compression_threshold: i32::try_from(threshold).unwrap_or(i32::MAX),
+            compression_threshold: threshold.map_or(-1, |t| i32::try_from(t).unwrap_or(i32::MAX)),
         }),
     )
     .await?;
-    c.threshold = Some(threshold);
+    c.threshold = threshold;
     write(
         &mut s,
         &mut c,
@@ -559,14 +578,14 @@ async fn serve(mut s: TcpStream, peer: SocketAddr, l: &Listener, shared: &Shared
     shared.observed.event(ProxyEvent::Admitted {
         account: account.clone(),
         uuid,
-        name: hello.name.clone(),
+        name: name.clone(),
     });
     reservation.deliver(ClientLink {
         stream,
         codec: c,
         peer,
         uuid,
-        name: hello.name,
+        name,
     });
     Some(())
 }
@@ -626,8 +645,9 @@ struct Ctx<'a> {
     ip: IpAddr,
 }
 
-/// Refuse a login: counted, logged, the IP's refusal window advanced (a
-/// ban after 5), and a login `Disconnect` with the text.
+/// Refuse a login: counted, logged, the IP's refusal window advanced for
+/// the client's own faults (a ban after 5), and a login `Disconnect` with
+/// the text.
 async fn refuse(
     s: &mut TcpStream,
     c: &mut FrameCodec,
@@ -638,7 +658,13 @@ async fn refuse(
     verified: Option<Uuid>,
 ) {
     let account = ctx.l.port.account.clone();
-    let banned = ctx.l.limits.lock().refused(ctx.ip, Instant::now());
+    // only refusals the client caused count toward the ban, not our own
+    // limits, admission or Mojang being down
+    let counts = matches!(
+        reason,
+        "not_allowed" | "not_allowed_verified" | "not_authenticated"
+    );
+    let banned = counts && ctx.l.limits.lock().refused(ctx.ip, Instant::now());
     info!(account, ip = %ctx.ip, ?claimed, ?verified, reason, "attach refused");
     ctx.shared.observed.event(ProxyEvent::Refused {
         account: account.clone(),

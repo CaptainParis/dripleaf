@@ -260,7 +260,25 @@ impl Proxy {
             // 2. the bot owns again; storage off, the hook counters
             // exported first
             let was_human = matches!(a.controller, Controller::Human | Controller::Handover);
-            self.storage_off_now(world, bot);
+            // after a complete refresh the storage stays on for a while: a
+            // quick attach again replays complete data without one
+            let warm_for = self.times.warm_for;
+            let complete = in_play
+                && !warm_for.is_zero()
+                && self.world_changes == a.refresh.world_changes_at_r0
+                && matches!(
+                    a.refresh.outcome,
+                    Some(refresh::Outcome::Done | refresh::Outcome::Skipped(refresh::Skip::Warm))
+                );
+            if complete {
+                self.storage_off_with(world, bot, true);
+                self.warm = Some(Warm {
+                    until: Instant::now() + warm_for,
+                    world_changes: self.world_changes,
+                });
+            } else {
+                self.storage_off_now(world, bot);
+            }
             if was_human && in_play {
                 // 3. body: velocity from the mirror unless a teleport set it
                 if !answered_teleport {
@@ -313,6 +331,7 @@ impl Proxy {
     /// reconnecting the bot is up to its owner).
     pub(super) fn session_ended(&mut self, reason: Option<String>) {
         self.ended = true;
+        self.warm = None;
         // the engine's disconnect cleanup takes the lazy components off; the
         // next session's login sends the real client information
         self.lazy_off();

@@ -95,8 +95,8 @@ impl RefreshSettings {
 pub struct AttachLimits {
     /// Clients attached at once in the process (process-wide).
     pub max_attached: usize,
-    /// Compression threshold toward the client.
-    pub compression_threshold: u32,
+    /// Compression threshold toward the client; `None`: off.
+    pub compression_threshold: Option<u32>,
     /// Sign-type block entity bytes the engine keeps for replays
     /// (process-wide).
     pub sign_store_bytes: usize,
@@ -110,7 +110,7 @@ impl Default for AttachLimits {
     fn default() -> Self {
         Self {
             max_attached: DEFAULT_MAX_ATTACHED,
-            compression_threshold: DEFAULT_COMPRESSION_THRESHOLD,
+            compression_threshold: Some(DEFAULT_COMPRESSION_THRESHOLD),
             sign_store_bytes: azalea::world::chunk::block_entities::SIGN_STORE_BYTES,
             shared_store_bytes: DEFAULT_SHARED_STORE_BYTES,
             shared_store_entries: DEFAULT_SHARED_STORE_ENTRIES,

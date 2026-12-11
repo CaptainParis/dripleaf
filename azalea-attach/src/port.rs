@@ -194,6 +194,9 @@ pub struct AttachPort {
     alerts: Mutex<std::collections::VecDeque<String>>,
     /// The process's login-data store, shared by every port.
     store: Arc<crate::store::SharedStore>,
+    /// The bot app's frame waker, set by the proxy system: a delivered link
+    /// runs a frame at once.
+    waker: Mutex<Option<azalea::FrameWake>>,
     /// A delivered link waits in the slot: the bot app's run reads this
     /// instead of locking the slot every `Update`.
     link_waiting: AtomicBool,
@@ -216,6 +219,10 @@ pub struct AttachPort {
 
 /// Alerts a port keeps until the owner takes them (older ones go first).
 pub const ALERTS_KEPT: usize = 64;
+
+/// Interventions a port keeps until the owner takes them (older ones go
+/// first).
+pub const INTERVENTIONS_KEPT: usize = 256;
 
 /// Process-wide counts and limits.
 pub struct Counts {
@@ -297,6 +304,7 @@ impl Registry {
                     alerts: Mutex::new(Default::default()),
                     store: self.store.clone(),
                     link_waiting: AtomicBool::new(false),
+                    waker: Mutex::new(None),
                     refresh_history: Mutex::default(),
                     mirror_live: AtomicBool::new(false),
                     generation: AtomicU64::new(0),
@@ -381,6 +389,11 @@ impl Reservation {
         }
         slot.waiting = Some((link, std::time::Instant::now()));
         self.port.link_waiting.store(true, Ordering::Release);
+        drop(slot);
+        // the bot app runs a frame at once, not at its next tick
+        if let Some(w) = &*self.port.waker.lock() {
+            w.wake();
+        }
     }
 }
 
@@ -395,6 +408,11 @@ impl Drop for Reservation {
 impl AttachPort {
     pub fn status(&self) -> BotStatus {
         self.status.lock().clone()
+    }
+
+    /// The latest bot app's frame waker.
+    pub fn set_waker(&self, w: azalea::FrameWake) {
+        *self.waker.lock() = Some(w);
     }
 
     pub fn set_status(&self, s: BotStatus) {
@@ -659,7 +677,11 @@ impl AttachPort {
     }
 
     pub fn intervention(&self, i: Intervention) {
-        self.interventions.lock().push(i);
+        let mut v = self.interventions.lock();
+        if v.len() >= INTERVENTIONS_KEPT {
+            v.remove(0);
+        }
+        v.push(i);
     }
 
     /// Interventions since the last call (the owner logs and forwards them).
@@ -699,8 +721,31 @@ impl AttachPort {
 
     pub fn count(&self, name: &str, n: u64) {
         if n > 0 {
-            *self.counters.lock().entry(name.into()).or_default() += n;
+            let mut c = self.counters.lock();
+            // the key is allocated only for a first count
+            if let Some(v) = c.get_mut(name) {
+                *v += n;
+            } else {
+                c.insert(name.into(), n);
+            }
         }
+    }
+
+    /// `count` for `prefix{label}`, with the key built in a reused buffer
+    /// (a per-frame call allocates nothing once the counter exists).
+    pub fn count_labeled(&self, prefix: &str, label: &str, n: u64) {
+        thread_local! {
+            static KEY: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+        }
+        KEY.with(|k| {
+            let mut k = k.borrow_mut();
+            k.clear();
+            k.push_str(prefix);
+            k.push('{');
+            k.push_str(label);
+            k.push('}');
+            self.count(&k, n);
+        });
     }
 
     pub fn counters(&self) -> std::collections::BTreeMap<String, u64> {

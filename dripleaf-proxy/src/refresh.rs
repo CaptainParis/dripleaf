@@ -70,6 +70,10 @@ pub const IGNORED_MEMORY: Duration = Duration::from_secs(3600);
 /// The rate limit's window for `refresh_max_per_10min`.
 pub const RATE_WINDOW: Duration = Duration::from_secs(600);
 
+/// How long replay storage stays on after a detach, so a quick attach
+/// again replays complete data without a refresh.
+pub const WARM_FOR: Duration = Duration::from_secs(90);
+
 /// The refresh's caps, from the constants above; tests shorten them (the
 /// proxy's fault-injection `RefreshTimes`) so no case sleeps 20 s.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -87,6 +91,8 @@ pub struct Times {
     pub handover_total: Duration,
     /// The proxy's keep-alive toward the client (`KEEPALIVE_EVERY`).
     pub keepalive_every: Duration,
+    /// [`WARM_FOR`].
+    pub warm_for: Duration,
 }
 
 impl Default for Times {
@@ -100,6 +106,7 @@ impl Default for Times {
             handover_cap: crate::plugin::HANDOVER_CAP,
             handover_total: crate::plugin::HANDOVER_TOTAL,
             keepalive_every: crate::plugin::KEEPALIVE_EVERY,
+            warm_for: WARM_FOR,
         }
     }
 }
@@ -127,6 +134,9 @@ pub enum Skip {
     IgnoredRecently,
     Rate,
     Busy,
+    /// The storage stayed on since the last attach's refresh: the data is
+    /// complete.
+    Warm,
 }
 
 impl Skip {
@@ -139,6 +149,7 @@ impl Skip {
             Self::IgnoredRecently => "ignored_recently",
             Self::Rate => "rate",
             Self::Busy => "busy",
+            Self::Warm => "warm",
         }
     }
 }
@@ -174,7 +185,7 @@ impl Outcome {
     /// The client's notice after the handover, if not `Done`.
     pub fn notice(self) -> Option<String> {
         let what = match self {
-            Self::Done | Self::Aborted => return None,
+            Self::Done | Self::Aborted | Self::Skipped(Skip::Warm) => return None,
             Self::Skipped(s) => format!("skipped ({})", s.name()),
             Self::Ignored => "skipped (ignored)".into(),
             Self::Partial | Self::Incomplete => "incomplete".into(),
@@ -215,6 +226,9 @@ pub struct Facts {
     pub ignored_recently: bool,
     /// The rate limits allow another refresh.
     pub rate_ok: bool,
+    /// Replay storage has been on since the last attach (kept warm), whose
+    /// refresh was complete.
+    pub warm: bool,
 }
 
 /// `minimal`: the server sends no more than `r_low + 1` rings (Paper's
@@ -230,6 +244,8 @@ pub fn skip_reason(f: &Facts) -> Option<Skip> {
         Some(Skip::FreshJoin)
     } else if f.off {
         Some(Skip::Off)
+    } else if f.warm {
+        Some(Skip::Warm)
     } else if is_minimal(f.r_srv, f.r_low) {
         Some(Skip::Minimal)
     } else if f.queue {

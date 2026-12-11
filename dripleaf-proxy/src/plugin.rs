@@ -209,8 +209,9 @@ impl Plugin for ProxyPlugin {
 
 /// Unsent bytes toward the client under which chunks are encoded.
 pub const CHUNK_LOW_MARK: usize = 2 << 20;
-/// Encode time per run for chunks.
-pub const CHUNK_SLICE: Duration = Duration::from_millis(2);
+/// Encode time per run for chunks. The bot is frozen while the replay runs, so
+/// a longer slice costs it nothing and the handover takes fewer runs.
+pub const CHUNK_SLICE: Duration = Duration::from_millis(6);
 /// Unsent plus queued bytes over this abort the attach / detach the client.
 pub const QUEUE_CAP: usize = 16 << 20;
 /// No replay progress (or no write progress) for this long: abort.
@@ -329,6 +330,9 @@ struct Replay {
 
 /// Per-attach state: one struct, dropped on detach.
 struct Attach {
+    /// Keeps the app's frames at 60 a second while a client is attached: the
+    /// proxy reads its socket and slices the replay per `Update`.
+    full_rate: Option<azalea::FullRate>,
     link: Link,
     uuid: uuid::Uuid,
     name: String,
@@ -454,6 +458,12 @@ struct ProxyConfig(ProxyPlugin);
 #[derive(Clone, Copy, Resource)]
 pub struct MadeInGeneration(pub u64);
 
+/// See `Proxy::warm`.
+struct Warm {
+    until: Instant,
+    world_changes: u64,
+}
+
 pub struct Proxy {
     plugin: ProxyPlugin,
     bot: Option<Entity>,
@@ -501,6 +511,12 @@ pub struct Proxy {
     deferred_resync: bool,
     /// The bot's session ended (its app is going).
     ended: bool,
+    /// Replay storage is kept on after a detach whose refresh was
+    /// complete, until `until` (a world change ends it): a quick attach
+    /// again needs no refresh.
+    warm: Option<Warm>,
+    /// The port has this app's frame waker.
+    waker_set: bool,
     /// The port's generation when this app was made: if the host abandons
     /// the app (watchdog), the port moves on and this app's slot calls are
     /// void.
@@ -535,7 +551,19 @@ impl Proxy {
             exported_unshared: 0,
             deferred_resync: false,
             ended: false,
+            warm: None,
+            waker_set: false,
         }
+    }
+
+    /// A connection after the session ended: the proxy serves it as it did
+    /// the first (the host reconnects the bot in the same app).
+    fn new_session(&mut self) {
+        self.ended = false;
+        self.bot_state = ConnectionProtocol::Login;
+        self.profile_ticks = None;
+        self.riding = None;
+        self.commands_since_login = false;
     }
 
     fn port(&self) -> &AttachPort {
@@ -568,18 +596,32 @@ impl Proxy {
     /// Storage off on the bot, with the hook counters exported first (the
     /// counters go with the components), then the lazy state the proxy
     /// holds.
-    fn storage_off_now(&mut self, world: &mut World, bot: Entity) {
+    fn storage_off_with(&mut self, world: &mut World, bot: Entity, keep_replay: bool) {
         // the restore guard first: the restore write (R), if the low write
         // (L) went out
         self.write_r(world, bot, Instant::now());
         self.export_hook_counters(world, bot);
         if let Ok(mut e) = world.get_entity_mut(bot) {
             hooks_off(&mut e);
-            storage_off(&mut e);
+            storage_off(&mut e, keep_replay);
             e.remove::<ViewRefresh>();
             e.insert(Controller::Bot);
         }
         self.lazy_off();
+    }
+
+    fn storage_off_now(&mut self, world: &mut World, bot: Entity) {
+        self.warm = None;
+        self.storage_off_with(world, bot, false);
+    }
+
+    /// Whether replay storage was kept on since the last attach (and the
+    /// bot's world is the same), taking the warm state: this attach decides
+    /// on it, or storage goes off with it.
+    fn take_warm(&mut self, now: Instant) -> bool {
+        self.warm
+            .take()
+            .is_some_and(|w| now < w.until && w.world_changes == self.world_changes)
     }
 }
 
@@ -629,13 +671,11 @@ fn storage_on(world: &mut World, bot: Entity) {
 /// Storage off, after the hooks are off. The lazy components go and the
 /// world's storage count follows at once. At 0 the client clears the lazy
 /// data in slices; sign-type entries and every bot's own state stay.
-fn storage_off(e: &mut EntityWorldMut) {
-    e.remove::<(
-        ReplayStorage,
-        InboundFrameTap,
-        WrittenGamePackets,
-        AutoReplies,
-    )>();
+fn storage_off(e: &mut EntityWorldMut, keep_replay: bool) {
+    e.remove::<(InboundFrameTap, WrittenGamePackets, AutoReplies)>();
+    if !keep_replay {
+        e.remove::<ReplayStorage>();
+    }
     let bot = e.id();
     e.world_scope(|world| azalea::attach_hooks::reconcile_one(world, bot));
 }
@@ -669,6 +709,13 @@ pub fn proxy_system(
     };
     // the bot, by a query state kept between runs (no allocation)
     let bot = bots.iter(world).next();
+    if let Some(w) = world.get_resource::<azalea::FrameWake>()
+        && !proxy.waker_set
+    {
+        // a link delivered to the port runs a frame at once
+        proxy.waker_set = true;
+        proxy.port().set_waker(w.clone());
+    }
     let r = catch_unwind(AssertUnwindSafe(|| proxy.run(world, readers, bot)));
     if r.is_err() {
         // the client goes, the bot session stays; the next attach starts
@@ -868,6 +915,11 @@ impl Proxy {
             return;
         }
         if self.bot != Some(bot) {
+            if self.ended {
+                // the bot reconnected (a new entity): a new session
+                self.new_session();
+                self.spawn = None;
+            }
             self.bot = Some(bot);
             // What the server sends once and no refresh brings back is kept
             // from connect: own state, sign-type block entities, tab
@@ -921,6 +973,8 @@ impl Proxy {
             SpawnInfo::apply(&mut self.spawn, &e.packet);
             match &*e.packet {
                 ClientboundGamePacket::Login(_) => {
+                    // the same entity logged in again after a disconnect
+                    self.ended = false;
                     self.commands_since_login = false;
                     self.riding = None;
                     self.world_changes += 1;
@@ -1001,6 +1055,16 @@ impl Proxy {
         {
             let _ = (events, world_change, ended);
             return;
+        }
+
+        // warm storage ends with its time or a world change
+        if self.attach.is_none()
+            && self
+                .warm
+                .as_ref()
+                .is_some_and(|w| now >= w.until || self.world_changes != w.world_changes)
+        {
+            self.storage_off_now(world, bot);
         }
 
         // The idle fast path, to save CPU. With nobody attached, decoded
@@ -1112,7 +1176,14 @@ impl Proxy {
             }
             // the attach first, so a panic from here on finds it and its
             // detach turns storage off again
+            let warm = self.take_warm(now);
             self.start_attach(link, now);
+            if let Some(a) = &mut self.attach {
+                a.refresh.warm = warm;
+                a.full_rate = world
+                    .get_resource::<azalea::FrameWake>()
+                    .map(|w| w.full_rate());
+            }
             self.start_slot = None;
             // Attach start: the signature mirror starts from the client's
             // cache. That is exactly the cache before the first frame the tap
@@ -1320,7 +1391,7 @@ impl Proxy {
             }
         };
         if undecodable_rewrite {
-            port.count(&format!("{}{{{}}}", ctr::UNDECODABLE, name(id)), 1);
+            port.count_labeled(ctr::UNDECODABLE, name(id), 1);
             if a.controller == Controller::Human {
                 warn!(
                     "undecodable {} dropped toward the client under Human",
@@ -1344,21 +1415,21 @@ impl Proxy {
                 | game_cb::COOKIE_REQUEST
                 | game_cb::STORE_COOKIE
                 | game_cb::DISCONNECT => {
-                    port.count(&format!("{}{{{}}}", ctr::PASSTHROUGH_DROPPED, name(id)), 1);
+                    port.count_labeled(ctr::PASSTHROUGH_DROPPED, name(id), 1);
                     return;
                 }
                 game_cb::TRANSFER => {
-                    port.count(&format!("{}{{transfer}}", ctr::PASSTHROUGH_DROPPED), 1);
+                    port.count_labeled(ctr::PASSTHROUGH_DROPPED, "transfer", 1);
                     warn!("the server asked the session to transfer; not forwarded");
                     return;
                 }
                 game_cb::PLAYER_CHAT | game_cb::DELETE_CHAT => {
-                    port.count(&format!("{}{{{}}}", ctr::REWRITTEN, name(id)), 1);
+                    port.count_labeled(ctr::REWRITTEN, name(id), 1);
                 }
                 game_cb::BLOCK_CHANGED_ACK => {
                     let Ok(ClientboundGamePacket::BlockChangedAck(p)) = codec::decode(&f.raw)
                     else {
-                        port.count(&format!("{}{{block_changed_ack}}", ctr::UNDECODABLE), 1);
+                        port.count_labeled(ctr::UNDECODABLE, "block_changed_ack", 1);
                         return;
                     };
                     if a.controller != Controller::Human || p.seq <= a.seq_k {
@@ -1369,7 +1440,7 @@ impl Proxy {
                             seq: p.seq - a.seq_k,
                         },
                     );
-                    port.count(&format!("{}{{block_changed_ack}}", ctr::REWRITTEN), 1);
+                    port.count_labeled(ctr::REWRITTEN, "block_changed_ack", 1);
                 }
                 game_cb::START_CONFIGURATION => {
                     a.ledger.server_start_configuration();
@@ -1437,11 +1508,11 @@ impl Proxy {
                 | config_cb::STORE_COOKIE
                 | config_cb::RESET_CHAT
                 | config_cb::DISCONNECT => {
-                    port.count(&format!("{}{{{}}}", ctr::PASSTHROUGH_DROPPED, name(id)), 1);
+                    port.count_labeled(ctr::PASSTHROUGH_DROPPED, name(id), 1);
                     return;
                 }
                 config_cb::TRANSFER => {
-                    port.count(&format!("{}{{transfer}}", ctr::PASSTHROUGH_DROPPED), 1);
+                    port.count_labeled(ctr::PASSTHROUGH_DROPPED, "transfer", 1);
                     return;
                 }
                 config_cb::CUSTOM_PAYLOAD => {
@@ -1451,10 +1522,7 @@ impl Proxy {
                             if c.identifier == azalea::Identifier::new("minecraft:brand")
                     );
                     if !brand {
-                        port.count(
-                            &format!("{}{{custom_payload}}", ctr::PASSTHROUGH_DROPPED),
-                            1,
-                        );
+                        port.count_labeled(ctr::PASSTHROUGH_DROPPED, "custom_payload", 1);
                         return;
                     }
                 }
@@ -1466,7 +1534,7 @@ impl Proxy {
                 | config_cb::CUSTOM_REPORT_DETAILS
                 | config_cb::FINISH_CONFIGURATION => {}
                 _ => {
-                    port.count(&format!("{}{{{}}}", ctr::PASSTHROUGH_DROPPED, name(id)), 1);
+                    port.count_labeled(ctr::PASSTHROUGH_DROPPED, name(id), 1);
                     return;
                 }
             },
@@ -1506,6 +1574,7 @@ impl Proxy {
         info!(account = %self.plugin.port.account, client = %link.name, "attach: client taken");
         self.plugin.port.count(ctr::ATTACHES, 1);
         let a = Attach {
+            full_rate: None,
             uuid: link.uuid,
             name: link.name.clone(),
             link: Link::new(link),
@@ -1634,7 +1703,9 @@ impl Proxy {
             }
             if now.duration_since(a.allow_checked) >= ALLOW_RECHECK {
                 a.allow_checked = now;
-                if !crate::allow::allowed(self.plugin.cfg.allow.as_deref(), a.uuid) {
+                if crate::allow::still_allowed(self.plugin.cfg.allow.as_deref(), a.uuid)
+                    == Some(false)
+                {
                     a.end = Some("removed from the allow list".into());
                 }
             }
@@ -1660,6 +1731,24 @@ impl Proxy {
             return;
         }
         self.flush_live();
+        self.write_out(now);
+        // all of `Rest` is on the wire: Done and the handover in this same
+        // run, not the next one
+        if self.attach.as_ref().is_some_and(|a| {
+            a.end.is_none() && a.replay.stage == Stage::Rest && a.link.queued_frames() == 0
+        }) {
+            self.advance(world, bot, now);
+            self.flush_live();
+            self.write_out(now);
+        }
+        if let Some(r) = self.attach.as_ref().and_then(|a| a.end.clone()) {
+            self.detach(world, r);
+        }
+    }
+
+    /// Write toward the client as far as the socket takes; the caps that
+    /// end the attach.
+    fn write_out(&mut self, now: Instant) {
         let Some(a) = &mut self.attach else { return };
         if let Err(e) = a.link.poll_write() {
             a.end = Some(e);
@@ -1670,9 +1759,6 @@ impl Proxy {
             ));
         } else if a.link.unsent() > 0 && now.duration_since(a.link.last_progress) >= STALL_CAP {
             a.end = Some("client not reading for 10 s".into());
-        }
-        if let Some(r) = a.end.clone() {
-            self.detach(world, r);
         }
     }
 

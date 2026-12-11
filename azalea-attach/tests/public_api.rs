@@ -225,7 +225,7 @@ impl Client {
             if let Some(f) = cl.next(r) {
                 match decode::<ClientboundLoginPacket>(&f) {
                     Ok(ClientboundLoginPacket::LoginCompression(c)) => {
-                        cl.c.threshold = Some(c.compression_threshold as u32);
+                        cl.c.threshold = u32::try_from(c.compression_threshold).ok();
                     }
                     Ok(ClientboundLoginPacket::LoginFinished(_)) => finished = true,
                     Ok(ClientboundLoginPacket::LoginDisconnect(d)) => {

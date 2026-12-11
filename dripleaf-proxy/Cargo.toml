@@ -29,6 +29,8 @@ azalea = { path = "../azalea", version = "0.16.0", default-features = false, fea
 ] }
 azalea-auth = { workspace = true, features = ["online-mode"] }
 azalea-crypto = { workspace = true }
+azalea-buf = { workspace = true }
+flate2 = { workspace = true }
 azalea-protocol = { workspace = true, features = ["online-mode", "connecting"] }
 rand = { workspace = true }
 reqwest = { workspace = true, features = ["json", "rustls"] }

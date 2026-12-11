@@ -42,6 +42,9 @@ pub(super) struct RefreshRun {
     pub r_srv0: u32,
     pub sent_l: bool,
     pub outcome: Option<refresh::Outcome>,
+    /// Replay storage was kept on since the last attach, which refreshed
+    /// completely: nothing to refresh.
+    pub warm: bool,
 }
 
 impl RefreshRun {
@@ -55,6 +58,7 @@ impl RefreshRun {
             r_srv0: 0,
             sent_l: false,
             outcome: None,
+            warm: false,
         }
     }
 
@@ -247,6 +251,7 @@ impl Proxy {
         let Some(a) = &self.attach else { return };
         let changed = self.world_changes > a.refresh.world_changes_at_r0;
         let radius_r0 = a.refresh.radius_r0;
+        let a_warm = a.refresh.warm;
         let k = match &a.refresh.state {
             RunState::Deciding => K::Deciding,
             RunState::WaitBusy { since } => K::WaitBusy(*since),
@@ -279,6 +284,7 @@ impl Proxy {
                 let server = self.server_key(world, bot);
                 let facts = Facts {
                     world_changed: false,
+                    warm: a_warm,
                     off: cfg.refresh == RefreshMode::Off,
                     r_srv: self.radius_now(world, bot).r_srv,
                     r_low: u32::from(cfg.refresh_view_distance),

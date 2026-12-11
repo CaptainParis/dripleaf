@@ -59,7 +59,8 @@ impl Client {
     }
     async fn send<P: azalea_protocol::packets::ProtocolPacket + std::fmt::Debug>(&mut self, p: P) {
         let b = self.c.encode_packet(&p);
-        self.s.write_all(&b).await.unwrap();
+        // the server may have closed already (a rate limit, a ban)
+        let _ = self.s.write_all(&b).await;
     }
     /// The next frame, or `None` when the server closed.
     async fn frame(&mut self) -> Option<Box<[u8]>> {
@@ -216,7 +217,7 @@ fn client_info() -> ServerboundConfigPacket {
 async fn finish(cl: &mut Client) {
     match cl.login_packet().await {
         Some(ClientboundLoginPacket::LoginCompression(c)) => {
-            cl.c.threshold = Some(c.compression_threshold as u32)
+            cl.c.threshold = u32::try_from(c.compression_threshold).ok()
         }
         other => panic!("want compression, got {other:?}"),
     }
@@ -445,7 +446,8 @@ fn non_loopback_is_banned_after_five_refusals_loopback_never() {
             let mut answered = 0;
             for _ in 0..20 {
                 let mut cl = Client::connect(addr).await;
-                cl.intention(768, ClientIntention::Login).await;
+                // not on the allow list: a refusal that counts toward the ban
+                cl.hello("Stranger", Uuid::from_u128(999)).await;
                 if cl.login_packet().await.is_some() {
                     answered += 1;
                 }

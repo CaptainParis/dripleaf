@@ -34,6 +34,21 @@ pub fn allowed(path: Option<&Path>, uuid: Uuid) -> bool {
         .is_some_and(|set| set.contains(&uuid))
 }
 
+/// Like [`allowed`] for a client already attached: `None` when the list
+/// can't be read right now (a partial write, a typo), so the caller keeps
+/// its last verdict instead of kicking the pilot. No list configured: not
+/// allowed.
+pub fn still_allowed(path: Option<&Path>, uuid: Uuid) -> Option<bool> {
+    let Some(path) = path else { return Some(false) };
+    match read(path) {
+        Ok(set) => Some(set.contains(&uuid)),
+        Err(e) => {
+            tracing::warn!("{e}; keeping the pilot attached");
+            None
+        }
+    }
+}
+
 /// The offline-mode UUID of `name` (what an offline client logs in as).
 pub fn offline_uuid(name: &str) -> Uuid {
     azalea_crypto::offline::generate_uuid(name)
@@ -52,6 +67,21 @@ mod tests {
         assert_eq!(s.len(), 2);
         assert!(s.contains(&Uuid::parse_str("0f2d9e1c-8a4b-4c3d-9e2f-1a2b3c4d5e6f").unwrap()));
         assert!(parse("not-a-uuid\n").unwrap_err().contains("line 1"));
+    }
+
+    #[test]
+    fn an_unreadable_list_keeps_the_last_verdict() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("allow");
+        let u = Uuid::from_u128(42);
+        assert_eq!(still_allowed(Some(&p), u), None, "missing file");
+        std::fs::write(&p, "not-a-uuid\n").unwrap();
+        assert_eq!(still_allowed(Some(&p), u), None, "typo");
+        std::fs::write(&p, format!("{u}\n")).unwrap();
+        assert_eq!(still_allowed(Some(&p), u), Some(true));
+        std::fs::write(&p, "").unwrap();
+        assert_eq!(still_allowed(Some(&p), u), Some(false));
+        assert_eq!(still_allowed(None, u), Some(false));
     }
 
     #[test]

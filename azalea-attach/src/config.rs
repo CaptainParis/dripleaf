@@ -50,7 +50,8 @@ pub struct AttachConfig {
     pub client_auth: ClientAuth,
     /// Who may attach. Empty: nobody.
     pub allow: AllowList,
-    pub compression_threshold: u32,
+    /// Toward the client; `None`: no compression.
+    pub compression_threshold: Option<u32>,
     /// Bind outside loopback and private ranges (off by default).
     pub allow_public_bind: bool,
     pub refresh: RefreshMode,
@@ -66,7 +67,7 @@ impl Default for AttachConfig {
             bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             client_auth: ClientAuth::Online,
             allow: AllowList::default(),
-            compression_threshold: DEFAULT_COMPRESSION_THRESHOLD,
+            compression_threshold: Some(DEFAULT_COMPRESSION_THRESHOLD),
             allow_public_bind: false,
             refresh: RefreshMode::On,
             refresh_view_distance: DEFAULT_REFRESH_VIEW_DISTANCE,

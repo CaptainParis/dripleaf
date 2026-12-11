@@ -10,12 +10,15 @@
 
 use std::io::Cursor;
 
+use azalea_buf::AzBufVar as _;
 use azalea_crypto::{Aes128CfbDec, Aes128CfbEnc};
 use azalea_protocol::{
-    packets::ProtocolPacket,
-    read::compression_decoder,
-    write::{encode_to_network_packet, serialize_packet},
+    packets::ProtocolPacket, read::compression_decoder, write::serialize_packet,
 };
+use flate2::{Compress, Compression, FlushCompress, Status};
+
+/// Bytes reserved before a frame's payload for its length prefix.
+const PREFIX_ROOM: usize = 5;
 
 /// Pre-auth frames (handshake, hello, key response, login acknowledged)
 /// are at most this long; a longer length prefix closes the socket.
@@ -63,6 +66,9 @@ pub struct FrameCodec {
     pub threshold: Option<u32>,
     enc: Option<Aes128CfbEnc>,
     dec: Option<Aes128CfbDec>,
+    /// The deflater, kept between frames (reset, not rebuilt). Level 1: the
+    /// client link is a LAN or a tunnel, and chunk replay is CPU-bound.
+    deflater: Option<Compress>,
     /// Bytes received and decrypted, not yet split into frames.
     buffer: Vec<u8>,
     /// Read position in `buffer`.
@@ -91,6 +97,7 @@ impl FrameCodec {
             threshold: None,
             enc: None,
             dec: None,
+            deflater: None,
             buffer: Vec::new(),
             pos: 0,
             max_frame,
@@ -203,7 +210,54 @@ impl FrameCodec {
 
     /// Encode a frame (packet id and body) for the wire.
     pub fn encode(&mut self, raw: &[u8]) -> Vec<u8> {
-        encode_to_network_packet(raw, self.threshold, &mut self.enc)
+        // the length prefix is at most 5 bytes: room for it first, so the
+        // frame is built in one buffer
+        let mut out = vec![0u8; PREFIX_ROOM];
+        match self.threshold {
+            Some(t) if raw.len() >= t as usize => {
+                // network-safe: writing into a Vec can't fail
+                let _ = (raw.len() as u32).azalea_write_var(&mut out);
+                if !self.deflate(raw, &mut out) {
+                    // can't happen with a Vec sink; send it uncompressed
+                    out.truncate(PREFIX_ROOM);
+                    let _ = 0_u32.azalea_write_var(&mut out);
+                    out.extend_from_slice(raw);
+                }
+            }
+            Some(_) => {
+                let _ = 0_u32.azalea_write_var(&mut out);
+                out.extend_from_slice(raw);
+            }
+            None => out.extend_from_slice(raw),
+        }
+        // the frame's length prefix goes right before its payload
+        let len = out.len() - PREFIX_ROOM;
+        let mut prefix = Vec::with_capacity(5);
+        let _ = (len as u32).azalea_write_var(&mut prefix);
+        let start = PREFIX_ROOM - prefix.len();
+        out[start..PREFIX_ROOM].copy_from_slice(&prefix);
+        out.drain(..start);
+        if let Some(cipher) = &mut self.enc {
+            azalea_crypto::encrypt_packet(cipher, &mut out);
+        }
+        out
+    }
+
+    /// Deflate `raw` (a zlib stream) onto the end of `out`.
+    fn deflate(&mut self, raw: &[u8], out: &mut Vec<u8>) -> bool {
+        let d = self
+            .deflater
+            .get_or_insert_with(|| Compress::new(Compression::fast(), true));
+        d.reset();
+        out.reserve(raw.len() / 2 + 64);
+        loop {
+            let done = d.total_in() as usize;
+            match d.compress_vec(&raw[done..], out, FlushCompress::Finish) {
+                Ok(Status::StreamEnd) => return true,
+                Ok(_) => out.reserve(raw.len() / 4 + 64),
+                Err(_) => return false,
+            }
+        }
     }
 
     /// Encode a packet for the wire.
@@ -286,6 +340,36 @@ mod tests {
             ServerboundLoginPacket::LoginAcknowledged(_)
         ));
         assert_eq!(rx.buffered(), 0);
+    }
+
+    /// The reused deflater gives frames any zlib reader takes, one after
+    /// the other, compressed or not, and none when the threshold is off.
+    #[test]
+    fn a_reused_deflater_and_no_threshold_round_trip() {
+        let mut tx = FrameCodec::new(FRAME_CAP);
+        let mut rx = FrameCodec::new(FRAME_CAP);
+        tx.threshold = Some(256);
+        rx.threshold = Some(256);
+        let frames: Vec<Vec<u8>> = vec![
+            vec![7; 100_000],
+            (0..70_000u32).map(|i| ((i * 31) >> 3) as u8).collect(),
+            vec![1, 2, 3],
+            vec![9; 300],
+            vec![5; 1 << 20],
+        ];
+        for f in &frames {
+            let wire = tx.encode(f);
+            rx.feed(&wire);
+            assert_eq!(&*rx.next_frame().unwrap().unwrap(), &f[..]);
+        }
+        assert!(tx.encode(&frames[0]).len() < 1000, "compressed");
+        // off: the payload goes as it is
+        let mut off = FrameCodec::new(FRAME_CAP);
+        let mut rx = FrameCodec::new(FRAME_CAP);
+        let wire = off.encode(&frames[0]);
+        assert_eq!(wire.len(), frames[0].len() + 3);
+        rx.feed(&wire);
+        assert_eq!(&*rx.next_frame().unwrap().unwrap(), &frames[0][..]);
     }
 
     #[test]

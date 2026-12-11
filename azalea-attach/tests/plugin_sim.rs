@@ -1822,6 +1822,45 @@ fn a_session_end_in_the_low_phase_writes_nothing() {
     assert!(r.port.attached().is_none());
 }
 
+/// The bot disconnects and reconnects in the same app (a new entity): the
+/// proxy serves the next session, an attach gets its replay.
+#[test]
+fn a_client_can_attach_after_the_bot_reconnected() {
+    let _lock = init_expecting_errors();
+    let mut r = Harness::new();
+    r.recv(|g| !g.is_empty());
+    assert!(r.port.attached().is_some());
+    r.server_send(&[azalea_protocol::packets::game::ClientboundDisconnect {
+        reason: "bye".into(),
+    }
+    .into_variant()]);
+    let frames = server_frames_until_closed(&mut r, Duration::from_millis(500));
+    drop(frames);
+    assert!(r.port.attached().is_none());
+    // the host reconnects the bot: a new entity, a new configuration and login
+    r.sim.reset(ConnectionProtocol::Configuration);
+    r.sim.receive_packet(registry_data());
+    r.sim.receive_packet(ClientboundFinishConfiguration);
+    r.sim.tick();
+    r.server = r.sim.connect_socket();
+    let login: Vec<ClientboundGamePacket> = vec![default_login_packet().into_variant()];
+    r.server_send(&login);
+    for _ in 0..10 {
+        r.tick();
+    }
+    r.reattach();
+    let cfg = r.recv(|g| {
+        g.last().is_some_and(|f| {
+            matches!(
+                decode::<ClientboundConfigPacket>(f),
+                Ok(ClientboundConfigPacket::FinishConfiguration(_))
+            )
+        })
+    });
+    assert!(!cfg.is_empty(), "no replay after the reconnect");
+    assert!(r.port.attached().is_some());
+}
+
 /// The process's refresh slot held by another bot: the attach
 /// waits, then at the busy cap skips as `busy` and goes on (the
 /// configuration replay comes); no L.

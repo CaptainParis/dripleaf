@@ -247,7 +247,7 @@ impl Proxy {
         a.seq_max = a.seq_max.max(s);
         self.plugin
             .port
-            .count(&format!("{}{{sequence}}", ctr::REWRITTEN), 1);
+            .count_labeled(ctr::REWRITTEN, "sequence", 1);
         s
     }
 
