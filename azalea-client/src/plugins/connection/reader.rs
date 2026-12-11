@@ -127,6 +127,9 @@ pub(crate) enum ReaderControl {
 #[derive(Default)]
 pub(crate) struct ReaderShared {
     pub hook: RwLock<Option<Arc<dyn RawFrameHook>>>,
+    /// Woken after each frame outside of play, so login and configuration
+    /// don't wait for the next tick.
+    pub wake: std::sync::OnceLock<crate::FrameWake>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -197,6 +200,14 @@ struct Ids {
     start_configuration: u32,
 }
 
+/// Chat packet ids in play (protocol 769). A chat line wakes the runner, so
+/// bots that answer commands don't wait up to a tick to see them.
+const CHAT_IDS: [u32; 3] = [
+    30,  // disguised_chat
+    59,  // player_chat
+    115, // system_chat
+];
+
 static IDS: LazyLock<Ids> = LazyLock::new(|| Ids {
     hello: ClientboundLoginPacket::Hello(ClientboundHello {
         server_id: String::new(),
@@ -221,9 +232,15 @@ static IDS: LazyLock<Ids> = LazyLock::new(|| Ids {
         .id(),
 });
 
+
+
 /// What a frame changes. Returns whether the reader must pause for the
 /// cipher after forwarding it.
 ///
+fn is_chat(raw: &[u8]) -> bool {
+    u32::azalea_read_var(&mut Cursor::new(raw)).is_ok_and(|id| CHAT_IDS.contains(&id))
+}
+
 /// Only the packet id is read (and the threshold of `LoginCompression`). If
 /// the ECS fails to decode one of these packets, the bad packet policy closes
 /// the connection (login packets and both configuration switches are
@@ -346,6 +363,7 @@ async fn read_task(
             }
             index += 1;
 
+            let wake = frame_state != ConnectionProtocol::Game || is_chat(&raw);
             let permits = raw.len().clamp(1, config.budget) as u32;
             match budget.acquire_many(permits).await {
                 Ok(p) => p.forget(),
@@ -362,6 +380,11 @@ async fn read_task(
             {
                 // the ECS side is gone
                 return;
+            }
+            // in play, frames wait for the next tick, as in vanilla, except
+            // chat; login and configuration go on at once
+            if wake && let Some(w) = shared.wake.get() {
+                w.wake();
             }
 
             if pause {
@@ -535,6 +558,22 @@ mod tests {
         self, Stamp, WriterConfig,
         tests::{pair, rt},
     };
+
+    #[test]
+    fn chat_ids_match_the_protocol() {
+        let chat = ClientboundGamePacket::SystemChat(game::ClientboundSystemChat {
+            content: Default::default(),
+            overlay: false,
+        });
+        assert_eq!(chat.id(), CHAT_IDS[2]);
+        let raw = serialize_packet(&chat).unwrap();
+        assert!(is_chat(&raw));
+        let raw = serialize_packet(&ClientboundGamePacket::StartConfiguration(
+            ClientboundStartConfiguration,
+        ))
+        .unwrap();
+        assert!(!is_chat(&raw));
+    }
 
     const KEY: [u8; 16] = [3; 16];
 

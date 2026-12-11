@@ -141,6 +141,14 @@ cargo-args = ["-Zunstable-options", "-Zrustdoc-scrape-examples"]
 [profile.release]
 debug = "line-tables-only"
 
+# release builds of the bots: smaller binary, less resident memory
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+debug = false
+strip = true
+
 # decoding packets takes forever if we don't do this
 [profile.dev.package.azalea-crypto]
 opt-level = 3

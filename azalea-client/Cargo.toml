@@ -56,6 +56,9 @@ default = ["log", "packet-event", "online-mode"]
 # enables bevy_log::LogPlugin by default
 log = ["bevy_log"]
 packet-event = []
+# Bevy's multi-threaded executor. Without it the compute pool gets one
+# thread, since nothing else uses it.
+multi_threaded = ["bevy_ecs/multi_threaded"]
 # `SecureChatMutation`: secure chat fault injection. Test hook for outside
 # harnesses; off by default.
 secure-chat-mutation = []

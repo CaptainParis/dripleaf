@@ -205,6 +205,7 @@ pub fn poll_create_connection_task(
     mut commands: Commands,
     mut query: Query<(Entity, &mut CreateConnectionTask, &Account)>,
     mut connection_failed_events: MessageWriter<ConnectionFailedEvent>,
+    frame_wake: Option<Res<crate::FrameWake>>,
 ) {
     for (entity, mut task, account) in query.iter_mut() {
         if let Some(poll_res) = future::block_on(future::poll_once(&mut task.0)) {
@@ -236,14 +237,15 @@ pub fn poll_create_connection_task(
                 Arc::new(RwLock::new(world)),
             );
 
+            let raw_connection =
+                RawConnection::new(read_conn, write_conn, ConnectionProtocol::Login);
+            if let Some(wake) = &frame_wake {
+                raw_connection.set_frame_wake((**wake).clone());
+            }
             entity_mut.insert((
                 // these stay when we switch to the game state
                 LocalPlayerBundle {
-                    raw_connection: RawConnection::new(
-                        read_conn,
-                        write_conn,
-                        ConnectionProtocol::Login,
-                    ),
+                    raw_connection,
                     world_holder,
                     metadata: azalea_entity::metadata::PlayerMetadataBundle::default(),
                 },

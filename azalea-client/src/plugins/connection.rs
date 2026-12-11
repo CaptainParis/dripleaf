@@ -537,6 +537,13 @@ impl RawConnection {
         *network.reader.shared.hook.write() = hook;
         true
     }
+
+    /// Wake `wake` after each inbound frame. Set once per connection.
+    pub fn set_frame_wake(&self, wake: crate::FrameWake) {
+        if let Some(network) = &self.network {
+            let _ = network.reader.shared.wake.set(wake);
+        }
+    }
 }
 
 pub fn handle_raw_packet(

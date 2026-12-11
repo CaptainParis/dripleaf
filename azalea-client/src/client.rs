@@ -1,7 +1,10 @@
 use std::{
     fmt::Debug,
     mem,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -19,7 +22,10 @@ use bevy_ecs::{
     schedule::{InternedScheduleLabel, LogLevel, ScheduleBuildSettings},
 };
 use parking_lot::RwLock;
-use tokio::{sync::oneshot, time};
+use tokio::{
+    sync::{Notify, oneshot},
+    time,
+};
 use tracing::{info, warn};
 
 use crate::{
@@ -166,8 +172,53 @@ pub fn start_ecs_runner(
 #[derive(Clone, Resource)]
 pub struct FrameTimeHook(pub Arc<dyn Fn(Duration, bool) + Send + Sync>);
 
-/// Runs the `Update` schedule 60 times per second and the `GameTick` schedule
-/// 20 times per second.
+/// Wakes the ECS runner between game ticks.
+///
+/// The runner runs one frame per game tick (20 a second), just before the
+/// tick, so packets in play are handled once per tick as in vanilla. A wake
+/// runs a frame early, at most 60 a second. Reader tasks wake it for login
+/// and configuration packets and for chat, and `Client::block_interact`
+/// wakes it to send the click. Code that needs frames at the full rate (a
+/// proxy with a client attached) holds a [`FullRate`] guard.
+#[derive(Clone, Default, Resource)]
+pub struct FrameWake(Arc<FrameWakeInner>);
+
+#[derive(Default)]
+struct FrameWakeInner {
+    notify: Notify,
+    full_rate: AtomicUsize,
+}
+
+impl FrameWake {
+    /// Runs the next frame as soon as the 60 per second limit allows.
+    pub fn wake(&self) {
+        self.0.notify.notify_one();
+    }
+
+    /// Runs frames 60 times a second until the guard drops.
+    pub fn full_rate(&self) -> FullRate {
+        self.0.full_rate.fetch_add(1, Ordering::Relaxed);
+        self.wake();
+        FullRate(self.0.clone())
+    }
+
+    fn is_full_rate(&self) -> bool {
+        self.0.full_rate.load(Ordering::Relaxed) > 0
+    }
+}
+
+/// Keeps the ECS runner at 60 frames a second while held. See [`FrameWake`].
+pub struct FullRate(Arc<FrameWakeInner>);
+
+impl Drop for FullRate {
+    fn drop(&mut self) {
+        self.0.full_rate.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Runs the `GameTick` schedule 20 times per second and the `Update`
+/// schedule once per tick, or up to 60 times per second when woken (see
+/// [`FrameWake`]).
 ///
 /// Exits when we receive an `AppExit` event.
 async fn run_schedule_loop(
@@ -184,12 +235,30 @@ async fn run_schedule_loop(
     // minecraft runs at 20 tps
     const GAME_TICK_DURATION_TARGET: Duration = Duration::from_micros(1_000_000 / 20);
 
+    let wake = {
+        let mut ecs = ecs.write();
+        ecs.get_resource_or_insert_with(FrameWake::default).clone()
+    };
+
     loop {
         // sleep until the next update if necessary
         let now = Instant::now();
         let sleep = pacer.begin(now);
         if !sleep.is_zero() {
             time::sleep(sleep).await;
+        }
+        // then wait for the next tick or a wake, whichever comes first
+        if let Some(last) = last_tick
+            && !wake.is_full_rate()
+        {
+            let due = last + GAME_TICK_DURATION_TARGET;
+            if Instant::now() < due {
+                tokio::select! {
+                    _ = time::sleep_until(due.into()) => {}
+                    _ = wake.0.notify.notified() => {}
+                }
+                pacer.restart(Instant::now());
+            }
         }
 
         let mut ecs = ecs.write();
@@ -199,7 +268,7 @@ async fn run_schedule_loop(
         // if last tick is None or more than 50ms ago, run the GameTick schedule
         ecs.run_schedule(outer_schedule_label);
         if last_tick
-            .map(|last_tick| last_tick.elapsed() > GAME_TICK_DURATION_TARGET)
+            .map(|last_tick| last_tick.elapsed() >= GAME_TICK_DURATION_TARGET)
             .unwrap_or(true)
         {
             if let Some(last_tick) = &mut last_tick {
@@ -251,6 +320,11 @@ struct FramePacer {
 impl FramePacer {
     fn new(target: Duration) -> Self {
         Self { target, next: None }
+    }
+
+    /// Starts the grid again from a frame that starts at `now`.
+    fn restart(&mut self, now: Instant) {
+        self.next = Some(now + self.target);
     }
 
     /// Returns how long to sleep before the frame that is about to start at

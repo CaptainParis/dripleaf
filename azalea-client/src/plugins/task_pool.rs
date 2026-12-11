@@ -75,10 +75,15 @@ impl Default for TaskPoolOptions {
                 percent: 0.25,
             },
 
-            // Use all remaining cores for compute (at least 1)
+            // Use all remaining cores for compute (at least 1). Only the
+            // multi-threaded executor uses it; without it, one thread.
             compute: TaskPoolThreadAssignmentPolicy {
                 min_threads: 1,
-                max_threads: usize::MAX,
+                max_threads: if cfg!(feature = "multi_threaded") {
+                    usize::MAX
+                } else {
+                    1
+                },
                 percent: 1.0, // This 1.0 here means "whatever is left over"
             },
         }

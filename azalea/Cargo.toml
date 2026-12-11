@@ -62,12 +62,13 @@ reqwest = { workspace = true, default-features = false, features = ["json", "rus
 png = "0.17"
 
 [features]
-default = ["log", "serde", "packet-event", "online-mode", "multi_threaded"]
+default = ["log", "serde", "packet-event", "online-mode"]
 # Bevy's multi-threaded executor and parallel queries on the process-wide
-# compute pool. Without it every system of a client's app runs on the thread
-# that runs the app (`par_iter` runs inline), so a hang in one app can't hold
-# a shared pool thread. The IO and async compute pools are threads either way.
-multi_threaded = ["bevy_ecs/multi_threaded"]
+# compute pool. Off by default: a bot's systems are small, and handing them
+# to pool threads cost 2 to 3 times the CPU of running them on the app's
+# thread (idle, 1 and 10 bots). The IO and async compute pools are threads
+# either way.
+multi_threaded = ["bevy_ecs/multi_threaded", "azalea-client/multi_threaded"]
 # enables bevy_log::LogPlugin by default
 log = ["azalea-client/log"]
 serde = ["dep:serde", "azalea-registry/serde", "azalea-world/serde"]
