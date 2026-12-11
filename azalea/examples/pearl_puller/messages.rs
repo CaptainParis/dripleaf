@@ -34,13 +34,18 @@ pub struct Messages {
     pub not_online: String,
     /// A person is attached to the bot.
     pub busy: String,
-    /// `{seconds}`.
+    /// Unused (pulls have no cooldown); kept so old configs still load.
     pub pull_cooldown: String,
     pub already_queued: String,
     pub queue_full: String,
-    /// A second command inside `cooldown_s`. `{seconds}`.
+    /// Unused (a command inside `cooldown_s` gets no answer); kept so old
+    /// configs still load.
     pub reply_cooldown: String,
     pub pulled: String,
+    /// Said in public chat after a pull worked, e.g. `Member of divinity has
+    /// been pulled!`. `{player}`. Empty (the default): nothing. The only
+    /// thing the bot says in public unless `reply_to`/`notify_to` say so.
+    pub pulled_public: String,
     /// Any failed pull. `{reason}` is one of `reasons`.
     pub failed: String,
     pub reasons: Reasons,
@@ -88,6 +93,7 @@ impl Default for Messages {
             queue_full: s("queue full, try later"),
             reply_cooldown: s("cooldown {seconds}s"),
             pulled: s("pulled"),
+            pulled_public: String::new(),
             failed: s("failed: {reason}"),
             reasons: Reasons::default(),
         }
@@ -135,7 +141,6 @@ impl Messages {
             Refusal::NotOnline => self.not_online.clone(),
             Refusal::NoChamber => self.no_chamber.clone(),
             Refusal::Busy => self.busy.clone(),
-            Refusal::Denied(Deny::Cooldown(sec)) => fill(&self.pull_cooldown, &[("seconds", sec)]),
             Refusal::Denied(Deny::AlreadyQueued) => self.already_queued.clone(),
             Refusal::Denied(Deny::QueueFull | Deny::TooManyArmed) => self.queue_full.clone(),
             // API only (holds): not worded in the config
@@ -200,7 +205,6 @@ mod tests {
             Refusal::NotOnline,
             Refusal::NoChamber,
             Refusal::Busy,
-            Refusal::Denied(Deny::Cooldown(7)),
             Refusal::Denied(Deny::AlreadyQueued),
             Refusal::Denied(Deny::QueueFull),
         ] {

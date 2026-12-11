@@ -61,6 +61,9 @@ impl Chamber {
 
 /// Labels kept for pearls that were used up, at most this many.
 const USED_LABELS_CAP: usize = 256;
+/// Chambers dropped because their pearl went, kept in case it comes back,
+/// at most this many.
+const GONE_CAP: usize = 64;
 
 #[derive(Default)]
 pub struct Registry {
@@ -71,6 +74,12 @@ pub struct Registry {
     /// a pearl thrown back into the same chamber gets its label back. In
     /// memory only, oldest dropped first.
     used_labels: std::collections::VecDeque<(Uuid, BlockPos, String)>,
+    /// Chambers the sweep dropped because their pearl was removed while the
+    /// owner looked online. A logout the server reports late (the tab list
+    /// lags behind the pearl's removal) looks the same; when the pearl shows
+    /// up again, [`Self::pearl_back`] restores its chamber. In memory only,
+    /// oldest dropped first.
+    gone: std::collections::VecDeque<Chamber>,
 }
 
 impl Registry {
@@ -173,6 +182,9 @@ impl Registry {
     pub fn used(&mut self, trapdoor: BlockPos, dimension: Option<&str>) -> Option<Chamber> {
         let c = self.remove_trapdoor(trapdoor, dimension)?;
         remember_label(&mut self.used_labels, &c);
+        // a pull that saw a late-reported logout as a pull: the pearl comes
+        // back (a really used pearl never does)
+        keep_gone(&mut self.gone, &c);
         Some(c)
     }
 
@@ -213,6 +225,26 @@ impl Registry {
         Some(c.owner)
     }
 
+    /// A pearl came into view that belonged to a chamber the sweep dropped:
+    /// it wasn't used after all (a late-reported logout). Restore the
+    /// chamber, unless another one took its trapdoor meanwhile. Returns it.
+    pub fn pearl_back(&mut self, pearl: Uuid) -> Option<&Chamber> {
+        let i = self.gone.iter().position(|c| c.pearl_uuid == pearl)?;
+        let c = self.gone.remove(i)?;
+        if self
+            .chambers
+            .iter()
+            .any(|o| o.pearl_uuid == pearl || o.is_at(c.trapdoor, c.dimension.as_deref()))
+        {
+            return None;
+        }
+        self.used_labels
+            .retain(|(o, t, _)| (*o, *t) != (c.owner, c.trapdoor));
+        self.dirty = true;
+        self.chambers.push(c);
+        self.chambers.last()
+    }
+
     /// The pearl is back in view, so an unconfirmed removal was not the end.
     pub fn pearl_seen(&mut self, pearl: Uuid) {
         for c in self.chambers.iter_mut().filter(|c| c.pearl_uuid == pearl) {
@@ -246,6 +278,7 @@ impl Registry {
     ) -> Vec<Chamber> {
         let mut removed = Vec::new();
         let used = &mut self.used_labels;
+        let gone = &mut self.gone;
         self.chambers.retain_mut(|c| {
             if c.dimension.as_deref().unwrap_or(DEFAULT_DIMENSION) != dimension {
                 return true;
@@ -255,6 +288,7 @@ impl Registry {
             if broken || (confirmed.is_some() && owner_online(c.owner)) {
                 if !broken {
                     remember_label(used, c);
+                    keep_gone(gone, c);
                 }
                 removed.push(c.clone());
                 return false;
@@ -362,6 +396,22 @@ fn remember_label(used: &mut std::collections::VecDeque<(Uuid, BlockPos, String)
         used.pop_front();
     }
     used.push_back((c.owner, c.trapdoor, label.clone()));
+}
+
+/// Keep a dropped chamber for [`Registry::pearl_back`].
+fn keep_gone(gone: &mut std::collections::VecDeque<Chamber>, c: &Chamber) {
+    // an imported chamber with no pearl seen yet: nothing to come back
+    if c.pearl_uuid.is_nil() {
+        return;
+    }
+    gone.retain(|g| g.pearl_uuid != c.pearl_uuid);
+    if gone.len() >= GONE_CAP {
+        gone.pop_front();
+    }
+    gone.push_back(Chamber {
+        removed_at: None,
+        ..c.clone()
+    });
 }
 
 fn dist2(a: BlockPos, b: BlockPos) -> i64 {
@@ -641,6 +691,38 @@ mod tests {
         assert_eq!(r.chambers.len(), 2);
         assert!(r.chambers.iter().all(|c| c.removed_at.is_none()));
         assert!(r.sweep_ow(1000, ok, |_| true).is_empty());
+    }
+
+    #[test]
+    fn a_dropped_chamber_comes_back_with_its_pearl() {
+        let mut r = registry("back");
+        r.upsert(chamber(0, 1, 100));
+        r.upsert(chamber(5, 2, 101));
+        assert!(r.set_label(Uuid::from_u128(1), "base"));
+        // both pearls go while the tab list still shows the owners (a late
+        // logout looks like this)
+        r.pearl_removed(Uuid::from_u128(100), 10, |_| true);
+        r.pearl_removed(Uuid::from_u128(101), 10, |_| true);
+        let ok = |_| Some(true);
+        assert_eq!(r.sweep_ow(10 + REMOVAL_CONFIRM_TICKS, ok, |_| true).len(), 2);
+        assert!(r.chambers.is_empty());
+        assert!(r.pearl_back(Uuid::from_u128(999)).is_none(), "never known");
+        // owner 1 logs back in: the pearl shows up again, with its label
+        let back = r.pearl_back(Uuid::from_u128(100)).cloned().unwrap();
+        assert_eq!((back.owner, back.label.as_deref()), (Uuid::from_u128(1), Some("base")));
+        assert_eq!(back.removed_at, None);
+        assert!(r.used_labels.is_empty());
+        assert!(r.pearl_back(Uuid::from_u128(100)).is_none(), "once");
+        // someone else's pearl took chamber 5 meanwhile: 101 isn't restored
+        r.upsert(chamber(5, 3, 300));
+        assert!(r.pearl_back(Uuid::from_u128(101)).is_none());
+        assert_eq!(r.chambers.len(), 2);
+        // a broken trapdoor's chamber is not kept for later
+        r.sweep_ow(1000, |p| Some(p.x != 0), |_| true);
+        assert!(r.gone.is_empty());
+        // a pull that was really a late logout: the pearl comes back too
+        assert!(r.used(BlockPos::new(5, 65, 0), None).is_some());
+        assert_eq!(r.pearl_back(Uuid::from_u128(300)).map(|c| c.owner), Some(Uuid::from_u128(3)));
     }
 
     #[test]

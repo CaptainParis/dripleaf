@@ -987,9 +987,6 @@ mod tests {
         assert_eq!(left, (200, failed("you left")));
         assert_eq!(b.labels.lock().last(), Some(&None));
 
-        *b.next.lock() = Some(Err(Refusal::Denied(Deny::Cooldown(12))));
-        let cooling = call("POST", "/pull", alice(), &b).await;
-        assert_eq!(cooling, (429, failed("wait 12s")));
         *b.next.lock() = Some(Err(Refusal::Denied(Deny::QueueFull)));
         assert_eq!(call("POST", "/pull", alice(), &b).await.0, 503);
 

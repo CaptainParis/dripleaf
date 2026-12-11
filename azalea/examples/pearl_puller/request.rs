@@ -48,7 +48,6 @@ pub fn whitelisted(whitelist: &HashSet<Uuid>, sender: Uuid) -> bool {
 
 #[derive(Debug, PartialEq)]
 pub enum Deny {
-    Cooldown(u64),
     AlreadyQueued,
     QueueFull,
     /// Too many armed pulls waiting (each can hold the bot 2 minutes).
@@ -62,7 +61,6 @@ pub enum Deny {
 impl fmt::Display for Deny {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Deny::Cooldown(s) => write!(f, "wait {s}s"),
             Deny::AlreadyQueued => write!(f, "already queued"),
             Deny::QueueFull => write!(f, "queue full, try later"),
             Deny::TooManyArmed => write!(f, "too many holds waiting, try later"),
@@ -89,7 +87,7 @@ impl Refusal {
         match self {
             Refusal::NotOnline | Refusal::Denied(Deny::AlreadyQueued | Deny::HoldLimit) => 409,
             Refusal::NoChamber => 404,
-            Refusal::Denied(Deny::Cooldown(_) | Deny::TooSoon) => 429,
+            Refusal::Denied(Deny::TooSoon) => 429,
             Refusal::Denied(Deny::QueueFull | Deny::TooManyArmed) | Refusal::Busy => 503,
         }
     }
@@ -255,54 +253,34 @@ impl Hold {
     }
 }
 
-/// Past this many tracked players, entries whose cooldown is over are
-/// dropped (they no longer change any answer).
+/// Past this many tracked players, entries whose reply cooldown is over
+/// are dropped (they no longer change any answer).
 const PRUNE_AT: usize = 1024;
 
-/// Whole seconds left of `d`, rounded up.
-fn secs_left(d: Duration) -> u64 {
-    u64::try_from(d.as_millis().div_ceil(1000)).unwrap_or(u64::MAX)
-}
-
-/// FIFO queue with a cap and a per-player cooldown, in wall-clock time (it
-/// runs on while the bot is offline).
+/// FIFO queue with a cap. No cooldown between a player's pulls: a request
+/// is queued at once (one job per player at a time).
 #[derive(Default)]
 pub struct Queue {
     jobs: VecDeque<Job>,
-    last_request: HashMap<Uuid, Instant>,
     cap: usize,
-    cooldown: Duration,
 }
 
 impl Queue {
-    pub fn new(cap: usize, cooldown: Duration) -> Self {
+    pub fn new(cap: usize) -> Self {
         Self {
             jobs: VecDeque::new(),
-            last_request: HashMap::new(),
             cap,
-            cooldown,
         }
     }
 
     /// Queue a job. Returns its 1-based position.
-    pub fn push(&mut self, job: Job, now: Instant) -> Result<usize, Deny> {
+    pub fn push(&mut self, job: Job, _now: Instant) -> Result<usize, Deny> {
         if self.jobs.iter().any(|j| j.uuid == job.uuid) {
             return Err(Deny::AlreadyQueued);
-        }
-        if let Some(&last) = self.last_request.get(&job.uuid) {
-            let ready_at = last + self.cooldown;
-            if now < ready_at {
-                return Err(Deny::Cooldown(secs_left(ready_at - now)));
-            }
         }
         if self.jobs.len() >= self.cap {
             return Err(Deny::QueueFull);
         }
-        if self.last_request.len() >= PRUNE_AT {
-            let cooldown = self.cooldown;
-            self.last_request.retain(|_, t| now < *t + cooldown);
-        }
-        self.last_request.insert(job.uuid, now);
         self.jobs.push_back(job);
         Ok(self.jobs.len())
     }
@@ -363,69 +341,33 @@ impl Queue {
 }
 
 /// At most one command reply per player per cooldown, so nobody can make
-/// the bot spam (and get it kicked for spam); a request inside the cooldown
-/// gets one short "cooldown Ns" instead, once. Wall-clock time.
+/// the bot spam (and get it kicked for spam); a command inside the cooldown
+/// still works, it just gets no answer. Wall-clock time.
 #[derive(Default)]
 pub struct Replies {
     last: HashMap<Uuid, Instant>,
-    /// When a player last got the cooldown notice.
-    noticed: HashMap<Uuid, Instant>,
     cooldown: Duration,
-}
-
-/// What a command gets back.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Reply {
-    /// The answer.
-    Full,
-    /// Inside the cooldown, the first time: the seconds left.
-    Cooldown(u64),
-    /// Inside the cooldown, told already: nothing.
-    Quiet,
-}
-
-impl Reply {
-    /// The whisper to send for `answer`, if any.
-    /// `cooldown` is the template for the short notice (`{seconds}`).
-    pub fn text(&self, answer: &str, cooldown: &str) -> Option<String> {
-        match self {
-            Reply::Full => Some(answer.to_owned()),
-            Reply::Cooldown(s) => Some(crate::messages::fill(cooldown, &[("seconds", s)])),
-            Reply::Quiet => None,
-        }
-    }
 }
 
 impl Replies {
     pub fn new(cooldown: Duration) -> Self {
         Self {
             last: HashMap::new(),
-            noticed: HashMap::new(),
             cooldown,
         }
     }
 
-    pub fn reply(&mut self, player: Uuid, now: Instant) -> Reply {
+    /// Whether `player` gets an answer now.
+    pub fn reply(&mut self, player: Uuid, now: Instant) -> bool {
         if self.last.len() >= PRUNE_AT {
             let cooldown = self.cooldown;
             self.last.retain(|_, t| now < *t + cooldown);
-            let last = &self.last;
-            self.noticed.retain(|p, _| last.contains_key(p));
         }
-        let Some(&last) = self.last.get(&player) else {
-            self.last.insert(player, now);
-            return Reply::Full;
-        };
-        let ready_at = last + self.cooldown;
-        if now >= ready_at {
-            self.last.insert(player, now);
-            return Reply::Full;
+        if self.last.get(&player).is_some_and(|&last| now < last + self.cooldown) {
+            return false;
         }
-        if self.noticed.get(&player).is_some_and(|&n| n >= last) {
-            return Reply::Quiet;
-        }
-        self.noticed.insert(player, now);
-        Reply::Cooldown(secs_left(ready_at - now))
+        self.last.insert(player, now);
+        true
     }
 }
 
@@ -554,7 +496,7 @@ mod tests {
     fn expired_holds_leave_the_queue() {
         let t0 = Instant::now();
         let w = Duration::from_secs(120);
-        let mut q = Queue::new(8, Duration::ZERO);
+        let mut q = Queue::new(8);
         let held = |n, standby| Job {
             hold: Some(Hold::new(t0, w, standby)),
             ..job(n)
@@ -584,7 +526,7 @@ mod tests {
     #[test]
     fn queue_finds_and_removes_one_player() {
         let t0 = Instant::now();
-        let mut q = Queue::new(8, Duration::ZERO);
+        let mut q = Queue::new(8);
         q.push(job(1), t0).unwrap();
         q.push(job(2), t0).unwrap();
         q.push(job(3), t0).unwrap();
@@ -653,7 +595,7 @@ mod tests {
     #[test]
     fn queue_is_fifo_and_capped() {
         let t0 = Instant::now();
-        let mut q = Queue::new(2, Duration::ZERO);
+        let mut q = Queue::new(2);
         assert_eq!(q.push(job(1), t0), Ok(1));
         assert_eq!(q.push(job(1), t0), Err(Deny::AlreadyQueued));
         assert_eq!(q.push(job(2), t0), Ok(2));
@@ -668,66 +610,45 @@ mod tests {
         Duration::from_secs_f64(s)
     }
 
-    /// The cooldown is wall-clock time: it runs on while the bot is offline
-    /// (no ticks), so a player isn't held for longer than it says.
+    /// No cooldown between pulls: the next request is queued at once.
     #[test]
-    fn cooldown_in_wall_clock_time() {
+    fn no_pull_cooldown() {
         let t0 = Instant::now();
-        let mut q = Queue::new(8, secs(10.));
+        let mut q = Queue::new(8);
         q.push(job(1), t0).unwrap();
+        assert_eq!(q.push(job(1), t0), Err(Deny::AlreadyQueued));
         q.pop();
-        assert_eq!(q.push(job(1), t0 + secs(2.5)), Err(Deny::Cooldown(8)));
-        assert_eq!(q.push(job(1), t0 + secs(10.)), Ok(1));
+        assert_eq!(q.push(job(1), t0), Ok(1));
     }
 
-    /// One reply per cooldown per player, and inside the cooldown one short
-    /// "cooldown Ns" (then nothing until the cooldown is over, so it can't
-    /// be used to make the bot spam).
+    /// One reply per cooldown per player, then nothing until it's over (so
+    /// it can't be used to make the bot spam).
     #[test]
-    fn one_reply_per_cooldown_then_one_cooldown_notice() {
+    fn one_reply_per_cooldown() {
         let t0 = Instant::now();
         let mut r = Replies::new(secs(10.));
         let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        assert_eq!(r.reply(a, t0), Reply::Full);
-        assert_eq!(r.reply(a, t0 + secs(0.05)), Reply::Cooldown(10));
-        assert_eq!(r.reply(a, t0 + secs(1.)), Reply::Quiet);
-        assert_eq!(r.reply(a, t0 + secs(9.9)), Reply::Quiet);
-        assert_eq!(r.reply(b, t0 + secs(1.)), Reply::Full);
-        assert_eq!(r.reply(a, t0 + secs(10.)), Reply::Full);
-        assert_eq!(r.reply(a, t0 + secs(13.2)), Reply::Cooldown(7));
-        assert_eq!(r.reply(a, t0 + secs(14.)), Reply::Quiet);
-        assert_eq!(
-            Reply::Cooldown(7).text("on my way", "cooldown {seconds}s"),
-            Some("cooldown 7s".to_owned())
-        );
-        assert_eq!(
-            Reply::Full.text("on my way", "cooldown {seconds}s"),
-            Some("on my way".to_owned())
-        );
-        assert_eq!(Reply::Quiet.text("on my way", "cooldown {seconds}s"), None);
+        assert!(r.reply(a, t0));
+        assert!(!r.reply(a, t0 + secs(0.05)));
+        assert!(!r.reply(a, t0 + secs(9.9)));
+        assert!(r.reply(b, t0 + secs(1.)));
+        assert!(r.reply(a, t0 + secs(10.)));
+        assert!(!r.reply(a, t0 + secs(13.2)));
     }
 
-    /// Per-player tables drop players whose cooldown is over, so they
-    /// don't grow with every player the bot ever answered.
+    /// The reply table drops players whose cooldown is over, so it doesn't
+    /// grow with every player the bot ever answered.
     #[test]
-    fn cooldown_tables_are_pruned() {
+    fn reply_table_is_pruned() {
         let t0 = Instant::now();
-        let mut q = Queue::new(1, secs(10.));
         let mut r = Replies::new(secs(10.));
         for n in 0..PRUNE_AT as u128 {
-            q.push(job(n), t0).unwrap();
-            q.pop();
-            r.reply(Uuid::from_u128(n), t0);
             r.reply(Uuid::from_u128(n), t0);
         }
         let later = t0 + secs(11.);
-        q.push(job(9999), later).unwrap();
-        r.reply(Uuid::from_u128(9999), later);
-        assert_eq!(q.last_request.len(), 1);
-        assert_eq!((r.last.len(), r.noticed.len()), (1, 0));
-        // inside the cooldown nothing is dropped
-        assert_eq!(q.push(job(9999), later), Err(Deny::AlreadyQueued));
-        assert_eq!(r.reply(Uuid::from_u128(9999), later), Reply::Cooldown(10));
+        assert!(r.reply(Uuid::from_u128(9999), later));
+        assert_eq!(r.last.len(), 1);
+        assert!(!r.reply(Uuid::from_u128(9999), later));
     }
 
     #[test]
@@ -746,7 +667,7 @@ mod tests {
             removed_at: None,
         });
         let t0 = Instant::now();
-        let mut q = Queue::new(1, Duration::from_secs(10));
+        let mut q = Queue::new(1);
         let from = BlockPos::new(0, 64, 0);
         let other_req = (other, "other".to_owned());
         let me_req = (me, "me".to_owned());
@@ -761,8 +682,9 @@ mod tests {
         let again = request_pull(&registry, &mut q, me_req.clone(), None, from, t0, None);
         assert_eq!(again.unwrap_err().status(), 409);
         q.pop();
-        let cooling = request_pull(&registry, &mut q, me_req, None, from, t0 + secs(1.), None);
-        assert_eq!(cooling.unwrap_err().status(), 429);
+        let at_once = request_pull(&registry, &mut q, me_req, None, from, t0 + secs(1.), None);
+        assert_eq!(at_once, Ok(1), "no cooldown between pulls");
+        q.pop();
         assert_eq!(Refusal::Denied(Deny::QueueFull).status(), 503);
         assert_eq!(Refusal::NotOnline.status(), 409);
         // a label from someone with no chambers: none here; from an owner

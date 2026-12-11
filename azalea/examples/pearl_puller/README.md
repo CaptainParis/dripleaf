@@ -30,8 +30,9 @@ nickname plugins can make anyone look like anyone there; see
   `name base` and then `load base` pulls that one.
 - `forget [label]` drops your nearest chamber (with that label).
 
-It answers at most once per `cooldown_s` per player; a request inside the
-cooldown gets one short `cooldown Ns` and then nothing until it's over. It
+There's no cooldown between pulls: a request is queued at once. The bot
+answers at most once per `cooldown_s` per player (so nobody can make it
+spam); a command inside that still works, it just gets no answer. It
 doesn't reply at all to players who aren't in the tab list or on the
 whitelist.
 
@@ -167,8 +168,8 @@ A JSON file, every field optional:
   gets no answer at all, not even `pearl saved` (the log says so: `... but
   they aren't on the whitelist`, `ignored a command from ...`). This list is
   only for using the bot; it doesn't control who joins anything.
-- `cooldown_s`: per-player time between requests (wall-clock: it runs on
-  while the bot is offline). At most 86400, like `anti_afk.every_s` and
+- `cooldown_s`: per-player time between answers (wall-clock: it runs on
+  while the bot is offline). Pulls themselves have no cooldown. At most 86400, like `anti_afk.every_s` and
   `supplies.restock_every_s`.
 - `queue_cap` (1 to 256, default 8): jobs waiting at once.
 - `reach` (over 0, at most 6, default 4.5, vanilla's block reach): how
@@ -250,11 +251,12 @@ A JSON file, every field optional:
   | `unknown_chamber` | you have no pearl by that name (`forget`) | |
   | `not_online` | you must be online | |
   | `busy` | busy | |
-  | `pull_cooldown` | wait {seconds}s | `{seconds}` |
+  | `pull_cooldown` | (unused: pulls have no cooldown) | |
   | `already_queued` | already queued | |
   | `queue_full` | queue full, try later | |
-  | `reply_cooldown` | cooldown {seconds}s | `{seconds}` |
+  | `reply_cooldown` | (unused: no answer inside `cooldown_s`) | |
   | `pulled` | pulled | |
+  | `pulled_public` | (empty: off) said in public chat after a pull worked, e.g. `Member of divinity has been pulled!` | `{player}` |
   | `failed` | failed: {reason} | `{reason}` |
 
   `{left}` is one of the three `pearls_*` lines. `{reason}` comes from
@@ -272,7 +274,7 @@ Off by default. With `api.enabled` the bot listens on `api.bind` (localhost
 by default) and refuses to start without users or with an empty password.
 Log in with HTTP Basic auth: your UUID (or your name while you're in the tab
 list) and the password from `api.users`. The whitelist still applies. The
-API is just another way to queue a pull: same ownership checks, cooldown,
+API is just another way to queue a pull: same ownership checks,
 queue and safety rules as a whisper.
 
 ```sh
@@ -349,7 +351,7 @@ The API may run with only an admin and no `users`. A player named `admin`
 logs in with their UUID.
 
 Errors: 401 bad or missing login, 403 not whitelisted, 404 no such chamber,
-409 already queued or running or not online, 429 cooldown or too many failed
+409 already queued or running or not online, 429 a hold extended too soon or too many failed
 logins (5 less than 30 s apart lock that IP out for 30 s; a good login
 doesn't reset the count), 503 queue full, too many armed pulls, or busy
 (someone is attached, or the bot is offline), 504 the job

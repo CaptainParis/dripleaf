@@ -170,6 +170,9 @@ impl ChatConfig {
         if self.prefix.chars().any(char::is_whitespace) {
             return Err("chat.prefix can't contain spaces".to_owned());
         }
+        if self.messages.pulled_public.trim_start().starts_with('/') {
+            return Err("chat.messages.pulled_public is said in public chat: it can't be a command".to_owned());
+        }
         if !self.public_format.contains("{message}") {
             return Err("chat.public_format must contain {message}".to_owned());
         }
@@ -218,6 +221,19 @@ impl ChatConfig {
         let ok = (1..=16).contains(&name.len())
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         (ok && !after.is_empty()).then_some(name)
+    }
+
+    /// A public line of just `text` (no `public_format`), with the
+    /// anti-spam tag if it's on, cut to fit one chat message.
+    pub fn announce(&self, text: &str) -> String {
+        let tag = if self.anti_spam.enabled {
+            self.tag()
+        } else {
+            String::new()
+        };
+        let room = MAX_CHAT.saturating_sub(tag.chars().count());
+        let body: String = text.chars().take(room).collect();
+        format!("{body}{tag}")
     }
 
     fn tag(&self) -> String {
@@ -286,6 +302,14 @@ mod tests {
         let mut c = ChatConfig::default();
         c.public_format = "{player}".into();
         assert!(c.check().is_err());
+        let mut c = ChatConfig::default();
+        c.messages.pulled_public = " /kill".into();
+        assert!(c.check().is_err(), "a public line can't be a command");
+        c.messages.pulled_public = "Member of divinity has been pulled!".into();
+        assert!(c.check().is_ok());
+        assert_eq!(c.announce("Member of divinity has been pulled!"), "Member of divinity has been pulled!");
+        c.anti_spam.enabled = true;
+        assert_eq!(c.announce(&"x".repeat(300)).chars().count(), MAX_CHAT);
         let mut c = ChatConfig::default();
         c.whisper_format = "msg {player} {message}".into();
         assert!(c.check().is_err(), "not a command");

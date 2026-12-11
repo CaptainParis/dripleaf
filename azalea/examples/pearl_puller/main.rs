@@ -379,7 +379,7 @@ async fn main() -> AppExit {
             eprintln!("can't read {}: {e}", cfg.chambers_file.display());
             std::process::exit(1);
         }),
-        queue: Queue::new(cfg.queue_cap, Duration::from_secs(cfg.cooldown_s)),
+        queue: Queue::new(cfg.queue_cap),
         replies: Replies::new(Duration::from_secs(cfg.cooldown_s)),
         chat: cfg.chat.clone(),
         ..Default::default()
@@ -550,6 +550,15 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
     }
     match packet {
         ClientboundGamePacket::AddEntity(p) if p.entity_type == EntityKind::EnderPearl => {
+            if let Some(c) = inner.registry.pearl_back(p.uuid) {
+                let (owner, trapdoor) = (c.owner, c.trapdoor);
+                println!("the pearl of {owner} at {trapdoor} is back (it wasn't used): chamber kept");
+                state.hooks.send(Hook::ChamberAdded {
+                    owner,
+                    owner_name: pull::name_of(bot, owner),
+                    trapdoor,
+                });
+            }
             let known = inner
                 .registry
                 .chambers
@@ -1129,19 +1138,15 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
             }
         }
     };
-    // one answer per cooldown; inside it one short "cooldown Ns", then
-    // nothing
-    if let Some(text) = inner
-        .replies
-        .reply(uuid, now)
-        .text(&answer, &m.reply_cooldown)
-    {
+    // one answer per cooldown, then nothing until it's over (the command
+    // itself still works)
+    if inner.replies.reply(uuid, now) {
         tell(
             bot,
             &mut inner,
             attach_active(bot, state),
             &name,
-            &text,
+            &answer,
             public_reply,
         );
     }
@@ -1636,6 +1641,14 @@ fn finish(
     {
         notify(bot, inner, attached, &name, &text);
     }
+    let public = &state.cfg.chat.messages.pulled_public;
+    if outcome == Outcome::Pulled && !public.is_empty() {
+        let text = messages::fill(public, &[("player", &job.player)]);
+        let line = inner.chat.announce(&text);
+        if let Some(msg) = inner.outbox.send(attached, line) {
+            bot.chat(msg);
+        }
+    }
     let dimension = bot.world_name().ok().map(|w| w.to_string());
     record_outcome(
         &mut inner.registry,
@@ -2056,7 +2069,7 @@ mod tests {
     #[test]
     fn no_job_starts_while_attached_and_the_queue_keeps_them() {
         let mut inner = Inner {
-            queue: Queue::new(8, Duration::ZERO),
+            queue: Queue::new(8),
             ..Default::default()
         };
         inner.queue.push(job(1), std::time::Instant::now()).unwrap();
