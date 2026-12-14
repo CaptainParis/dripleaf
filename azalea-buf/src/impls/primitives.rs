@@ -1,4 +1,4 @@
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Cursor, Write};
 
 use byteorder::{BE, ReadBytesExt, WriteBytesExt};
 use tracing::warn;
@@ -15,6 +15,8 @@ impl AzBuf for () {
 }
 
 impl AzBuf for i32 {
+    const MIN_ENCODED_SIZE: usize = 4;
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         Ok(buf.read_i32::<BE>()?)
     }
@@ -27,31 +29,30 @@ impl AzBufVar for i32 {
     /// Read a single varint from the reader and return the value
     fn azalea_read_var(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         // fast varint impl based on https://github.com/luojia65/mc-varint/blob/master/src/lib.rs#L67
-        let mut buffer = [0];
         let mut ans = 0;
         for i in 0..5 {
-            buf.read_exact(&mut buffer)?;
-            ans |= ((buffer[0] & 0b0111_1111) as i32) << (7 * i);
-            if buffer[0] & 0b1000_0000 == 0 {
-                break;
+            let byte = buf.read_u8()?;
+            ans |= ((byte & 0b0111_1111) as i32) << (7 * i);
+            if byte & 0b1000_0000 == 0 {
+                return Ok(ans);
             }
         }
-        Ok(ans)
+        // VarInt.read: "VarInt too big"
+        Err(BufReadError::InvalidVarInt)
     }
 
     fn azalea_write_var(&self, buf: &mut impl Write) -> io::Result<()> {
-        let mut buffer = [0];
         let mut value = *self;
         if value == 0 {
-            buf.write_all(&buffer)?;
+            buf.write_all(&[0])?;
         }
         while value != 0 {
-            buffer[0] = (value & 0b0111_1111) as u8;
+            let mut byte = (value & 0b0111_1111) as u8;
             value = (value >> 7) & (i32::MAX >> 6);
             if value != 0 {
-                buffer[0] |= 0b1000_0000;
+                byte |= 0b1000_0000;
             }
-            buf.write_all(&buffer)?;
+            buf.write_all(&[byte])?;
         }
         Ok(())
     }
@@ -59,32 +60,30 @@ impl AzBufVar for i32 {
 
 impl AzBufVar for i64 {
     fn azalea_read_var(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
-        let mut buffer = [0];
         let mut ans = 0;
         for i in 0..10 {
-            buf.read_exact(&mut buffer)
-                .map_err(|_| BufReadError::InvalidVarLong)?;
-            ans |= ((buffer[0] & 0b0111_1111) as i64) << (7 * i);
-            if buffer[0] & 0b1000_0000 == 0 {
-                break;
+            let byte = buf.read_u8().map_err(|_| BufReadError::InvalidVarLong)?;
+            ans |= ((byte & 0b0111_1111) as i64) << (7 * i);
+            if byte & 0b1000_0000 == 0 {
+                return Ok(ans);
             }
         }
-        Ok(ans)
+        // VarLong.read: "VarLong too big"
+        Err(BufReadError::InvalidVarLong)
     }
 
     fn azalea_write_var(&self, buf: &mut impl Write) -> io::Result<()> {
-        let mut buffer = [0];
         let mut value = *self;
         if value == 0 {
-            buf.write_all(&buffer).unwrap();
+            buf.write_all(&[0])?;
         }
         while value != 0 {
-            buffer[0] = (value & 0b0111_1111) as u8;
+            let mut byte = (value & 0b0111_1111) as u8;
             value = (value >> 7) & (i64::MAX >> 6);
             if value != 0 {
-                buffer[0] |= 0b1000_0000;
+                byte |= 0b1000_0000;
             }
-            buf.write_all(&buffer)?;
+            buf.write_all(&[byte])?;
         }
         Ok(())
     }
@@ -100,6 +99,8 @@ impl AzBufVar for u64 {
 }
 
 impl AzBuf for u32 {
+    const MIN_ENCODED_SIZE: usize = 4;
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         Ok(i32::azalea_read(buf)? as u32)
     }
@@ -118,6 +119,8 @@ impl AzBufVar for u32 {
 }
 
 impl AzBuf for u16 {
+    const MIN_ENCODED_SIZE: usize = 2;
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         i16::azalea_read(buf).map(|i| i as u16)
     }
@@ -127,6 +130,8 @@ impl AzBuf for u16 {
 }
 
 impl AzBuf for i16 {
+    const MIN_ENCODED_SIZE: usize = 2;
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         Ok(buf.read_i16::<BE>()?)
     }
@@ -145,6 +150,8 @@ impl AzBufVar for u16 {
 }
 
 impl AzBuf for i64 {
+    const MIN_ENCODED_SIZE: usize = 8;
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         Ok(buf.read_i64::<BE>()?)
     }
@@ -154,6 +161,8 @@ impl AzBuf for i64 {
 }
 
 impl AzBuf for u64 {
+    const MIN_ENCODED_SIZE: usize = 8;
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         i64::azalea_read(buf).map(|i| i as u64)
     }
@@ -163,6 +172,8 @@ impl AzBuf for u64 {
 }
 
 impl AzBuf for bool {
+    const MIN_ENCODED_SIZE: usize = 1;
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let byte = u8::azalea_read(buf)?;
         if byte > 1 {
@@ -177,6 +188,8 @@ impl AzBuf for bool {
 }
 
 impl AzBuf for u8 {
+    const MIN_ENCODED_SIZE: usize = 1;
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         Ok(buf.read_u8()?)
     }
@@ -186,6 +199,8 @@ impl AzBuf for u8 {
 }
 
 impl AzBuf for i8 {
+    const MIN_ENCODED_SIZE: usize = 1;
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         u8::azalea_read(buf).map(|i| i as i8)
     }
@@ -195,6 +210,8 @@ impl AzBuf for i8 {
 }
 
 impl AzBuf for f32 {
+    const MIN_ENCODED_SIZE: usize = 4;
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         Ok(buf.read_f32::<BE>()?)
     }
@@ -204,6 +221,8 @@ impl AzBuf for f32 {
 }
 
 impl AzBuf for f64 {
+    const MIN_ENCODED_SIZE: usize = 8;
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         Ok(buf.read_f64::<BE>()?)
     }

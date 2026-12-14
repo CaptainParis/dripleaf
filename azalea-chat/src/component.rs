@@ -25,6 +25,7 @@ pub enum FormattedText {
 }
 
 pub static DEFAULT_STYLE: LazyLock<Style> = LazyLock::new(|| Style {
+    // network-safe: a constant, and white always has a color
     color: Some(ChatFormatting::White.try_into().unwrap()),
     ..Style::default()
 });
@@ -125,6 +126,8 @@ impl FormattedText {
         S: FnMut(&str) -> String,
         C: FnMut(&Style) -> String,
     {
+        // One render budget covers the whole text.
+        let _render = crate::translatable_component::Render::enter();
         let mut output = String::new();
 
         let mut running_style = Style::default();
@@ -152,7 +155,7 @@ impl FormattedText {
         S: FnMut(&str) -> String,
     {
         let component_style = &self.get_base().style;
-        let new_style = parent_style.merged_with(component_style);
+        let new_style = parent_style.merged_for_render(component_style);
 
         let mut append_text = |text: &str| {
             if !text.is_empty() {
@@ -375,7 +378,9 @@ impl<'de> Deserialize<'de> for FormattedText {
                     FormattedText::parse_separator(&json).map_err(de::Error::custom)?;
 
                 let _interpret = match json.get("interpret") {
-                    Some(v) => v.as_bool().ok_or(Some(false)).unwrap(),
+                    // A value that isn't a bool counts as false. Unwrapping it
+                    // would let a server's JSON component cause a panic.
+                    Some(v) => v.as_bool().unwrap_or(false),
                     None => false,
                 };
                 if let Some(_block) = json.get("block") {}
@@ -408,19 +413,17 @@ impl<'de> Deserialize<'de> for FormattedText {
                 format!("Don't know how to turn {json} into a FormattedText").as_str(),
             ));
         }
-        let json_array = json.as_array().unwrap();
-        if json_array.is_empty() {
-            return Ok(FormattedText::default());
-        }
+        let Some(json_array) = json.as_array() else {
+            return Err(de::Error::custom("Expected an array"));
+        };
         // the first item in the array is the one that we're gonna return, the
         // others are siblings
-        let mut component =
-            FormattedText::deserialize(&json_array[0]).map_err(de::Error::custom)?;
-        for i in 1..json_array.len() {
-            component.append(
-                FormattedText::deserialize(json_array.get(i).unwrap())
-                    .map_err(de::Error::custom)?,
-            );
+        let Some((first, rest)) = json_array.split_first() else {
+            return Ok(FormattedText::default());
+        };
+        let mut component = FormattedText::deserialize(first).map_err(de::Error::custom)?;
+        for item in rest {
+            component.append(FormattedText::deserialize(item).map_err(de::Error::custom)?);
         }
         Ok(component)
     }
@@ -429,10 +432,116 @@ impl<'de> Deserialize<'de> for FormattedText {
 #[cfg(feature = "simdnbt")]
 impl simdnbt::Serialize for FormattedText {
     fn to_compound(self) -> simdnbt::owned::NbtCompound {
-        match self {
-            FormattedText::Text(c) => c.to_compound(),
-            FormattedText::Translatable(c) => c.to_compound(),
+        component_compound(&self)
+    }
+}
+
+/// The full (uncollapsed) compound form of a component, as vanilla 1.21.4
+/// `ComponentSerialization.CODEC` writes it. The contents fields come first,
+/// then `extra` (omitted when empty), then the style fields.
+#[cfg(feature = "simdnbt")]
+pub(crate) fn component_compound(component: &FormattedText) -> simdnbt::owned::NbtCompound {
+    use simdnbt::Serialize;
+
+    let mut compound = simdnbt::owned::NbtCompound::new();
+    match component {
+        FormattedText::Text(c) => {
+            compound.insert("text", c.text.clone());
         }
+        FormattedText::Translatable(c) => {
+            compound.insert("translate", c.key.clone());
+            if let Some(fallback) = &c.fallback {
+                compound.insert("fallback", fallback.clone());
+            }
+            // TranslatableContents.adjustArgs: no args means no `with` field
+            if !c.args.is_empty() {
+                use simdnbt::ToNbtTag;
+                compound.insert(
+                    "with",
+                    collect_nbt_list(c.args.iter().cloned().map(|a| a.to_nbt_tag()).collect()),
+                );
+            }
+        }
+    }
+    let base = component.get_base();
+    if !base.siblings.is_empty() {
+        compound.insert(
+            "extra",
+            collect_nbt_list(
+                base.siblings
+                    .iter()
+                    .map(FormattedText::to_vanilla_nbt_tag)
+                    .collect(),
+            ),
+        );
+    }
+    compound.extend((*base.style).clone().to_compound());
+    compound
+}
+
+/// Builds a list tag the way vanilla 1.21.4 `NbtOps.createList` does: bytes,
+/// ints and longs become arrays, other homogeneous lists stay typed lists, and
+/// a list that starts with a compound or mixes types wraps every element that
+/// is not a plain compound in `{"": element}`.
+#[cfg(feature = "simdnbt")]
+pub(crate) fn collect_nbt_list(tags: Vec<simdnbt::owned::NbtTag>) -> simdnbt::owned::NbtTag {
+    use simdnbt::owned::{NbtCompound, NbtList, NbtTag};
+
+    fn wrap_if_needed(tag: NbtTag) -> NbtCompound {
+        match tag {
+            NbtTag::Compound(c) if !(c.len() == 1 && c.get("").is_some()) => c,
+            other => {
+                let mut c = NbtCompound::new();
+                c.insert("", other);
+                c
+            }
+        }
+    }
+    let Some(first) = tags.first() else {
+        return NbtTag::List(NbtList::Empty);
+    };
+    let first_id = first.id();
+    let homogeneous = tags.iter().all(|t| t.id() == first_id);
+    if matches!(first, NbtTag::Compound(_)) || !homogeneous {
+        return NbtTag::List(NbtList::Compound(
+            tags.into_iter().map(wrap_if_needed).collect(),
+        ));
+    }
+    // `homogeneous` above checked that every tag has the type of `first`, so
+    // the expects hold.
+    match first {
+        NbtTag::Byte(_) => NbtTag::ByteArray(
+            tags.into_iter()
+                .map(|t| t.into_byte().expect("homogeneous") as u8) // network-safe: homogeneous
+                .collect(),
+        ),
+        NbtTag::Int(_) => NbtTag::IntArray(
+            tags.into_iter()
+                .map(|t| t.into_int().expect("homogeneous")) // network-safe: homogeneous
+                .collect(),
+        ),
+        NbtTag::Long(_) => NbtTag::LongArray(
+            tags.into_iter()
+                .map(|t| t.into_long().expect("homogeneous")) // network-safe: homogeneous
+                .collect(),
+        ),
+        _ => NbtTag::List(NbtList::from(tags)),
+    }
+}
+
+#[cfg(feature = "simdnbt")]
+impl FormattedText {
+    /// The tag vanilla 1.21.4 writes for this component. Literal text with no
+    /// style and no siblings is a plain string
+    /// (`Component.tryCollapseToString`). Anything else is the full compound.
+    pub fn to_vanilla_nbt_tag(&self) -> simdnbt::owned::NbtTag {
+        if let FormattedText::Text(c) = self
+            && c.base.siblings.is_empty()
+            && c.base.style.is_unstyled()
+        {
+            return simdnbt::owned::NbtTag::String(c.text.as_str().into());
+        }
+        simdnbt::owned::NbtTag::Compound(component_compound(self))
     }
 }
 
@@ -494,80 +603,112 @@ impl FormattedText {
             component = FormattedText::Text(TextComponent::new(text));
         } else if let Some(translate) = compound.get("translate") {
             let translate = translate.string()?.into();
+            // TranslatableContents.CODEC reads this with
+            // lenientOptionalFieldOf("fallback").
+            let fallback = compound.string("fallback").map(|s| s.to_string());
             if let Some(with) = compound.get("with") {
                 let mut with_array = Vec::new();
-                let with_list = with.list()?;
-                if with_list.empty() {
-                } else if let Some(with) = with_list.strings() {
-                    for item in with {
-                        with_array.push(PrimitiveOrComponent::String(item.to_string()));
-                    }
-                } else if let Some(with) = with_list.ints() {
-                    for item in with {
-                        with_array.push(PrimitiveOrComponent::Integer(item));
-                    }
-                } else if let Some(with) = with_list.longs() {
-                    for item in with {
-                        with_array.push(PrimitiveOrComponent::Long(item));
-                    }
-                } else if let Some(with) = with_list.compounds() {
-                    for item in with {
-                        // if it's a string component with no styling and no
-                        // siblings, just add a string to with_array. otherwise,
-                        // add the component to the array
-                        if let Some(primitive) = item.get("") {
-                            // minecraft does this sometimes, for example
-                            // for the /give system messages
-                            if let Some(b) = primitive.byte() {
-                                // interpreted as boolean
-                                with_array.push(PrimitiveOrComponent::Boolean(b != 0));
-                            } else if let Some(s) = primitive.short() {
-                                with_array.push(PrimitiveOrComponent::Short(s));
-                            } else if let Some(i) = primitive.int() {
-                                with_array.push(PrimitiveOrComponent::Integer(i));
-                            } else if let Some(l) = primitive.long() {
-                                with_array.push(PrimitiveOrComponent::Long(l));
-                            } else if let Some(f) = primitive.float() {
-                                with_array.push(PrimitiveOrComponent::Float(f));
-                            } else if let Some(d) = primitive.double() {
-                                with_array.push(PrimitiveOrComponent::Double(d));
-                            } else if let Some(s) = primitive.string() {
-                                with_array.push(PrimitiveOrComponent::String(s.to_string()));
+                // NbtOps writes lists of ints, bytes and longs as array tags
+                if let Some(ints) = with.int_array() {
+                    with_array.extend(ints.into_iter().map(PrimitiveOrComponent::Integer));
+                } else if let Some(bytes) = with.byte_array() {
+                    with_array.extend(bytes.iter().map(|&b| PrimitiveOrComponent::Boolean(b != 0)));
+                } else if let Some(longs) = with.long_array() {
+                    with_array.extend(longs.into_iter().map(PrimitiveOrComponent::Long));
+                } else {
+                    let with_list = with.list()?;
+                    if with_list.empty() {
+                    } else if let Some(with) = with_list.strings() {
+                        for item in with {
+                            with_array.push(PrimitiveOrComponent::String(item.to_string()));
+                        }
+                    } else if let Some(with) = with_list.ints() {
+                        for item in with {
+                            with_array.push(PrimitiveOrComponent::Integer(item));
+                        }
+                    } else if let Some(with) = with_list.longs() {
+                        for item in with {
+                            with_array.push(PrimitiveOrComponent::Long(item));
+                        }
+                    // ARG_CODEC reads every primitive. NbtOps writes a
+                    // homogeneous list of shorts, floats or doubles as a
+                    // typed list. Bytes become an array, handled above.
+                    } else if let Some(with) = with_list.shorts() {
+                        with_array.extend(with.into_iter().map(PrimitiveOrComponent::Short));
+                    } else if let Some(with) = with_list.floats() {
+                        with_array.extend(with.into_iter().map(PrimitiveOrComponent::Float));
+                    } else if let Some(with) = with_list.doubles() {
+                        with_array.extend(with.into_iter().map(PrimitiveOrComponent::Double));
+                    } else if let Some(with) = with_list.bytes() {
+                        with_array
+                            .extend(with.iter().map(|&b| PrimitiveOrComponent::Boolean(b != 0)));
+                    } else if let Some(with) = with_list.compounds() {
+                        for item in with {
+                            // if it's a string component with no styling and no
+                            // siblings, just add a string to with_array.
+                            // otherwise, add the component to the array
+                            if let Some(primitive) = item.get("") {
+                                // minecraft does this sometimes, for example
+                                // for the /give system messages
+                                if let Some(b) = primitive.byte() {
+                                    // interpreted as boolean
+                                    with_array.push(PrimitiveOrComponent::Boolean(b != 0));
+                                } else if let Some(s) = primitive.short() {
+                                    with_array.push(PrimitiveOrComponent::Short(s));
+                                } else if let Some(i) = primitive.int() {
+                                    with_array.push(PrimitiveOrComponent::Integer(i));
+                                } else if let Some(l) = primitive.long() {
+                                    with_array.push(PrimitiveOrComponent::Long(l));
+                                } else if let Some(f) = primitive.float() {
+                                    with_array.push(PrimitiveOrComponent::Float(f));
+                                } else if let Some(d) = primitive.double() {
+                                    with_array.push(PrimitiveOrComponent::Double(d));
+                                } else if let Some(s) = primitive.string() {
+                                    with_array.push(PrimitiveOrComponent::String(s.to_string()));
+                                } else {
+                                    warn!(
+                                        "couldn't parse {item:?} as FormattedText because it has a disallowed primitive"
+                                    );
+                                    with_array.push(PrimitiveOrComponent::String("?".to_owned()));
+                                }
+                            } else if let Some(c) = FormattedText::from_nbt_compound(item) {
+                                // Parse each item once. Parsing it again here
+                                // would make a translate/with chain of depth d
+                                // cost 2^d parses.
+                                match c {
+                                    FormattedText::Text(text_component)
+                                        if text_component.base.siblings.is_empty()
+                                            && text_component.base.style.is_unstyled() =>
+                                    {
+                                        with_array.push(PrimitiveOrComponent::String(
+                                            text_component.text,
+                                        ));
+                                    }
+                                    c => with_array.push(PrimitiveOrComponent::FormattedText(c)),
+                                }
                             } else {
-                                warn!(
-                                    "couldn't parse {item:?} as FormattedText because it has a disallowed primitive"
-                                );
+                                warn!("couldn't parse {item:?} as FormattedText");
                                 with_array.push(PrimitiveOrComponent::String("?".to_owned()));
                             }
-                        } else if let Some(c) = FormattedText::from_nbt_compound(item) {
-                            if let FormattedText::Text(text_component) = c
-                                && text_component.base.siblings.is_empty()
-                                && text_component.base.style.is_empty()
-                            {
-                                with_array.push(PrimitiveOrComponent::String(text_component.text));
-                                continue;
-                            }
-                            with_array.push(PrimitiveOrComponent::FormattedText(
-                                FormattedText::from_nbt_compound(item)?,
-                            ));
-                        } else {
-                            warn!("couldn't parse {item:?} as FormattedText");
-                            with_array.push(PrimitiveOrComponent::String("?".to_owned()));
                         }
+                    } else {
+                        warn!(
+                            "couldn't parse {with:?} as FormattedText because it's not a list of compounds"
+                        );
+                        return None;
                     }
-                } else {
-                    warn!(
-                        "couldn't parse {with:?} as FormattedText because it's not a list of compounds"
-                    );
-                    return None;
                 }
-                component =
-                    FormattedText::Translatable(TranslatableComponent::new(translate, with_array));
+                component = FormattedText::Translatable(TranslatableComponent::with_fallback(
+                    translate, fallback, with_array,
+                ));
             } else {
                 // if it doesn't have a "with", just have the with_array be
                 // empty
-                component =
-                    FormattedText::Translatable(TranslatableComponent::new(translate, Vec::new()));
+                component = FormattedText::Translatable(TranslatableComponent::with_fallback(
+                    translate,
+                    fallback,
+                    Vec::new(),
+                ));
             }
         } else if let Some(score) = compound.compound("score") {
             if score.get("name").is_none() || score.get("objective").is_none() {
@@ -626,7 +767,9 @@ impl FormattedText {
 
         let base_style = Style::from_compound(compound).ok()?;
         let new_style = &mut component.get_base_mut().style;
-        **new_style = new_style.merged_with(&base_style);
+        // Merge by value. Cloning the hover event at every level of a nested
+        // chain is quadratic.
+        **new_style = std::mem::take(&mut **new_style).merged_with_owned(base_style);
 
         Some(component)
     }
@@ -645,6 +788,7 @@ impl AzBuf for FormattedText {
         use simdnbt::FromNbtTag;
         use tracing::trace;
 
+        azalea_buf::nbt::check_network_nbt(buf)?;
         let nbt = simdnbt::borrow::read_optional_tag(buf)?;
         trace!(
             "Reading NBT for FormattedText: {:?}",
@@ -658,10 +802,9 @@ impl AzBuf for FormattedText {
         }
     }
     fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
-        use simdnbt::Serialize;
-
+        // Network NBT is the tag type id, then the unnamed payload.
         let mut out = Vec::new();
-        simdnbt::owned::BaseNbt::write_unnamed(&(self.clone().to_compound().into()), &mut out);
+        self.to_vanilla_nbt_tag().write(&mut out);
         buf.write_all(&out)
     }
 }
@@ -686,6 +829,8 @@ impl Display for FormattedText {
     /// If you want the text to be styled, consider using [`Self::to_ansi`] or
     /// [`Self::to_html`].
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // One render budget covers the whole text.
+        let _render = crate::translatable_component::Render::enter();
         match self {
             FormattedText::Text(c) => c.fmt(f),
             FormattedText::Translatable(c) => c.fmt(f),
@@ -705,6 +850,46 @@ mod tests {
 
     use super::*;
     use crate::style::TextColor;
+
+    // Found by fuzzing. NbtOps writes a homogeneous list of shorts, floats or
+    // doubles as a typed list, and such `with` lists used to not read back.
+    // A component with such an argument, or nested in one, lost it on a
+    // round trip. Vanilla's ARG_CODEC reads every primitive in the list.
+    #[cfg(feature = "azalea-buf")]
+    #[test]
+    fn primitive_translate_args_round_trip() {
+        use azalea_buf::AzBuf;
+        for args in [
+            vec![PrimitiveOrComponent::Float(0.)],
+            vec![
+                PrimitiveOrComponent::Short(256),
+                PrimitiveOrComponent::Short(-1),
+            ],
+            vec![PrimitiveOrComponent::Double(1.5)],
+            vec![PrimitiveOrComponent::Boolean(true)],
+            vec![PrimitiveOrComponent::Integer(3)],
+            vec![PrimitiveOrComponent::Long(7)],
+            vec![
+                PrimitiveOrComponent::String("a".to_owned()),
+                PrimitiveOrComponent::FormattedText(FormattedText::Translatable(
+                    TranslatableComponent::new(
+                        "chat.square_brackets".to_owned(),
+                        vec![PrimitiveOrComponent::Float(8.)],
+                    ),
+                )),
+            ],
+        ] {
+            let text = FormattedText::Translatable(TranslatableComponent::new(
+                "multiplayer.player.joined".to_owned(),
+                args,
+            ));
+            let mut bytes = Vec::new();
+            text.azalea_write(&mut bytes).unwrap();
+            let back = FormattedText::azalea_read(&mut std::io::Cursor::new(&bytes[..]))
+                .unwrap_or_else(|e| panic!("{text:?}: {e}"));
+            assert_eq!(back, text);
+        }
+    }
 
     #[test]
     fn deserialize_translation() {
@@ -777,6 +962,20 @@ mod tests {
     }
 
     #[test]
+    fn json_nbt_component_with_a_non_bool_interpret_is_an_error() {
+        // This used to unwrap an Err and panic.
+        let j = serde_json::json!({"nbt": "a", "interpret": 5});
+        assert!(FormattedText::deserialize(&j).is_err());
+        let j = serde_json::json!(["a", {"text": "b"}]);
+        assert_eq!(FormattedText::deserialize(&j).unwrap().to_string(), "ab");
+        let j = serde_json::json!([]);
+        assert_eq!(
+            FormattedText::deserialize(&j).unwrap(),
+            FormattedText::default()
+        );
+    }
+
+    #[test]
     fn test_translatable_with_color_inheritance() {
         let json = serde_json::json!({
             "translate": "advancements.story.smelt_iron.title",
@@ -786,5 +985,310 @@ mod tests {
         let component = FormattedText::deserialize(&json).unwrap();
         let ansi = component.to_ansi();
         assert!(ansi.contains("\u{1b}[38;2;85;255;85m"));
+    }
+
+    #[cfg(all(feature = "azalea-buf", feature = "simdnbt"))]
+    fn round_trip(c: &FormattedText) -> (Vec<u8>, FormattedText) {
+        let mut buf = Vec::new();
+        c.azalea_write(&mut buf).unwrap();
+        let back = FormattedText::azalea_read(&mut Cursor::new(&buf[..])).unwrap();
+        (buf, back)
+    }
+
+    #[cfg(all(feature = "azalea-buf", feature = "simdnbt"))]
+    #[test]
+    fn nbt_plain_text_is_a_string_tag() {
+        // Like Component.tryCollapseToString, literal text with no style and
+        // no siblings is written as a string.
+        let (buf, back) = round_trip(&FormattedText::from("plain text"));
+        assert_eq!(buf[0], 8, "string tag");
+        assert_eq!(back, FormattedText::from("plain text"));
+    }
+
+    #[cfg(all(feature = "azalea-buf", feature = "simdnbt"))]
+    #[test]
+    fn nbt_translate_arg_keeps_insertion_click_and_hover() {
+        use crate::{click_event::ClickEvent, hover_event::HoverEvent};
+
+        // what Paper 1.21.4 sends for "CorpusBot1 joined the game"
+        let mut name = TextComponent::new("CorpusBot1".to_owned());
+        name.base.style = Box::new(Style {
+            insertion: Some("CorpusBot1".to_owned()),
+            click_event: Some(ClickEvent::SuggestCommand {
+                command: "/tell CorpusBot1 ".to_owned(),
+            }),
+            hover_event: Some(HoverEvent::ShowEntity {
+                kind: "minecraft:player".to_owned(),
+                id: "76c4497e-481e-3492-89da-2c512999bba5".to_owned(),
+                name: Some(Box::new(FormattedText::from("CorpusBot1"))),
+            }),
+            ..Style::default()
+        });
+        let mut joined = TranslatableComponent::new(
+            "multiplayer.player.joined".to_owned(),
+            vec![PrimitiveOrComponent::FormattedText(FormattedText::Text(
+                name,
+            ))],
+        );
+        joined.base.style = Box::new(Style {
+            color: TextColor::parse("yellow"),
+            ..Style::default()
+        });
+        let joined = FormattedText::Translatable(joined);
+        let (buf, back) = round_trip(&joined);
+        assert_eq!(back, joined);
+        // the uuid is written as vanilla's int array
+        let ints: [u8; 4] = 0x76c4497e_u32.to_be_bytes();
+        assert!(buf.windows(4).any(|w| w == ints));
+    }
+
+    /// A `translate`/`with` chain as deep as network NBT allows. Each level is
+    /// a compound holding a `with` list, so 255 levels plus the leaf use 511
+    /// of the 512 levels.
+    #[cfg(all(feature = "azalea-buf", feature = "simdnbt"))]
+    pub(crate) fn deep_translate_chain(levels: usize) -> Vec<u8> {
+        // Network NBT is the compound tag id, then the unnamed payload.
+        let mut buf = vec![10u8];
+        let key = |buf: &mut Vec<u8>, ty: u8, name: &str| {
+            buf.push(ty);
+            buf.extend_from_slice(&(name.len() as u16).to_be_bytes());
+            buf.extend_from_slice(name.as_bytes());
+        };
+        let string = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u16).to_be_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        for _ in 0..levels {
+            key(&mut buf, 8, "translate");
+            string(&mut buf, "chat.type.text");
+            // styled, so the item isn't collapsed to a plain string
+            key(&mut buf, 1, "bold");
+            buf.push(1);
+            key(&mut buf, 9, "with");
+            buf.push(10);
+            buf.extend_from_slice(&1i32.to_be_bytes());
+        }
+        key(&mut buf, 8, "text");
+        string(&mut buf, "leaf");
+        // Close the leaf compound, then the compound of each level. Each list
+        // has exactly one element, so it closes by count.
+        buf.extend(std::iter::repeat_n(0u8, levels + 1));
+        buf
+    }
+
+    #[cfg(all(feature = "azalea-buf", feature = "simdnbt"))]
+    #[test]
+    fn deep_translate_with_chain_is_linear() {
+        // bot threads have a 16 MB stack
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(deep_translate_with_chain_is_linear_inner)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    #[cfg(all(feature = "azalea-buf", feature = "simdnbt"))]
+    fn deep_translate_with_chain_is_linear_inner() {
+        let levels = 255;
+        let buf = deep_translate_chain(levels);
+        let start = std::time::Instant::now();
+        let c = FormattedText::azalea_read(&mut Cursor::new(&buf[..])).unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(10),
+            "took {elapsed:?}"
+        );
+
+        let mut depth = 0;
+        let mut cur = &c;
+        while let FormattedText::Translatable(t) = cur {
+            depth += 1;
+            match &t.args[..] {
+                [PrimitiveOrComponent::FormattedText(next)] => cur = next,
+                [PrimitiveOrComponent::String(s)] => {
+                    assert_eq!(s, "leaf");
+                    break;
+                }
+                other => panic!("unexpected args {other:?}"),
+            }
+        }
+        assert_eq!(depth, levels);
+    }
+
+    /// `levels` components, each with a show_text hover event holding the
+    /// next. The innermost has `width` text siblings. Every level holds the
+    /// whole rest of the tree in its hover event.
+    #[cfg(all(feature = "azalea-buf", feature = "simdnbt"))]
+    fn deep_hover_chain(levels: usize, width: usize) -> Vec<u8> {
+        let mut buf = vec![10u8];
+        let key = |buf: &mut Vec<u8>, ty: u8, name: &str| {
+            buf.push(ty);
+            buf.extend_from_slice(&(name.len() as u16).to_be_bytes());
+            buf.extend_from_slice(name.as_bytes());
+        };
+        let string = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u16).to_be_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        for _ in 0..levels {
+            key(&mut buf, 8, "text");
+            string(&mut buf, "x");
+            key(&mut buf, 10, "hoverEvent");
+            key(&mut buf, 8, "action");
+            string(&mut buf, "show_text");
+            key(&mut buf, 10, "contents");
+        }
+        key(&mut buf, 8, "text");
+        string(&mut buf, "leaf");
+        key(&mut buf, 9, "extra");
+        buf.push(10);
+        buf.extend_from_slice(&(width as i32).to_be_bytes());
+        for _ in 0..width {
+            key(&mut buf, 8, "text");
+            string(&mut buf, "a");
+            buf.push(0);
+        }
+        // Close the leaf. Then, for each level, close its contents and
+        // hoverEvent compounds and the level itself.
+        buf.push(0);
+        buf.extend(std::iter::repeat_n(0u8, levels * 2));
+        buf
+    }
+
+    #[cfg(all(feature = "azalea-buf", feature = "simdnbt"))]
+    fn on_bot_thread(f: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(all(feature = "azalea-buf", feature = "simdnbt"))]
+    #[test]
+    fn deep_hover_chain_is_linear() {
+        on_bot_thread(|| {
+            let parse = |levels| {
+                let buf = deep_hover_chain(levels, 12_000);
+                let start = std::time::Instant::now();
+                FormattedText::azalea_read(&mut Cursor::new(&buf[..])).unwrap();
+                start.elapsed()
+            };
+            // 254 hover levels over 12 000 siblings is about 2 MB of
+            // accounted NBT. The leaf sits at NBT depth 509 and its siblings
+            // at 511. This should cost about the same as one level over the
+            // same siblings. Cloning the hover event of each level made it
+            // 254 times as much.
+            let shallow = parse(1);
+            let deep = parse(254);
+            assert!(
+                deep < shallow * 5 + std::time::Duration::from_millis(50)
+                    && deep < std::time::Duration::from_secs(1),
+                "1 level {shallow:?}, 254 levels {deep:?}"
+            );
+        });
+    }
+
+    #[cfg(all(feature = "azalea-buf", feature = "simdnbt"))]
+    #[test]
+    fn long_text_with_legacy_codes_is_linear() {
+        // the longest NBT string (65 535 bytes), with legacy formatting codes
+        let text = "\u{a7}cab".repeat(65535 / 5);
+        let mut buf = vec![8u8];
+        buf.extend_from_slice(&(text.len() as u16).to_be_bytes());
+        buf.extend_from_slice(text.as_bytes());
+        let start = std::time::Instant::now();
+        let c = FormattedText::azalea_read(&mut Cursor::new(&buf[..])).unwrap();
+        let plain = c.to_string();
+        let elapsed = start.elapsed();
+        assert_eq!(plain.len(), 2 * (65535 / 5));
+        assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+    }
+
+    #[cfg(all(feature = "azalea-buf", feature = "simdnbt"))]
+    #[test]
+    fn display_of_deep_chains_is_linear() {
+        on_bot_thread(|| {
+            // 255 levels of `extra` over 40 000 siblings, about what 2 MB of
+            // NBT holds. Also a 255-level translate chain over 60 000
+            // characters.
+            let mut c = TextComponent::new("leaf");
+            for _ in 0..40_000 {
+                c.base.siblings.push(FormattedText::from("a"));
+            }
+            let mut c = FormattedText::Text(c);
+            for _ in 0..255 {
+                let mut parent = TextComponent::new("x");
+                parent.base.siblings.push(c);
+                c = FormattedText::Text(parent);
+            }
+            let mut t = FormattedText::from("b".repeat(60_000));
+            for _ in 0..255 {
+                t = FormattedText::Translatable(TranslatableComponent::new(
+                    "chat.square_brackets".to_owned(),
+                    vec![PrimitiveOrComponent::FormattedText(t)],
+                ));
+            }
+            let start = std::time::Instant::now();
+            let a = c.to_string();
+            let b = t.to_string();
+            let elapsed = start.elapsed();
+            assert_eq!(a.len(), 255 + 4 + 40_000);
+            assert!(b.len() > 60_000);
+            assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+        });
+    }
+
+    #[cfg(all(feature = "azalea-buf", feature = "simdnbt"))]
+    #[test]
+    fn rendering_under_a_big_hover_is_linear() {
+        use crate::hover_event::HoverEvent;
+        on_bot_thread(|| {
+            // A component whose hover text has 6000 parts, with 6000
+            // siblings. Inheriting the hover event would clone it for each
+            // sibling.
+            let mut hover = TextComponent::new("h");
+            for _ in 0..6000 {
+                hover.base.siblings.push(FormattedText::from("a"));
+            }
+            let mut c = TextComponent::new("x");
+            c.base.style = Box::new(Style {
+                hover_event: Some(HoverEvent::ShowText {
+                    value: Box::new(FormattedText::Text(hover)),
+                }),
+                ..Style::default()
+            });
+            for _ in 0..6000 {
+                c.base.siblings.push(FormattedText::from("b"));
+            }
+            let c = FormattedText::Text(c);
+            let start = std::time::Instant::now();
+            let ansi = c.to_ansi();
+            let html = c.to_html();
+            let elapsed = start.elapsed();
+            assert!(ansi.contains('b') && html.contains('b'));
+            assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+        });
+    }
+
+    #[cfg(all(feature = "azalea-buf", feature = "simdnbt"))]
+    #[test]
+    fn nbt_translatable_keeps_extra_and_fallback() {
+        let mut c = TranslatableComponent::with_fallback(
+            "a.key".to_owned(),
+            Some("fallback %s".to_owned()),
+            vec![PrimitiveOrComponent::Integer(3)],
+        );
+        c.base.siblings.push(FormattedText::from("\n"));
+        c.base
+            .siblings
+            .push(FormattedText::Translatable(TranslatableComponent::new(
+                "b.key".to_owned(),
+                vec![],
+            )));
+        let c = FormattedText::Translatable(c);
+        let (_, back) = round_trip(&c);
+        assert_eq!(back, c);
     }
 }
