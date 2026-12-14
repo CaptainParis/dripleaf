@@ -95,6 +95,25 @@ pub async fn join_with_server_id_hash(
     uuid: &Uuid,
     server_hash: &str,
 ) -> Result<(), ClientSessionServerError> {
+    join_with_server_id_hash_at(
+        client,
+        &crate::endpoints::AuthEndpoints::default().session_join,
+        access_token,
+        uuid,
+        server_hash,
+    )
+    .await
+}
+
+/// [`join_with_server_id_hash`] against another join endpoint (see
+/// [`crate::endpoints::AuthEndpoints`]).
+pub async fn join_with_server_id_hash_at(
+    client: &reqwest::Client,
+    url: &str,
+    access_token: &str,
+    uuid: &Uuid,
+    server_hash: &str,
+) -> Result<(), ClientSessionServerError> {
     let mut encode_buffer = Uuid::encode_buffer();
     let undashed_uuid = uuid.simple().encode_lower(&mut encode_buffer);
 
@@ -103,11 +122,7 @@ pub async fn join_with_server_id_hash(
         "selectedProfile": undashed_uuid,
         "serverId": server_hash
     });
-    let res = client
-        .post("https://sessionserver.mojang.com/session/minecraft/join")
-        .json(&data)
-        .send()
-        .await?;
+    let res = client.post(url).json(&data).send().await?;
 
     match res.status() {
         StatusCode::NO_CONTENT => Ok(()),
@@ -156,7 +171,7 @@ pub async fn serverside_auth(
     ));
 
     let url = reqwest::Url::parse_with_params(
-        "https://sessionserver.mojang.com/session/minecraft/hasJoined",
+        &crate::endpoints::AuthEndpoints::default().session_has_joined,
         if let Some(ip) = ip {
             vec![("username", username), ("serverId", &hash), ("ip", ip)]
         } else {
