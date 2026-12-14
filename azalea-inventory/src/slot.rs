@@ -134,7 +134,13 @@ impl ItemStack {
         if let ItemStack::Present(i) = &mut self {
             let component: Option<T> = component.into();
             let component: Option<DataComponentUnion> = component.map(|c| c.into());
-            i.component_patch.components.insert(T::KIND, component);
+            // SAFETY: the union was made from a T, whose kind is T::KIND. This
+            // drops the value it replaces, which a plain map insert would
+            // leak (the union is ManuallyDrop)
+            unsafe {
+                i.component_patch
+                    .unchecked_insert_component(T::KIND, component)
+            };
         }
         self
     }
@@ -181,10 +187,11 @@ impl ItemStackData {
 
     /// Remove `count` items from this slot, returning the removed items.
     pub fn split(&mut self, count: u32) -> ItemStackData {
-        let returning_count = i32::min(count as i32, self.count);
+        // counts come from the server (any positive i32), so no overflow
+        let returning_count = i32::min(i32::try_from(count).unwrap_or(i32::MAX), self.count);
         let mut returning = self.clone();
         returning.count = returning_count;
-        self.count -= returning_count;
+        self.count = self.count.saturating_sub(returning_count);
         returning
     }
 
@@ -223,7 +230,12 @@ impl ItemStackData {
 }
 
 impl AzBuf for ItemStack {
+    const MIN_ENCODED_SIZE: usize = 1;
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
+        // item stacks contain item stacks (container, bundle contents,
+        // charged projectiles, use remainder), so their depth is bounded
+        let _nesting = azalea_buf::limits::enter_nesting()?;
         let count = i32::azalea_read_var(buf)?;
         if count <= 0 {
             Ok(ItemStack::Empty)

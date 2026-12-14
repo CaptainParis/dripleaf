@@ -64,13 +64,30 @@ impl AzBuf for MobEffectFlags {
     }
 }
 
+impl MobEffectData {
+    /// The highest amplifier vanilla keeps.
+    pub const MAX_AMPLIFIER: i32 = 255;
+
+    /// The amplifier clamped to `0..=255`, as vanilla 1.21.4's
+    /// `MobEffectInstance` constructor (`Mth.clamp(amplifier, 0, 255)`) does
+    /// with the network's value, before anything adds one
+    /// to it (`AttributeTemplate::create`, the haste sum, jump boost).
+    pub fn clamped(mut self) -> Self {
+        self.amplifier = self.amplifier.clamp(0, Self::MAX_AMPLIFIER);
+        self
+    }
+}
+
 /// The active mob effects on an entity.
+///
+/// [`ActiveEffects::insert`] clamps the amplifier ([`MobEffectData::clamped`]);
+/// a write to the map itself does not.
 #[cfg_attr(feature = "bevy_ecs", derive(bevy_ecs::component::Component))]
 #[derive(Clone, Debug, Default)]
 pub struct ActiveEffects(pub HashMap<MobEffect, MobEffectData>);
 impl ActiveEffects {
     pub fn insert(&mut self, effect: MobEffect, data: MobEffectData) -> Option<MobEffectData> {
-        self.0.insert(effect, data)
+        self.0.insert(effect, data.clamped())
     }
 
     pub fn remove(&mut self, effect: MobEffect) -> Option<MobEffectData> {
@@ -150,14 +167,6 @@ pub fn attribute_modifier_for_effect(id: MobEffect) -> Option<(Attribute, Attrib
                 "effect.jump_boost",
                 1.0,
                 AttributeModifierOperation::AddValue,
-            ),
-        ),
-        MobEffect::Invisibility => (
-            Attribute::WaypointTransmitRange,
-            AttributeTemplate::new(
-                "effect.waypoint_transmit_range_hide",
-                -1.0,
-                AttributeModifierOperation::AddMultipliedTotal,
             ),
         ),
         MobEffect::Weakness => (
