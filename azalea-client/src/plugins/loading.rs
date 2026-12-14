@@ -5,7 +5,11 @@ use azalea_protocol::packets::game::ServerboundPlayerLoaded;
 use bevy_app::{App, Plugin};
 use bevy_ecs::prelude::*;
 
-use crate::{mining::MiningSystems, packet::game::SendGamePacketEvent};
+use crate::{
+    attach_hooks::{AutoReplies, reply_allowed},
+    mining::MiningSystems,
+    packet::game::SendGamePacketEvent,
+};
 
 pub struct PlayerLoadedPlugin;
 impl Plugin for PlayerLoadedPlugin {
@@ -32,20 +36,25 @@ impl Plugin for PlayerLoadedPlugin {
 #[allow(clippy::type_complexity)]
 pub fn player_loaded_packet(
     mut commands: Commands,
-    query: Query<
-        Entity,
+    mut query: Query<
+        (Entity, Option<&mut AutoReplies>),
         (
             With<LocalEntity>,
             Without<HasClientLoaded>,
-            // the vanilla client waits for the chunk mesh to be "compiled" for the renderer (or
-            // some other conditions) before sending PlayerLoaded. see LevelLoadStatusManager.tick
-            // in the decompiled source
+            // the vanilla client waits for the chunk mesh to be "compiled" for
+            // the renderer (or some other conditions) before sending
+            // PlayerLoaded. see LevelLoadStatusManager.tick in the decompiled
+            // source
             With<InLoadedChunk>,
         ),
     >,
 ) {
-    for entity in query.iter() {
-        commands.trigger(SendGamePacketEvent::new(entity, ServerboundPlayerLoaded));
+    for (entity, replies) in query.iter_mut() {
+        // muted: an attached client sends its own; the player counts as
+        // loaded either way
+        if reply_allowed(replies, |r| &mut r.player_loaded) {
+            commands.trigger(SendGamePacketEvent::new(entity, ServerboundPlayerLoaded));
+        }
         commands.entity(entity).insert(HasClientLoaded);
     }
 }

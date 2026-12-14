@@ -2,8 +2,8 @@ use azalea_core::{game_type::GameMode, tick::GameTick};
 use azalea_entity::{
     Attributes, Physics, indexing::EntityIdIndex, metadata::Sprinting, update_bounding_box,
 };
-use azalea_physics::PhysicsSystems;
-use azalea_protocol::packets::game::ServerboundAttack;
+use azalea_physics::{PhysicsSystems, client_movement::ClientMovementState};
+use azalea_protocol::packets::game::{ServerboundInteract, s_interact};
 use bevy_app::{App, Plugin, Update};
 use bevy_ecs::prelude::*;
 use derive_more::{Deref, DerefMut};
@@ -21,17 +21,21 @@ impl Plugin for AttackPlugin {
                 handle_attack_event
                     .before(update_bounding_box)
                     .before(MoveEventsSystems)
-                    .after(perform_respawn),
+                    .after(perform_respawn)
+                    // a frozen player doesn't attack
+                    .run_if(azalea_entity::not_frozen),
             )
             .add_systems(
                 GameTick,
                 (
                     increment_ticks_since_last_attack,
                     update_attack_strength_scale.after(PhysicsSystems),
-                    // in vanilla, handle_attack_queued is part of `handleKeybinds`
+                    // in vanilla, handle_attack_queued is part of
+                    // `handleKeybinds`
                     handle_attack_queued
                         .before(super::movement::update_pose)
-                        .before(super::tick_end::game_tick_packet),
+                        .before(super::tick_end::game_tick_packet)
+                        .run_if(azalea_entity::not_frozen),
                 )
                     .chain(),
             );
@@ -55,6 +59,7 @@ pub fn handle_attack_queued(
         &AttackQueued,
         &GameMode,
         &EntityIdIndex,
+        &ClientMovementState,
     )>,
 ) {
     for (
@@ -65,6 +70,7 @@ pub fn handle_attack_queued(
         attack_queued,
         &game_mode,
         entity_id_index,
+        movement_state,
     ) in &mut query
     {
         let target_entity = attack_queued.target;
@@ -78,10 +84,14 @@ pub fn handle_attack_queued(
             continue;
         };
 
+        // 1.21.4 MultiPlayerGameMode.attack sends an ATTACK interact packet,
+        // with usingSecondaryAction set to isShiftKeyDown
         commands.trigger(SendGamePacketEvent::new(
             client_entity,
-            ServerboundAttack {
+            ServerboundInteract {
                 entity_id: target_entity_id,
+                action: s_interact::ActionType::Attack,
+                using_secondary_action: movement_state.trying_to_crouch,
             },
         ));
         commands.trigger(SwingArmEvent {
@@ -155,6 +165,7 @@ pub fn get_attack_strength_scale(
     in_ticks: f32,
 ) -> f32 {
     let attack_strength_delay = get_attack_strength_delay(attributes);
+    // network-safe: f32 division
     let attack_strength = (ticks_since_last_attack as f32 + in_ticks) / attack_strength_delay;
     attack_strength.clamp(0., 1.)
 }

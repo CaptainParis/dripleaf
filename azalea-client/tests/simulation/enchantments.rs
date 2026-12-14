@@ -20,6 +20,7 @@ fn test_enchantments() {
             Identifier::new("minecraft:overworld"),
             Some(NbtCompound::from_values(vec![
                 ("height".into(), NbtTag::Int(384)),
+                ("logical_height".into(), NbtTag::Int(384)),
                 ("min_y".into(), NbtTag::Int(-64)),
             ])),
         )]
@@ -104,6 +105,7 @@ fn test_enchantments() {
         slot: *azalea_inventory::Player::HOTBAR_SLOTS.start() as u16,
         item_stack: ItemStack::from(ItemKind::DiamondPickaxe).with_component(Enchantments {
             levels: [(Enchantment::from_u32(0).unwrap(), 1)].into(),
+            show_in_tooltip: true,
         }),
     });
     s.tick();

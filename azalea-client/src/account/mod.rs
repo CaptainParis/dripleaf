@@ -47,7 +47,7 @@ impl Account {
     }
 }
 
-pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// A trait that all types of accounts implement.
 ///
@@ -91,6 +91,16 @@ pub trait AccountTrait: Send + Sync + Debug {
     fn certs(&self) -> Option<azalea_auth::certs::Certificates> {
         None
     }
+    /// Lends the chat signing certificates to `f` without copying them.
+    ///
+    /// The default copies them through [`AccountTrait::certs`]. Accounts that
+    /// hold them under a lock should override it, since Azalea calls this
+    /// every frame. `f` must not call back into the account, because the lock
+    /// may be held.
+    #[cfg(feature = "online-mode")]
+    fn with_certs(&self, f: &mut dyn FnMut(Option<&azalea_auth::certs::Certificates>)) {
+        f(self.certs().as_ref())
+    }
     /// Override the chat signing certificates for this account.
     ///
     /// You can get the certificates needed for this from
@@ -102,6 +112,41 @@ pub trait AccountTrait: Send + Sync + Debug {
     #[cfg(feature = "online-mode")]
     fn set_certs(&self, certs: azalea_auth::certs::Certificates) {
         let _ = certs;
+    }
+
+    /// Whether the account renews its own chat signing certificates, for
+    /// example with its own auth flow and background renewal.
+    ///
+    /// If `true`, Azalea never fetches certificates for this account. It only
+    /// announces a key the account holds when it differs from the
+    /// connection's chat session. The default is `false`: Azalea renews them
+    /// itself with `fetch_certificates` when they are due.
+    #[cfg(feature = "online-mode")]
+    fn renews_certificates(&self) -> bool {
+        false
+    }
+
+    /// Fetch fresh chat signing certificates (profile keys) for this account.
+    ///
+    /// The default asks `api.minecraftservices.com` with
+    /// [`AccountTrait::access_token`]; accounts with their own auth flow
+    /// (other endpoints, background renewal) override it.
+    #[cfg(feature = "online-mode")]
+    fn fetch_certificates(
+        &self,
+    ) -> BoxFuture<
+        '_,
+        Result<azalea_auth::certs::Certificates, azalea_auth::certs::FetchCertificatesError>,
+    > {
+        let token = self.access_token();
+        Box::pin(async move {
+            match token {
+                Some(t) => azalea_auth::certs::fetch_certificates(&t).await,
+                None => Err(azalea_auth::certs::FetchCertificatesError::Decode(
+                    "offline account has no access token".into(),
+                )),
+            }
+        })
     }
 
     /// Typically used to tell Mojang's sessionserver that we are going to join

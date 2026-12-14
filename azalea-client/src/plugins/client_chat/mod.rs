@@ -14,6 +14,8 @@ use bevy_ecs::prelude::*;
 use handler::{SendChatKindEvent, handle_send_chat_kind_event};
 use uuid::Uuid;
 
+use crate::packet::game::Origin;
+
 pub struct ChatPlugin;
 impl Plugin for ChatPlugin {
     fn build(&self, app: &mut App) {
@@ -38,6 +40,7 @@ pub enum ChatPacket {
 macro_rules! regex {
     ($re:literal $(,)?) => {{
         static RE: std::sync::LazyLock<regex::Regex> =
+            // network-safe: the patterns are literals in this file, all valid
             std::sync::LazyLock::new(|| regex::Regex::new($re).unwrap());
         &RE
     }};
@@ -86,6 +89,8 @@ impl ChatPacket {
                 // and allow username prefixes like [Owner]
                 if let Some(m) = regex!(r"^<(?:\[[^\]]+?\] )?(\w{1,16})> (.+)$").captures(&message)
                 {
+                    // network-safe: groups 1 and 2 aren't optional, so a match
+                    // has both
                     return (Some(m[1].to_string()), m[2].to_string());
                 }
                 // username surrounded by square brackets (essentials whispers,
@@ -94,6 +99,8 @@ impl ChatPacket {
                 if let Some(m) =
                     regex!(r"^\[(?:\[[^\]]+?\] )?(\w{1,16})(?: -> me)?\] (.+)$").captures(&message)
                 {
+                    // network-safe: groups 1 and 2 aren't optional, so a match
+                    // has both
                     return (Some(m[1].to_string()), m[2].to_string());
                 }
                 // username without angle brackets (2b2t whispers, vanilla-like
@@ -101,12 +108,16 @@ impl ChatPacket {
                 if let Some(m) =
                     regex!(r"^(\w{1,16}) whispers(?: to you)?: (.+)$").captures(&message)
                 {
+                    // network-safe: groups 1 and 2 aren't optional, so a match
+                    // has both
                     return (Some(m[1].to_string()), m[2].to_string());
                 }
                 // hypixel whispers
                 if let Some(m) =
-                    regex!(r"^From (?:\[[^\]]+\] )(\w{1,16}): (.+)$").captures(&message)
+                    regex!(r"^From (?:\[[^\]]+\] )?(\w{1,16}): (.+)$").captures(&message)
                 {
+                    // network-safe: groups 1 and 2 aren't optional, so a match
+                    // has both
                     return (Some(m[1].to_string()), m[2].to_string());
                 }
 
@@ -119,8 +130,8 @@ impl ChatPacket {
                 p.body.content.clone(),
             ),
             ChatPacket::Disguised(p) => (
-                // disguised chat packets are basically the same as player chat packets but without
-                // the chat signing things
+                // disguised chat packets are basically the same as player chat
+                // packets but without the chat signing things
                 Some(p.chat_type.name.to_string()),
                 p.message.to_string(),
             ),
@@ -180,7 +191,12 @@ impl ChatPacket {
                 if p.overlay {
                     return false;
                 }
-                if regex!(r"^(-> me|\w{1,16} whispers: )").is_match(&message) {
+                // the whisper formats split_sender_and_content reads
+                if regex!(r"^(-> me|\w{1,16} whispers(?: to you)?: )").is_match(&message) {
+                    return true;
+                }
+                // essentials/cmi: [Name -> me] or [[Rank] Name -> me]
+                if regex!(r"^\[(?:\[[^\]]+?\] )?\w{1,16} -> me\] ").is_match(&message) {
                     return true;
                 }
                 // hypixel
@@ -220,20 +236,25 @@ pub fn handle_send_chat_event(
         if event.content.starts_with('/') {
             send_chat_kind_events.write(SendChatKindEvent {
                 entity: event.entity,
+                // network-safe: starts with '/' (checked above), a 1-byte char,
+                // so 1 is a char boundary
                 content: event.content[1..].to_string(),
                 kind: ChatKind::Command,
+                origin: Origin::Bot,
             });
         } else {
             send_chat_kind_events.write(SendChatKindEvent {
                 entity: event.entity,
                 content: event.content.clone(),
                 kind: ChatKind::Message,
+                origin: Origin::Bot,
             });
         }
     }
 }
 
 /// A kind of chat packet, either a chat message or a command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChatKind {
     Message,
     Command,
@@ -244,3 +265,34 @@ pub enum ChatKind {
 // fn sign_message() -> MessageSignature {
 //     MessageSignature::default()
 // }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn whisper(message: &str) -> (bool, Option<String>) {
+        let p = ChatPacket::new(message);
+        (p.is_whisper(), p.sender())
+    }
+
+    #[test]
+    fn every_parsed_whisper_format_is_a_whisper() {
+        let bob = Some("Bob".to_owned());
+        assert_eq!(whisper("Bob whispers: pull"), (true, bob.clone()));
+        assert_eq!(whisper("Bob whispers to you: pull"), (true, bob.clone()));
+        assert_eq!(whisper("[Bob -> me] pull"), (true, bob.clone()));
+        assert_eq!(whisper("[[Admin] Bob -> me] pull"), (true, bob.clone()));
+        assert_eq!(whisper("From [MVP+] Bob: pull"), (true, bob.clone()));
+        assert_eq!(whisper("From Bob: pull"), (true, bob));
+    }
+
+    #[test]
+    fn public_formats_are_not_whispers() {
+        let bob = Some("Bob".to_owned());
+        assert_eq!(whisper("<Bob> pull"), (false, bob.clone()));
+        assert_eq!(whisper("<[Owner] Bob> pull"), (false, bob.clone()));
+        // vanilla /say
+        assert_eq!(whisper("[Bob] pull"), (false, bob));
+        assert!(!whisper("[Admin] [Bob -> me] pull").0);
+    }
+}

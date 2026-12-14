@@ -4,7 +4,7 @@ use azalea_auth::game_profile::GameProfile;
 use azalea_block::BlockState;
 use azalea_buf::AzBuf;
 use azalea_core::{
-    delta::LpVec3,
+    delta::QuantizedVelocity,
     entity_id::MinecraftEntityId,
     game_type::{GameMode, OptionalGameType},
     position::{BlockPos, ChunkPos, Vec3},
@@ -59,50 +59,141 @@ pub struct Simulation {
 
 impl Simulation {
     pub fn new(conn_protocol: ConnectionProtocol) -> Self {
-        let mut app = create_simulation_app();
+        let app = create_simulation_app();
+        // unused since we'll trigger ticks ourselves
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut simulation = Self {
+            app,
+            entity: Entity::PLACEHOLDER,
+            rt,
+        };
+        simulation.start_client(conn_protocol);
+        simulation
+    }
 
+    /// Start again with a fresh client in `conn_protocol`, keeping the app
+    /// (its plugins, schedules and cached system states) and the runtime.
+    ///
+    /// Every client and game entity is despawned and the resources that hold
+    /// session state (worlds, the uuid index, the tab list) are reset, so the
+    /// new client starts as one from [`Self::new`] would. For callers that run
+    /// many short simulations in one process (fuzz targets): building the app
+    /// and its runtime costs much more than one short simulation.
+    pub fn reset(&mut self, conn_protocol: ConnectionProtocol) {
+        let world = self.app.world_mut();
+        let mut query = world.query_filtered::<Entity, Or<(
+            With<RawConnection>,
+            With<MinecraftEntityId>,
+            With<azalea_entity::LoadedBy>,
+            With<azalea_entity::LocalEntity>,
+        )>>();
+        let entities: Vec<Entity> = query.iter(world).collect();
+        for e in entities {
+            world.despawn(e);
+        }
+        world.insert_resource(azalea_world::Worlds::default());
+        world.insert_resource(azalea_entity::indexing::EntityUuidIndex::default());
+        world.insert_resource(crate::local_player::TabListResource::default());
+        // let the messages about the old entities go by
+        tick_app(&mut self.app);
+        tick_app(&mut self.app);
+        self.start_client(conn_protocol);
+    }
+
+    fn start_client(&mut self, conn_protocol: ConnectionProtocol) {
+        self.start_client_as(conn_protocol, Uuid::from_u128(1234), "azalea");
+    }
+
+    /// Another client in the same app and `Worlds` (as in a swarm: worlds
+    /// of the same name are shared), in the game state as [`Self::new`]'s
+    /// with `ConnectionProtocol::Game`, not logged in yet. [`Self::entity`]
+    /// stays the first client; [`Self::receive_packet_for`] feeds this one.
+    pub fn add_client(&mut self, uuid: u128, name: &str) -> Entity {
+        let first = self.entity;
+        self.start_client_as(ConnectionProtocol::Game, Uuid::from_u128(uuid), name);
+        let added = self.entity;
+        self.entity = first;
+        added
+    }
+
+    /// [`Self::receive_packet`] for another client of this app.
+    pub fn receive_packet_for<P: ProtocolPacket + Debug>(
+        &mut self,
+        entity: Entity,
+        packet: impl Packet<P>,
+    ) {
+        let buf = azalea_protocol::write::serialize_packet(&packet.into_variant()).unwrap();
+        self.app
+            .world_mut()
+            .get_mut::<RawConnection>(entity)
+            .unwrap()
+            .injected_clientbound_packets
+            .push(buf);
+    }
+
+    /// A new session for the client after a disconnect, as a reconnect's
+    /// join gives it (a fresh connection and an empty world, then
+    /// configuration), into the game state, not logged in yet. The client
+    /// entity and the components a disconnect leaves stay.
+    pub fn reconnect(&mut self) {
+        let entity = self.entity;
+        let player = create_local_player_bundle(entity, ConnectionProtocol::Configuration);
+        self.app.world_mut().entity_mut(entity).insert(player);
+        // as join does right after inserting the WorldHolder
+        crate::attach_hooks::reconcile_one(self.app.world_mut(), entity);
+        tick_app(&mut self.app);
+        self.app
+            .world_mut()
+            .entity_mut(entity)
+            .insert(InConfigState);
+        tick_app(&mut self.app);
+        self.finish_configuration();
+    }
+
+    fn finish_configuration(&mut self) {
+        self.receive_packet(ClientboundRegistryData {
+            registry_id: Identifier::new("minecraft:dimension_type"),
+            entries: vec![(
+                Identifier::new("minecraft:overworld"),
+                Some(NbtCompound::from_values(vec![
+                    ("height".into(), NbtTag::Int(384)),
+                    ("logical_height".into(), NbtTag::Int(384)),
+                    ("min_y".into(), NbtTag::Int(-64)),
+                ])),
+            )]
+            .into_iter()
+            .collect(),
+        });
+        self.receive_packet(ClientboundFinishConfiguration);
+        self.tick();
+    }
+
+    fn start_client_as(&mut self, conn_protocol: ConnectionProtocol, uuid: Uuid, name: &str) {
+        let app = &mut self.app;
         let mut entity = app.world_mut().spawn_empty();
-        let (player, rt) =
-            create_local_player_bundle(entity.id(), ConnectionProtocol::Configuration);
+        let player = create_local_player_bundle(entity.id(), ConnectionProtocol::Configuration);
         entity.insert((player, ClientInformation::default()));
 
         let entity = entity.id();
 
-        tick_app(&mut app);
+        tick_app(app);
 
         // start in the config state
         app.world_mut().entity_mut(entity).insert((
             InConfigState,
-            GameProfileComponent(GameProfile::new(Uuid::from_u128(1234), "azalea".to_owned())),
+            GameProfileComponent(GameProfile::new(uuid, name.to_owned())),
         ));
-        tick_app(&mut app);
+        tick_app(app);
 
-        let mut simulation = Self { app, entity, rt };
+        self.entity = entity;
+        let simulation = self;
 
         #[allow(clippy::single_match)]
         match conn_protocol {
             ConnectionProtocol::Configuration => {}
-            ConnectionProtocol::Game => {
-                simulation.receive_packet(ClientboundRegistryData {
-                    registry_id: Identifier::new("minecraft:dimension_type"),
-                    entries: vec![(
-                        Identifier::new("minecraft:overworld"),
-                        Some(NbtCompound::from_values(vec![
-                            ("height".into(), NbtTag::Int(384)),
-                            ("min_y".into(), NbtTag::Int(-64)),
-                        ])),
-                    )]
-                    .into_iter()
-                    .collect(),
-                });
-
-                simulation.receive_packet(ClientboundFinishConfiguration);
-                simulation.tick();
-            }
+            ConnectionProtocol::Game => simulation.finish_configuration(),
             _ => unimplemented!("unsupported ConnectionProtocol {conn_protocol:?}"),
         }
-
-        simulation
     }
 
     pub fn receive_packet<P: ProtocolPacket + Debug>(&mut self, packet: impl Packet<P>) {
@@ -110,6 +201,41 @@ impl Simulation {
         self.with_component_mut::<RawConnection>(|raw_conn| {
             raw_conn.injected_clientbound_packets.push(buf);
         });
+    }
+    /// Inject raw packet bytes (id and body), for example a corrupted packet.
+    pub fn receive_raw_packet(&mut self, raw: impl Into<Box<[u8]>>) {
+        let raw = raw.into();
+        self.with_component_mut::<RawConnection>(|raw_conn| {
+            raw_conn.injected_clientbound_packets.push(raw);
+        });
+    }
+    /// Every message of type `M` written from now on, collected by an
+    /// `Update` system that runs last.
+    pub fn record_messages<M: Message + Clone>(&mut self) -> Arc<Mutex<Vec<M>>> {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let l = log.clone();
+        self.app
+            .add_systems(bevy_app::PostUpdate, move |mut reader: MessageReader<M>| {
+                l.lock().extend(reader.read().cloned());
+            });
+        log
+    }
+    /// The reason of every `DisconnectEvent` from now on (`None` for one
+    /// without a reason).
+    pub fn record_disconnects(&mut self) -> Arc<Mutex<Vec<Option<String>>>> {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let l = log.clone();
+        self.app.add_systems(
+            bevy_app::Last,
+            move |mut reader: MessageReader<DisconnectEvent>| {
+                l.lock().extend(
+                    reader
+                        .read()
+                        .map(|d| d.reason.as_ref().map(|r| r.to_string())),
+                );
+            },
+        );
+        log
     }
     pub fn write_message(&mut self, message: impl Message) {
         self.app.world_mut().write_message(message);
@@ -186,6 +312,84 @@ impl Simulation {
             .shared
             .read()
             .get_block_state(pos)
+    }
+
+    /// Put a real loopback socket under the client, in the game state
+    /// (no compression, no encryption), and return the server's end.
+    pub fn connect_socket(&mut self) -> tokio::net::TcpStream {
+        let (server, raw_conn, socket) = self.rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+            let conn = azalea_protocol::connect::Connection::new_from_stream(client)
+                .await
+                .unwrap()
+                .login()
+                .config()
+                .game();
+            let (read, write) = conn.into_split_raw();
+            let socket = read.socket.clone().unwrap();
+            (
+                server,
+                RawConnection::new(read, write, ConnectionProtocol::Game),
+                socket,
+            )
+        });
+        self.app
+            .world_mut()
+            .entity_mut(self.entity)
+            .insert((raw_conn, crate::connection::ConnectionSocket(socket)));
+        server
+    }
+
+    /// A fresh client in the login state on a real loopback socket (no
+    /// compression, no encryption yet), as `join` leaves it right after the
+    /// connection is made, with `account`; returns the server's end. Nothing
+    /// is sent yet (not even the login `Hello`).
+    pub fn new_login_over_socket(
+        account: crate::account::Account,
+    ) -> (Self, tokio::net::TcpStream) {
+        let mut app = create_simulation_app();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (server, raw_conn, socket) = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+            let conn = azalea_protocol::connect::Connection::new_from_stream(client)
+                .await
+                .unwrap()
+                .login();
+            let (read, write) = conn.into_split_raw();
+            let socket = read.socket.clone().unwrap();
+            (
+                server,
+                RawConnection::new(read, write, ConnectionProtocol::Login),
+                socket,
+            )
+        });
+        let mut entity = app.world_mut().spawn_empty();
+        let id = entity.id();
+        let mut player = create_local_player_bundle(id, ConnectionProtocol::Login);
+        player.raw_connection = raw_conn;
+        entity.insert((
+            player,
+            account,
+            crate::packet::login::InLoginState,
+            crate::connection::ConnectionSocket(socket),
+            ClientInformation::default(),
+        ));
+        crate::attach_hooks::reconcile_one(app.world_mut(), id);
+        tick_app(&mut app);
+        (
+            Self {
+                app,
+                entity: id,
+                rt,
+            },
+            server,
+        )
     }
 
     pub fn disconnect(&mut self) {
@@ -276,27 +480,20 @@ impl SentPackets {
     }
 }
 
-#[allow(clippy::type_complexity)]
 fn create_local_player_bundle(
     entity: Entity,
     connection_protocol: ConnectionProtocol,
-) -> (LocalPlayerBundle, tokio::runtime::Runtime) {
-    // unused since we'll trigger ticks ourselves
-
-    let rt = tokio::runtime::Runtime::new().unwrap();
-
+) -> LocalPlayerBundle {
     let raw_connection = RawConnection::new_networkless(connection_protocol);
 
     let world = World::default();
     let world_holder = WorldHolder::new(entity, Arc::new(RwLock::new(world)));
 
-    let local_player_bundle = LocalPlayerBundle {
+    LocalPlayerBundle {
         raw_connection,
         world_holder,
         metadata: PlayerMetadataBundle::default(),
-    };
-
-    (local_player_bundle, rt)
+    }
 }
 
 fn create_simulation_app() -> App {
@@ -320,6 +517,18 @@ fn create_simulation_app() -> App {
 fn tick_app(app: &mut App) {
     app.update();
     app.world_mut().run_schedule(GameTick);
+}
+
+/// A packet's bytes (id and body) cut after `keep` body bytes, so the body
+/// can't be decoded.
+pub fn truncated_packet<P: ProtocolPacket + Debug>(
+    packet: impl Packet<P>,
+    keep: usize,
+) -> Box<[u8]> {
+    let raw = azalea_protocol::write::serialize_packet(&packet.into_variant()).unwrap();
+    let id_len = raw.iter().position(|b| b & 0x80 == 0).unwrap() + 1;
+    let end = (id_len + keep).min(raw.len() - 1);
+    raw[..end].into()
 }
 
 pub fn default_login_packet() -> ClientboundLogin {
@@ -356,7 +565,6 @@ pub fn make_basic_login_packet(
             sea_level: 63,
         },
         enforces_secure_chat: false,
-        online_mode: false,
     }
 }
 
@@ -388,14 +596,16 @@ pub fn make_basic_empty_chunk(
     let mut chunk_bytes = Vec::new();
     let mut sections = Vec::new();
     for _ in 0..section_count {
-        sections.push(Section {
-            block_count: 0,
-            fluid_count: 0,
-            states: PalettedContainer::<BlockState>::new(),
-            biomes: PalettedContainer::<Biome>::new(),
-        });
+        sections.push(Section::new(
+            0,
+            PalettedContainer::<BlockState>::new(),
+            PalettedContainer::<Biome>::new(),
+        ));
     }
-    sections.azalea_write(&mut chunk_bytes).unwrap();
+    // the sections aren't prefixed with their count
+    for section in &sections {
+        section.azalea_write(&mut chunk_bytes).unwrap();
+    }
 
     ClientboundLevelChunkWithLight {
         x: pos.x,
@@ -423,6 +633,6 @@ pub fn make_basic_add_entity(
         y_rot: 0,
         y_head_rot: 0,
         data: 0,
-        movement: LpVec3::Zero,
+        movement: QuantizedVelocity::default(),
     }
 }

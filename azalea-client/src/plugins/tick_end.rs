@@ -8,7 +8,11 @@ use azalea_world::WorldName;
 use bevy_app::{App, Plugin};
 use bevy_ecs::prelude::*;
 
-use crate::{mining::MiningSystems, packet::game::SendGamePacketEvent};
+use crate::{
+    attach_hooks::{AutoReplies, reply_allowed},
+    mining::MiningSystems,
+    packet::game::SendGamePacketEvent,
+};
 
 /// A plugin that makes clients send a [`ServerboundClientTickEnd`] packet every
 /// tick.
@@ -17,7 +21,8 @@ impl Plugin for TickEndPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(
             GameTick,
-            // this has to happen after every other event that might send packets
+            // this has to happen after every other event that might send
+            // packets
             game_tick_packet
                 .after(PhysicsSystems)
                 .after(MiningSystems)
@@ -27,10 +32,13 @@ impl Plugin for TickEndPlugin {
 }
 
 pub fn game_tick_packet(
-    query: Query<Entity, (With<LocalEntity>, With<WorldName>)>,
+    mut query: Query<(Entity, Option<&mut AutoReplies>), (With<LocalEntity>, With<WorldName>)>,
     mut commands: Commands,
 ) {
-    for entity in query.iter() {
+    for (entity, replies) in query.iter_mut() {
+        if !reply_allowed(replies, |r| &mut r.client_tick_end) {
+            continue;
+        }
         commands.trigger(SendGamePacketEvent::new(entity, ServerboundClientTickEnd));
     }
 }
