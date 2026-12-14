@@ -76,6 +76,19 @@ impl BlockState {
         *self == Self::AIR
     }
 
+    /// Whether vanilla counts the block as air in a section's block count.
+    ///
+    /// This is vanilla's `BlockState.isAir`: air, cave air and void air.
+    /// [`Self::is_air`] is only true for plain air.
+    #[inline]
+    pub fn counts_as_air(&self) -> bool {
+        self.is_air()
+            || matches!(
+                self.as_block_kind(),
+                BlockKind::CaveAir | BlockKind::VoidAir
+            )
+    }
+
     /// Returns the protocol ID for the block state.
     ///
     /// These IDs may change across Minecraft versions, so you shouldn't

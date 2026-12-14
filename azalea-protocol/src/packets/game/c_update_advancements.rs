@@ -1,7 +1,4 @@
-use std::{
-    collections::HashMap,
-    io::{self, Cursor, Write},
-};
+use std::io::{self, Cursor, Write};
 
 use azalea_buf::AzBuf;
 use azalea_chat::FormattedText;
@@ -16,7 +13,6 @@ pub struct ClientboundUpdateAdvancements {
     pub added: Vec<AdvancementHolder>,
     pub removed: Vec<Identifier>,
     pub progress: IndexMap<Identifier, AdvancementProgress>,
-    pub show_advancements: bool,
 }
 
 #[derive(AzBuf, Clone, Debug, PartialEq)]
@@ -105,7 +101,7 @@ pub enum FrameType {
     Goal = 2,
 }
 
-pub type AdvancementProgress = HashMap<String, CriterionProgress>;
+pub type AdvancementProgress = IndexMap<String, CriterionProgress>;
 
 #[derive(AzBuf, Clone, Debug, PartialEq)]
 pub struct CriterionProgress {
@@ -163,7 +159,6 @@ mod tests {
             )]
             .into_iter()
             .collect(),
-            show_advancements: false,
         };
 
         let mut data = Vec::new();

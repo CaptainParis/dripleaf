@@ -39,8 +39,7 @@ impl AzBuf for EquipmentSlots {
         Ok(EquipmentSlots { slots })
     }
     fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
-        for i in 0..self.slots.len() {
-            let (equipment_slot, item) = &self.slots[i];
+        for (i, (equipment_slot, item)) in self.slots.iter().enumerate() {
             let mut equipment_byte = *equipment_slot as u8;
             if i != self.slots.len() - 1 {
                 equipment_byte |= 128;
@@ -63,7 +62,7 @@ mod tests {
 
     #[test]
     fn test_read_lifesteal_net_set_equipment() {
-        let contents = [1, 128, 0, 129, 0, 130, 0, 131, 0, 132, 0, 133, 0, 7, 0];
+        let contents = [1, 128, 0, 129, 0, 130, 0, 131, 0, 132, 0, 133, 0, 6, 0];
         let mut buf = Cursor::new(contents.as_slice());
         let packet = ClientboundSetEquipment::azalea_read(&mut buf).unwrap();
         println!("{packet:?}");

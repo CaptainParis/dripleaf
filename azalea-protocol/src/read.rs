@@ -1,18 +1,12 @@
 //! Read packets from a stream.
 #![allow(clippy::redundant_field_names, reason = "Triggered by `Error` derive")]
 
-use std::{
-    backtrace::Backtrace,
-    env,
-    fmt::Debug,
-    io,
-    io::{Cursor, Read},
-    sync::LazyLock,
-};
+use std::{backtrace::Backtrace, cell::RefCell, env, fmt::Debug, io, io::Cursor, sync::LazyLock};
 
 use azalea_buf::{AzBufVar, BufReadError};
+use azalea_core::decode_errors::{DecodeErrorKind, record_decode_error};
 use azalea_crypto::Aes128CfbDec;
-use flate2::read::ZlibDecoder;
+use flate2::{Decompress, FlushDecompress, Status};
 use futures::StreamExt;
 use futures_lite::future;
 use thiserror::Error;
@@ -75,7 +69,9 @@ pub enum FrameSplitterError {
         #[backtrace]
         source: io::Error,
     },
-    #[error("Packet is longer than {max} bytes (is {size})")]
+    /// The frame length prefix is wider than 3 bytes, so the frame would be
+    /// longer than `max` (vanilla: "length wider than 21-bit").
+    #[error("Frame length prefix wider than 21 bits (max {max} bytes, read {size} so far)")]
     BadLength { max: usize, size: usize },
     #[error("Connection reset by peer")]
     ConnectionReset,
@@ -83,38 +79,52 @@ pub enum FrameSplitterError {
     ConnectionClosed,
 }
 
-/// Read a length, then read that amount of bytes from the `Cursor<Vec<u8>>`. If
-/// there's not enough data, `None` is returned.
-fn parse_frame(buffer: &mut Cursor<Vec<u8>>) -> Result<Box<[u8]>, FrameSplitterError> {
-    // copy the buffer first and read from the copy, then once we make sure
-    // the packet is all good we read it fully
-    let mut buffer_copy = Cursor::new(&buffer.get_ref()[buffer.position() as usize..]);
-    // Packet Length
-    let length = match u32::azalea_read_var(&mut buffer_copy) {
-        Ok(length) => length as usize,
-        Err(err) => match err {
-            BufReadError::Io { source } => return Err(FrameSplitterError::Io { source }),
-            _ => return Err(err.into()),
-        },
-    };
+/// The longest frame vanilla can receive. Its length prefix is at most 3
+/// VarInt bytes (`Varint21FrameDecoder`).
+pub const MAX_FRAME_LENGTH: usize = (1 << 21) - 1;
 
-    if length > buffer_copy.remaining() {
+/// Read a frame length prefix from the start of `data`, as
+/// `Varint21FrameDecoder.copyVarint` does.
+///
+/// Returns the length and the size of the prefix, or `Ok(None)` if more bytes
+/// are needed. A prefix wider than 3 bytes is an error at once.
+fn read_frame_length(data: &[u8]) -> Result<Option<(usize, usize)>, FrameSplitterError> {
+    let mut length = 0usize;
+    for (i, &byte) in data.iter().take(3).enumerate() {
+        length |= ((byte & 0x7f) as usize) << (7 * i);
+        if byte & 0x80 == 0 {
+            return Ok(Some((length, i + 1)));
+        }
+    }
+    if data.len() >= 3 {
         return Err(FrameSplitterError::BadLength {
-            max: buffer_copy.remaining(),
+            max: MAX_FRAME_LENGTH,
             size: length,
         });
     }
+    Ok(None)
+}
 
-    // we read from the copy and we know it's legit, so we can take those bytes
-    // from the real buffer now
-
-    // the length of the varint that says the length of the whole packet
-    let varint_length = buffer.remaining() - buffer_copy.remaining();
-
-    buffer.advance(varint_length);
-    let data =
-        buffer.get_ref()[buffer.position() as usize..buffer.position() as usize + length].to_vec();
-    buffer.advance(length);
+/// Read a length, then read that amount of bytes from the buffer. If
+/// there's not enough data yet, `None` is returned.
+///
+/// A length prefix wider than 3 bytes is an error before anything more is
+/// buffered, so a frame is never longer than [`MAX_FRAME_LENGTH`].
+fn parse_frame(buffer: &mut Cursor<Vec<u8>>) -> Result<Option<Box<[u8]>>, FrameSplitterError> {
+    let start = (buffer.position() as usize).min(buffer.get_ref().len());
+    // network-safe: start is at most the length (min above)
+    let available = &buffer.get_ref()[start..];
+    let Some((length, prefix_length)) = read_frame_length(available)? else {
+        compact(buffer, start);
+        return Ok(None);
+    };
+    let Some(data) = available.get(prefix_length..prefix_length + length) else {
+        // the rest of the frame hasn't arrived yet
+        compact(buffer, start);
+        return Ok(None);
+    };
+    let data: Box<[u8]> = data.into();
+    buffer.advance(prefix_length + length);
 
     if buffer.position() == buffer.get_ref().len() as u64 {
         // reset the inner vec once we've reached the end of the buffer so we
@@ -130,32 +140,58 @@ fn parse_frame(buffer: &mut Cursor<Vec<u8>>) -> Result<Box<[u8]>, FrameSplitterE
         buffer.set_position(0);
     }
 
-    Ok(data.into_boxed_slice())
+    Ok(Some(data))
+}
+
+/// Drops the frames already split from the front of the buffer before more
+/// bytes are appended. Without it the buffer was only emptied when a read
+/// happened to end on a frame boundary, so while reads ended mid-frame
+/// (fragmented TCP, or a server holding back each frame's last byte) it kept
+/// every byte of the session. Moves only the partial frame, once.
+fn compact(buffer: &mut Cursor<Vec<u8>>, start: usize) {
+    if start > 0 {
+        let v = buffer.get_mut();
+        v.drain(..start);
+        // Also give back the capacity a big frame left behind, as when the
+        // buffer empties. Reads that keep ending mid-frame never empty it.
+        if v.capacity() > (64 << 10).max(4 * v.len()) {
+            v.shrink_to((64 << 10).max(v.len()));
+        }
+        buffer.set_position(0);
+    }
 }
 
 fn frame_splitter(buffer: &mut Cursor<Vec<u8>>) -> Result<Option<Box<[u8]>>, FrameSplitterError> {
     // https://tokio.rs/tokio/tutorial/framing
-    let read_frame = parse_frame(buffer);
-    match read_frame {
-        Ok(frame) => return Ok(Some(frame)),
-        Err(err) => match err {
-            FrameSplitterError::BadLength { .. } | FrameSplitterError::Io { .. } => {
-                // we probably just haven't read enough yet
-            }
-            _ => return Err(err),
-        },
-    }
-
-    Ok(None)
+    parse_frame(buffer)
 }
 
 pub fn deserialize_packet<P: ProtocolPacket + Debug>(
     stream: &mut Cursor<&[u8]>,
 ) -> Result<P, Box<ReadPacketError>> {
-    // Packet ID
-    let packet_id =
-        u32::azalea_read_var(stream).map_err(|e| ReadPacketError::ReadPacketId { source: e })?;
-    P::read(packet_id, stream)
+    azalea_buf::limits::take_limit_hit();
+    let res = azalea_buf::limits::with_element_budget(|| {
+        // Packet ID
+        u32::azalea_read_var(stream)
+            .map_err(|e| Box::new(ReadPacketError::ReadPacketId { source: e }))
+            .and_then(|packet_id| P::read(packet_id, stream))
+    });
+    // a limit that tripped is counted as its own kind, even if a reader on
+    // the way up replaced the error (or, if it recovered, the packet still
+    // lost data)
+    let limit = azalea_buf::limits::take_limit_hit();
+    if let Err(err) = &res {
+        // decode error hooks: unknown packet id, and packet id/body parse
+        // failures
+        record_decode_error(match (limit, &**err) {
+            (Some(limit), _) => limit.into(),
+            (None, ReadPacketError::UnknownPacketId { .. }) => DecodeErrorKind::UnknownPacketId,
+            (None, _) => DecodeErrorKind::PacketBody,
+        });
+    } else if let Some(limit) = limit {
+        record_decode_error(limit.into());
+    }
+    res
 }
 
 // this is always true in multiplayer, false in singleplayer
@@ -182,12 +218,32 @@ pub enum DecompressionError {
         "Badly compressed packet - size of {size} is larger than protocol maximum of {maximum}"
     )]
     AboveCompressionThreshold { size: u32, maximum: u32 },
+    #[error(
+        "Badly compressed packet - actual length of uncompressed payload {actual} does not match declared size {declared}"
+    )]
+    SizeMismatch { actual: usize, declared: u32 },
+}
+
+impl DecompressionError {
+    /// The decode error counter kind for this error.
+    pub fn kind(&self) -> DecodeErrorKind {
+        match self {
+            DecompressionError::AboveCompressionThreshold { .. }
+            | DecompressionError::SizeMismatch { .. } => DecodeErrorKind::DecompressedSize,
+            _ => DecodeErrorKind::Frame,
+        }
+    }
 }
 
 /// Get the decompressed bytes from a packet.
 ///
 /// The stream must have already been decrypted before passing it to this
 /// function.
+///
+/// As vanilla's `CompressionDecoder`: the declared size must be at least the
+/// threshold and at most [`MAXIMUM_UNCOMPRESSED_LENGTH`], and the inflated
+/// data must be exactly the declared size. Inflating stops one byte past the
+/// declared size, so a zip bomb never produces more than that.
 pub fn compression_decoder(
     stream: &mut Cursor<&[u8]>,
     compression_threshold: u32,
@@ -196,9 +252,9 @@ pub fn compression_decoder(
     let n = u32::azalea_read_var(stream)?;
     if n == 0 {
         // no data size, no compression
-        let buf = stream.get_ref()[stream.position() as usize..]
-            .to_vec()
-            .into_boxed_slice();
+        let start = (stream.position() as usize).min(stream.get_ref().len());
+        // network-safe: start is at most the length (min above)
+        let buf = stream.get_ref()[start..].to_vec().into_boxed_slice();
         stream.set_position(stream.get_ref().len() as u64);
         return Ok(buf);
     }
@@ -218,14 +274,96 @@ pub fn compression_decoder(
         }
     }
 
-    // VALIDATE_DECOMPRESSED should always be true, so the max they can make us
-    // allocate here is 2mb
-    let mut decoded_buf = Vec::with_capacity(n as usize);
-
-    let mut decoder = ZlibDecoder::new(stream);
-    decoder.read_to_end(&mut decoded_buf)?;
+    let start = (stream.position() as usize).min(stream.get_ref().len());
+    // network-safe: start is at most the length (min above)
+    let input = &stream.get_ref()[start..];
+    let (decoded_buf, consumed) = INFLATE.with_borrow_mut(|state| {
+        let state = state.get_or_insert_with(|| Decompress::new(true));
+        state.reset(true);
+        inflate_at_most(state, input, n as usize + 1)
+    })?;
+    stream.set_position((start + consumed) as u64);
+    if decoded_buf.len() != n as usize {
+        return Err(DecompressionError::SizeMismatch {
+            actual: decoded_buf.len(),
+            declared: n,
+        });
+    }
 
     Ok(decoded_buf.into_boxed_slice())
+}
+
+thread_local! {
+    /// One inflate state per thread, reset for each frame. Building a
+    /// `ZlibDecoder` per frame allocated the zlib state and a 32 KiB read
+    /// buffer for every compressed frame on the thread reading the
+    /// connection.
+    static INFLATE: RefCell<Option<Decompress>> = const { RefCell::new(None) };
+}
+
+/// Inflates `input` (a zlib stream) until the stream ends or `limit` bytes
+/// came out, whichever is first. Returns the output and the number of input
+/// bytes consumed.
+///
+/// The errors match reading a `ZlibDecoder` through `take(limit)` to the end:
+/// - input that runs out before the end of the stream (and before `limit`) is
+///   an `UnexpectedEof` error;
+/// - a corrupt stream, including a bad checksum, is an `InvalidInput` error.
+fn inflate_at_most(
+    state: &mut Decompress,
+    input: &[u8],
+    limit: usize,
+) -> Result<(Vec<u8>, usize), DecompressionError> {
+    let io_error = |kind, e: &str| DecompressionError::Io {
+        source: io::Error::new(kind, e),
+    };
+    // preallocate at most 1 MiB (limit is the declared size plus one); a
+    // larger packet grows the buffer as it's actually inflated
+    let declared = limit - 1;
+    let mut out = Vec::with_capacity(declared.min(1 << 20));
+    let mut ended = false;
+    while out.len() < limit {
+        let (in_before, out_before) = (state.total_in(), state.total_out());
+        // network-safe: consumed is at most the length (min)
+        let rest = &input[(in_before as usize).min(input.len())..];
+        let status = if out.len() < out.capacity() {
+            // writes at most the spare capacity, which never reaches past
+            // limit (the reserve below)
+            state.decompress_vec(rest, &mut out, FlushDecompress::None)
+        } else if out.len() == declared {
+            // full at exactly the declared size: probe one byte past it, so a
+            // matching frame needs no bigger buffer and a longer one is still
+            // seen (as `read_to_end` does)
+            let mut probe = [0u8; 1];
+            let status = state.decompress(rest, &mut probe, FlushDecompress::None);
+            if state.total_out() > out_before {
+                // network-safe: index 0 of a one-byte array
+                out.push(probe[0]);
+            }
+            status
+        } else {
+            let room = (declared - out.len()).min(out.len().max(1 << 15));
+            out.reserve_exact(room);
+            continue;
+        }
+        .map_err(|_| io_error(io::ErrorKind::InvalidInput, "corrupt deflate stream"))?;
+        if status == Status::StreamEnd {
+            ended = true;
+            break;
+        }
+        if state.total_in() == in_before && state.total_out() == out_before {
+            // the input ran out
+            break;
+        }
+    }
+    if !ended && out.len() < limit {
+        return Err(io_error(
+            io::ErrorKind::UnexpectedEof,
+            "incomplete deflate stream",
+        ));
+    }
+    let consumed = (state.total_in() as usize).min(input.len());
+    Ok((out, consumed))
 }
 
 /// Read a single packet from a stream.
@@ -372,14 +510,28 @@ pub fn read_raw_packet_from_buffer<R>(
 where
     R: AsyncRead + Unpin + Send + Sync,
 {
-    let Some(mut buf) = frame_splitter(buffer).map_err(ReadPacketError::from)? else {
+    // decode error hook: frame decode failures (bad length prefix or bad
+    // compression)
+    let Some(mut buf) = frame_splitter(buffer).map_err(|e| {
+        record_decode_error(match e {
+            FrameSplitterError::BadLength { .. } => DecodeErrorKind::FrameLength,
+            _ => DecodeErrorKind::Frame,
+        });
+        ReadPacketError::from(e)
+    })?
+    else {
         // no full packet yet :(
         return Ok(None);
     };
 
     if let Some(compression_threshold) = compression_threshold {
-        buf = compression_decoder(&mut Cursor::new(&buf[..]), compression_threshold)
-            .map_err(ReadPacketError::from)?;
+        // network-safe: a full-range slice
+        buf = compression_decoder(&mut Cursor::new(&buf[..]), compression_threshold).map_err(
+            |e| {
+                record_decode_error(e.kind());
+                ReadPacketError::from(e)
+            },
+        )?;
     }
 
     if tracing::enabled!(tracing::Level::TRACE) {
@@ -391,6 +543,7 @@ where
 
         let buf_string: String = {
             if !*DO_NOT_CUT_OFF_PACKET_LOGS && buf.len() > 500 {
+                // network-safe: only when buf.len() > 500
                 let cut_off_buf = &buf[..500];
                 format!("{cut_off_buf:?}...")
             } else {
@@ -410,6 +563,79 @@ mod tests {
     use azalea_buf::AzBuf as _;
 
     use crate::{packets::game::ClientboundGamePacket, read::deserialize_packet};
+
+    #[test]
+    fn consumed_frames_leave_the_buffer_when_reads_end_mid_frame() {
+        // Every socket read ends one byte into the next frame, so the cursor
+        // never lands on the end of the buffer. The frames already split must
+        // still leave the buffer.
+        let mut buffer = Cursor::new(Vec::new());
+        // Each frame is length 2, packet id 0 and one byte. The first byte of
+        // the next frame (its length) comes with each read, the rest with the
+        // read after it.
+        buffer.get_mut().push(2);
+        for _ in 0..100_000 {
+            buffer.get_mut().extend_from_slice(&[0, 7, 2]);
+            let mut n = 0;
+            while let Some(frame) = super::parse_frame(&mut buffer).unwrap() {
+                assert_eq!(&*frame, &[0, 7]);
+                n += 1;
+            }
+            assert_eq!(n, 1);
+            assert!(
+                buffer.get_ref().len() <= 64,
+                "buffer holds {} bytes",
+                buffer.get_ref().len()
+            );
+        }
+    }
+
+    #[test]
+    fn consumed_frames_leave_the_buffer_when_reads_end_inside_a_length_prefix() {
+        // 200-byte frames have a 2-byte length prefix (0xc8 0x01); every read
+        // ends after its first byte, so splitting stops at the prefix
+        let mut frame = vec![0xc8, 0x01];
+        frame.extend(std::iter::repeat_n(7u8, 200));
+        let mut buffer = Cursor::new(Vec::new());
+        buffer.get_mut().push(frame[0]);
+        for _ in 0..10_000 {
+            buffer.get_mut().extend_from_slice(&frame[1..]);
+            buffer.get_mut().push(frame[0]);
+            let mut n = 0;
+            while let Some(f) = super::parse_frame(&mut buffer).unwrap() {
+                assert_eq!(f.len(), 200);
+                n += 1;
+            }
+            assert_eq!(n, 1);
+            assert!(
+                buffer.get_ref().len() <= 8,
+                "buffer holds {} bytes",
+                buffer.get_ref().len()
+            );
+        }
+    }
+
+    #[test]
+    fn the_capacity_of_a_big_frame_goes_when_reads_keep_ending_mid_frame() {
+        // a 1 MiB frame, then small frames whose reads always end mid-frame
+        let mut buffer = Cursor::new(Vec::new());
+        let big = 1 << 20;
+        let mut f = Vec::new();
+        azalea_buf::AzBufVar::azalea_write_var(&(big as u32), &mut f).unwrap();
+        f.extend(std::iter::repeat_n(1u8, big));
+        f.push(2); // the next frame's length
+        buffer.get_mut().extend_from_slice(&f);
+        assert_eq!(super::parse_frame(&mut buffer).unwrap().unwrap().len(), big);
+        for _ in 0..3 {
+            buffer.get_mut().extend_from_slice(&[0, 7, 2]);
+            while super::parse_frame(&mut buffer).unwrap().is_some() {}
+        }
+        assert!(
+            buffer.get_ref().capacity() <= 64 << 10,
+            "{}",
+            buffer.get_ref().capacity()
+        );
+    }
 
     #[test]
     fn fuzzed_1() {
@@ -454,5 +680,262 @@ mod tests {
     fn fuzzed_6() {
         // memory leak in simdnbt
         let _ = simdnbt::owned::Nbt::azalea_read(&mut Cursor::new([10, 10, 0, 0, 0].as_slice()));
+    }
+
+    #[test]
+    fn decode_errors_are_counted() {
+        use crate::decode_errors::decode_errors;
+
+        // other tests in this crate decode bad data too and the counters are
+        // global, so only check that ours went up
+        let before = decode_errors();
+        // 200 isn't a clientbound game packet id in 1.21.4 (there are 131)
+        let res =
+            deserialize_packet::<ClientboundGamePacket>(&mut Cursor::new([0xc8, 0x01].as_slice()));
+        assert!(res.is_err());
+        let after = decode_errors();
+        assert!(after.unknown_packet_id > before.unknown_packet_id);
+
+        // keep alive (0x27) with a truncated u64 id
+        let res = deserialize_packet::<ClientboundGamePacket>(&mut Cursor::new(
+            [0x27, 1, 2, 3].as_slice(),
+        ));
+        assert!(res.is_err());
+        assert!(decode_errors().packet_body > after.packet_body);
+
+        // a compressed frame that claims an uncompressed size below the
+        // compression threshold
+        let before = decode_errors();
+        let mut buffer = Cursor::new(vec![2, 1, 0]);
+        let res = super::read_raw_packet_from_buffer::<tokio::io::Empty>(&mut buffer, Some(256));
+        assert!(res.is_err());
+        assert!(decode_errors().frame > before.frame);
+    }
+
+    fn varint(n: u32) -> Vec<u8> {
+        use azalea_buf::AzBufVar;
+        let mut v = Vec::new();
+        n.azalea_write_var(&mut v).unwrap();
+        v
+    }
+
+    fn zlib(data: &[u8]) -> Vec<u8> {
+        use std::io::Read;
+        let mut out = Vec::new();
+        flate2::bufread::ZlibEncoder::new(data, flate2::Compression::best())
+            .read_to_end(&mut out)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn frame_length_prefix_is_checked_before_buffering() {
+        use super::{MAX_FRAME_LENGTH, parse_frame};
+
+        // a 3-byte prefix with the continuation bit on its last byte is a
+        // frame error at once, with nothing more buffered
+        let before = decode_errors();
+        let mut buffer = Cursor::new(vec![0x80, 0x80, 0x80]);
+        let res = super::read_raw_packet_from_buffer::<tokio::io::Empty>(&mut buffer, None);
+        assert!(res.is_err());
+        assert!(decode_errors().frame_length > before.frame_length);
+        // two prefix bytes so far: need more
+        assert!(
+            parse_frame(&mut Cursor::new(vec![0x80, 0x80]))
+                .unwrap()
+                .is_none()
+        );
+        // the longest frame (2^21 - 1 bytes, prefix ff ff 7f) is fine once
+        // it's all there, and waits until then
+        let mut data = vec![0xff, 0xff, 0x7f];
+        data.extend(std::iter::repeat_n(7u8, MAX_FRAME_LENGTH - 1));
+        assert!(
+            parse_frame(&mut Cursor::new(data.clone()))
+                .unwrap()
+                .is_none()
+        );
+        data.push(7);
+        let frame = parse_frame(&mut Cursor::new(data)).unwrap().unwrap();
+        assert_eq!(frame.len(), MAX_FRAME_LENGTH);
+    }
+
+    use crate::decode_errors::decode_errors;
+
+    #[test]
+    fn decompressed_size_at_the_limit() {
+        use super::{DecompressionError, MAXIMUM_UNCOMPRESSED_LENGTH, compression_decoder};
+        let max = MAXIMUM_UNCOMPRESSED_LENGTH as usize;
+
+        // exactly the maximum
+        let mut frame = varint(max as u32);
+        frame.extend(zlib(&vec![0; max]));
+        let out = compression_decoder(&mut Cursor::new(&frame[..]), 256).unwrap();
+        assert_eq!(out.len(), max);
+
+        // declaring one byte more is an error before inflating
+        let mut frame = varint(max as u32 + 1);
+        frame.extend(zlib(&vec![0; max + 1]));
+        let e = compression_decoder(&mut Cursor::new(&frame[..]), 256).unwrap_err();
+        assert!(matches!(
+            e,
+            DecompressionError::AboveCompressionThreshold { .. }
+        ));
+
+        // less data than declared
+        let mut frame = varint(1000);
+        frame.extend(zlib(&[1; 999]));
+        let e = compression_decoder(&mut Cursor::new(&frame[..]), 256).unwrap_err();
+        assert!(matches!(
+            e,
+            DecompressionError::SizeMismatch {
+                actual: 999,
+                declared: 1000
+            }
+        ));
+    }
+
+    #[test]
+    fn zip_bomb_is_inflated_only_to_the_declared_size_plus_one() {
+        use super::{DecompressionError, compression_decoder};
+
+        // 64 MiB of zeros in about 64 KiB of zlib, declared as 300 bytes
+        let bomb = zlib(&vec![0; 64 << 20]);
+        assert!(bomb.len() < 128 << 10);
+        let mut frame = varint(300);
+        frame.extend(&bomb);
+        let start = std::time::Instant::now();
+        let e = compression_decoder(&mut Cursor::new(&frame[..]), 256).unwrap_err();
+        // inflating stopped one byte past the declared size
+        assert!(
+            matches!(
+                e,
+                DecompressionError::SizeMismatch {
+                    actual: 301,
+                    declared: 300
+                }
+            ),
+            "{e:?}"
+        );
+        assert!(start.elapsed() < std::time::Duration::from_millis(100));
+
+        // and it's counted as a decompressed size error
+        let before = decode_errors();
+        let mut framed = varint(frame.len() as u32);
+        framed.extend(&frame);
+        let res = super::read_raw_packet_from_buffer::<tokio::io::Empty>(
+            &mut Cursor::new(framed),
+            Some(256),
+        );
+        assert!(res.is_err());
+        assert!(decode_errors().decompressed_size > before.decompressed_size);
+    }
+
+    /// The decoder before the reusable inflate state (a `ZlibDecoder` per
+    /// frame, read through `take(n + 1)` to the end), as the reference.
+    fn reference_decoder(frame: &[u8], threshold: u32) -> Result<Vec<u8>, String> {
+        use std::io::Read;
+
+        use azalea_buf::AzBufVar;
+        let mut stream = Cursor::new(frame);
+        let n = u32::azalea_read_var(&mut stream).map_err(|_| "length".to_owned())?;
+        if n == 0 {
+            return Ok(frame[stream.position() as usize..].to_vec());
+        }
+        if n < threshold {
+            return Err("below".into());
+        }
+        if n > super::MAXIMUM_UNCOMPRESSED_LENGTH {
+            return Err("above".into());
+        }
+        let mut out = Vec::new();
+        flate2::read::ZlibDecoder::new(stream)
+            .take(n as u64 + 1)
+            .read_to_end(&mut out)
+            .map_err(|_| "io".to_owned())?;
+        if out.len() != n as usize {
+            return Err(format!("mismatch {} {n}", out.len()));
+        }
+        Ok(out)
+    }
+
+    fn decode(frame: &[u8], threshold: u32) -> Result<Vec<u8>, String> {
+        use super::{DecompressionError as E, compression_decoder};
+        compression_decoder(&mut Cursor::new(frame), threshold)
+            .map(|b| b.into_vec())
+            .map_err(|e| match e {
+                E::LengthReadError { .. } => "length".to_owned(),
+                E::BelowCompressionThreshold { .. } => "below".into(),
+                E::AboveCompressionThreshold { .. } => "above".into(),
+                E::Io { .. } => "io".into(),
+                E::SizeMismatch { actual, declared } => format!("mismatch {actual} {declared}"),
+            })
+    }
+
+    #[test]
+    fn the_reused_inflate_state_decodes_as_a_fresh_decoder() {
+        // payloads: compressible, incompressible, around the 1 MiB
+        // preallocation
+        let mut seed = 0x2b2b_u64;
+        let mut noise = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as u8
+                })
+                .collect()
+        };
+        let mut payloads: Vec<Vec<u8>> = vec![
+            vec![7; 256],
+            (0..20_000u32).map(|i| (i % 7 + i / 1000) as u8).collect(),
+            noise(300),
+            noise(70_000),
+            vec![1; (1 << 20) - 1],
+            vec![2; 1 << 20],
+            vec![3; (1 << 20) + 1],
+            vec![4; 3 << 20],
+        ];
+        payloads.push(noise(5_000));
+        let mut cases: Vec<Vec<u8>> = Vec::new();
+        for p in &payloads {
+            let z = zlib(p);
+            // declared exactly, one short, one long
+            for declared in [p.len() as u32, p.len() as u32 - 1, p.len() as u32 + 1] {
+                let mut f = varint(declared);
+                f.extend(&z);
+                cases.push(f);
+            }
+            // trailing garbage after the stream
+            let mut f = varint(p.len() as u32);
+            f.extend(&z);
+            f.extend([0xde, 0xad, 0xbe, 0xef]);
+            cases.push(f);
+        }
+        // every truncation and a flipped bit at every byte of two small frames
+        for p in [&payloads[0], &payloads[2]] {
+            let mut f = varint(p.len() as u32);
+            let head = f.len();
+            f.extend(zlib(p));
+            for cut in head..f.len() {
+                cases.push(f[..cut].to_vec());
+            }
+            for i in head..f.len() {
+                for bit in [0x01, 0x80] {
+                    let mut g = f.clone();
+                    g[i] ^= bit;
+                    cases.push(g);
+                }
+            }
+        }
+        // a state left mid-stream by an error must not leak into the next
+        // frame: run every case twice, interleaved with a valid frame
+        let valid = cases[0].clone();
+        for (i, c) in cases.iter().enumerate() {
+            for _ in 0..2 {
+                assert_eq!(decode(c, 256), reference_decoder(c, 256), "case {i}");
+                assert_eq!(decode(&valid, 256), reference_decoder(&valid, 256));
+            }
+        }
     }
 }

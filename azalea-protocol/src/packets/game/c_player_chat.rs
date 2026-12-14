@@ -25,8 +25,6 @@ use uuid::Uuid;
 
 #[derive(AzBuf, ClientboundGamePacket, Clone, Debug, PartialEq)]
 pub struct ClientboundPlayerChat {
-    #[var]
-    pub global_index: u32,
     pub sender: Uuid,
     #[var]
     pub index: u32,
@@ -110,7 +108,7 @@ pub static GUESSED_DEFAULT_REGISTRIES_FOR_CHAT: LazyLock<RegistryHolder> =
             RegistryType {
                 map: ChatKindKey::ALL
                     .iter()
-                    .map(|k| (k.clone().into_ident(), NbtCompound::new()))
+                    .map(|k| (k.clone().into_ident(), Some(NbtCompound::new())))
                     .collect(),
             },
         )]
