@@ -219,9 +219,9 @@ impl ContainerHandleRef {
     pub fn menu(&self) -> AzaleaResult<Option<Menu>> {
         self.map_inventory(|inv| {
             if self.id == 0 {
-                inv.inventory_menu.clone()
+                (*inv.inventory_menu).clone()
             } else {
-                inv.container_menu.clone().unwrap()
+                inv.container_menu.as_deref().cloned().unwrap()
             }
         })
     }
@@ -265,7 +265,7 @@ impl ContainerHandleRef {
     /// # }
     /// ```
     pub fn title(&self) -> Option<FormattedText> {
-        self.map_inventory(|inv| inv.container_menu_title.clone())
+        self.map_inventory(|inv| inv.container_menu_title.as_deref().cloned())
             .ok()??
     }
 
@@ -290,13 +290,28 @@ impl ContainerHandleRef {
 
     /// Simulate a click in the container and send the packet to perform the
     /// action.
+    ///
+    /// While the inventory is unknown after a bad packet, the click isn't
+    /// sent. Once the resync ends it is cancelled with a
+    /// [`ClickCancelledByResync`](azalea_client::bad_packet::ClickCancelledByResync),
+    /// so you can decide again based on the real content.
     pub fn click(&self, operation: impl Into<ClickOperation>) {
-        let operation = operation.into();
-        self.client.ecs.write().trigger(ContainerClickEvent {
-            entity: self.client.entity,
-            window_id: self.id,
+        self.client.ecs.write().trigger(ContainerClickEvent::new(
+            self.client.entity,
+            self.id,
             operation,
-        });
+        ));
+    }
+
+    /// Like [`Self::click`], but for a survival reflex such as a totem swap.
+    /// It runs at once even while the inventory is unknown after a bad
+    /// packet, instead of being held and cancelled.
+    pub fn reflex_click(&self, operation: impl Into<ClickOperation>) {
+        self.client.ecs.write().trigger(ContainerClickEvent::reflex(
+            self.client.entity,
+            self.id,
+            operation,
+        ));
     }
 }
 

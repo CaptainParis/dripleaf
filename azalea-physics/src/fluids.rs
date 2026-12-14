@@ -21,49 +21,48 @@ pub fn update_in_water_state_and_do_fluid_pushing(
     >,
     worlds: Res<Worlds>,
 ) {
-    for (mut physics, position, world_name) in &mut query {
+    for (mut physics, _position, world_name) in &mut query {
         let Some(world_lock) = worlds.get(world_name) else {
             continue;
         };
         let world = world_lock.read();
 
-        // reset the heights since they're going to be set in
-        // update_in_water_state_and_do_water_current_pushing
-        physics.water_fluid_height = 0.;
-        physics.lava_fluid_height = 0.;
-
-        update_in_water_state_and_do_water_current_pushing(&mut physics, &world, *position);
-
         // right now doing registries.dimension_type() clones the entire
         // registry which is very inefficient, so for now we're doing
         // this instead
-
         let is_ultrawarm = world
             .registries
             .dimension_type
-            .map
             .get(&**world_name)
             .and_then(|i| i.ultrawarm)
             .unwrap_or_default();
-        let lava_push_factor = if is_ultrawarm {
-            0.007
-        } else {
-            0.0023333333333333335
-        };
 
-        update_fluid_height_and_do_fluid_pushing(
-            &mut physics,
-            &world,
-            FluidKind::Lava,
-            lava_push_factor,
-        );
+        update_in_water_state_and_do_fluid_pushing_one(&mut physics, &world, is_ultrawarm);
     }
 }
-fn update_in_water_state_and_do_water_current_pushing(
+
+/// The fluid part of `Entity.baseTick` for one player.
+pub(crate) fn update_in_water_state_and_do_fluid_pushing_one(
     physics: &mut Physics,
     world: &World,
-    _position: Position,
+    is_ultrawarm: bool,
 ) {
+    // reset the heights since they're going to be set in
+    // update_in_water_state_and_do_water_current_pushing
+    physics.water_fluid_height = 0.;
+    physics.lava_fluid_height = 0.;
+
+    update_in_water_state_and_do_water_current_pushing(physics, world);
+
+    let lava_push_factor = if is_ultrawarm {
+        0.007
+    } else {
+        0.0023333333333333335
+    };
+
+    update_fluid_height_and_do_fluid_pushing(physics, world, FluidKind::Lava, lava_push_factor);
+}
+fn update_in_water_state_and_do_water_current_pushing(physics: &mut Physics, world: &World) {
     // TODO: implement vehicles and boats
     // if vehicle == AbstractBoat {
     //     if !boat.is_underwater() {
@@ -146,6 +145,7 @@ fn update_fluid_height_and_do_fluid_pushing(
     }
 
     if additional_player_delta.length() > 0. {
+        // network-safe: float division (f64 and f32 don't panic)
         additional_player_delta /= num_fluids_being_touched as f64;
 
         // if entity_kind != EntityKind::Player {
@@ -170,6 +170,7 @@ fn update_fluid_height_and_do_fluid_pushing(
     match checking_fluid {
         FluidKind::Water => physics.water_fluid_height = min_height_touching,
         FluidKind::Lava => physics.lava_fluid_height = min_height_touching,
+        // network-safe: the two callers pass Water and Lava
         FluidKind::Empty => panic!("FluidKind::Empty should not be passed to update_fluid_height"),
     };
 

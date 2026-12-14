@@ -122,8 +122,8 @@ impl SwarmBuilder<NoState, NoSwarmState, (), ()> {
             // we create the app here so plugins can add onto it.
             // the schedules won't run until [`Self::start`] is called.
 
-            // `App::new()` is used instead of `SubApp::new()` so the necessary resources are
-            // initialized
+            // `App::new()` is used instead of `SubApp::new()` so the necessary
+            // resources are initialized
             app: mem::take(App::new().main_mut()),
             accounts: Vec::new(),
             states: Vec::new(),
@@ -185,7 +185,8 @@ where
             handler: Some(Box::new(move |bot, event, state: S| {
                 Box::pin(handler(bot, event, state))
             })),
-            // if we added accounts before the State was set, we've gotta set it to the default now
+            // if we added accounts before the State was set, we've gotta set it
+            // to the default now
             states: vec![S::default(); self.accounts.len()],
             app: self.app,
             ..self
@@ -595,9 +596,15 @@ where
                 }
             });
 
-            let app_exit = appexit_rx
-                .await
-                .expect("appexit_tx shouldn't be dropped by the ECS runner before sending");
+            // The ECS runner drops the sender without sending only if it
+            // panicked. The app is never resumed after that.
+            let app_exit = match appexit_rx.await {
+                Ok(app_exit) => app_exit,
+                Err(_) => {
+                    error!("the ECS runner ended without an AppExit (it panicked)");
+                    AppExit::from_code(super::ECS_RUNNER_PANICKED)
+                }
+            };
 
             swarm_handler_task.abort();
             client_handler_task.abort();

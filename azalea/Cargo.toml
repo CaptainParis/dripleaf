@@ -54,6 +54,12 @@ bevy_log.workspace = true
 
 [features]
 default = ["log", "serde", "packet-event", "online-mode"]
+# Bevy's multi-threaded executor and parallel queries on the process-wide
+# compute pool. Off by default: a bot's systems are small, and handing them
+# to pool threads cost 2 to 3 times the CPU of running them on the app's
+# thread (idle, 1 and 10 bots). The IO and async compute pools are threads
+# either way.
+multi_threaded = ["bevy_ecs/multi_threaded", "azalea-client/multi_threaded"]
 # enables bevy_log::LogPlugin by default
 log = ["azalea-client/log"]
 serde = ["dep:serde", "azalea-registry/serde", "azalea-world/serde"]

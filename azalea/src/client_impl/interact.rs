@@ -20,12 +20,18 @@ impl Client {
     ///
     /// Note that this may trigger anticheats as it doesn't take into account
     /// whether you're actually looking at the block.
+    ///
+    /// The click is sent on the next frame, which runs at once.
     pub fn block_interact(&self, position: BlockPos) {
-        self.ecs.write().write_message(StartUseItemEvent {
+        let mut ecs = self.ecs.write();
+        ecs.write_message(StartUseItemEvent {
             entity: self.entity,
             hand: InteractionHand::MainHand,
             force_block: Some(position),
         });
+        if let Some(wake) = ecs.get_resource::<azalea_client::FrameWake>() {
+            wake.wake();
+        }
     }
 
     /// Right-click an entity.

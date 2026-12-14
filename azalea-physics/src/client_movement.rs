@@ -6,12 +6,18 @@ use bevy_ecs::component::Component;
 /// Usually only present for [`LocalEntity`]s.
 ///
 /// [`LocalEntity`]: azalea_entity::LocalEntity
-#[derive(Clone, Component, Default)]
+#[derive(Clone, Component, Debug, Default)]
 pub struct ClientMovementState {
     /// Minecraft only sends a movement packet either after 20 ticks or if the
     /// player moved enough. This is that tick counter.
     pub position_remainder: u32,
     pub was_sprinting: bool,
+    /// Whether the shift key was down the last time we told the server about
+    /// it with a `PRESS_SHIFT_KEY`/`RELEASE_SHIFT_KEY` player command.
+    pub was_shift_key_down: bool,
+    /// The horizontal collision flag from the last time we sent our position,
+    /// like `LocalPlayer.lastHorizontalCollision`.
+    pub last_horizontal_collision: bool,
     // Whether we're going to try to start sprinting this tick. Equivalent to
     // holding down ctrl for a tick.
     pub trying_to_sprint: bool,
@@ -172,7 +178,7 @@ impl From<DirectionStates> for WalkDirection {
                 Self::Forward
             };
         } else if d.backward && !d.forward {
-            if right {
+            return if right {
                 Self::BackwardRight
             } else if left {
                 Self::BackwardLeft
@@ -205,6 +211,58 @@ impl From<SprintDirection> for WalkDirection {
             SprintDirection::Forward => WalkDirection::Forward,
             SprintDirection::ForwardRight => WalkDirection::ForwardRight,
             SprintDirection::ForwardLeft => WalkDirection::ForwardLeft,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn states(forward: bool, backward: bool, left: bool, right: bool) -> DirectionStates {
+        DirectionStates {
+            forward,
+            backward,
+            left,
+            right,
+        }
+    }
+
+    #[test]
+    fn backward_states_map_to_backward_directions() {
+        assert!(matches!(
+            WalkDirection::from(states(false, true, false, false)),
+            WalkDirection::Backward
+        ));
+        assert!(matches!(
+            WalkDirection::from(states(false, true, true, false)),
+            WalkDirection::BackwardLeft
+        ));
+        assert!(matches!(
+            WalkDirection::from(states(false, true, false, true)),
+            WalkDirection::BackwardRight
+        ));
+    }
+
+    #[test]
+    fn every_walk_direction_round_trips_through_its_states() {
+        for d in [
+            WalkDirection::None,
+            WalkDirection::Forward,
+            WalkDirection::Backward,
+            WalkDirection::Left,
+            WalkDirection::Right,
+            WalkDirection::ForwardRight,
+            WalkDirection::ForwardLeft,
+            WalkDirection::BackwardRight,
+            WalkDirection::BackwardLeft,
+        ] {
+            let back = WalkDirection::from(DirectionStates::from(d));
+            assert_eq!(
+                std::mem::discriminant(&back),
+                std::mem::discriminant(&d),
+                "{d:?}"
+            );
         }
     }
 }

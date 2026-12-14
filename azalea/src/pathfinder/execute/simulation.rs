@@ -67,6 +67,7 @@ impl Plugin for SimulationPathfinderExecutionPlugin {
                 .chain()
                 .after(PhysicsSystems)
                 .after(azalea_client::movement::send_position)
+                .after(azalea_physics::fireworks::boost_from_attached_fireworks)
                 .after(MiningSystems)
                 .after(debug_render_path_with_particles)
                 .in_set(PathfinderSystems),
@@ -188,7 +189,7 @@ pub fn tick_execute_path(
                         is_currently_mining: mining.is_some(),
                         can_mine: true,
                         world: world_holder.shared.clone(),
-                        menu: inventory.inventory_menu.clone(),
+                        menu: (*inventory.inventory_menu).clone(),
 
                         commands: &mut commands,
                         look_at_events: &mut look_at_events,
@@ -478,7 +479,7 @@ fn run_one_simulation(
                     // don't modify the world from the simulation
                     can_mine: false,
                     world: sim.world.clone(),
-                    menu: inventory.inventory_menu.clone(),
+                    menu: (*inventory.inventory_menu).clone(),
 
                     commands: &mut commands,
                     look_at_events: &mut look_at_events,
