@@ -12,7 +12,10 @@ use azalea_registry::data::Biome;
 use nohash_hasher::IntMap;
 use parking_lot::RwLock;
 
-use crate::Chunk;
+use crate::{
+    Chunk,
+    chunk::{WorldBlockWrites, unowned_block_writes},
+};
 
 /// An abstract chunk storage backed by a [`ChunkStorageTrait`] implementation.
 ///
@@ -36,6 +39,37 @@ pub trait ChunkStorageTrait: Send + Sync + Any {
     fn upsert(&mut self, pos: ChunkPos, chunk: Chunk) -> Arc<RwLock<Chunk>>;
     fn chunks(&self) -> Box<[&ChunkPos]>;
     fn clone_box(&self) -> Box<dyn ChunkStorageTrait>;
+
+    /// A count that changes with every block write to the chunks in this
+    /// storage (see [`unowned_block_writes`]). If a reader sees the same value
+    /// twice, no block in the storage changed in between. azalea-client's hit
+    /// result uses this to skip its raycast, so a wrong value leaves a stale
+    /// hit result. That is why there is no default implementation.
+    ///
+    /// - A storage whose chunks have no count of their own returns
+    ///   [`unowned_block_writes`].
+    /// - A storage whose chunks are counted somewhere else (by
+    ///   [`Chunk::count_block_writes_in`], or by an inner [`WeakChunkStorage`]
+    ///   that it delegates `upsert` to) returns that count plus the unowned
+    ///   one, as [`WeakChunkStorage`] does.
+    fn block_writes(&self) -> u64;
+
+    /// How many entries the storage has (for a [`WeakChunkStorage`], dead
+    /// entries not yet pruned included).
+    fn len(&self) -> usize {
+        self.chunks().len()
+    }
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Forget the entry at `pos` if nothing holds its chunk anymore. Called
+    /// when a client's ring drops or replaces the chunk.
+    fn prune(&mut self, _pos: &ChunkPos) {}
+    /// Forget every entry whose chunk nothing holds anymore; returns how
+    /// many were forgotten.
+    fn sweep(&mut self) -> usize {
+        0
+    }
 
     // these impls are here instead of in the `impl ChunkStorage` so rust is
     // able to inline more and thus optimize them a lot better.
@@ -107,6 +141,11 @@ impl Clone for ChunkStorage {
 ///
 /// This is used for shared worlds.
 ///
+/// An entry whose chunk nothing holds anymore is a dead `Weak` (its
+/// allocation and map slot stay): it's pruned when a client's ring drops or
+/// replaces the chunk ([`ChunkStorageTrait::prune`]) and by a periodic
+/// [`ChunkStorageTrait::sweep`] (azalea-client's `ResourcesPlugin`).
+///
 /// This is relatively cheap to clone since it's just an `IntMap` with `Weak`
 /// pointers.
 #[derive(Clone, Debug)]
@@ -123,6 +162,9 @@ pub struct WeakChunkStorage {
     /// below y=0.
     pub min_y: i32,
     pub map: IntMap<ChunkPos, Weak<RwLock<Chunk>>>,
+    /// The block writes of the chunks stored here (each chunk gets it at
+    /// `upsert`); a clone of the storage shares it.
+    writes: WorldBlockWrites,
 }
 
 impl WeakChunkStorage {
@@ -131,6 +173,7 @@ impl WeakChunkStorage {
             height,
             min_y,
             map: IntMap::default(),
+            writes: WorldBlockWrites::new(),
         }
     }
 }
@@ -145,7 +188,8 @@ impl ChunkStorageTrait for WeakChunkStorage {
         self.map.get(pos).and_then(|chunk| chunk.upgrade())
     }
 
-    fn upsert(&mut self, pos: ChunkPos, chunk: Chunk) -> Arc<RwLock<Chunk>> {
+    fn upsert(&mut self, pos: ChunkPos, mut chunk: Chunk) -> Arc<RwLock<Chunk>> {
+        chunk.count_block_writes_in(self.writes.clone());
         match self.map.entry(pos) {
             Entry::Occupied(mut e) => {
                 if let Some(existing) = e.get_mut().upgrade() {
@@ -169,8 +213,29 @@ impl ChunkStorageTrait for WeakChunkStorage {
         self.map.keys().collect::<Vec<_>>().into_boxed_slice()
     }
 
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn prune(&mut self, pos: &ChunkPos) {
+        if self.map.get(pos).is_some_and(|w| w.strong_count() == 0) {
+            // network-safe: HashMap::remove by key, not an index
+            self.map.remove(pos);
+        }
+    }
+
+    fn sweep(&mut self) -> usize {
+        let before = self.map.len();
+        self.map.retain(|_, w| w.strong_count() > 0);
+        before - self.map.len()
+    }
+
     fn clone_box(&self) -> Box<dyn ChunkStorageTrait> {
         Box::new(self.clone())
+    }
+
+    fn block_writes(&self) -> u64 {
+        self.writes.get().wrapping_add(unowned_block_writes())
     }
 }
 

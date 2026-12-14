@@ -1,5 +1,10 @@
 use azalea_block::BlockState;
-use azalea_core::{heightmap_kind::HeightmapKind as HeightmapKind_, math, position::ChunkBlockPos};
+use azalea_core::{
+    decode_errors::{DecodeErrorKind, record_decode_error},
+    heightmap_kind::HeightmapKind as HeightmapKind_,
+    math,
+    position::ChunkBlockPos,
+};
 use azalea_registry::tags::blocks::LEAVES;
 use tracing::warn;
 
@@ -49,6 +54,8 @@ impl Heightmap {
     pub fn new(kind: HeightmapKind_, dimension_height: u32, min_y: i32, data: Box<[u64]>) -> Self {
         let bits = math::ceil_log2(dimension_height + 1);
         let mut bit_storage = BitStorage::new(bits as usize, 16 * 16, None)
+            // network-safe: dimension heights are at most 4064 (dimension
+            // type bounds), so bits is 1..=12
             .expect("data is empty, so this can't fail");
         if bit_storage.data.len() != data.len() {
             warn!(
@@ -56,7 +63,9 @@ impl Heightmap {
                 bit_storage.data.len(),
                 data.len()
             );
+            record_decode_error(DecodeErrorKind::Chunk);
         } else {
+            // network-safe: the lengths were compared just above
             bit_storage.data.copy_from_slice(&data);
         }
         Self {

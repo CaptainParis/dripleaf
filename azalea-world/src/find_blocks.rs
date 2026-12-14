@@ -2,7 +2,8 @@ use azalea_block::{BlockState, BlockStates};
 use azalea_core::position::{BlockPos, ChunkPos};
 
 use crate::{
-    Chunk, World, chunk::storage::ChunkStorage, iterators::ChunkIterator, palette::Palette,
+    Chunk, World, chunk::storage::ChunkStorage, iterators::ChunkIterator,
+    palette::PalettedContainer,
 };
 
 impl World {
@@ -157,7 +158,7 @@ pub fn find_blocks_in_chunk(
     mut cb: impl FnMut(BlockPos),
 ) {
     for (section_index, section) in chunk.sections.iter().enumerate() {
-        let maybe_has_block = palette_maybe_has_block(&section.states.palette, block_states);
+        let maybe_has_block = palette_maybe_has_block(&section.states, block_states);
         if !maybe_has_block {
             continue;
         }
@@ -180,12 +181,14 @@ pub fn find_blocks_in_chunk(
     }
 }
 
-fn palette_maybe_has_block(palette: &Palette<BlockState>, block_states: &BlockStates) -> bool {
-    match &palette {
-        Palette::SingleValue(id) => block_states.contains(id),
-        Palette::Linear(ids) => ids.iter().any(|id| block_states.contains(id)),
-        Palette::Hashmap(ids) => ids.iter().any(|id| block_states.contains(id)),
-        Palette::Global => true,
+fn palette_maybe_has_block(
+    states: &PalettedContainer<BlockState>,
+    block_states: &BlockStates,
+) -> bool {
+    match states.palette_entries() {
+        Some(ids) => ids.iter().any(|id| block_states.contains(id)),
+        // the global palette
+        None => true,
     }
 }
 

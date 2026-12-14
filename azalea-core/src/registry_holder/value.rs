@@ -17,25 +17,11 @@ use crate::{
 
 #[derive(Clone, Debug)]
 pub enum ValueEffect {
-    Set {
-        value: LevelBasedValue,
-    },
-    Add {
-        value: LevelBasedValue,
-    },
-    Multiply {
-        factor: LevelBasedValue,
-    },
-    RemoveBinomial {
-        chance: LevelBasedValue,
-    },
-    AllOf {
-        effects: Vec<ValueEffect>,
-    },
-    Exponential {
-        base: LevelBasedValue,
-        exponent: LevelBasedValue,
-    },
+    Set { value: LevelBasedValue },
+    Add { value: LevelBasedValue },
+    Multiply { factor: LevelBasedValue },
+    RemoveBinomial { chance: LevelBasedValue },
+    AllOf { effects: Vec<ValueEffect> },
 }
 
 impl simdnbt::Deserialize for ValueEffect {
@@ -62,11 +48,6 @@ impl simdnbt::Deserialize for ValueEffect {
                 let effects = get_in_compound(&nbt, "effects")?;
                 Self::AllOf { effects }
             }
-            ValueEffectKind::Exponential => {
-                let base = get_in_compound(&nbt, "base")?;
-                let exponent = get_in_compound(&nbt, "exponent")?;
-                Self::Exponential { base, exponent }
-            }
         };
         Ok(value)
     }
@@ -85,10 +66,6 @@ impl_from_effect_nbt_tag!(AttributeEffect);
 #[derive(Clone, Debug)]
 pub enum LevelBasedValue {
     Constant(f32),
-    Exponent {
-        base: Box<LevelBasedValue>,
-        power: Box<LevelBasedValue>,
-    },
     Linear {
         base: f32,
         per_level_above_first: f32,
@@ -114,15 +91,19 @@ impl LevelBasedValue {
     pub fn calculate(&self, n: i32) -> f32 {
         match self {
             LevelBasedValue::Constant(v) => *v,
-            LevelBasedValue::Exponent { base, power } => {
-                (base.calculate(n) as f64).powf(power.calculate(n) as f64) as f32
-            }
             LevelBasedValue::Linear {
                 base,
                 per_level_above_first,
-            } => *base + *per_level_above_first * ((n - 1) as f32),
-            LevelBasedValue::LevelsSquared { added } => (n * n) as f32 + *added,
-            LevelBasedValue::Clamped { value, min, max } => value.calculate(n).clamp(*min, *max),
+                // int arithmetic wraps as in Java (levels come from the server,
+                // and overflow would panic in debug builds)
+            } => *base + *per_level_above_first * (n.wrapping_sub(1) as f32),
+            LevelBasedValue::LevelsSquared { added } => n.wrapping_mul(n) as f32 + *added,
+            // Mth.clamp, not f32::clamp: the bounds come from registry data,
+            // and f32::clamp panics if min > max or either is NaN
+            LevelBasedValue::Clamped { value, min, max } => {
+                let v = value.calculate(n);
+                if v < *min { *min } else { v.min(*max) }
+            }
             LevelBasedValue::Fraction {
                 numerator,
                 denominator,
@@ -131,11 +112,13 @@ impl LevelBasedValue {
                 if value == 0. {
                     0.
                 } else {
+                    // network-safe: f32 division, a zero denominator handled
+                    // above
                     numerator.calculate(n) / value
                 }
             }
             LevelBasedValue::Lookup { values, fallback } => values
-                .get((n - 1) as usize)
+                .get(n.wrapping_sub(1) as usize)
                 .copied()
                 .unwrap_or_else(|| fallback.calculate(n)),
         }
@@ -163,11 +146,6 @@ impl LevelBasedValue {
     fn from_compound(nbt: NbtCompound) -> Result<Self, DeserializeError> {
         let kind = get_in_compound(&nbt, "type")?;
         let value = match kind {
-            LevelBasedValueKind::Exponent => {
-                let base = Box::new(get_in_compound(&nbt, "base")?);
-                let power = Box::new(get_in_compound(&nbt, "power")?);
-                return Ok(Self::Exponent { base, power });
-            }
             LevelBasedValueKind::Linear => {
                 let base = get_in_compound(&nbt, "base")?;
                 let per_level_above_first = get_in_compound(&nbt, "per_level_above_first")?;
@@ -205,5 +183,40 @@ impl LevelBasedValue {
             }
         };
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LevelBasedValue as V;
+
+    #[test]
+    fn server_values_and_levels_never_panic() {
+        // min > max and NaN bounds (f32::clamp panics on both)
+        let c = V::Clamped {
+            value: Box::new(V::Constant(5.)),
+            min: 10.,
+            max: 1.,
+        };
+        assert_eq!(c.calculate(1), 10.);
+        let c = V::Clamped {
+            value: Box::new(V::Constant(5.)),
+            min: f32::NAN,
+            max: f32::NAN,
+        };
+        c.calculate(1);
+        // levels that overflow i32 arithmetic
+        let l = V::Linear {
+            base: 1.,
+            per_level_above_first: 1.,
+        };
+        l.calculate(i32::MIN);
+        V::LevelsSquared { added: 0. }.calculate(i32::MAX);
+        let lookup = V::Lookup {
+            values: vec![1., 2.],
+            fallback: Box::new(V::Constant(9.)),
+        };
+        assert_eq!(lookup.calculate(i32::MIN), 9.);
+        assert_eq!(lookup.calculate(2), 2.);
     }
 }

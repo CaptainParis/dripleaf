@@ -4,25 +4,49 @@ use std::{
 };
 
 use azalea_block::BlockState;
-use azalea_buf::{AzBuf, BufReadError};
-use azalea_core::position::{ChunkSectionBiomePos, ChunkSectionBlockPos};
+use azalea_buf::{AzBuf, AzBufVar, BufReadError};
+use azalea_core::{
+    decode_errors::{DecodeErrorKind, record_decode_error},
+    position::{ChunkSectionBiomePos, ChunkSectionBlockPos},
+};
 use azalea_registry::data::Biome;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use super::{Palette, PaletteKind};
 use crate::BitStorage;
 
+/// The block states or biomes of a chunk section, as vanilla's
+/// `PalettedContainer`.
+///
+/// Most containers hold a single value (all air, all stone, one biome), so
+/// that case is kept inline and the container is two words; every other
+/// container (linear, hashmap and global palettes) is boxed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PalettedContainer<S: PalletedContainerKind> {
-    pub bits_per_entry: u8,
+    repr: Repr<S>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Repr<S: PalletedContainerKind> {
+    /// Every entry is this value: vanilla's single value palette, with zero
+    /// bits per entry and no storage. A container with a single value
+    /// palette is always this.
+    Single(S),
+    /// Never a single value palette.
+    Multi(Box<Multi<S>>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Multi<S: PalletedContainerKind> {
+    bits_per_entry: u8,
     /// This is usually a list of unique values that appear in the container so
     /// they can be indexed by the bit storage.
     ///
     /// Sometimes it doesn't contain anything if there's too many unique items
     /// in the bit storage, though.
-    pub palette: Palette<S>,
+    palette: Palette<S>,
     /// Compacted list of indices pointing to entry IDs in the Palette.
-    pub storage: BitStorage,
+    storage: BitStorage,
 }
 
 pub trait PalletedContainerKind:
@@ -37,6 +61,23 @@ pub trait PalletedContainerKind:
     }
 
     fn bits_per_entry_to_palette_kind(bits_per_entry: u8) -> PaletteKind;
+
+    /// The number of bits per entry the storage really uses for a container
+    /// sent (or resized) with `bits_per_entry`, as vanilla's
+    /// `PalettedContainer.Strategy.getConfiguration`: the global palette uses
+    /// `ceillog2` of the registry size whatever the sent value is.
+    /// `registry_size` is the size of the registry when it's only known at
+    /// runtime (biomes).
+    fn storage_bits(bits_per_entry: u8, registry_size: Option<usize>) -> u8;
+}
+
+/// `Mth.ceillog2`
+fn ceil_log2(n: usize) -> u8 {
+    if n <= 1 {
+        0
+    } else {
+        (usize::BITS - (n - 1).leading_zeros()) as u8
+    }
 }
 impl PalletedContainerKind for BlockState {
     type SectionPos = ChunkSectionBlockPos;
@@ -53,6 +94,15 @@ impl PalletedContainerKind for BlockState {
             _ => PaletteKind::Global,
         }
     }
+
+    fn storage_bits(bits_per_entry: u8, _registry_size: Option<usize>) -> u8 {
+        match bits_per_entry {
+            0 => 0,
+            1..=4 => 4,
+            5..=8 => bits_per_entry,
+            _ => ceil_log2(BlockState::MAX_STATE as usize + 1),
+        }
+    }
 }
 impl PalletedContainerKind for Biome {
     type SectionPos = ChunkSectionBiomePos;
@@ -66,6 +116,16 @@ impl PalletedContainerKind for Biome {
             0 => PaletteKind::SingleValue,
             1..=3 => PaletteKind::Linear,
             _ => PaletteKind::Global,
+        }
+    }
+
+    fn storage_bits(bits_per_entry: u8, registry_size: Option<usize>) -> u8 {
+        match bits_per_entry {
+            0..=3 => bits_per_entry,
+            // without the biome registry's size, the sent value (a vanilla
+            // server sends ceillog2 of its registry size); read() refuses
+            // more than 32
+            _ => registry_size.map_or(bits_per_entry, ceil_log2),
         }
     }
 }
@@ -104,25 +164,48 @@ impl SectionPos for ChunkSectionBiomePos {
 }
 
 impl<S: PalletedContainerKind> PalettedContainer<S> {
+    /// A container where every entry is `S::default()`.
     pub fn new() -> Self {
-        let palette = Palette::SingleValue(S::default());
-        let size = S::size();
-        let storage = BitStorage::new(0, size, Some(Box::new([]))).unwrap();
-
         PalettedContainer {
-            bits_per_entry: 0,
-            palette,
-            storage,
+            repr: Repr::Single(S::default()),
         }
     }
 
     pub fn read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
-        let bits_per_entry = u8::azalea_read(buf)?;
-        let palette_type = S::bits_per_entry_to_palette_kind(bits_per_entry);
+        Self::read_with_registry_size(buf, None)
+    }
+
+    /// Read a container as vanilla's `PalettedContainer.read`: the palette
+    /// kind and storage size follow the sent bits per entry through
+    /// [`PalletedContainerKind::storage_bits`], palette entries must be valid
+    /// ids (`byIdOrThrow`), a linear palette holds at most 2^bits entries,
+    /// and a long array of the wrong length is read and ignored (counted as
+    /// [`DecodeErrorKind::Chunk`]).
+    pub fn read_with_registry_size(
+        buf: &mut Cursor<&[u8]>,
+        registry_size: Option<usize>,
+    ) -> Result<Self, BufReadError> {
+        let sent_bits = u8::azalea_read(buf)?;
+        let palette_type = S::bits_per_entry_to_palette_kind(sent_bits);
+        let bits_per_entry = S::storage_bits(sent_bits, registry_size);
+        if bits_per_entry > 32 {
+            return Err(BufReadError::Custom(format!(
+                "Paletted container with {bits_per_entry} bits per entry"
+            )));
+        }
         let palette = palette_type.read(buf)?;
+        if let Palette::Linear(values) = &palette
+            && values.len() > 1 << bits_per_entry
+        {
+            // LinearPalette.read writes into an array of 2^bits
+            return Err(BufReadError::Custom(format!(
+                "Linear palette with {} entries for {bits_per_entry} bits",
+                values.len()
+            )));
+        }
         let size = S::size();
 
-        let mut storage = match BitStorage::new(
+        let mut storage = BitStorage::new(
             bits_per_entry as usize,
             size,
             if bits_per_entry == 0 {
@@ -131,26 +214,44 @@ impl<S: PalletedContainerKind> PalettedContainer<S> {
                 // we're going to update the data after creating the bitstorage
                 None
             },
-        ) {
-            Ok(storage) => storage,
-            Err(e) => {
-                warn!("Failed to create bit storage: {:?}", e);
-                return Err(BufReadError::Custom(
-                    "Failed to create bit storage".to_owned(),
-                ));
-            }
-        };
+        )
+        .map_err(|e| BufReadError::Custom(format!("Failed to create bit storage: {e:?}")))?;
 
-        // now read the data
-        for i in 0..storage.data.len() {
-            storage.data[i] = u64::azalea_read(buf)?;
+        // now read the data. 1.21.4 prefixes the long array with its length
+        // (PalettedContainer.read -> FriendlyByteBuf.readLongArray(long[])). if
+        // the length doesn't match the storage we expect, vanilla reads the
+        // longs into a new array and throws it away, so the storage stays
+        // zeroed. we do the same.
+        let data_len = azalea_buf::limits::read_collection_len(buf, 8)?;
+        if data_len == storage.data.len() {
+            for word in storage.data.iter_mut() {
+                *word = u64::azalea_read(buf)?;
+            }
+        } else {
+            debug!(
+                "Paletted container data length {data_len} doesn't match expected {}, ignoring the data",
+                storage.data.len()
+            );
+            record_decode_error(DecodeErrorKind::Chunk);
+            // network-safe: read_collection_len checked that data_len * 8
+            // bytes are left
+            buf.set_position(buf.position() + data_len as u64 * 8);
         }
 
-        Ok(PalettedContainer {
-            bits_per_entry,
-            palette,
-            storage,
-        })
+        let repr = match palette {
+            // a single value palette only comes with 0 sent bits, which every
+            // kind stores in 0 bits
+            Palette::SingleValue(value) => {
+                debug_assert_eq!(bits_per_entry, 0);
+                Repr::Single(value)
+            }
+            palette => Repr::Multi(Box::new(Multi {
+                bits_per_entry,
+                palette,
+                storage,
+            })),
+        };
+        Ok(PalettedContainer { repr })
     }
 
     /// Calculates the index of the given position.
@@ -170,6 +271,45 @@ impl<S: PalletedContainerKind> PalettedContainer<S> {
         )
     }
 
+    /// The number of bits each entry takes in the storage: 0 for a single
+    /// value.
+    pub fn bits_per_entry(&self) -> u8 {
+        match &self.repr {
+            Repr::Single(_) => 0,
+            Repr::Multi(m) => m.bits_per_entry,
+        }
+    }
+
+    /// The kind of palette the container uses, as it would be written.
+    pub fn palette_kind(&self) -> PaletteKind {
+        match &self.repr {
+            Repr::Single(_) => PaletteKind::SingleValue,
+            Repr::Multi(m) => (&m.palette).into(),
+        }
+    }
+
+    /// The values of the palette (the one value of a single value palette),
+    /// or `None` for the global palette, which can hold any value.
+    pub fn palette_entries(&self) -> Option<&[S]> {
+        match &self.repr {
+            Repr::Single(value) => Some(std::slice::from_ref(value)),
+            Repr::Multi(m) => match &m.palette {
+                Palette::SingleValue(value) => Some(std::slice::from_ref(value)),
+                Palette::Linear(values) | Palette::Hashmap(values) => Some(values),
+                Palette::Global => None,
+            },
+        }
+    }
+
+    /// The palette indexes (global ids for the global palette), or `None`
+    /// for a single value, whose zero-bit storage reads 0 everywhere.
+    pub fn storage(&self) -> Option<&BitStorage> {
+        match &self.repr {
+            Repr::Single(_) => None,
+            Repr::Multi(m) => Some(&m.storage),
+        }
+    }
+
     /// Returns the value at the given index.
     ///
     /// # Panics
@@ -179,10 +319,20 @@ impl<S: PalletedContainerKind> PalettedContainer<S> {
     /// than 4096.
     #[inline]
     pub fn get_at_index(&self, index: usize) -> S {
-        // first get the palette id
-        let paletted_value = self.storage.get(index);
-        // and then get the value from that id
-        self.palette.value_for(paletted_value as usize)
+        match &self.repr {
+            Repr::Single(value) => {
+                // as the zero-bit storage did. network-safe: callers index
+                // with positions inside a section (below size), not with
+                // network values
+                assert!(
+                    index < S::size(),
+                    "Index {index} out of bounds (must be less than {})",
+                    S::size()
+                );
+                *value
+            }
+            Repr::Multi(m) => m.get_at_index(index),
+        }
     }
 
     /// Returns the value at the given position.
@@ -190,20 +340,40 @@ impl<S: PalletedContainerKind> PalettedContainer<S> {
         self.get_at_index(self.index_from_pos(pos))
     }
 
+    /// The boxed container to set `value` in, upgrading a single value first
+    /// when `value` differs from it; `Err` with the single value when it's
+    /// the same (a set that changes nothing, wherever it is, as the zero-bit
+    /// storage ignored it).
+    #[inline]
+    fn multi_for_set(&mut self, value: S) -> Result<&mut Multi<S>, S> {
+        if let Repr::Single(single) = self.repr {
+            if single.into() == value.into() {
+                return Err(single);
+            }
+            self.repr = Repr::Multi(Multi::single(single));
+        }
+        match &mut self.repr {
+            Repr::Multi(m) => Ok(m),
+            // network-safe: a single value was replaced just above
+            Repr::Single(_) => unreachable!("upgraded above"),
+        }
+    }
+
     /// Sets the ID at the given position and return the previous ID.
     pub fn get_and_set(&mut self, pos: S::SectionPos, value: S) -> S {
-        let paletted_value = self.id_for(value);
-        let old_paletted_value = self
-            .storage
-            .get_and_set(self.index_from_pos(pos), paletted_value as u64);
-        self.palette.value_for(old_paletted_value as usize)
+        let index = self.index_from_pos(pos);
+        match self.multi_for_set(value) {
+            Ok(m) => m.get_and_set(index, value),
+            Err(single) => single,
+        }
     }
 
     /// Sets the ID at the given index and return the previous ID. You probably
     /// want `.set` instead.
     pub fn set_at_index(&mut self, index: usize, value: S) {
-        let paletted_value = self.id_for(value);
-        self.storage.set(index, paletted_value as u64);
+        if let Ok(m) = self.multi_for_set(value) {
+            m.set_at_index(index, value);
+        }
     }
 
     /// Sets the ID at the given position and return the previous ID.
@@ -211,23 +381,86 @@ impl<S: PalletedContainerKind> PalettedContainer<S> {
         self.set_at_index(self.index_from_pos(pos), value);
     }
 
-    fn create_or_reuse_data(&self, bits_per_entry: u8) -> PalettedContainer<S> {
+    /// The palette id of `value`, adding it to the palette (and resizing)
+    /// when it isn't there.
+    pub fn id_for(&mut self, value: S) -> usize {
+        match self.multi_for_set(value) {
+            Ok(m) => m.id_for(value),
+            Err(_) => 0,
+        }
+    }
+
+    pub fn write(&self, buf: &mut impl Write) -> io::Result<()> {
+        match &self.repr {
+            Repr::Single(value) => {
+                // 0 bits, the value, and an empty long array
+                0u8.azalea_write(buf)?;
+                (*value).into().azalea_write_var(buf)?;
+                0u32.azalea_write_var(buf)
+            }
+            Repr::Multi(m) => m.write(buf),
+        }
+    }
+}
+
+impl<S: PalletedContainerKind> Multi<S> {
+    /// A single value in the boxed form, only to be resized right away by
+    /// [`Self::id_for`] with another value.
+    #[cold]
+    fn single(value: S) -> Box<Self> {
+        Box::new(Multi {
+            bits_per_entry: 0,
+            palette: Palette::SingleValue(value),
+            // network-safe: empty data with 0 bits is always valid
+            storage: BitStorage::new(0, S::size(), Some(Box::new([]))).unwrap(),
+        })
+    }
+
+    #[inline]
+    fn get_at_index(&self, index: usize) -> S {
+        // first get the palette id
+        let paletted_value = self.storage.get(index);
+        // and then get the value from that id
+        self.palette.value_for(paletted_value as usize)
+    }
+
+    fn get_and_set(&mut self, index: usize, value: S) -> S {
+        let paletted_value = self.id_for(value);
+        let old_paletted_value = self.storage.get_and_set(index, paletted_value as u64);
+        self.palette.value_for(old_paletted_value as usize)
+    }
+
+    fn set_at_index(&mut self, index: usize, value: S) {
+        let paletted_value = self.id_for(value);
+        self.storage.set(index, paletted_value as u64);
+    }
+
+    fn create_or_reuse_data(&self, bits_per_entry: u8) -> Multi<S> {
         let new_palette_type = S::bits_per_entry_to_palette_kind(bits_per_entry);
 
         let old_palette_type = (&self.palette).into();
-        if bits_per_entry == self.bits_per_entry && new_palette_type == old_palette_type {
+        if S::storage_bits(bits_per_entry, None) == self.bits_per_entry
+            && new_palette_type == old_palette_type
+        {
             return self.clone();
         }
-        let storage = BitStorage::new(bits_per_entry as usize, S::size(), None).unwrap();
+        let storage_bits = S::storage_bits(bits_per_entry, None);
+        let storage = BitStorage::new(
+            storage_bits as usize,
+            S::size(),
+            (storage_bits == 0).then(|| Box::new([]) as Box<[u64]>),
+        )
+        // network-safe: storage_bits is at most 32 (biomes past 3 bits only
+        // get here through a container read with at most 32) and S::size()
+        // fits BitStorage
+        .expect("valid bit storage");
 
         // sanity check
         debug_assert_eq!(storage.size(), S::size());
 
-        // let palette = new_palette_type.as_empty_palette(1usize <<
-        // (bits_per_entry as usize));
         let palette = new_palette_type.as_empty_palette();
-        PalettedContainer {
-            bits_per_entry,
+        Multi {
+            bits_per_entry: storage_bits,
             palette,
             storage,
         }
@@ -257,7 +490,7 @@ impl<S: PalletedContainerKind> PalettedContainer<S> {
         }
     }
 
-    pub fn id_for(&mut self, value: S) -> usize {
+    fn id_for(&mut self, value: S) -> usize {
         match &mut self.palette {
             Palette::SingleValue(v) => {
                 if (*v).into() != value.into() {
@@ -295,12 +528,26 @@ impl<S: PalletedContainerKind> PalettedContainer<S> {
             Palette::Global => value.into() as usize,
         }
     }
-}
 
-impl<S: PalletedContainerKind> PalettedContainer<S> {
-    pub fn write(&self, buf: &mut impl Write) -> io::Result<()> {
-        self.bits_per_entry.azalea_write(buf)?;
+    fn write(&self, buf: &mut impl Write) -> io::Result<()> {
+        // vanilla writes the storage bits. A global palette read from a
+        // container sent with a small registry (biomes) can have fewer bits
+        // than the global range starts at, which would read back as another
+        // palette kind; a vanilla server never sends one (it picks a linear
+        // palette there), so this changes no vanilla bytes.
+        let bits = if matches!(self.palette, Palette::Global)
+            && S::bits_per_entry_to_palette_kind(self.bits_per_entry) != PaletteKind::Global
+        {
+            (0..=u8::MAX)
+                .find(|&b| S::bits_per_entry_to_palette_kind(b) == PaletteKind::Global)
+                .unwrap_or(self.bits_per_entry)
+        } else {
+            self.bits_per_entry
+        };
+        bits.azalea_write(buf)?;
         self.palette.write(buf)?;
+        // 1.21.4 writes the length of the long array before it
+        (self.storage.data.len() as u32).azalea_write_var(buf)?;
         for word in &self.storage.data {
             word.azalea_write(buf)?;
         }

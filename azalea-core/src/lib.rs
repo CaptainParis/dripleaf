@@ -7,13 +7,13 @@ pub mod aabb;
 pub mod attribute_modifier_operation;
 pub mod bitset;
 #[cfg(feature = "serde")]
-pub mod checksum;
 #[cfg(feature = "serde")]
 pub mod codec_utils;
 pub mod color;
 pub mod cursor3d;
 #[cfg(feature = "serde")]
 pub mod data_registry;
+pub mod decode_errors;
 pub mod delta;
 pub mod difficulty;
 pub mod direction;

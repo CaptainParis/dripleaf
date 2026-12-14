@@ -14,6 +14,7 @@ pub static SIN: LazyLock<Box<[f32; 65536]>> = LazyLock::new(|| {
         .map(|i| f64::sin((i as f64) * PI * 2. / 65536.) as f32)
         .collect::<Box<[f32]>>()
         .try_into()
+        // network-safe: exactly 65536 values
         .unwrap()
 });
 
@@ -21,14 +22,14 @@ pub static SIN: LazyLock<Box<[f32; 65536]>> = LazyLock::new(|| {
 pub fn sin(x: f32) -> f32 {
     let x = x * 10430.378;
     let x = x as i32 as usize & 0xFFFF;
-    SIN[x]
+    SIN[x] // network-safe: masked to the table size
 }
 
 /// A cosine function that uses a lookup table.
 pub fn cos(x: f32) -> f32 {
     let x = x * 10430.378 + 16384.;
     let x = x as i32 as usize & 0xFFFF;
-    SIN[x]
+    SIN[x] // network-safe: masked to the table size
 }
 
 pub fn binary_search<
@@ -40,6 +41,7 @@ pub fn binary_search<
 ) -> T {
     let mut diff = max - min;
     while diff > T::from(0) {
+        // network-safe: the divisor is 2
         let diff_mid = diff / T::from(2);
         let mid = min + diff_mid;
         if predicate(mid) {
@@ -54,12 +56,16 @@ pub fn binary_search<
 }
 
 pub fn lcm(a: u32, b: u32) -> u64 {
-    let gcd = gcd(a, b);
-    (a as u64) * (b / gcd) as u64
+    // gcd is 0 only for lcm(0, 0), which is 0
+    let Some(b_over_gcd) = b.checked_div(gcd(a, b)) else {
+        return 0;
+    };
+    (a as u64) * b_over_gcd as u64
 }
 pub fn gcd(mut a: u32, mut b: u32) -> u32 {
     while b != 0 {
         let t = b;
+        // network-safe: the loop runs only while b != 0
         b = a % b;
         a = t;
     }

@@ -341,6 +341,8 @@ impl Aabb {
     }
 
     fn clip_point(opts: ClipPointOpts) -> Option<Direction> {
+        // network-safe: f64 division by a zero delta gives inf or NaN, not a
+        // panic
         let d = (opts.begin - opts.start.x) / opts.delta.x;
         let e = opts.start.y + d * opts.delta.y;
         let f = opts.start.z + d * opts.delta.z;
@@ -425,36 +427,39 @@ impl BlockPos {
         BlockPos::between_closed(BlockPos::from(aabb.min), BlockPos::from(aabb.max))
     }
 
+    /// Every block from `min` to `max`, both included.
+    ///
+    /// Returns nothing if the range is empty or has more than
+    /// [`crate::cursor3d::Cursor3d::MAX_VOLUME`] blocks. Boxes come from
+    /// server-set positions, so this must not assert or overflow.
     pub fn between_closed(min: BlockPos, max: BlockPos) -> Vec<BlockPos> {
-        assert!(min.x <= max.x);
-        assert!(min.y <= max.y);
-        assert!(min.z <= max.z);
-
-        let length_x = max.x - min.x + 1;
-        let length_y = max.y - min.y + 1;
-        let length_z = max.z - min.z + 1;
-        let volume = length_x * length_y * length_z;
-
-        let mut result = Vec::with_capacity(volume as usize);
-        for index in 0..volume {
-            let index_x = index % length_x;
-            let remaining_after_x = index / length_x;
-            let index_y = remaining_after_x % length_y;
-            let index_z = remaining_after_x / length_y;
-            result.push(BlockPos::new(
-                min.x + index_x,
-                min.y + index_y,
-                min.z + index_z,
-            ));
-        }
-
-        result
+        crate::cursor3d::Cursor3d::new(min, max)
+            .map(|c| c.pos)
+            .collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // corners in any order, as vanilla AABB.intersects(Vec3, Vec3)
+    #[test]
+    fn intersects_vec3_takes_corners_in_any_order() {
+        let b = Aabb {
+            min: Vec3::new(0., 0., 0.),
+            max: Vec3::new(1., 1., 1.),
+        };
+        // The sorted box is (0.5, 0.2, 0.2)..(1.5, 1.5, 1.5), which intersects.
+        // Taking x for every axis gave y and z from 1.5, which doesn't.
+        let (c1, c2) = (Vec3::new(1.5, 0.2, 0.2), Vec3::new(0.5, 1.5, 1.5));
+        assert!(b.intersects_vec3(c1, c2));
+        assert!(b.intersects_vec3(c2, c1));
+        // sorted (2, -2, 0.5)..(3, 0.5, 2): no overlap on x
+        let (c1, c2) = (Vec3::new(3., -2., 2.), Vec3::new(2., 0.5, 0.5));
+        assert!(!b.intersects_vec3(c1, c2));
+        assert!(!b.intersects_vec3(c2, c1));
+    }
 
     #[test]
     fn test_aabb_clip_iterable() {

@@ -104,6 +104,30 @@ pub struct World {
     pub entity_by_id: IntMap<azalea_core::entity_id::MinecraftEntityId, Entity>,
 
     pub registries: RegistryHolder,
+
+    /// How many clients in this world keep attach replay data. azalea-client
+    /// maintains these counts. Every client that parses a chunk or a block
+    /// entity update for this world stores data according to these counts,
+    /// not its own markers, so a re-parse rebuilds what it replaces.
+    pub replay: ReplayCounts,
+}
+
+/// Attach replay counts of one [`World`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ReplayCounts {
+    /// Clients that keep sign-type block entities (`KeepSignBlockEntities`).
+    pub sign_keepers: u32,
+    /// Clients that keep the full replay data (`ReplayStorage`).
+    pub storage_clients: u32,
+    /// Incremented whenever `storage_clients` goes from 0 to above 0. Chunk
+    /// sets and entity states carry the epoch they were stored under and are
+    /// used only under that epoch. Data that a clear (when storage turned off)
+    /// hasn't reached yet is never used by the next storage client.
+    pub storage_epoch: u64,
+    /// Incremented whenever `sign_keepers` goes from 0 to above 0. Sign-type
+    /// entries stored under an older epoch may have missed updates while no
+    /// client kept them.
+    pub sign_epoch: u64,
 }
 
 #[deprecated = "renamed to `World`."]
@@ -170,6 +194,7 @@ impl From<ChunkStorage> for World {
             entities_by_chunk: HashMap::new(),
             entity_by_id: IntMap::default(),
             registries: RegistryHolder::default(),
+            replay: ReplayCounts::default(),
         }
     }
 }
