@@ -1,0 +1,41 @@
+{
+  "authentication": {
+    "accountType": "offline",
+    "username": "@USERNAME@",
+    "offlineUUID": "@UUID@"
+  },
+  "client": {
+    "server": {"address": "127.0.0.1", "port": @SERVER_PORT@},
+    "autoConnect": true,
+    "extra": {
+      "autoConnectOnLogin": true,
+      "autoReconnect": {"enabled": true, "delaySeconds": 1, "maxAttempts": 1000},
+      "antiafk": {"enabled": false},
+      "autoEat": {"enabled": false},
+      "autoTotem": {"enabled": false},
+      "autoRespawn": {"enabled": false},
+      "antiLeak": {"enabled": false},
+      "visualRange": {"enabled": false},
+      "queueWarning": {"enabled": false},
+      "sessionTimeLimit": {"enabled": false}
+    }
+  },
+  "server": {
+    "bind": {"address": "127.0.0.1", "port": @BIND_PORT@},
+    "verifyUsers": false,
+    "proxyIP": "localhost",
+    "queueStatusRefreshWhileNotOn2b2t": false,
+    "connectionTestOnStart": false,
+    "updateServerIcon": false,
+    "ping": {"lanBroadcast": false},
+    "packetRateLimiter": {"enabled": false},
+    "loginRateLimiter": {"enabled": false},
+    "spectator": {"allowSpectator": false},
+    "extra": {"whitelist": {"enable": false, "autoAddClient": false}}
+  },
+  "debug": {"server": {"cache": {"fullbrightChunkSkylight": false}}},
+  "interactiveTerminal": {"enable": false},
+  "plugins": {"enabled": false},
+  "discord": {"enable": false, "manageNickname": false, "manageProfileImage": false},
+  "database": {"enabled": false}
+}

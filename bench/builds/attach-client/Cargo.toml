@@ -1,0 +1,33 @@
+# The scripted player for the attach (passthrough handover) bench: a plain
+# 1.21.4 protocol client built on the "dripleaf" tree's protocol crate. The
+# same client joins every proxy (and the server directly, as a reference).
+[package]
+name = "attach-client"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "attach-client"
+path = "../../src/attach_client.rs"
+
+[dependencies]
+azalea-protocol = { path = "../../trees/dripleaf/azalea-protocol" }
+azalea-buf = { path = "../../trees/dripleaf/azalea-buf" }
+azalea-core = { path = "../../trees/dripleaf/azalea-core" }
+azalea-entity = { path = "../../trees/dripleaf/azalea-entity" }
+azalea-inventory = { path = "../../trees/dripleaf/azalea-inventory" }
+md-5 = "0.10"
+uuid = "1"
+serde_json = "1"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+debug = 1
+
+[workspace]
+
+[patch.crates-io]
+simdnbt = { path = "../../trees/dripleaf/vendor/simdnbt" }

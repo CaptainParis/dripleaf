@@ -1,0 +1,114 @@
+{
+ "benches": {
+  "&dyn BlockTrait from BlockState": {
+   "mean_hi_ns": 379.65976776657936,
+   "mean_lo_ns": 376.5303797037632,
+   "mean_ns": 378.0332218400589,
+   "median_ns": 376.67404011154014
+  },
+  "BitStorage::set (1 bit per entry)": {
+   "mean_hi_ns": 3892.371057901694,
+   "mean_lo_ns": 3815.3148347106157,
+   "mean_ns": 3854.568261571534,
+   "median_ns": 3839.0302980567226
+  },
+  "BitStorage::set (2 bits per entry)": {
+   "mean_hi_ns": 3959.1165448815423,
+   "mean_lo_ns": 3874.972562201603,
+   "mean_ns": 3918.485495093459,
+   "median_ns": 3932.965295213642
+  },
+  "BitStorage::set (3 bits per entry)": {
+   "mean_hi_ns": 3939.660400882263,
+   "mean_lo_ns": 3836.4914413179463,
+   "mean_ns": 3887.7974083719805,
+   "median_ns": 3877.513463718821
+  },
+  "Box<dyn BlockTrait> from BlockState": {
+   "mean_hi_ns": 19611.681568256143,
+   "mean_lo_ns": 19515.9866392586,
+   "mean_ns": 19562.458890529604,
+   "median_ns": 19494.505865183666
+  },
+  "Chunk::set": {
+   "mean_hi_ns": 17009.09868432255,
+   "mean_lo_ns": 16832.022858520784,
+   "mean_ns": 16920.129119364432,
+   "median_ns": 16960.903633004928
+  },
+  "ChunkStorage::get_block_state": {
+   "mean_hi_ns": 63906.65725136367,
+   "mean_lo_ns": 63700.9453908656,
+   "mean_ns": 63798.481033109754,
+   "median_ns": 63649.06608664773
+  },
+  "c_waypoint": {
+   "mean_hi_ns": 127.13638518889296,
+   "mean_lo_ns": 126.54932667680791,
+   "mean_ns": 126.84163527522594,
+   "median_ns": 126.87096686181384
+  },
+  "is_collision_shape_full": {
+   "mean_hi_ns": 254.89777372114426,
+   "mean_lo_ns": 252.2967252789209,
+   "mean_ns": 253.5837368404357,
+   "median_ns": 252.1140300833918
+  },
+  "is_liquid lava": {
+   "mean_hi_ns": 1.2790560323052065,
+   "mean_lo_ns": 1.2534490832784702,
+   "mean_ns": 1.2671312861778166,
+   "median_ns": 1.2845029197999707
+  },
+  "is_liquid stone": {
+   "mean_hi_ns": 1.2858056785823166,
+   "mean_lo_ns": 1.2759741676076963,
+   "mean_ns": 1.2810827988103208,
+   "median_ns": 1.2871936156495534
+  },
+  "is_liquid water": {
+   "mean_hi_ns": 1.2508267179739199,
+   "mean_lo_ns": 1.2165462416472226,
+   "mean_ns": 1.2344221521645409,
+   "median_ns": 1.2686274326015274
+  },
+  "is_liquid waterlogged slab": {
+   "mean_hi_ns": 1.263467308255475,
+   "mean_lo_ns": 1.2292545809497397,
+   "mean_ns": 1.246583908603388,
+   "median_ns": 1.2694993423210543
+  },
+  "physics": {
+   "mean_hi_ns": 23307609.856666673,
+   "mean_lo_ns": 21319901.99333333,
+   "mean_ns": 22266164.47666667,
+   "median_ns": 20459607.5
+  },
+  "slow/mining": {
+   "mean_hi_ns": 555606223.2,
+   "mean_lo_ns": 524346881.2,
+   "mean_ns": 538447768.0,
+   "median_ns": 535269937.5
+  },
+  "weighted_node_le eq": {
+   "mean_hi_ns": 0.98881935534683,
+   "mean_lo_ns": 0.9851374486337103,
+   "mean_ns": 0.9869270373801077,
+   "median_ns": 0.9856295777919755
+  },
+  "weighted_node_le f_score": {
+   "mean_hi_ns": 0.7369688133725277,
+   "mean_lo_ns": 0.7338300106169398,
+   "mean_ns": 0.735406993212086,
+   "median_ns": 0.733361853868788
+  },
+  "weighted_node_le g_score": {
+   "mean_hi_ns": 1.0299953259667016,
+   "mean_lo_ns": 1.026192721554966,
+   "mean_ns": 1.028013768351589,
+   "median_ns": 1.0262837812566694
+  }
+ },
+ "build": "azalea",
+ "toolchain": "nightly-2026-11-19"
+}

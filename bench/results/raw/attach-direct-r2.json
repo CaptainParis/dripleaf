@@ -1,0 +1,690 @@
+{
+  "account": null,
+  "client": "attach00",
+  "complete": true,
+  "config": {
+    "after_s": 10,
+    "client_view": 12,
+    "cycles": 10,
+    "hold_s": 5,
+    "quiet_s": 2.0,
+    "server_view": 7
+  },
+  "cycles": [
+    {
+      "account_online_after": null,
+      "bytes": {
+        "login_config": 14231,
+        "to_view_loaded": 1522343,
+        "total": 1542712
+      },
+      "chat": [],
+      "chunks": {
+        "center": [
+          22,
+          -12
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 1,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": null,
+            "slot": 36
+          },
+          {
+            "got": null,
+            "slot": 14
+          }
+        ],
+        "ok": null,
+        "slots": 0
+      },
+      "ms": {
+        "closed": 12418.21385,
+        "config": 93.34613399999999,
+        "first_chunk": 342.26594900000003,
+        "last_chunk": 5328.388329,
+        "login": 71.654978,
+        "own_chunk": 342.26594900000003,
+        "play": 209.308402,
+        "position": 214.100931
+      },
+      "position": {
+        "client": [
+          359.5,
+          64.0,
+          -182.5
+        ],
+        "delta": null,
+        "server": null,
+        "server_after": null,
+        "teleports": 1
+      },
+      "proxy": {
+        "cpu_after_s": 0.0,
+        "cpu_attached_s": 0.0,
+        "rss_after": 0,
+        "rss_before": 0,
+        "rss_detach": 0,
+        "rss_peak_after": 0,
+        "rss_peak_attached": 0
+      }
+    },
+    {
+      "account_online_after": null,
+      "bytes": {
+        "login_config": 14231,
+        "to_view_loaded": 1427523,
+        "total": 1447217
+      },
+      "chat": [],
+      "chunks": {
+        "center": [
+          22,
+          -12
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 2,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": null,
+            "slot": 36
+          },
+          {
+            "got": null,
+            "slot": 14
+          }
+        ],
+        "ok": null,
+        "slots": 0
+      },
+      "ms": {
+        "closed": 7354.720667,
+        "config": 5.9963120000000005,
+        "first_chunk": 62.135978,
+        "last_chunk": 321.80602600000003,
+        "login": 3.709042,
+        "own_chunk": 62.135978,
+        "play": 18.045022,
+        "position": 19.065531
+      },
+      "position": {
+        "client": [
+          359.5,
+          64.0,
+          -182.5
+        ],
+        "delta": null,
+        "server": null,
+        "server_after": null,
+        "teleports": 1
+      },
+      "proxy": {
+        "cpu_after_s": 0.0,
+        "cpu_attached_s": 0.0,
+        "rss_after": 0,
+        "rss_before": 0,
+        "rss_detach": 0,
+        "rss_peak_after": 0,
+        "rss_peak_attached": 0
+      }
+    },
+    {
+      "account_online_after": null,
+      "bytes": {
+        "login_config": 14231,
+        "to_view_loaded": 1424601,
+        "total": 1436519
+      },
+      "chat": [],
+      "chunks": {
+        "center": [
+          22,
+          -12
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 3,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": null,
+            "slot": 36
+          },
+          {
+            "got": null,
+            "slot": 14
+          }
+        ],
+        "ok": null,
+        "slots": 0
+      },
+      "ms": {
+        "closed": 7344.305233,
+        "config": 45.417842,
+        "first_chunk": 100.388322,
+        "last_chunk": 327.41786,
+        "login": 43.372085999999996,
+        "own_chunk": 100.388322,
+        "play": 53.549178000000005,
+        "position": 54.170506
+      },
+      "position": {
+        "client": [
+          359.5,
+          64.0,
+          -182.5
+        ],
+        "delta": null,
+        "server": null,
+        "server_after": null,
+        "teleports": 1
+      },
+      "proxy": {
+        "cpu_after_s": 0.0,
+        "cpu_attached_s": 0.0,
+        "rss_after": 0,
+        "rss_before": 0,
+        "rss_detach": 0,
+        "rss_peak_after": 0,
+        "rss_peak_attached": 0
+      }
+    },
+    {
+      "account_online_after": null,
+      "bytes": {
+        "login_config": 14231,
+        "to_view_loaded": 1425013,
+        "total": 1435308
+      },
+      "chat": [],
+      "chunks": {
+        "center": [
+          22,
+          -12
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 4,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": null,
+            "slot": 36
+          },
+          {
+            "got": null,
+            "slot": 14
+          }
+        ],
+        "ok": null,
+        "slots": 0
+      },
+      "ms": {
+        "closed": 7334.062562,
+        "config": 35.662834999999994,
+        "first_chunk": 89.086289,
+        "last_chunk": 316.31887800000004,
+        "login": 32.959794,
+        "own_chunk": 89.086289,
+        "play": 43.434365,
+        "position": 44.131496
+      },
+      "position": {
+        "client": [
+          359.5,
+          64.0,
+          -182.5
+        ],
+        "delta": null,
+        "server": null,
+        "server_after": null,
+        "teleports": 1
+      },
+      "proxy": {
+        "cpu_after_s": 0.0,
+        "cpu_attached_s": 0.0,
+        "rss_after": 0,
+        "rss_before": 0,
+        "rss_detach": 0,
+        "rss_peak_after": 0,
+        "rss_peak_attached": 0
+      }
+    },
+    {
+      "account_online_after": null,
+      "bytes": {
+        "login_config": 14231,
+        "to_view_loaded": 1425928,
+        "total": 1435271
+      },
+      "chat": [],
+      "chunks": {
+        "center": [
+          22,
+          -12
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 5,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": null,
+            "slot": 36
+          },
+          {
+            "got": null,
+            "slot": 14
+          }
+        ],
+        "ok": null,
+        "slots": 0
+      },
+      "ms": {
+        "closed": 7372.97963,
+        "config": 24.191179,
+        "first_chunk": 79.375085,
+        "last_chunk": 305.06425199999995,
+        "login": 22.352583,
+        "own_chunk": 79.375085,
+        "play": 32.803780999999994,
+        "position": 33.388079
+      },
+      "position": {
+        "client": [
+          359.5,
+          64.0,
+          -182.5
+        ],
+        "delta": null,
+        "server": null,
+        "server_after": null,
+        "teleports": 1
+      },
+      "proxy": {
+        "cpu_after_s": 0.0,
+        "cpu_attached_s": 0.0,
+        "rss_after": 0,
+        "rss_before": 0,
+        "rss_detach": 0,
+        "rss_peak_after": 0,
+        "rss_peak_attached": 0
+      }
+    },
+    {
+      "account_online_after": null,
+      "bytes": {
+        "login_config": 14231,
+        "to_view_loaded": 1424654,
+        "total": 1431857
+      },
+      "chat": [],
+      "chunks": {
+        "center": [
+          22,
+          -12
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 6,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": null,
+            "slot": 36
+          },
+          {
+            "got": null,
+            "slot": 14
+          }
+        ],
+        "ok": null,
+        "slots": 0
+      },
+      "ms": {
+        "closed": 7312.246955,
+        "config": 13.149752000000001,
+        "first_chunk": 68.704587,
+        "last_chunk": 295.3974,
+        "login": 11.453382999999999,
+        "own_chunk": 68.704587,
+        "play": 20.898239,
+        "position": 22.058169999999997
+      },
+      "position": {
+        "client": [
+          359.5,
+          64.0,
+          -182.5
+        ],
+        "delta": null,
+        "server": null,
+        "server_after": null,
+        "teleports": 1
+      },
+      "proxy": {
+        "cpu_after_s": 0.0,
+        "cpu_attached_s": 0.0,
+        "rss_after": 0,
+        "rss_before": 0,
+        "rss_detach": 0,
+        "rss_peak_after": 0,
+        "rss_peak_attached": 0
+      }
+    },
+    {
+      "account_online_after": null,
+      "bytes": {
+        "login_config": 14231,
+        "to_view_loaded": 1424707,
+        "total": 1431316
+      },
+      "chat": [],
+      "chunks": {
+        "center": [
+          22,
+          -12
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 7,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": null,
+            "slot": 36
+          },
+          {
+            "got": null,
+            "slot": 14
+          }
+        ],
+        "ok": null,
+        "slots": 0
+      },
+      "ms": {
+        "closed": 7351.512482,
+        "config": 52.403172,
+        "first_chunk": 106.623641,
+        "last_chunk": 335.202267,
+        "login": 50.641830999999996,
+        "own_chunk": 106.623641,
+        "play": 58.813624000000004,
+        "position": 59.334083
+      },
+      "position": {
+        "client": [
+          359.5,
+          64.0,
+          -182.5
+        ],
+        "delta": null,
+        "server": null,
+        "server_after": null,
+        "teleports": 1
+      },
+      "proxy": {
+        "cpu_after_s": 0.0,
+        "cpu_attached_s": 0.0,
+        "rss_after": 0,
+        "rss_before": 0,
+        "rss_detach": 0,
+        "rss_peak_after": 0,
+        "rss_peak_attached": 0
+      }
+    },
+    {
+      "account_online_after": null,
+      "bytes": {
+        "login_config": 14231,
+        "to_view_loaded": 1424363,
+        "total": 1431557
+      },
+      "chat": [],
+      "chunks": {
+        "center": [
+          22,
+          -12
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 8,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": null,
+            "slot": 36
+          },
+          {
+            "got": null,
+            "slot": 14
+          }
+        ],
+        "ok": null,
+        "slots": 0
+      },
+      "ms": {
+        "closed": 7391.011792,
+        "config": 42.05555,
+        "first_chunk": 95.756363,
+        "last_chunk": 330.333476,
+        "login": 40.215921,
+        "own_chunk": 95.756363,
+        "play": 49.167911000000004,
+        "position": 49.764543
+      },
+      "position": {
+        "client": [
+          359.5,
+          64.0,
+          -182.5
+        ],
+        "delta": null,
+        "server": null,
+        "server_after": null,
+        "teleports": 1
+      },
+      "proxy": {
+        "cpu_after_s": 0.0,
+        "cpu_attached_s": 0.0,
+        "rss_after": 0,
+        "rss_before": 0,
+        "rss_detach": 0,
+        "rss_peak_after": 0,
+        "rss_peak_attached": 0
+      }
+    },
+    {
+      "account_online_after": null,
+      "bytes": {
+        "login_config": 14231,
+        "to_view_loaded": 1424585,
+        "total": 1433421
+      },
+      "chat": [],
+      "chunks": {
+        "center": [
+          22,
+          -12
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 9,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": null,
+            "slot": 36
+          },
+          {
+            "got": null,
+            "slot": 14
+          }
+        ],
+        "ok": null,
+        "slots": 0
+      },
+      "ms": {
+        "closed": 7380.952407,
+        "config": 31.567071000000002,
+        "first_chunk": 85.336927,
+        "last_chunk": 312.921511,
+        "login": 29.849382000000002,
+        "own_chunk": 85.336927,
+        "play": 37.956103999999996,
+        "position": 38.48608
+      },
+      "position": {
+        "client": [
+          359.5,
+          64.0,
+          -182.5
+        ],
+        "delta": null,
+        "server": null,
+        "server_after": null,
+        "teleports": 1
+      },
+      "proxy": {
+        "cpu_after_s": 0.0,
+        "cpu_attached_s": 0.0,
+        "rss_after": 0,
+        "rss_before": 0,
+        "rss_detach": 0,
+        "rss_peak_after": 0,
+        "rss_peak_attached": 0
+      }
+    },
+    {
+      "account_online_after": null,
+      "bytes": {
+        "login_config": 14231,
+        "to_view_loaded": 1425261,
+        "total": 1433948
+      },
+      "chat": [],
+      "chunks": {
+        "center": [
+          22,
+          -12
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 10,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": null,
+            "slot": 36
+          },
+          {
+            "got": null,
+            "slot": 14
+          }
+        ],
+        "ok": null,
+        "slots": 0
+      },
+      "ms": {
+        "closed": 7320.329834,
+        "config": 21.414463,
+        "first_chunk": 74.910456,
+        "last_chunk": 303.380432,
+        "login": 19.621091,
+        "own_chunk": 74.910456,
+        "play": 27.978485,
+        "position": 28.461262
+      },
+      "position": {
+        "client": [
+          359.5,
+          64.0,
+          -182.5
+        ],
+        "delta": null,
+        "server": null,
+        "server_after": null,
+        "teleports": 1
+      },
+      "proxy": {
+        "cpu_after_s": 0.0,
+        "cpu_attached_s": 0.0,
+        "rss_after": 0,
+        "rss_before": 0,
+        "rss_detach": 0,
+        "rss_peak_after": 0,
+        "rss_peak_attached": 0
+      }
+    }
+  ],
+  "label": "direct",
+  "pids": [],
+  "rep": 2,
+  "started_unix": 1797202809,
+  "target": "127.0.0.1:60263"
+}

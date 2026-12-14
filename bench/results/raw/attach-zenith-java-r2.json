@@ -1,0 +1,852 @@
+{
+  "account": "bench00",
+  "client": "attach00",
+  "complete": true,
+  "config": {
+    "after_s": 10,
+    "client_view": 12,
+    "cycles": 10,
+    "hold_s": 5,
+    "quiet_s": 2.0,
+    "server_view": 7
+  },
+  "cycles": [
+    {
+      "account_online_after": true,
+      "bytes": {
+        "login_config": 22988,
+        "to_view_loaded": 1427975,
+        "total": 1444061
+      },
+      "chat": [
+        "Connected to bench00"
+      ],
+      "chunks": {
+        "center": [
+          22,
+          -12
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 1,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": [
+              "Diamond",
+              7
+            ],
+            "slot": 36
+          },
+          {
+            "got": [
+              "OakLog",
+              13
+            ],
+            "slot": 14
+          }
+        ],
+        "ok": true,
+        "slots": 2
+      },
+      "ms": {
+        "closed": 7203.596704,
+        "config": 52.693211,
+        "first_chunk": 132.50193499999997,
+        "last_chunk": 141.104131,
+        "login": 47.830727,
+        "own_chunk": 132.50193499999997,
+        "play": 54.458581,
+        "position": 132.44404600000001
+      },
+      "position": {
+        "client": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "delta": 0.0,
+        "server": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "server_after": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "teleports": 1
+      },
+      "proxy": {
+        "cpu_after_s": 0.41999999999999993,
+        "cpu_attached_s": 1.0,
+        "rss_after": 407318528,
+        "rss_before": 387371008,
+        "rss_detach": 400498688,
+        "rss_peak_after": 407318528,
+        "rss_peak_attached": 400457728
+      }
+    },
+    {
+      "account_online_after": true,
+      "bytes": {
+        "login_config": 22988,
+        "to_view_loaded": 1427590,
+        "total": 1435224
+      },
+      "chat": [
+        "Connected to bench00"
+      ],
+      "chunks": {
+        "center": [
+          22,
+          -12
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 2,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": [
+              "Diamond",
+              7
+            ],
+            "slot": 36
+          },
+          {
+            "got": [
+              "OakLog",
+              13
+            ],
+            "slot": 14
+          }
+        ],
+        "ok": true,
+        "slots": 2
+      },
+      "ms": {
+        "closed": 7130.309283,
+        "config": 3.8063379999999998,
+        "first_chunk": 50.152625,
+        "last_chunk": 57.973472,
+        "login": 2.349368,
+        "own_chunk": 50.152625,
+        "play": 4.441452,
+        "position": 50.092652
+      },
+      "position": {
+        "client": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "delta": 0.0,
+        "server": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "server_after": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "teleports": 1
+      },
+      "proxy": {
+        "cpu_after_s": 0.4299999999999997,
+        "cpu_attached_s": 0.41000000000000014,
+        "rss_after": 328998912,
+        "rss_before": 407318528,
+        "rss_detach": 332972032,
+        "rss_peak_after": 333062144,
+        "rss_peak_attached": 416141312
+      }
+    },
+    {
+      "account_online_after": true,
+      "bytes": {
+        "login_config": 22988,
+        "to_view_loaded": 1425547,
+        "total": 1430486
+      },
+      "chat": [
+        "Connected to bench00"
+      ],
+      "chunks": {
+        "center": [
+          22,
+          -12
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 3,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": [
+              "Diamond",
+              7
+            ],
+            "slot": 36
+          },
+          {
+            "got": [
+              "OakLog",
+              13
+            ],
+            "slot": 14
+          }
+        ],
+        "ok": true,
+        "slots": 2
+      },
+      "ms": {
+        "closed": 7058.959678,
+        "config": 4.300097,
+        "first_chunk": 47.826412,
+        "last_chunk": 56.021403,
+        "login": 2.829311,
+        "own_chunk": 47.826412,
+        "play": 4.774539000000001,
+        "position": 47.755278
+      },
+      "position": {
+        "client": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "delta": 0.0,
+        "server": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "server_after": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "teleports": 1
+      },
+      "proxy": {
+        "cpu_after_s": 0.3100000000000005,
+        "cpu_attached_s": 0.3100000000000005,
+        "rss_after": 324112384,
+        "rss_before": 328998912,
+        "rss_detach": 333742080,
+        "rss_peak_after": 333774848,
+        "rss_peak_attached": 333737984
+      }
+    },
+    {
+      "account_online_after": true,
+      "bytes": {
+        "login_config": 22988,
+        "to_view_loaded": 1426042,
+        "total": 1431087
+      },
+      "chat": [
+        "Connected to bench00"
+      ],
+      "chunks": {
+        "center": [
+          22,
+          -12
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 4,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": [
+              "Diamond",
+              7
+            ],
+            "slot": 36
+          },
+          {
+            "got": [
+              "OakLog",
+              13
+            ],
+            "slot": 14
+          }
+        ],
+        "ok": true,
+        "slots": 2
+      },
+      "ms": {
+        "closed": 7087.195054000001,
+        "config": 3.527825,
+        "first_chunk": 47.063538,
+        "last_chunk": 54.896138,
+        "login": 2.163278,
+        "own_chunk": 47.063538,
+        "play": 4.009460000000001,
+        "position": 47.009164999999996
+      },
+      "position": {
+        "client": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "delta": 0.0,
+        "server": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "server_after": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "teleports": 1
+      },
+      "proxy": {
+        "cpu_after_s": 0.39000000000000057,
+        "cpu_attached_s": 0.3099999999999987,
+        "rss_after": 338874368,
+        "rss_before": 324112384,
+        "rss_detach": 338489344,
+        "rss_peak_after": 338874368,
+        "rss_peak_attached": 338489344
+      }
+    },
+    {
+      "account_online_after": true,
+      "bytes": {
+        "login_config": 22988,
+        "to_view_loaded": 1425841,
+        "total": 1430209
+      },
+      "chat": [
+        "Connected to bench00"
+      ],
+      "chunks": {
+        "center": [
+          22,
+          -12
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 5,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": [
+              "Diamond",
+              7
+            ],
+            "slot": 36
+          },
+          {
+            "got": [
+              "OakLog",
+              13
+            ],
+            "slot": 14
+          }
+        ],
+        "ok": true,
+        "slots": 2
+      },
+      "ms": {
+        "closed": 7114.797707,
+        "config": 4.6968119999999995,
+        "first_chunk": 47.085399,
+        "last_chunk": 55.253189,
+        "login": 3.266713,
+        "own_chunk": 47.085399,
+        "play": 5.23241,
+        "position": 47.008925
+      },
+      "position": {
+        "client": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "delta": 0.0,
+        "server": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "server_after": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "teleports": 1
+      },
+      "proxy": {
+        "cpu_after_s": 0.25,
+        "cpu_attached_s": 0.28999999999999915,
+        "rss_after": 332689408,
+        "rss_before": 338874368,
+        "rss_detach": 343556096,
+        "rss_peak_after": 343556096,
+        "rss_peak_attached": 343556096
+      }
+    },
+    {
+      "account_online_after": true,
+      "bytes": {
+        "login_config": 22988,
+        "to_view_loaded": 1426504,
+        "total": 1430037
+      },
+      "chat": [
+        "Connected to bench00"
+      ],
+      "chunks": {
+        "center": [
+          22,
+          -12
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 6,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": [
+              "Diamond",
+              7
+            ],
+            "slot": 36
+          },
+          {
+            "got": [
+              "OakLog",
+              13
+            ],
+            "slot": 14
+          }
+        ],
+        "ok": true,
+        "slots": 2
+      },
+      "ms": {
+        "closed": 7092.899454,
+        "config": 3.6058510000000004,
+        "first_chunk": 47.353485,
+        "last_chunk": 55.372826,
+        "login": 2.171544,
+        "own_chunk": 47.353485,
+        "play": 3.978893,
+        "position": 47.302058
+      },
+      "position": {
+        "client": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "delta": 0.0,
+        "server": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "server_after": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "teleports": 1
+      },
+      "proxy": {
+        "cpu_after_s": 0.2599999999999998,
+        "cpu_attached_s": 0.3500000000000014,
+        "rss_after": 340590592,
+        "rss_before": 332689408,
+        "rss_detach": 340496384,
+        "rss_peak_after": 340590592,
+        "rss_peak_attached": 340815872
+      }
+    },
+    {
+      "account_online_after": true,
+      "bytes": {
+        "login_config": 22988,
+        "to_view_loaded": 1426376,
+        "total": 1430844
+      },
+      "chat": [
+        "Connected to bench00"
+      ],
+      "chunks": {
+        "center": [
+          22,
+          -12
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 7,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": [
+              "Diamond",
+              7
+            ],
+            "slot": 36
+          },
+          {
+            "got": [
+              "OakLog",
+              13
+            ],
+            "slot": 14
+          }
+        ],
+        "ok": true,
+        "slots": 2
+      },
+      "ms": {
+        "closed": 7120.561682,
+        "config": 3.968594,
+        "first_chunk": 46.785106999999996,
+        "last_chunk": 54.767869,
+        "login": 2.6094069999999996,
+        "own_chunk": 46.785106999999996,
+        "play": 4.378284,
+        "position": 46.727619
+      },
+      "position": {
+        "client": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "delta": 0.0,
+        "server": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "server_after": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "teleports": 1
+      },
+      "proxy": {
+        "cpu_after_s": 0.3699999999999992,
+        "cpu_attached_s": 0.35999999999999943,
+        "rss_after": 353218560,
+        "rss_before": 340590592,
+        "rss_detach": 349241344,
+        "rss_peak_after": 353218560,
+        "rss_peak_attached": 356757504
+      }
+    },
+    {
+      "account_online_after": true,
+      "bytes": {
+        "login_config": 22988,
+        "to_view_loaded": 1426788,
+        "total": 1431161
+      },
+      "chat": [
+        "Connected to bench00"
+      ],
+      "chunks": {
+        "center": [
+          22,
+          -12
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 8,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": [
+              "Diamond",
+              7
+            ],
+            "slot": 36
+          },
+          {
+            "got": [
+              "OakLog",
+              13
+            ],
+            "slot": 14
+          }
+        ],
+        "ok": true,
+        "slots": 2
+      },
+      "ms": {
+        "closed": 7098.847734999999,
+        "config": 3.5736000000000003,
+        "first_chunk": 47.008868,
+        "last_chunk": 54.937729,
+        "login": 2.2063289999999998,
+        "own_chunk": 47.008868,
+        "play": 4.032413,
+        "position": 46.936862000000005
+      },
+      "position": {
+        "client": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "delta": 0.0,
+        "server": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "server_after": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "teleports": 1
+      },
+      "proxy": {
+        "cpu_after_s": 0.28000000000000114,
+        "cpu_attached_s": 0.33000000000000007,
+        "rss_after": 352071680,
+        "rss_before": 353218560,
+        "rss_detach": 368074752,
+        "rss_peak_after": 368308224,
+        "rss_peak_attached": 368054272
+      }
+    },
+    {
+      "account_online_after": true,
+      "bytes": {
+        "login_config": 22988,
+        "to_view_loaded": 1426303,
+        "total": 1430482
+      },
+      "chat": [
+        "Connected to bench00"
+      ],
+      "chunks": {
+        "center": [
+          22,
+          -12
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 9,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": [
+              "Diamond",
+              7
+            ],
+            "slot": 36
+          },
+          {
+            "got": [
+              "OakLog",
+              13
+            ],
+            "slot": 14
+          }
+        ],
+        "ok": true,
+        "slots": 2
+      },
+      "ms": {
+        "closed": 7127.70263,
+        "config": 3.8607210000000003,
+        "first_chunk": 46.245894,
+        "last_chunk": 54.318847000000005,
+        "login": 2.5710059999999997,
+        "own_chunk": 46.245894,
+        "play": 4.2471879999999995,
+        "position": 46.180490999999996
+      },
+      "position": {
+        "client": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "delta": 0.0,
+        "server": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "server_after": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "teleports": 1
+      },
+      "proxy": {
+        "cpu_after_s": 0.34999999999999964,
+        "cpu_attached_s": 0.25,
+        "rss_after": 363409408,
+        "rss_before": 352071680,
+        "rss_detach": 363372544,
+        "rss_peak_after": 363409408,
+        "rss_peak_attached": 363372544
+      }
+    },
+    {
+      "account_online_after": true,
+      "bytes": {
+        "login_config": 22988,
+        "to_view_loaded": 1426295,
+        "total": 1430500
+      },
+      "chat": [
+        "Connected to bench00"
+      ],
+      "chunks": {
+        "center": [
+          22,
+          -12
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 10,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": [
+              "Diamond",
+              7
+            ],
+            "slot": 36
+          },
+          {
+            "got": [
+              "OakLog",
+              13
+            ],
+            "slot": 14
+          }
+        ],
+        "ok": true,
+        "slots": 2
+      },
+      "ms": {
+        "closed": 7105.203047,
+        "config": 3.9797740000000004,
+        "first_chunk": 48.552803,
+        "last_chunk": 56.544303,
+        "login": 2.511473,
+        "own_chunk": 48.552803,
+        "play": 4.478482,
+        "position": 48.495545
+      },
+      "position": {
+        "client": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "delta": 0.0,
+        "server": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "server_after": [
+          366.5,
+          72.0,
+          -185.5
+        ],
+        "teleports": 1
+      },
+      "proxy": {
+        "cpu_after_s": 0.26000000000000156,
+        "cpu_attached_s": 0.2699999999999996,
+        "rss_after": 359936000,
+        "rss_before": 363409408,
+        "rss_detach": 369283072,
+        "rss_peak_after": 369442816,
+        "rss_peak_attached": 369278976
+      }
+    }
+  ],
+  "label": "zenith-java",
+  "pids": [
+    1211863
+  ],
+  "rep": 2,
+  "started_unix": 1797203184,
+  "target": "127.0.0.1:51227"
+}

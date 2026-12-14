@@ -1,0 +1,12 @@
+{
+ "benches": {
+  "shared/physics (200 ticks)": {
+   "mean_hi_ns": 21452781.063333336,
+   "mean_lo_ns": 20663450.836666673,
+   "mean_ns": 21037156.93666667,
+   "median_ns": 20243579.0
+  }
+ },
+ "build": "azalea",
+ "toolchain": "nightly-2026-11-19"
+}

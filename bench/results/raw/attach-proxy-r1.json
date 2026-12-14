@@ -1,0 +1,862 @@
+{
+  "account": "bench00",
+  "client": "attach00",
+  "complete": true,
+  "config": {
+    "after_s": 10,
+    "client_view": 12,
+    "cycles": 10,
+    "hold_s": 5,
+    "quiet_s": 2.0,
+    "server_view": 7
+  },
+  "cycles": [
+    {
+      "account_online_after": true,
+      "bytes": {
+        "login_config": 29702,
+        "to_view_loaded": 2136793,
+        "total": 2176547
+      },
+      "chat": [
+        "you control bench00",
+        "near the bot: item frames and paintings are not shown, entities show no equipment or metadata, campfires and pots are empty"
+      ],
+      "chunks": {
+        "center": [
+          23,
+          -13
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 1,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": [
+              "Diamond",
+              7
+            ],
+            "slot": 36
+          },
+          {
+            "got": [
+              "OakLog",
+              13
+            ],
+            "slot": 14
+          }
+        ],
+        "ok": true,
+        "slots": 2
+      },
+      "ms": {
+        "closed": 9601.230903,
+        "config": 2460.6598790000003,
+        "first_chunk": 2470.459037,
+        "last_chunk": 2562.25222,
+        "login": 0.16609200000000002,
+        "own_chunk": 2470.459037,
+        "play": 2469.970678,
+        "position": 2470.3709910000002
+      },
+      "position": {
+        "client": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "delta": 0.0,
+        "server": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "server_after": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "teleports": 2
+      },
+      "proxy": {
+        "cpu_after_s": 0.10000000000000003,
+        "cpu_attached_s": 0.19999999999999998,
+        "rss_after": 41431040,
+        "rss_before": 38621184,
+        "rss_detach": 41115648,
+        "rss_peak_after": 41431040,
+        "rss_peak_attached": 42287104
+      }
+    },
+    {
+      "account_online_after": true,
+      "bytes": {
+        "login_config": 29702,
+        "to_view_loaded": 2124826,
+        "total": 2133108
+      },
+      "chat": [
+        "you control bench00",
+        "near the bot: item frames and paintings are not shown, entities show no equipment or metadata, campfires and pots are empty"
+      ],
+      "chunks": {
+        "center": [
+          23,
+          -13
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 2,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": [
+              "Diamond",
+              7
+            ],
+            "slot": 36
+          },
+          {
+            "got": [
+              "OakLog",
+              13
+            ],
+            "slot": 14
+          }
+        ],
+        "ok": true,
+        "slots": 2
+      },
+      "ms": {
+        "closed": 7218.136827,
+        "config": 41.953207,
+        "first_chunk": 53.489423,
+        "last_chunk": 158.40285200000002,
+        "login": 0.13186799999999999,
+        "own_chunk": 53.489423,
+        "play": 53.037152,
+        "position": 53.425813000000005
+      },
+      "position": {
+        "client": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "delta": 0.0,
+        "server": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "server_after": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "teleports": 2
+      },
+      "proxy": {
+        "cpu_after_s": 0.10000000000000009,
+        "cpu_attached_s": 0.11999999999999994,
+        "rss_after": 42889216,
+        "rss_before": 41431040,
+        "rss_detach": 42856448,
+        "rss_peak_after": 42889216,
+        "rss_peak_attached": 42852352
+      }
+    },
+    {
+      "account_online_after": true,
+      "bytes": {
+        "login_config": 29702,
+        "to_view_loaded": 2124634,
+        "total": 2131877
+      },
+      "chat": [
+        "you control bench00",
+        "near the bot: item frames and paintings are not shown, entities show no equipment or metadata, campfires and pots are empty"
+      ],
+      "chunks": {
+        "center": [
+          23,
+          -13
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 3,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": [
+              "Diamond",
+              7
+            ],
+            "slot": 36
+          },
+          {
+            "got": [
+              "OakLog",
+              13
+            ],
+            "slot": 14
+          }
+        ],
+        "ok": true,
+        "slots": 2
+      },
+      "ms": {
+        "closed": 7255.432229,
+        "config": 45.224571,
+        "first_chunk": 56.597429999999996,
+        "last_chunk": 162.529685,
+        "login": 0.13414199999999998,
+        "own_chunk": 56.597429999999996,
+        "play": 56.146361,
+        "position": 56.531987
+      },
+      "position": {
+        "client": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "delta": 0.0,
+        "server": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "server_after": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "teleports": 2
+      },
+      "proxy": {
+        "cpu_after_s": 0.09999999999999998,
+        "cpu_attached_s": 0.12,
+        "rss_after": 42962944,
+        "rss_before": 42889216,
+        "rss_detach": 42930176,
+        "rss_peak_after": 42962944,
+        "rss_peak_attached": 42926080
+      }
+    },
+    {
+      "account_online_after": true,
+      "bytes": {
+        "login_config": 29702,
+        "to_view_loaded": 2124703,
+        "total": 2133094
+      },
+      "chat": [
+        "you control bench00",
+        "near the bot: item frames and paintings are not shown, entities show no equipment or metadata, campfires and pots are empty"
+      ],
+      "chunks": {
+        "center": [
+          23,
+          -13
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 4,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": [
+              "Diamond",
+              7
+            ],
+            "slot": 36
+          },
+          {
+            "got": [
+              "OakLog",
+              13
+            ],
+            "slot": 14
+          }
+        ],
+        "ok": true,
+        "slots": 2
+      },
+      "ms": {
+        "closed": 7234.607128000001,
+        "config": 41.324524000000004,
+        "first_chunk": 52.724634,
+        "last_chunk": 160.75705000000002,
+        "login": 0.138441,
+        "own_chunk": 52.724634,
+        "play": 52.224833,
+        "position": 52.635255
+      },
+      "position": {
+        "client": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "delta": 0.0,
+        "server": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "server_after": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "teleports": 2
+      },
+      "proxy": {
+        "cpu_after_s": 0.10999999999999988,
+        "cpu_attached_s": 0.12,
+        "rss_after": 43024384,
+        "rss_before": 42962944,
+        "rss_detach": 42991616,
+        "rss_peak_after": 43024384,
+        "rss_peak_attached": 42987520
+      }
+    },
+    {
+      "account_online_after": true,
+      "bytes": {
+        "login_config": 29702,
+        "to_view_loaded": 2124528,
+        "total": 2131568
+      },
+      "chat": [
+        "you control bench00",
+        "near the bot: item frames and paintings are not shown, entities show no equipment or metadata, campfires and pots are empty"
+      ],
+      "chunks": {
+        "center": [
+          23,
+          -13
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 5,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": [
+              "Diamond",
+              7
+            ],
+            "slot": 36
+          },
+          {
+            "got": [
+              "OakLog",
+              13
+            ],
+            "slot": 14
+          }
+        ],
+        "ok": true,
+        "slots": 2
+      },
+      "ms": {
+        "closed": 7213.315127999999,
+        "config": 54.314043999999996,
+        "first_chunk": 64.741213,
+        "last_chunk": 171.761956,
+        "login": 0.12361300000000001,
+        "own_chunk": 64.741213,
+        "play": 64.292338,
+        "position": 64.672884
+      },
+      "position": {
+        "client": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "delta": 0.0,
+        "server": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "server_after": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "teleports": 2
+      },
+      "proxy": {
+        "cpu_after_s": 0.10000000000000009,
+        "cpu_attached_s": 0.1200000000000001,
+        "rss_after": 43081728,
+        "rss_before": 43024384,
+        "rss_detach": 43044864,
+        "rss_peak_after": 43081728,
+        "rss_peak_attached": 43040768
+      }
+    },
+    {
+      "account_online_after": true,
+      "bytes": {
+        "login_config": 29702,
+        "to_view_loaded": 2124780,
+        "total": 2131843
+      },
+      "chat": [
+        "you control bench00",
+        "near the bot: item frames and paintings are not shown, entities show no equipment or metadata, campfires and pots are empty"
+      ],
+      "chunks": {
+        "center": [
+          23,
+          -13
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 6,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": [
+              "Diamond",
+              7
+            ],
+            "slot": 36
+          },
+          {
+            "got": [
+              "OakLog",
+              13
+            ],
+            "slot": 14
+          }
+        ],
+        "ok": true,
+        "slots": 2
+      },
+      "ms": {
+        "closed": 7185.02973,
+        "config": 41.977911999999996,
+        "first_chunk": 53.403971,
+        "last_chunk": 158.41454099999999,
+        "login": 0.14193699999999998,
+        "own_chunk": 53.403971,
+        "play": 52.837575,
+        "position": 53.332066
+      },
+      "position": {
+        "client": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "delta": 0.0,
+        "server": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "server_after": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "teleports": 2
+      },
+      "proxy": {
+        "cpu_after_s": 0.10000000000000009,
+        "cpu_attached_s": 0.10999999999999988,
+        "rss_after": 43143168,
+        "rss_before": 43081728,
+        "rss_detach": 43114496,
+        "rss_peak_after": 43143168,
+        "rss_peak_attached": 43110400
+      }
+    },
+    {
+      "account_online_after": true,
+      "bytes": {
+        "login_config": 29702,
+        "to_view_loaded": 2125567,
+        "total": 2133579
+      },
+      "chat": [
+        "you control bench00",
+        "near the bot: item frames and paintings are not shown, entities show no equipment or metadata, campfires and pots are empty"
+      ],
+      "chunks": {
+        "center": [
+          23,
+          -13
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 7,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": [
+              "Diamond",
+              7
+            ],
+            "slot": 36
+          },
+          {
+            "got": [
+              "OakLog",
+              13
+            ],
+            "slot": 14
+          }
+        ],
+        "ok": true,
+        "slots": 2
+      },
+      "ms": {
+        "closed": 7217.400761000001,
+        "config": 43.004304,
+        "first_chunk": 53.233831,
+        "last_chunk": 159.36503,
+        "login": 0.14089500000000002,
+        "own_chunk": 53.233831,
+        "play": 52.787962,
+        "position": 53.168518
+      },
+      "position": {
+        "client": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "delta": 0.0,
+        "server": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "server_after": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "teleports": 2
+      },
+      "proxy": {
+        "cpu_after_s": 0.10000000000000009,
+        "cpu_attached_s": 0.11999999999999988,
+        "rss_after": 43204608,
+        "rss_before": 43143168,
+        "rss_detach": 43167744,
+        "rss_peak_after": 43204608,
+        "rss_peak_attached": 43167744
+      }
+    },
+    {
+      "account_online_after": true,
+      "bytes": {
+        "login_config": 29702,
+        "to_view_loaded": 2125365,
+        "total": 2133132
+      },
+      "chat": [
+        "you control bench00",
+        "near the bot: item frames and paintings are not shown, entities show no equipment or metadata, campfires and pots are empty"
+      ],
+      "chunks": {
+        "center": [
+          23,
+          -13
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 8,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": [
+              "Diamond",
+              7
+            ],
+            "slot": 36
+          },
+          {
+            "got": [
+              "OakLog",
+              13
+            ],
+            "slot": 14
+          }
+        ],
+        "ok": true,
+        "slots": 2
+      },
+      "ms": {
+        "closed": 7250.811147,
+        "config": 42.197004,
+        "first_chunk": 53.045025,
+        "last_chunk": 158.649883,
+        "login": 0.119955,
+        "own_chunk": 53.045025,
+        "play": 52.593977,
+        "position": 52.980503999999996
+      },
+      "position": {
+        "client": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "delta": 0.0,
+        "server": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "server_after": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "teleports": 2
+      },
+      "proxy": {
+        "cpu_after_s": 0.09000000000000008,
+        "cpu_attached_s": 0.1299999999999999,
+        "rss_after": 43294720,
+        "rss_before": 43204608,
+        "rss_detach": 43253760,
+        "rss_peak_after": 43294720,
+        "rss_peak_attached": 43249664
+      }
+    },
+    {
+      "account_online_after": true,
+      "bytes": {
+        "login_config": 29702,
+        "to_view_loaded": 2125664,
+        "total": 2133277
+      },
+      "chat": [
+        "you control bench00",
+        "near the bot: item frames and paintings are not shown, entities show no equipment or metadata, campfires and pots are empty"
+      ],
+      "chunks": {
+        "center": [
+          23,
+          -13
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 9,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": [
+              "Diamond",
+              7
+            ],
+            "slot": 36
+          },
+          {
+            "got": [
+              "OakLog",
+              13
+            ],
+            "slot": 14
+          }
+        ],
+        "ok": true,
+        "slots": 2
+      },
+      "ms": {
+        "closed": 7217.702105,
+        "config": 41.8491,
+        "first_chunk": 53.140214,
+        "last_chunk": 119.652749,
+        "login": 0.264498,
+        "own_chunk": 53.140214,
+        "play": 52.678887,
+        "position": 53.061076
+      },
+      "position": {
+        "client": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "delta": 0.0,
+        "server": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "server_after": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "teleports": 2
+      },
+      "proxy": {
+        "cpu_after_s": 0.10000000000000009,
+        "cpu_attached_s": 0.10999999999999988,
+        "rss_after": 43356160,
+        "rss_before": 43294720,
+        "rss_detach": 43319296,
+        "rss_peak_after": 43356160,
+        "rss_peak_attached": 43319296
+      }
+    },
+    {
+      "account_online_after": true,
+      "bytes": {
+        "login_config": 29702,
+        "to_view_loaded": 2126819,
+        "total": 2134972
+      },
+      "chat": [
+        "you control bench00",
+        "near the bot: item frames and paintings are not shown, entities show no equipment or metadata, campfires and pots are empty"
+      ],
+      "chunks": {
+        "center": [
+          23,
+          -13
+        ],
+        "chunk_radius": 7,
+        "in_view": 221,
+        "own": true,
+        "packets": 265,
+        "unique": 265,
+        "view_square": 225
+      },
+      "cycle": 10,
+      "error": null,
+      "inventory": {
+        "checked": [
+          {
+            "got": [
+              "Diamond",
+              7
+            ],
+            "slot": 36
+          },
+          {
+            "got": [
+              "OakLog",
+              13
+            ],
+            "slot": 14
+          }
+        ],
+        "ok": true,
+        "slots": 2
+      },
+      "ms": {
+        "closed": 7259.477731999999,
+        "config": 50.738436,
+        "first_chunk": 61.117354,
+        "last_chunk": 167.198197,
+        "login": 0.142639,
+        "own_chunk": 61.117354,
+        "play": 60.679951,
+        "position": 61.048134
+      },
+      "position": {
+        "client": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "delta": 0.0,
+        "server": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "server_after": [
+          375.5,
+          73.0,
+          -196.5
+        ],
+        "teleports": 2
+      },
+      "proxy": {
+        "cpu_after_s": 0.10000000000000009,
+        "cpu_attached_s": 0.1299999999999999,
+        "rss_after": 43425792,
+        "rss_before": 43356160,
+        "rss_detach": 43397120,
+        "rss_peak_after": 43425792,
+        "rss_peak_attached": 43393024
+      }
+    }
+  ],
+  "label": "proxy",
+  "pids": [
+    495479
+  ],
+  "rep": 1,
+  "started_unix": 1797202242,
+  "target": "127.0.0.1:42013"
+}

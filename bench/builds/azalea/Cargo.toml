@@ -1,0 +1,44 @@
+# Build of the server bench against the "azalea" tree (upstream main).
+# The tree is found at ../../trees/azalea (run.sh makes that link).
+[package]
+name = "dripleaf-bench"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "dripleaf-bench"
+path = "../../src/main.rs"
+
+[features]
+default = ["mc-26"]
+mc-26 = []
+
+[dependencies]
+azalea = { path = "../../trees/azalea/azalea" }
+tokio = { version = "1", features = ["full"] }
+serde_json = "1"
+libc = "0.2"
+eyre = "0.6"
+
+[dev-dependencies]
+azalea-core = { path = "../../trees/azalea/azalea-core" }
+azalea-world = { path = "../../trees/azalea/azalea-world" }
+azalea-registry = { path = "../../trees/azalea/azalea-registry" }
+azalea-buf = { path = "../../trees/azalea/azalea-buf" }
+criterion = "0.8"
+
+[[bench]]
+name = "shared"
+path = "../../benches/shared.rs"
+harness = false
+
+# same profile for every build
+[profile.release]
+opt-level = 3
+debug = 1
+lto = false
+codegen-units = 16
+
+[workspace]
