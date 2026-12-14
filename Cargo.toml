@@ -18,6 +18,8 @@ members = [
     "azalea-protocol/fuzz",
     "azalea-registry",
     "azalea-world",
+    "dripleaf-proxy",
+    "dripleaf-proxy/fuzz",
 ]
 exclude = ["vendor/simdnbt", "bench"]
 resolver = "3"
@@ -81,6 +83,7 @@ serde = "1.0.229"
 serde_json = "1.0.154"
 sha1 = "0.11.0"
 sha2 = "0.11.1"
+socket2 = "0.6.5"
 simdnbt = "0.10.0"
 # simdnbt = { git = "https://github.com/azalea-rs/simdnbt" }
 socks5-impl = "0.10.0"
@@ -138,6 +141,14 @@ cargo-args = ["-Zunstable-options", "-Zrustdoc-scrape-examples"]
 [profile.release]
 debug = "line-tables-only"
 
+# release builds of the bots: smaller binary, less resident memory
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+debug = false
+strip = true
+
 # decoding packets takes forever if we don't do this
 [profile.dev.package.azalea-crypto]
 opt-level = 3
@@ -148,5 +159,7 @@ opt-level = 3
 [profile.dev.package.flate2]
 opt-level = 3
 
+# simdnbt with its borrow parser accepting 512 levels of NBT, as vanilla
+# (see vendor/simdnbt/Cargo.toml)
 [patch.crates-io]
 simdnbt = { path = "vendor/simdnbt" }
