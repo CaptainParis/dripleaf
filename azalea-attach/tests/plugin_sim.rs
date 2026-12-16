@@ -1343,7 +1343,7 @@ fn the_refresh_runs_before_the_configuration_replay() {
     let _lock = init();
     let mut r = Harness::with_config(vec![], every_attach_refreshes);
     let ci0 = r.sim.component::<azalea_client::ClientInformation>();
-    let _ = server_frames(&mut r, Duration::from_millis(20));
+    let mut views = game_views(&server_frames(&mut r, Duration::from_millis(20)));
     r.tick();
     assert_eq!(r.port.attached().unwrap().phase, AttachPhase::Refresh);
     assert!(
@@ -1352,7 +1352,6 @@ fn the_refresh_runs_before_the_configuration_replay() {
         "R0 before L"
     );
     // L within the random start (at most 500 ms)
-    let mut views = Vec::new();
     let t = Instant::now();
     while views.is_empty() && t.elapsed() < Duration::from_secs(2) {
         views = game_views(&server_frames(&mut r, Duration::from_millis(50)));
