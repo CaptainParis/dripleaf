@@ -45,10 +45,9 @@ The [`azalea-attach`](azalea-attach) crate lets a vanilla 1.21.4 client take ove
 
 ## Known issues
 
-- Handover can miss nearby block entity contents, item frames, paintings and equipment.
-- Memory grows slowly across dimension changes until reconnect.
-- Missing physics: honey, sweet berry bushes, powder snow, Weaving.
-- Direct writes to `Section::states` skip the section version; use the setters.
+- A handover can miss data near the bot (block entity contents, item frames, paintings, equipment). World refreshes are rate-limited; the player is told.
+- Memory grows slowly with dimension changes; a reconnect frees it.
+- Writes straight to `Section::states` do not bump the section version — use the setters.
 
 ## License
 

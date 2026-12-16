@@ -85,6 +85,7 @@ pub struct Env<'a> {
     /// An equipped glider that the next damage won't break (the inventory
     /// half of `Player.tryToStartFallFlying`).
     pub has_glider: bool,
+    pub leather_boots: bool,
     pub enough_food_to_sprint: bool,
     pub game_mode: GameMode,
     pub sleeping: bool,
@@ -103,6 +104,7 @@ pub struct OwnedEnv {
     pub abilities: PlayerAbilities,
     pub effects: ActiveEffects,
     pub has_glider: bool,
+    pub leather_boots: bool,
     pub enough_food_to_sprint: bool,
     pub game_mode: GameMode,
     pub sleeping: bool,
@@ -117,6 +119,7 @@ impl OwnedEnv {
             abilities: &self.abilities,
             effects: &self.effects,
             has_glider: self.has_glider,
+            leather_boots: self.leather_boots,
             enough_food_to_sprint: self.enough_food_to_sprint,
             game_mode: self.game_mode,
             sleeping: self.sleeping,
@@ -185,7 +188,8 @@ pub fn step(
 
     // `Update` before the tick: `update_on_climbable`
     if env.game_mode != GameMode::Spectator {
-        state.on_climbable = on_climbable_at(world, BlockPos::from(state.position));
+        state.on_climbable =
+            on_climbable_at(world, BlockPos::from(state.position), env.leather_boots);
     }
 
     // azalea-client's movement chain: `tick_controls`,
@@ -255,6 +259,7 @@ pub fn step(
             on_climbable: OnClimbable(state.on_climbable),
             pose: Some(state.pose),
             jumping: Jumping(state.jumping),
+            leather_boots: env.leather_boots,
         };
         crate::travel::travel_one(&mut ctx, state.fall_flying);
     }
@@ -264,6 +269,7 @@ pub fn step(
         &state.dimensions,
         world,
         env.abilities.flying,
+        env.effects,
     );
 
     // after physics: `update_pose`, the sent shift key and input,

@@ -223,18 +223,27 @@ pub fn apply_effects_from_blocks(
             &EntityDimensions,
             &WorldName,
             Option<&PlayerAbilities>,
+            Option<&ActiveEffects>,
         ),
         (With<LocalEntity>, With<HasClientLoaded>),
     >,
     worlds: Res<Worlds>,
 ) {
-    for (mut physics, position, dimensions, world_name, abilities) in &mut query {
+    for (mut physics, position, dimensions, world_name, abilities, active_effects) in &mut query {
         let flying = abilities.is_some_and(|a| a.flying);
         let Some(world_lock) = worlds.get(world_name) else {
             continue;
         };
         let world = world_lock.read();
-        apply_effects_from_blocks_one(&mut physics, **position, dimensions, &world, flying);
+        let empty_effects = ActiveEffects::default();
+        apply_effects_from_blocks_one(
+            &mut physics,
+            **position,
+            dimensions,
+            &world,
+            flying,
+            active_effects.unwrap_or(&empty_effects),
+        );
     }
 }
 
@@ -246,6 +255,7 @@ pub(crate) fn apply_effects_from_blocks_one(
     dimensions: &EntityDimensions,
     world: &World,
     flying: bool,
+    effects: &ActiveEffects,
 ) {
     // if !is_affected_by_blocks {
     //     continue
@@ -264,7 +274,14 @@ pub(crate) fn apply_effects_from_blocks_one(
         to: position,
     }];
 
-    check_inside_blocks(physics, dimensions, world, &movement_this_tick, flying);
+    check_inside_blocks(
+        physics,
+        dimensions,
+        world,
+        &movement_this_tick,
+        flying,
+        effects,
+    );
 }
 
 fn check_inside_blocks(
@@ -273,6 +290,7 @@ fn check_inside_blocks(
     world: &World,
     movements: &[EntityMovement],
     flying: bool,
+    effects: &ActiveEffects,
 ) -> Vec<BlockState> {
     let mut blocks_inside = Vec::new();
     // vanilla's `visitedBlocks`: each position once across the movements
@@ -331,6 +349,9 @@ fn check_inside_blocks(
                 traversed_block,
                 physics,
                 flying,
+                movement.to,
+                dimensions,
+                effects,
             );
 
             blocks_inside.push(traversed_block_state);
@@ -358,21 +379,39 @@ fn collided_with_shape_moving_from(
 }
 
 // BlockBehavior.entityInside
+#[allow(clippy::too_many_arguments)]
 fn handle_entity_inside_block(
     world: &World,
     block: BlockState,
     block_pos: BlockPos,
     physics: &mut Physics,
     flying: bool,
+    position: Vec3,
+    dimensions: &EntityDimensions,
+    effects: &ActiveEffects,
 ) {
     let registry_block = BlockKind::from(block);
     match registry_block {
         // vanilla `WebBlock.entityInside` then `makeStuckInBlock` (which
-        // `Player` skips while flying). Not modelled: Weaving (0.5, 0.25,
-        // 0.5); block effects get no effects here.
+        // `Player` skips while flying)
         BlockKind::Cobweb if !flying => {
             physics.reset_fall_distance();
-            physics.stuck_speed_multiplier = Vec3::new(0.25, 0.05f32 as f64, 0.25);
+            physics.stuck_speed_multiplier = if effects.get_level(MobEffect::Weaving).is_some() {
+                Vec3::new(0.5, 0.25, 0.5)
+            } else {
+                Vec3::new(0.25, 0.05f32 as f64, 0.25)
+            };
+        }
+        BlockKind::SweetBerryBush if !flying => {
+            physics.reset_fall_distance();
+            physics.stuck_speed_multiplier = Vec3::new(0.8f32 as f64, 0.75, 0.8f32 as f64);
+        }
+        BlockKind::PowderSnow if !flying && block_pos == BlockPos::from(position) => {
+            physics.reset_fall_distance();
+            physics.stuck_speed_multiplier = Vec3::new(0.9f32 as f64, 1.5, 0.9f32 as f64);
+        }
+        BlockKind::HoneyBlock => {
+            slide_on_honey(physics, position, dimensions, block_pos);
         }
         BlockKind::BubbleColumn => {
             let block_above = world.get_block_state(block_pos.up(1)).unwrap_or_default();
@@ -407,6 +446,36 @@ fn handle_entity_inside_block(
         }
         _ => {}
     }
+}
+
+/// Vanilla `HoneyBlock.entityInside`.
+fn slide_on_honey(
+    physics: &mut Physics,
+    position: Vec3,
+    dimensions: &EntityDimensions,
+    block_pos: BlockPos,
+) {
+    if physics.on_ground() || position.y > block_pos.y as f64 + 0.9375 - 1.0E-7 {
+        return;
+    }
+    let old_y = physics.velocity.y / 0.9800000190734863 + 0.08;
+    if old_y >= -0.08 {
+        return;
+    }
+    let d2 = 0.4375 + (dimensions.width / 2.0) as f64;
+    let against_side = (block_pos.x as f64 + 0.5 - position.x).abs() + 1.0E-7 > d2
+        || (block_pos.z as f64 + 0.5 - position.z).abs() + 1.0E-7 > d2;
+    if !against_side {
+        return;
+    }
+    if old_y < -0.13 {
+        // network-safe: float division (f64 doesn't panic)
+        let d0 = -0.05 / old_y;
+        physics.velocity.x *= d0;
+        physics.velocity.z *= d0;
+    }
+    physics.velocity.y = (-0.05 - 0.08) * 0.9800000190734863;
+    physics.reset_fall_distance();
 }
 
 pub struct EntityMovement {
@@ -538,7 +607,7 @@ fn handle_relative_friction_and_calculate_movement(ctx: &mut MoveCtx, block_fric
             .unwrap_or_default()
             .into();
 
-        if *ctx.on_climbable || block_at_feet == BlockKind::PowderSnow {
+        if *ctx.on_climbable || block_at_feet == BlockKind::PowderSnow && ctx.leather_boots {
             ctx.physics.velocity.y = 0.2;
         }
     }
@@ -601,6 +670,13 @@ fn get_friction_influenced_speed(
     }
 }
 
+fn jump_factor_of(block: BlockState) -> f32 {
+    match BlockKind::from(block) {
+        BlockKind::HoneyBlock => 0.5,
+        _ => block.behavior().jump_factor,
+    }
+}
+
 /// Returns the what the entity's jump should be multiplied by based on the
 /// block they're standing on.
 fn block_jump_factor(world: &World, position: Position, physics: &Physics) -> f32 {
@@ -612,7 +688,7 @@ fn block_jump_factor(world: &World, position: Position, physics: &Physics) -> f3
         ));
 
     let block_at_pos_jump_factor = if let Some(block) = block_at_pos {
-        block.behavior().jump_factor
+        jump_factor_of(block)
     } else {
         1.
     };
@@ -621,7 +697,7 @@ fn block_jump_factor(world: &World, position: Position, physics: &Physics) -> f3
     }
 
     if let Some(block) = block_below {
-        block.behavior().jump_factor
+        jump_factor_of(block)
     } else {
         1.
     }
@@ -670,7 +746,14 @@ mod bubble_column_tests {
             let pos = Vec3::new(2.5, feet, 2.5);
             let mut physics = Physics::new(&dims, pos);
             physics.set_old_pos(azalea_entity::Position::new(pos));
-            apply_effects_from_blocks_one(&mut physics, pos, &dims, world, false);
+            apply_effects_from_blocks_one(
+                &mut physics,
+                pos,
+                &dims,
+                world,
+                false,
+                &ActiveEffects::default(),
+            );
             physics.velocity.y
         };
         // feet at 62.5: cells 62, 63, 64 (all with a column cell above)

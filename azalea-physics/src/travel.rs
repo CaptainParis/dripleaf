@@ -7,6 +7,7 @@ use azalea_entity::{
     Attributes, HasClientLoaded, Jumping, LocalEntity, LookDirection, OnClimbable, Physics,
     PlayerAbilities, Pose, Position,
     dimensions::EntityDimensions,
+    inventory::Inventory,
     metadata::{FallFlying, Sprinting},
     move_relative, view_vector,
 };
@@ -21,7 +22,9 @@ use crate::{
             AabbQuery, CollidableEntityQuery, EcsColliders, EntityColliders, get_entity_collisions,
         },
         move_colliding,
-        world_collisions::{get_block_and_liquid_collisions, get_block_collisions},
+        world_collisions::{
+            EntityCollisionContext, get_block_and_liquid_collisions, get_block_collisions,
+        },
     },
     handle_relative_friction_and_calculate_movement,
 };
@@ -46,6 +49,7 @@ pub fn travel(
             &mut Position,
             Option<&FallFlying>,
             &EntityDimensions,
+            Option<&Inventory>,
         ),
         (With<LocalEntity>, With<HasClientLoaded>),
     >,
@@ -68,6 +72,7 @@ pub fn travel(
         mut position,
         fall_flying,
         dimensions,
+        inventory,
     ) in &mut query
     {
         let Some(world_lock) = worlds.get(world_name) else {
@@ -100,6 +105,7 @@ pub fn travel(
             on_climbable: *on_climbable,
             pose: pose.copied(),
             jumping: *jumping,
+            leather_boots: inventory.is_some_and(Inventory::has_leather_boots),
         };
 
         travel_one(
@@ -358,7 +364,7 @@ pub fn no_collision(
     let collisions = if include_liquid_collisions {
         get_block_and_liquid_collisions(world, aabb)
     } else {
-        get_block_collisions(world, aabb)
+        get_block_collisions(world, aabb, EntityCollisionContext::of(None))
     };
 
     for collision in collisions {

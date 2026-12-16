@@ -10,6 +10,7 @@ use azalea_inventory::{
         QuickCraftStatusKind, QuickMoveClick, ThrowClick,
     },
 };
+use azalea_registry::builtin::ItemKind;
 
 use crate::PlayerAbilities;
 
@@ -721,6 +722,11 @@ impl Inventory {
             }
         };
         Some(item)
+    }
+
+    pub fn has_leather_boots(&self) -> bool {
+        self.get_equipment(EquipmentSlot::Feet)
+            .is_some_and(|stack| stack.kind() == ItemKind::LeatherBoots)
     }
 }
 

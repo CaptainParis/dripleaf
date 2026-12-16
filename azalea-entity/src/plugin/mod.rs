@@ -28,6 +28,7 @@ use tracing::debug;
 use crate::{
     FluidOnEyes, LookDirection, Physics, Pose, Position,
     dimensions::{EntityDimensions, calculate_dimensions},
+    inventory::Inventory,
     metadata::{self, Health, Player},
     plugin::effect_events::{handle_add_effect, handle_remove_effects},
 };
@@ -206,11 +207,21 @@ pub fn update_fluid_on_eyes(
     );
 }
 
+#[allow(clippy::type_complexity)]
 pub fn update_on_climbable(
-    mut query: Query<(&mut OnClimbable, &Position, &WorldName, &GameMode), With<LocalEntity>>,
+    mut query: Query<
+        (
+            &mut OnClimbable,
+            &Position,
+            &WorldName,
+            &GameMode,
+            Option<&Inventory>,
+        ),
+        With<LocalEntity>,
+    >,
     worlds: Res<Worlds>,
 ) {
-    for (mut on_climbable, position, world_name, &game_mode) in query.iter_mut() {
+    for (mut on_climbable, position, world_name, &game_mode, inventory) in query.iter_mut() {
         if game_mode == GameMode::Spectator {
             continue;
         }
@@ -221,16 +232,21 @@ pub fn update_on_climbable(
 
         let world = world.read();
 
-        **on_climbable = on_climbable_at(&world, BlockPos::from(position));
+        **on_climbable = on_climbable_at(
+            &world,
+            BlockPos::from(position),
+            inventory.is_some_and(Inventory::has_leather_boots),
+        );
     }
 }
 
 /// `LivingEntity.onClimbable` for an entity whose feet are in `block_pos`.
-pub fn on_climbable_at(world: &World, block_pos: BlockPos) -> bool {
+pub fn on_climbable_at(world: &World, block_pos: BlockPos, leather_boots: bool) -> bool {
     let block_at_feet = world.get_block_state(block_pos).unwrap_or_default();
     let registry_block_at_feet = block_at_feet.as_block_kind();
 
     tags::blocks::CLIMBABLE.contains(&registry_block_at_feet)
+        || (leather_boots && registry_block_at_feet == BlockKind::PowderSnow)
         || (tags::blocks::TRAPDOORS.contains(&registry_block_at_feet)
             && is_trapdoor_usable_as_ladder(block_at_feet, block_pos, world))
 }

@@ -81,6 +81,9 @@ pub fn capture(ecs: &World, entity: Entity) -> Option<(PhysState, OwnedEnv)> {
         has_glider: e
             .get::<Inventory>()
             .is_some_and(crate::movement::has_usable_glider),
+        leather_boots: e
+            .get::<Inventory>()
+            .is_some_and(Inventory::has_leather_boots),
         enough_food_to_sprint: e.get::<Hunger>().is_none_or(Hunger::is_enough_to_sprint),
         game_mode: e.get::<GameMode>().copied().unwrap_or_default(),
         sleeping: e.get::<SleepingPos>().is_some_and(|s| s.is_some()),

@@ -7,6 +7,7 @@ use azalea_core::{
     position::{BlockPos, ChunkBlockPos, ChunkPos, ChunkSectionBlockPos, ChunkSectionPos, Vec3},
 };
 use azalea_inventory::ItemStack;
+use azalea_registry::builtin::BlockKind;
 use azalea_world::{Chunk, World};
 use bevy_ecs::entity::Entity;
 use parking_lot::RwLock;
@@ -14,8 +15,12 @@ use parking_lot::RwLock;
 use super::{BLOCK_SHAPE, Shapes};
 use crate::collision::{Aabb, BlockWithShape, VoxelShape};
 
-pub fn get_block_collisions(world: &World, aabb: &Aabb) -> Vec<VoxelShape> {
-    let mut state = BlockCollisionsState::new(world, aabb, EntityCollisionContext::of(None));
+pub fn get_block_collisions(
+    world: &World,
+    aabb: &Aabb,
+    context: EntityCollisionContext,
+) -> Vec<VoxelShape> {
+    let mut state = BlockCollisionsState::new(world, aabb, context);
     let mut block_collisions = Vec::new();
 
     let initial_chunk_pos = ChunkPos::from(state.cursor.origin());
@@ -37,8 +42,13 @@ pub fn get_block_collisions(world: &World, aabb: &Aabb) -> Vec<VoxelShape> {
 /// Vanilla `CollisionGetter.findSupportingBlock`: of the blocks whose
 /// collision shape meets `aabb`, the one whose centre is nearest `position`;
 /// on a tie the greater by vanilla's `BlockPos.compareTo` (y, then z, then x).
-pub fn find_supporting_block(world: &World, position: Vec3, aabb: &Aabb) -> Option<BlockPos> {
-    let mut state = BlockCollisionsState::new(world, aabb, EntityCollisionContext::of(None));
+pub fn find_supporting_block(
+    world: &World,
+    position: Vec3,
+    aabb: &Aabb,
+    context: EntityCollisionContext,
+) -> Option<BlockPos> {
+    let mut state = BlockCollisionsState::new(world, aabb, context);
     let mut shapes = Vec::new();
     let initial_chunk_pos = ChunkPos::from(state.cursor.origin());
     let initial_chunk = world.chunks.get(&initial_chunk_pos);
@@ -104,7 +114,7 @@ pub struct BlockCollisionsState<'a> {
     pub entity_shape: VoxelShape,
     pub cursor: Cursor3d,
 
-    _context: EntityCollisionContext,
+    context: EntityCollisionContext,
 
     cached_sections: Vec<(ChunkSectionPos, azalea_world::Section)>,
     cached_block_shapes: Vec<(BlockState, &'static VoxelShape)>,
@@ -140,6 +150,26 @@ impl<'a> BlockCollisionsState<'a> {
 
         // TODO: if self.only_suffocating_blocks, return if the block isn't
         // suffocating
+
+        // `PowderSnowBlock.getCollisionShape`: a full block for an entity
+        // above it wearing leather boots and not sneaking, or falling far;
+        // empty otherwise
+        if BlockKind::from(block_state) == BlockKind::PowderSnow {
+            let solid = self.context.fall_distance > 2.5
+                || (self.context.can_walk_on_powder_snow
+                    && self.context.entity_bottom > item.pos.y as f64 + 1.0 - 1.0E-5);
+            if !solid {
+                return;
+            }
+            if !self.aabb.intersects_aabb(&Aabb {
+                min: item.pos.to_vec3_floored(),
+                max: (item.pos + 1).to_vec3_floored(),
+            }) {
+                return;
+            }
+            block_collisions.push(BLOCK_SHAPE.move_relative(item.pos.to_vec3_floored()));
+            return;
+        }
 
         // if it's a full block do a faster collision check
         if block_state.is_collision_shape_full() {
@@ -194,7 +224,7 @@ impl<'a> BlockCollisionsState<'a> {
             entity_shape: VoxelShape::from(aabb),
             cursor,
 
-            _context: context,
+            context,
 
             cached_sections: Vec::new(),
             cached_block_shapes: Vec::new(),
@@ -283,12 +313,15 @@ impl<'a> BlockCollisionsState<'a> {
     }
 }
 
+#[derive(Clone)]
 pub struct EntityCollisionContext {
     pub descending: bool,
     pub entity_bottom: f64,
     pub held_item: ItemStack,
     can_stand_on_fluid_predicate: CanStandOnFluidPredicate,
     pub entity: Option<Entity>,
+    pub can_walk_on_powder_snow: bool,
+    pub fall_distance: f64,
 }
 
 impl EntityCollisionContext {
@@ -299,6 +332,8 @@ impl EntityCollisionContext {
             held_item: ItemStack::Empty,
             can_stand_on_fluid_predicate: CanStandOnFluidPredicate::PassToEntity,
             entity,
+            can_walk_on_powder_snow: false,
+            fall_distance: 0.,
         }
     }
     pub fn with_include_liquids(mut self, include_liquids: bool) -> Self {
@@ -315,6 +350,7 @@ impl EntityCollisionContext {
     }
 }
 
+#[derive(Clone)]
 enum CanStandOnFluidPredicate {
     PassToEntity,
     AlwaysTrue,

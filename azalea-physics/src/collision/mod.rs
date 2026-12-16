@@ -27,7 +27,7 @@ use entity_collisions::{EntityColliders, get_entity_collisions};
 pub use shape::*;
 use tracing::warn;
 
-use self::world_collisions::get_block_collisions;
+use self::world_collisions::{EntityCollisionContext, get_block_collisions};
 use crate::{client_movement::ClientMovementState, travel::no_collision};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -48,10 +48,17 @@ fn collide(ctx: &MoveCtx, movement: Vec3) -> Vec3 {
         ctx.colliders,
     );
     let world = ctx.world;
+    let context = collision_context(ctx, entity_bounding_box.min.y);
     let collided_delta = if movement.length_squared() == 0.0 {
         movement
     } else {
-        collide_bounding_box(movement, &entity_bounding_box, world, &entity_collisions)
+        collide_bounding_box(
+            movement,
+            &entity_bounding_box,
+            world,
+            &entity_collisions,
+            &context,
+        )
     };
 
     let x_collision = movement.x != collided_delta.x;
@@ -67,12 +74,14 @@ fn collide(ctx: &MoveCtx, movement: Vec3) -> Vec3 {
             &entity_bounding_box,
             world,
             &entity_collisions,
+            &context,
         );
         let directly_up_delta = collide_bounding_box(
             Vec3::ZERO.with_y(max_up_step),
             &entity_bounding_box.expand_towards(Vec3::new(movement.x, 0., movement.z)),
             world,
             &entity_collisions,
+            &context,
         );
         if directly_up_delta.y < max_up_step {
             let target_movement = collide_bounding_box(
@@ -80,6 +89,7 @@ fn collide(ctx: &MoveCtx, movement: Vec3) -> Vec3 {
                 &entity_bounding_box.move_relative(directly_up_delta),
                 world,
                 &entity_collisions,
+                &context,
             )
             .add(directly_up_delta);
             if target_movement.horizontal_distance_squared()
@@ -97,6 +107,7 @@ fn collide(ctx: &MoveCtx, movement: Vec3) -> Vec3 {
                 &entity_bounding_box.move_relative(step_to_delta),
                 world,
                 &entity_collisions,
+                &context,
             ));
         }
     }
@@ -122,13 +133,23 @@ pub struct MoveCtx<'a> {
     pub on_climbable: OnClimbable,
     pub pose: Option<Pose>,
     pub jumping: Jumping,
+    pub leather_boots: bool,
 }
 
-/// A block's speed factor (vanilla `Block.getSpeedFactor`). Honey (also 0.4)
-/// is not handled yet.
+fn collision_context(ctx: &MoveCtx, entity_bottom: f64) -> EntityCollisionContext {
+    let sneaking =
+        ctx.pose == Some(Pose::Crouching) || ctx.physics_state.is_some_and(|s| s.trying_to_crouch);
+    let mut context = EntityCollisionContext::of(None);
+    context.entity_bottom = entity_bottom;
+    context.can_walk_on_powder_snow = ctx.leather_boots && !sneaking;
+    context.fall_distance = ctx.physics.fall_distance;
+    context
+}
+
+/// A block's speed factor (vanilla `Block.getSpeedFactor`).
 fn speed_factor_of(block: BlockState) -> f32 {
     match BlockKind::from(block) {
-        BlockKind::SoulSand => 0.4,
+        BlockKind::SoulSand | BlockKind::HoneyBlock => 0.4,
         _ => 1.0,
     }
 }
@@ -231,6 +252,7 @@ pub fn move_colliding(ctx: &mut MoveCtx, mut movement: Vec3) {
 
     movement = maybe_back_off_from_edge(ctx, movement);
     let collide_result = collide(ctx, movement);
+    let supporting_context = collision_context(ctx, ctx.position.y + collide_result.y);
 
     let move_distance_sqr = collide_result.length_squared();
 
@@ -271,7 +293,12 @@ pub fn move_colliding(ctx: &mut MoveCtx, mut movement: Vec3) {
             min: Vec3::new(b.min.x, b.min.y - 1.0E-6, b.min.z),
             max: Vec3::new(b.max.x, b.min.y, b.max.z),
         };
-        let mut found = world_collisions::find_supporting_block(world, **position, &below);
+        let mut found = world_collisions::find_supporting_block(
+            world,
+            **position,
+            &below,
+            supporting_context.clone(),
+        );
         if found.is_some() || physics.on_ground_no_blocks {
             physics.main_supporting_block_pos = found;
         } else {
@@ -283,6 +310,7 @@ pub fn move_colliding(ctx: &mut MoveCtx, mut movement: Vec3) {
                     min: below.min + back,
                     max: below.max + back,
                 },
+                supporting_context,
             );
             physics.main_supporting_block_pos = found;
         }
@@ -484,6 +512,7 @@ fn collide_bounding_box(
     entity_bounding_box: &Aabb,
     world: &World,
     entity_collisions: &[VoxelShape],
+    context: &EntityCollisionContext,
 ) -> Vec3 {
     let mut collision_boxes: Vec<VoxelShape> = Vec::with_capacity(entity_collisions.len() + 1);
 
@@ -493,8 +522,11 @@ fn collide_bounding_box(
 
     // TODO: world border
 
-    let block_collisions =
-        get_block_collisions(world, &entity_bounding_box.expand_towards(movement));
+    let block_collisions = get_block_collisions(
+        world,
+        &entity_bounding_box.expand_towards(movement),
+        context.clone(),
+    );
     collision_boxes.extend(block_collisions);
     collide_with_shapes(movement, *entity_bounding_box, &collision_boxes)
 }
