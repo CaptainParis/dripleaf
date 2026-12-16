@@ -643,3 +643,26 @@ fn a_deadline_during_has_joined_frees_its_in_flight_slot() {
     let refused = acc.observed.refused.lock().clone();
     assert_eq!(refused.get("has_joined_rate"), None, "{refused:?}");
 }
+
+#[test]
+fn dropping_the_guard_ends_its_connections() {
+    let s = setup(2);
+    let a = listener(
+        &s,
+        "A",
+        ClientAuth::Offline,
+        "127.0.0.1:0",
+        "http://127.0.0.1:1/",
+    );
+    let acc = Acceptor::start().unwrap();
+    let guard = acc.add(a).unwrap();
+    rt().block_on(async {
+        let mut cl = Client::connect(guard.addr).await;
+        cl.intention(PROTOCOL_VERSION, ClientIntention::Login).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(guard);
+        let t0 = Instant::now();
+        assert!(cl.frame().await.is_none(), "closed");
+        assert!(t0.elapsed() < Duration::from_secs(5), "closed late");
+    });
+}

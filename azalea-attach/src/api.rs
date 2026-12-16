@@ -366,6 +366,7 @@ impl Plugin for AttachPlugin {
         let guard = match Acceptor::global().and_then(|a| a.add(listener)) {
             Ok(g) => {
                 *self.handle.0.bound.lock() = Some(g.addr);
+                info!("attach listener on {}", g.addr);
                 Some(g)
             }
             Err(e) => {
@@ -373,9 +374,6 @@ impl Plugin for AttachPlugin {
                 None
             }
         };
-        if let Some(a) = self.handle.local_addr() {
-            info!("attach listener on {a}");
-        }
 
         let alerts = port.clone();
         let mut proxy = ProxyPlugin::new(port, cfg.clone());

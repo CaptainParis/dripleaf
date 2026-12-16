@@ -1,16 +1,12 @@
-//! The acceptor: one thread `attach-acceptor` for the
-//! process, a `current_thread` runtime, one listener per bot. It answers
-//! status pings, checks the protocol, rate limits, logs the client in
-//! (online or offline), admits it through the account's `AttachPort` and
-//! hands the link over. Nothing here touches a bot app.
+//! The acceptor: one `attach-acceptor` thread for the process, one listener
+//! per bot. It answers status pings, checks the protocol, rate limits, logs
+//! the client in (online or offline), admits it through the account's
+//! `AttachPort` and hands the link over. Nothing here touches a bot app.
 
 use std::{
     collections::{BTreeMap, HashMap},
     net::{IpAddr, SocketAddr},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -32,6 +28,7 @@ use parking_lot::Mutex;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    task::JoinSet,
 };
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -152,33 +149,31 @@ struct Shared {
 /// The acceptor thread: serves the listeners added to it until it and every
 /// guard are dropped.
 pub struct Acceptor {
+    /// Read by tests.
     pub observed: Arc<Observed>,
     commands: tokio::sync::mpsc::UnboundedSender<Command>,
-    next_id: AtomicU64,
 }
 
 enum Command {
-    Add(u64, std::net::TcpListener, Arc<Listener>),
-    Remove(u64),
+    Add {
+        socket: std::net::TcpListener,
+        listener: Arc<Listener>,
+    },
+    Remove(SocketAddr),
 }
 
 /// A listener on the acceptor: it stops listening when this is dropped.
 pub struct ListenerGuard {
     /// The address actually bound (port 0 resolved).
     pub addr: SocketAddr,
-    id: u64,
     commands: tokio::sync::mpsc::UnboundedSender<Command>,
 }
 
 impl Drop for ListenerGuard {
     fn drop(&mut self) {
-        let _ = self.commands.send(Command::Remove(self.id));
+        let _ = self.commands.send(Command::Remove(self.addr));
     }
 }
-
-/// Runtime restarts after a panic, at most this many in [`PANIC_WINDOW`].
-pub const PANIC_RESTARTS: usize = 3;
-pub const PANIC_WINDOW: Duration = Duration::from_secs(600);
 
 impl Acceptor {
     /// The `attach-acceptor` thread, serving nothing yet.
@@ -188,15 +183,14 @@ impl Acceptor {
             has_joined: Mutex::new(HasJoinedLimits::new(Instant::now())),
             observed: observed.clone(),
         });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
         let (commands, inbox) = tokio::sync::mpsc::unbounded_channel();
         std::thread::Builder::new()
             .name("attach-acceptor".into())
-            .spawn(move || run(inbox, shared))?;
-        Ok(Self {
-            observed,
-            commands,
-            next_id: AtomicU64::new(0),
-        })
+            .spawn(move || rt.block_on(run(inbox, shared)))?;
+        Ok(Self { observed, commands })
     }
 
     /// The process's acceptor, started by the first call.
@@ -212,83 +206,65 @@ impl Acceptor {
     }
 
     /// Bind the listener here and serve it on the acceptor thread.
-    pub fn add(&self, l: Listener) -> std::io::Result<ListenerGuard> {
-        let socket = std::net::TcpListener::bind(l.addr)?;
+    pub fn add(&self, listener: Listener) -> std::io::Result<ListenerGuard> {
+        let socket = std::net::TcpListener::bind(listener.addr)?;
         socket.set_nonblocking(true)?;
         let addr = socket.local_addr()?;
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.commands
-            .send(Command::Add(id, socket, Arc::new(l)))
+            .send(Command::Add {
+                socket,
+                listener: Arc::new(listener),
+            })
             .map_err(|_| std::io::Error::other("the attach acceptor stopped"))?;
         Ok(ListenerGuard {
             addr,
-            id,
             commands: self.commands.clone(),
         })
     }
 }
 
-fn run(mut inbox: tokio::sync::mpsc::UnboundedReceiver<Command>, shared: Arc<Shared>) {
-    let mut panics: Vec<Instant> = Vec::new();
-    let mut listeners: Vec<(u64, std::net::TcpListener, Arc<Listener>)> = Vec::new();
-    // each runtime incarnation serves clones of the bound listeners
-    loop {
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("proxy runtime");
-            rt.block_on(async {
-                let mut tasks = HashMap::new();
-                let serve = |id, s: &std::net::TcpListener, l: &Arc<Listener>| {
-                    let tl = TcpListener::from_std(s.try_clone().ok()?).ok()?;
-                    Some((id, tokio::spawn(accept_loop(tl, l.clone(), shared.clone()))))
+async fn run(mut inbox: tokio::sync::mpsc::UnboundedReceiver<Command>, shared: Arc<Shared>) {
+    let mut serving = HashMap::new();
+    while let Some(cmd) = inbox.recv().await {
+        match cmd {
+            Command::Add { socket, listener } => {
+                let Ok(addr) = socket.local_addr() else {
+                    continue;
                 };
-                for (id, s, l) in &listeners {
-                    tasks.extend(serve(*id, s, l));
-                }
-                while let Some(cmd) = inbox.recv().await {
-                    match cmd {
-                        Command::Add(id, s, l) => {
-                            tasks.extend(serve(id, &s, &l));
-                            listeners.push((id, s, l));
-                        }
-                        Command::Remove(id) => {
-                            listeners.retain(|(i, ..)| *i != id);
-                            if let Some(t) = tasks.remove(&id) {
-                                t.abort();
-                            }
-                        }
+                match TcpListener::from_std(socket) {
+                    Ok(tl) => {
+                        let task = tokio::spawn(accept_loop(tl, listener, shared.clone()));
+                        serving.insert(addr, task);
                     }
+                    Err(e) => listener
+                        .port
+                        .alert(format!("attach listener {addr} didn't start: {e}")),
                 }
-            });
-        }));
-        if res.is_ok() {
-            return;
+            }
+            Command::Remove(addr) => {
+                if let Some(task) = serving.remove(&addr) {
+                    task.abort();
+                }
+            }
         }
-        let now = Instant::now();
-        panics.retain(|t| now.saturating_duration_since(*t) < PANIC_WINDOW);
-        panics.push(now);
-        if panics.len() > PANIC_RESTARTS {
-            warn!(
-                "the attach acceptor panicked {} times in 10 min: listeners stay down",
-                panics.len()
-            );
-            return;
-        }
-        warn!("the attach acceptor panicked: restarting its runtime");
     }
 }
 
+/// Accepts for one listener; its connections end with it (the set aborts them
+/// when dropped).
 async fn accept_loop(tl: TcpListener, l: Arc<Listener>, shared: Arc<Shared>) {
+    let mut conns = JoinSet::new();
     loop {
-        let (stream, peer) = match tl.accept().await {
-            Ok(x) => x,
-            Err(e) => {
-                warn!(account = l.port.account, "attach accept: {e}");
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
-            }
+        let (stream, peer) = tokio::select! {
+            accepted = tl.accept() => match accepted {
+                Ok(x) => x,
+                Err(e) => {
+                    warn!(account = l.port.account, "attach accept: {e}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            },
+            Some(_) = conns.join_next() => continue,
         };
         let ip = peer.ip();
         match l.limits.lock().accept(ip, Instant::now()) {
@@ -301,7 +277,7 @@ async fn accept_loop(tl: TcpListener, l: Arc<Listener>, shared: Arc<Shared>) {
         }
         let l = l.clone();
         let shared = shared.clone();
-        tokio::spawn(async move {
+        conns.spawn(async move {
             // gives the pre-auth slot back even if `serve` panics
             let _slot = PreAuth(&l, ip);
             let _ = tokio::time::timeout(LOGIN_DEADLINE, serve(stream, peer, &l, &shared)).await;

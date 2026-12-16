@@ -617,13 +617,17 @@ fn the_proxy_plugin_refuses_a_second_without_an_account() {
     app.add_plugins(ProxyPlugin::new(registry.port("b"), AttachConfig::default()).account("b"));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn plugins_share_one_acceptor_thread() {
     let threads = || {
-        std::fs::read_dir("/proc/self/task")
-            .unwrap()
+        let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+            return 0;
+        };
+        tasks
+            .flatten()
             .filter(|t| {
-                std::fs::read_to_string(t.as_ref().unwrap().path().join("comm"))
+                std::fs::read_to_string(t.path().join("comm"))
                     .is_ok_and(|n| n.trim() == "attach-acceptor")
             })
             .count()
@@ -638,7 +642,15 @@ fn plugins_share_one_acceptor_thread() {
     app_b.add_plugins(b);
     let (addr_a, addr_b) = (ha.local_addr().unwrap(), hb.local_addr().unwrap());
     assert_ne!(addr_a, addr_b);
-    assert_eq!(threads(), 1);
+    let t0 = Instant::now();
+    while threads() != 1 {
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "{} threads",
+            threads()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     drop(app_a);
     let t0 = Instant::now();
     while TcpStream::connect(addr_a).is_ok() {
