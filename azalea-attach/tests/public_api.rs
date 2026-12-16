@@ -11,7 +11,8 @@ use std::{
 };
 
 use azalea_attach::{
-    AttachEvent, AttachHandle, AttachPhase, AttachPlugin, ClientAuth, Controller, RefreshSettings,
+    AttachEvent, AttachHandle, AttachPhase, AttachPlugin, BotAttach, ClientAuth, Controller,
+    RefreshSettings,
     codec::{FRAME_CAP, FrameCodec, decode},
 };
 use azalea_client::test_utils::prelude::*;
@@ -482,8 +483,7 @@ fn a_refresh_view_distance_not_under_the_bots_raises_an_alert() {
         view_distance: bot_vd,
         ..RefreshSettings::default()
     }));
-    let about_vd =
-        |e: &AttachEvent| matches!(e, AttachEvent::Alert(t) if t.contains("refresh view distance"));
+    let about_vd = |e: &AttachEvent| matches!(e, AttachEvent::Alert { text, .. } if text.contains("refresh view distance"));
     let n = r.events().iter().filter(|e| about_vd(e)).count();
     assert_eq!(n, 1);
     for _ in 0..5 {
@@ -554,4 +554,65 @@ fn the_listener_stops_with_the_app() {
         assert!(t0.elapsed() < Duration::from_secs(5), "still listening");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn a_swarm_bot_carries_its_handle() {
+    let bob = AttachPlugin::for_account("azalea", loopback());
+    let bob_handle = bob.handle();
+    let mut r = Harness::new(bob);
+    r.sim
+        .app
+        .add_plugins(AttachPlugin::for_account("swarm-alice", loopback()));
+    let bot = r.sim.entity;
+    r.sim
+        .app
+        .world_mut()
+        .entity_mut(bot)
+        .insert(azalea_client::account::Account::offline("azalea"));
+    for _ in 0..3 {
+        r.tick();
+    }
+    let carried = r
+        .sim
+        .get_component::<BotAttach>()
+        .expect("BotAttach on the bot");
+    assert!(std::sync::Arc::ptr_eq(bob_handle.port(), carried.0.port()));
+}
+
+#[test]
+#[should_panic(expected = "needs an account")]
+fn a_second_plugin_without_an_account_is_refused() {
+    let mut app = azalea::app::App::new();
+    app.add_plugins(AttachPlugin::for_account("single-a", loopback()));
+    app.add_plugins(AttachPlugin::new(loopback()));
+}
+
+#[test]
+#[should_panic(expected = "needs an account")]
+fn a_plugin_without_an_account_refuses_a_second() {
+    let mut app = azalea::app::App::new();
+    app.add_plugins(AttachPlugin::new(loopback()));
+    app.add_plugins(AttachPlugin::for_account("single-b", loopback()));
+}
+
+#[test]
+#[should_panic(expected = "added twice")]
+fn a_duplicate_account_is_refused() {
+    let mut app = azalea::app::App::new();
+    app.add_plugins(AttachPlugin::for_account("twice", loopback()));
+    app.add_plugins(AttachPlugin::for_account("twice", loopback()));
+}
+
+#[test]
+#[should_panic(expected = "needs an account")]
+fn the_proxy_plugin_refuses_a_second_without_an_account() {
+    use azalea_attach::{config::AttachConfig, plugin::ProxyPlugin, port::Registry};
+    let registry = Registry::new(2, || true);
+    let mut app = azalea::app::App::new();
+    app.add_plugins(ProxyPlugin::new(
+        registry.port("a"),
+        AttachConfig::default(),
+    ));
+    app.add_plugins(ProxyPlugin::new(registry.port("b"), AttachConfig::default()).account("b"));
 }

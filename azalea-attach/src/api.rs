@@ -3,7 +3,7 @@
 //! and [`AttachEvent`] (attached, detached, alerts).
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     net::SocketAddr,
     sync::{
         Arc,
@@ -35,7 +35,7 @@ use crate::{
         DEFAULT_REFRESH_VIEW_DISTANCE, DEFAULT_SHARED_STORE_BYTES, DEFAULT_SHARED_STORE_ENTRIES,
         RefreshMode,
     },
-    plugin::{ProxyPlugin, ProxySystems, is_wanted},
+    plugin::{ProxyPlugin, ProxySystems, check_accounts},
     port::{
         AttachInfo, AttachPhase, AttachPort, BotStatus, Intervention, InterventionKind, Joinable,
         Registry, now_ms,
@@ -168,10 +168,9 @@ pub enum AttachEvent {
         name: String,
         reason: String,
     },
-    /// Something the operator should know, prefixed with the account: a proxy
-    /// panic, a listener that couldn't bind, a full store, a refresh the
-    /// server ignored.
-    Alert(String),
+    /// Something the operator should know: a proxy panic, a listener that
+    /// couldn't bind, a full store, a refresh the server ignored.
+    Alert { account: String, text: String },
 }
 
 /// Attach a vanilla 1.21.4 client to this bot's live session.
@@ -209,8 +208,7 @@ impl AttachPlugin {
         Self::with_port(None, Registry::global().port(&label), bind)
     }
 
-    /// [`AttachPlugin::new`] for the bot of this account name, one of a
-    /// swarm's. Its port is the account's in the process.
+    /// Bind to the swarm bot with this account name.
     pub fn for_account(account: &str, bind: SocketAddr) -> Self {
         Self::with_port(
             Some(account.to_owned()),
@@ -344,6 +342,12 @@ impl Plugin for AttachPlugin {
         if let Err(e) = cfg.check() {
             panic!("AttachPlugin refuses to start: {e}");
         }
+        if let Some(bots) = app.world().get_resource::<AttachBots>() {
+            check_accounts(
+                bots.bots.iter().map(|b| b.account.as_deref()),
+                self.account.as_deref(),
+            );
+        }
         let limits = tighten_process_limits(&self.limits);
         let registry = Registry::global();
         registry.set_max_attached(limits.max_attached);
@@ -402,21 +406,23 @@ impl Plugin for AttachPlugin {
             waiting_ttl: self.waiting_ttl,
             _listener: acceptor,
             bound: None,
+            found: false,
             joinable: None,
             checked_view_distance: None,
         };
         if let Some(mut bots) = app.world_mut().get_resource_mut::<AttachBots>() {
-            bots.0.push(bot);
+            bots.add(bot);
             app.world_mut().remove_resource::<AttachHandle>();
         } else {
             app.insert_resource(self.handle.clone())
-                .insert_resource(AttachBots(vec![bot]))
+                .insert_resource(AttachBots::new(bot))
                 .add_message::<AttachEvent>()
                 .add_systems(
                     PostUpdate,
                     (
-                        publish_status.before(ProxySystems),
-                        check_refresh_view_distance.before(ProxySystems),
+                        (publish_status, check_refresh_view_distance)
+                            .chain()
+                            .before(ProxySystems),
                         bookkeeping.after(ProxySystems),
                     ),
                 );
@@ -438,12 +444,47 @@ struct AttachBot {
     waiting_ttl: Duration,
     _listener: Option<Acceptor>,
     bound: Option<Entity>,
+    found: bool,
     joinable: Option<Joinable>,
     checked_view_distance: Option<u8>,
 }
 
 #[derive(Resource)]
-struct AttachBots(Vec<AttachBot>);
+struct AttachBots {
+    bots: Vec<AttachBot>,
+    by_account: HashMap<String, usize>,
+}
+
+impl AttachBots {
+    fn new(bot: AttachBot) -> Self {
+        let mut bots = Self {
+            bots: Vec::new(),
+            by_account: HashMap::new(),
+        };
+        bots.add(bot);
+        bots
+    }
+
+    fn add(&mut self, bot: AttachBot) {
+        if let Some(account) = &bot.account {
+            self.by_account.insert(account.clone(), self.bots.len());
+        }
+        self.bots.push(bot);
+    }
+
+    /// The plugin for a bot with this account (the only plugin, with no
+    /// account, takes any bot).
+    fn of(&mut self, account: Option<&Account>) -> Option<&mut AttachBot> {
+        let i = account
+            .and_then(|a| self.by_account.get(a.username()).copied())
+            .or_else(|| self.bots[0].account.is_none().then_some(0))?;
+        self.bots.get_mut(i)
+    }
+}
+
+/// The attach of the bot it is on.
+#[derive(Clone, Component, Debug)]
+pub struct BotAttach(pub AttachHandle);
 
 struct HandleInner {
     port: Arc<AttachPort>,
@@ -452,7 +493,7 @@ struct HandleInner {
 }
 
 /// A handle to one bot's attach, usable from any thread. A resource in the
-/// app with one plugin, and a component on the bot entity.
+/// app with one plugin; every bot entity carries it as [`BotAttach`].
 #[derive(Clone, Resource)]
 pub struct AttachHandle(Arc<HandleInner>);
 
@@ -542,35 +583,45 @@ fn publish_status(
     conns: Query<StatusData, With<LocalEntity>>,
     mut commands: Commands,
 ) {
-    for bot in &mut bots.0 {
-        let found = conns
-            .iter()
-            .find(|(_, account, ..)| is_wanted(bot.account.as_deref(), *account));
-        let entity = found.map(|(e, ..)| e);
-        if bot.bound != entity {
-            bot.bound = entity;
-            if let Some(e) = entity {
-                commands.entity(e).try_insert(bot.handle.clone());
-            }
-        }
-        let (joinable, state, name) = match found {
-            Some((_, _, conn, profile)) => {
-                let name = profile.map(|p| p.0.name.as_str());
-                match conn.state {
-                    ConnectionProtocol::Game => (Joinable::Session, "Play", name),
-                    ConnectionProtocol::Configuration | ConnectionProtocol::Login => {
-                        (Joinable::Configuration, "Configuration", name)
-                    }
-                    _ => (Joinable::No, "Offline", name),
-                }
-            }
-            None => (Joinable::No, "Offline", None),
+    for bot in &mut bots.bots {
+        bot.found = false;
+    }
+    for (entity, account, conn, profile) in &conns {
+        let Some(bot) = bots.of(account) else {
+            continue;
         };
-        if bot.joinable == Some(joinable) {
+        if bot.found {
             continue;
         }
-        bot.joinable = Some(joinable);
-        bot.handle.0.port.update_status(|prev| BotStatus {
+        bot.found = true;
+        if bot.bound != Some(entity) {
+            bot.bound = Some(entity);
+            commands
+                .entity(entity)
+                .try_insert(BotAttach(bot.handle.clone()));
+        }
+        let name = profile.map(|p| p.0.name.as_str());
+        match conn.state {
+            ConnectionProtocol::Game => bot.set_status(Joinable::Session, "Play", name),
+            ConnectionProtocol::Configuration | ConnectionProtocol::Login => {
+                bot.set_status(Joinable::Configuration, "Configuration", name);
+            }
+            _ => bot.set_status(Joinable::No, "Offline", name),
+        }
+    }
+    for bot in bots.bots.iter_mut().filter(|b| !b.found) {
+        bot.bound = None;
+        bot.set_status(Joinable::No, "Offline", None);
+    }
+}
+
+impl AttachBot {
+    fn set_status(&mut self, joinable: Joinable, state: &str, name: Option<&str>) {
+        if self.joinable == Some(joinable) {
+            return;
+        }
+        self.joinable = Some(joinable);
+        self.handle.0.port.update_status(|prev| BotStatus {
             name: name.map_or_else(|| prev.name.clone(), str::to_owned),
             state: state.into(),
             joinable,
@@ -590,17 +641,13 @@ fn publish_status(
 /// one warning and alert per view distance that fails.
 fn check_refresh_view_distance(
     mut bots: ResMut<AttachBots>,
-    infos: Query<(Option<&Account>, Ref<ClientInformation>), With<LocalEntity>>,
+    infos: Query<(Entity, Option<&Account>, &ClientInformation), With<LocalEntity>>,
 ) {
-    for bot in &mut bots.0 {
-        let Some((_, info)) = infos
-            .iter()
-            .find(|(account, _)| is_wanted(bot.account.as_deref(), *account))
-        else {
+    for (entity, account, info) in &infos {
+        let Some(bot) = bots.of(account) else {
             continue;
         };
-        let seen = bot.checked_view_distance;
-        if seen == Some(info.view_distance) || seen.is_some() && !info.is_changed() {
+        if bot.bound != Some(entity) || bot.checked_view_distance == Some(info.view_distance) {
             continue;
         }
         bot.checked_view_distance = Some(info.view_distance);
@@ -615,7 +662,7 @@ fn check_refresh_view_distance(
 /// waited [`WAITING_TTL`] without the bot taking it is refused, and is
 /// reported detached like any other client let go.
 fn bookkeeping(bots: Res<AttachBots>, mut events: MessageWriter<AttachEvent>) {
-    for bot in &bots.0 {
+    for bot in &bots.bots {
         let port = &bot.handle.0.port;
         let ttl = bot.waiting_ttl;
         if port.link_waiting()
@@ -634,7 +681,7 @@ fn bookkeeping(bots: Res<AttachBots>, mut events: MessageWriter<AttachEvent>) {
             });
             crate::link::refuse(link, &reason);
         }
-        if !port.take_news() {
+        if !port.take_events_pending() {
             continue;
         }
         for i in port.take_interventions() {
@@ -655,7 +702,10 @@ fn bookkeeping(bots: Res<AttachBots>, mut events: MessageWriter<AttachEvent>) {
         }
         for text in port.take_alerts() {
             warn!("attach alert: {text}");
-            events.write(AttachEvent::Alert(format!("{}: {text}", port.account)));
+            events.write(AttachEvent::Alert {
+                account: port.account.clone(),
+                text,
+            });
         }
     }
 }

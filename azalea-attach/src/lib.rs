@@ -15,8 +15,8 @@ mod api;
 
 pub use allow::AllowList;
 pub use api::{
-    AttachEvent, AttachHandle, AttachLimits, AttachPlugin, MOJANG_HAS_JOINED, RefreshSettings,
-    WAITING_TTL, process_limits,
+    AttachEvent, AttachHandle, AttachLimits, AttachPlugin, BotAttach, MOJANG_HAS_JOINED,
+    RefreshSettings, WAITING_TTL, process_limits,
 };
 pub use config::{ClientAuth, RefreshMode};
 pub use plugin::Controller;

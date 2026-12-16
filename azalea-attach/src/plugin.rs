@@ -193,8 +193,23 @@ impl ProxyPlugin {
 }
 
 /// Whether a bot with this account is the one `wanted` names (`None`: any).
-pub(crate) fn is_wanted(wanted: Option<&str>, bot: Option<&Account>) -> bool {
+pub(crate) fn account_matches(wanted: Option<&str>, bot: Option<&Account>) -> bool {
     wanted.is_none_or(|name| bot.is_some_and(|a| a.username() == name))
+}
+
+/// Panics unless a plugin for `new` can join those for `existing`: a plugin
+/// without an account serves the first bot and so can't share the app.
+pub(crate) fn check_accounts<'a>(
+    existing: impl IntoIterator<Item = Option<&'a str>>,
+    new: Option<&str>,
+) {
+    for old in existing {
+        assert!(
+            old.is_some() && new.is_some(),
+            "a second attach plugin needs an account on both (AttachPlugin::for_account)"
+        );
+        assert!(old != new, "attach plugin for account {new:?} added twice");
+    }
 }
 
 impl Plugin for ProxyPlugin {
@@ -204,16 +219,24 @@ impl Plugin for ProxyPlugin {
 
     fn build(&self, app: &mut App) {
         if let Some(mut config) = app.world_mut().get_resource_mut::<ProxyConfig>() {
-            config.0.push(self.clone());
+            check_accounts(
+                config.accounts.iter().map(Option::as_deref),
+                self.account.as_deref(),
+            );
+            config.accounts.push(self.account.clone());
+            config.pending.push(self.clone());
             return;
         }
-        app.insert_resource(ProxyConfig(vec![self.clone()]))
-            .add_systems(
-                PostUpdate,
-                proxy_system
-                    .in_set(ProxySystems)
-                    .before(remove_components_from_disconnected_players),
-            );
+        app.insert_resource(ProxyConfig {
+            accounts: vec![self.account.clone()],
+            pending: vec![self.clone()],
+        })
+        .add_systems(
+            PostUpdate,
+            proxy_system
+                .in_set(ProxySystems)
+                .before(remove_components_from_disconnected_players),
+        );
     }
 }
 
@@ -455,9 +478,33 @@ impl StreamMarks {
     }
 }
 
-/// The plugins' settings, for the proxy system's first run.
-#[derive(Clone, Resource)]
-struct ProxyConfig(Vec<ProxyPlugin>);
+/// The plugins added so far, and those the proxy system hasn't taken yet.
+#[derive(Resource)]
+struct ProxyConfig {
+    accounts: Vec<Option<String>>,
+    pending: Vec<ProxyPlugin>,
+}
+
+/// What the proxy system's shared readers took for one proxy's bot.
+#[derive(Default)]
+struct Inbox {
+    games: Vec<ReceiveGamePacketEvent>,
+    configs: Vec<ReceiveConfigPacketEvent>,
+    ended: Option<Option<String>>,
+}
+
+struct Served {
+    proxy: Proxy,
+    bot: Option<Entity>,
+    inbox: Inbox,
+}
+
+#[derive(Default)]
+pub struct ProxyState {
+    served: Vec<Served>,
+    readers: Option<SystemState<Readers<'static, 'static>>>,
+    owners: azalea::ecs::entity::EntityHashMap<usize>,
+}
 
 /// See `Proxy::warm`.
 struct Warm {
@@ -681,47 +728,77 @@ fn storage_off(e: &mut EntityWorldMut, keep_replay: bool) {
 type BotQuery =
     QueryState<(Entity, Option<&'static Account>), (With<LocalEntity>, With<RawConnection>)>;
 
-/// The proxy's exclusive run (`ProxySystems`, `PostUpdate`); public for tests
+/// The proxies' exclusive run (`ProxySystems`, `PostUpdate`); public for tests
 #[doc(hidden)]
-pub fn proxy_system(
-    world: &mut World,
-    bots: &mut BotQuery,
-    mut proxies: Local<Vec<(Proxy, SystemState<Readers>)>>,
-) {
+pub fn proxy_system(world: &mut World, bots: &mut BotQuery, mut state: Local<ProxyState>) {
     // the proxy's state lives in the system, not as a resource: a resource is
     // an entity in bevy 0.20, and taking it out and back every Update moved
     // it between archetypes and wrote a removal message each time
     // the panic hook charges a panic inside this scope to the proxy, not the
     // bot (the fallback's detach included)
     IN_PROXY.with(|c| c.set(true));
-    if proxies.is_empty()
-        && let Some(cfg) = world.get_resource::<ProxyConfig>()
+    let state = &mut *state;
+    if world
+        .get_resource::<ProxyConfig>()
+        .is_some_and(|c| !c.pending.is_empty())
     {
-        let plugins = cfg.0.clone();
-        proxies.extend(
-            plugins
-                .into_iter()
-                .map(|p| (Proxy::new(p), SystemState::new(world))),
-        );
+        let pending = std::mem::take(&mut world.resource_mut::<ProxyConfig>().pending);
+        state.served.extend(pending.into_iter().map(|p| Served {
+            proxy: Proxy::new(p),
+            bot: None,
+            inbox: Inbox::default(),
+        }));
     }
-    for (proxy, readers) in proxies.iter_mut() {
-        // the bot, by a query state kept between runs (no allocation)
-        let wanted = proxy.plugin.account.as_deref();
-        let bot = bots
-            .iter(world)
-            .find(|(_, account)| is_wanted(wanted, *account))
-            .map(|(e, _)| e);
-        run_one(world, proxy, readers, bot);
+    for served in &mut state.served {
+        let wanted = served.proxy.plugin.account.as_deref();
+        let still_bound = served.bot.is_some_and(|e| {
+            bots.get(world, e)
+                .is_ok_and(|(_, a)| account_matches(wanted, a))
+        });
+        if !still_bound {
+            served.bot = bots
+                .iter(world)
+                .find(|(_, account)| account_matches(wanted, *account))
+                .map(|(e, _)| e);
+        }
+    }
+    state.owners.clear();
+    for (i, served) in state.served.iter().enumerate() {
+        if let Some(bot) = served.bot {
+            state.owners.insert(bot, i);
+        }
+    }
+    let readers = state.readers.get_or_insert_with(|| SystemState::new(world));
+    if let Ok((mut games, mut configs, mut disconnects)) = readers.get_mut(world) {
+        for e in games.read() {
+            if let Some(&i) = state.owners.get(&e.entity) {
+                state.served[i].inbox.games.push(e.clone());
+            }
+        }
+        for e in configs.read() {
+            if let Some(&i) = state.owners.get(&e.entity) {
+                state.served[i].inbox.configs.push(e.clone());
+            }
+        }
+        for d in disconnects.read() {
+            if let Some(&i) = state.owners.get(&d.entity) {
+                state.served[i]
+                    .inbox
+                    .ended
+                    .get_or_insert_with(|| d.reason.as_ref().map(ToString::to_string));
+            }
+        }
+        readers.apply(world);
+    }
+    for served in &mut state.served {
+        if let Some(bot) = served.bot {
+            run_one(world, &mut served.proxy, &mut served.inbox, bot);
+        }
     }
     IN_PROXY.with(|c| c.set(false));
 }
 
-fn run_one(
-    world: &mut World,
-    proxy: &mut Proxy,
-    readers: &mut SystemState<Readers>,
-    bot: Option<Entity>,
-) {
+fn run_one(world: &mut World, proxy: &mut Proxy, inbox: &mut Inbox, bot: Entity) {
     if !proxy.waker_set
         && let Some(w) = world.get_resource::<azalea::FrameWake>()
     {
@@ -729,7 +806,7 @@ fn run_one(
         proxy.waker_set = true;
         proxy.port().set_waker(w.clone());
     }
-    let r = catch_unwind(AssertUnwindSafe(|| proxy.run(world, readers, bot)));
+    let r = catch_unwind(AssertUnwindSafe(|| proxy.run(world, inbox, bot)));
     if r.is_err() {
         // the client goes, the bot session stays; the next
         // attach starts clean
@@ -900,14 +977,16 @@ fn ledger_kind_of_request(id: u32) -> Option<Kind> {
 }
 
 impl Proxy {
-    fn run(&mut self, world: &mut World, readers: &mut SystemState<Readers>, bot: Option<Entity>) {
+    fn run(&mut self, world: &mut World, inbox: &mut Inbox, bot: Entity) {
         let now = Instant::now();
-        let Some(bot) = bot else {
-            return;
-        };
         if self.bot != Some(bot) {
-            if self.bot.is_some() {
-                // the bot reconnected (a new entity): a new session
+            if let Some(old) = self.bot {
+                // a new entity is a new session; the old one, if it is still
+                // there, gets its hooks back
+                if world.get_entity(old).is_ok() {
+                    self.detach(world, "the bot's entity changed".into());
+                    self.storage_off_now(world, old);
+                }
                 if !self.ended {
                     self.session_ended(Some("the bot's entity changed".into()));
                 }
@@ -943,18 +1022,12 @@ impl Proxy {
         }
 
         // 1. what the bot decoded: spawn info and the shadow store
-        let Ok((mut games, mut configs, mut disconnects)) = readers.get_mut(world) else {
-            return;
-        };
         let own = self.spawn.as_ref().map(|s| s.entity_id().0);
         let mut events = false;
         // a world change or a transfer the refresh's guard must answer
         let mut world_change = false;
         let mut refresh = self.attach.as_mut().and_then(|a| a.refresh.running());
-        for e in games.read() {
-            if e.entity != bot {
-                continue;
-            }
+        for e in inbox.games.drain(..) {
             events = true;
             SpawnInfo::apply(&mut self.spawn, &e.packet);
             match &*e.packet {
@@ -1023,17 +1096,11 @@ impl Proxy {
             let own = self.spawn.as_ref().map(|s| s.entity_id().0).or(own);
             self.shadow.game_packet(&e.packet, own, now);
         }
-        for e in configs.read() {
-            if e.entity == bot {
-                events = true;
-                self.shadow.config_packet(&e.packet);
-            }
+        for e in inbox.configs.drain(..) {
+            events = true;
+            self.shadow.config_packet(&e.packet);
         }
-        let ended = disconnects
-            .read()
-            .find(|d| d.entity == bot)
-            .map(|d| d.reason.as_ref().map(ToString::to_string));
-        readers.apply(world);
+        let ended = inbox.ended.take();
 
         // warm storage ends with its time or a world change
         if self.attach.is_none()

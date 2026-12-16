@@ -29,11 +29,11 @@ ClientBuilder::new()
   `allow(uuids)`, `allow_public_bind(bool)`, `refresh(RefreshSettings)`,
   `limits(AttachLimits)`, `has_joined_url(url)`. `check()` runs the safety checks without
   building.
-- `AttachHandle` (from `plugin.handle()`; also a component on the bot entity, and a resource when the app has one plugin; usable
-  from any thread): `detach()`, `attached()` (uuid, name, since, phase), `set_allow(uuids)`,
+- `AttachHandle` (from `plugin.handle()`; usable from any thread; also a resource when the app has one plugin,
+  and on every bot entity as the `BotAttach` component): `detach()`, `attached()` (uuid, name, since, phase), `set_allow(uuids)`,
   `local_addr()`, `counters()`.
 - `AttachEvent` is a Bevy message in the bot's app: `Attached { account, uuid, name }` when the
-  client has control, `Detached { account, uuid, name, reason }` when it is let go, and `Alert(text)`
+  client has control, `Detached { account, uuid, name, reason }` when it is let go, and `Alert { account, text }`
   for things an operator should see (a panic inside the proxy, a listener that couldn't
   bind, a refresh the server ignored).
 - `Controller` is a component on the bot: `Bot`, `Replay`, `Handover` or `Human`. Anything

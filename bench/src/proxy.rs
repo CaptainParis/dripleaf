@@ -66,7 +66,7 @@ fn collect(mut events: MessageReader<AttachEvent>) {
     for e in events.read() {
         let t = s.start.elapsed().as_secs_f64();
         let e = match e {
-            AttachEvent::Alert(text) => json!({"t": t, "alert": text}),
+            AttachEvent::Alert { account, text } => json!({"t": t, "account": account, "alert": text}),
             AttachEvent::Attached { account, .. } | AttachEvent::Detached { account, .. } => {
                 json!({"t": t, "account": account, "what": format!("{e:?}")})
             }
