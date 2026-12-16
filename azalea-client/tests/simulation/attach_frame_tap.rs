@@ -256,7 +256,20 @@ fn a_read_run_takes_a_bounded_slice_of_the_frames_waiting() {
         .insert(InboundFrameTap::default());
     let n = READ_RUN_FRAMES * 2 + 100;
     let frames: Vec<Box<[u8]>> = (0..n as u64).map(|t| raw(time(t))).collect();
-    send(&mut simulation, &mut server, &frames);
+    let mut wire = Vec::new();
+    for f in &frames {
+        wire.extend(encode_to_network_packet(f, None, &mut None));
+    }
+    // Tick the reader between writes: it runs on this thread's pools here.
+    for chunk in wire.chunks(4096) {
+        simulation.rt.block_on(async {
+            server.write_all(chunk).await.unwrap();
+        });
+        bevy_tasks::tick_global_task_pools_on_main_thread();
+    }
+    simulation.rt.block_on(async {
+        server.flush().await.unwrap();
+    });
     // Give the reader time to forward them all. They are far under its
     // inbound budget. Its task runs on the IO pool, which is ticked here.
     let t0 = Instant::now();
