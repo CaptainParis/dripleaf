@@ -30,7 +30,7 @@ ClientBuilder::new()
   `limits(AttachLimits)`, `has_joined_url(url)`. `check()` runs the safety checks without
   building.
 - `AttachHandle` (from `plugin.handle()`; usable from any thread; also a resource when the app has one plugin,
-  and on every bot entity as the `BotAttach` component): `detach()`, `attached()` (uuid, name, since, phase), `set_allow(uuids)`,
+  and on the bound bot entity as the `BotAttach` component): `detach()`, `attached()` (uuid, name, since, phase), `set_allow(uuids)`,
   `local_addr()`, `counters()`.
 - `AttachEvent` is a Bevy message in the bot's app: `Attached { account, uuid, name }` when the
   client has control, `Detached { account, uuid, name, reason }` when it is let go, and `Alert { account, text }`

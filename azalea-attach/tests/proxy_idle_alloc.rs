@@ -102,10 +102,26 @@ fn idle_runs_allocate_nothing(sim: &mut Simulation, bob: Option<bevy_ecs::entity
     // feature, the default executor allocates on every run, even for an empty
     // system. The single-threaded one doesn't, so only the allocations of
     // `proxy_system` count.
+    let bots: Vec<_> = std::iter::once(sim.entity).chain(bob).collect();
+    for &bot in &bots {
+        sim.app
+            .world_mut()
+            .entity_mut(bot)
+            .remove::<azalea_attach::plugin::Controller>();
+    }
     let mut proxy = bevy_ecs::schedule::Schedule::default();
     proxy.set_executor(bevy_ecs::schedule::SingleThreadedExecutor::new());
     proxy.add_systems(azalea_attach::plugin::proxy_system);
     proxy.run(sim.app.world_mut());
+    for bot in bots {
+        assert!(
+            sim.app
+                .world()
+                .get::<azalea_attach::plugin::Controller>(bot)
+                .is_some(),
+            "the measured proxy system served no bot"
+        );
+    }
     BYTES.with(|b| b.set(0));
     COUNT.with(|b| b.set(0));
     ON.with(|o| o.set(true));
