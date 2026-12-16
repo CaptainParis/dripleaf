@@ -1,14 +1,7 @@
 //! Block speed factors and stuck multipliers, as vanilla's `Entity.move`
-//! applies them:
+//! applies them.
 //!
-//! - The speed factor applies after the move (`getBlockSpeedFactor`, lerped by
-//!   `movement_efficiency`).
-//! - The stuck multiplier applies to the next move (`makeStuckInBlock` from the
-//!   block's `entityInside`). The move is scaled by it, the velocity is zeroed
-//!   and the fall distance is reset.
-//!
-//! The expected values come from traces of a vanilla client and vanilla's
-//! constants.
+//! The expected values come from vanilla's constants.
 
 use std::sync::Arc;
 
@@ -83,9 +76,7 @@ fn stepped_with(world: &World, mut s: PhysState, inputs: &Inputs, env: &OwnedEnv
     s
 }
 
-/// Sliding east on soul sand: the move is the same as on stone (the factor
-/// comes after it), the velocity after it is 0.4 times stone's, before the
-/// friction (both 0.6).
+/// Sliding east on soul sand: velocity after the move is 0.4 times stone's.
 #[test]
 fn soul_sand_scales_the_velocity_after_the_move() {
     let (stone, _k1) = world(&[(63, BlockKind::Stone)]);
@@ -110,9 +101,7 @@ fn soul_sand_scales_the_velocity_after_the_move() {
     assert_eq!(efficient.physics.velocity.x, on_stone.physics.velocity.x);
 }
 
-/// The block 0.500001 below the feet decides when the feet block has no
-/// factor: on a bottom slab over soul sand the feet are at y + 0.5, so the
-/// block below is the soul sand (0.5 below would be the slab).
+/// The block 0.500001 below the feet decides when the feet block has no factor.
 #[test]
 fn the_block_below_is_0_500001_down() {
     let (w, _k) = world(&[(62, BlockKind::SoulSand), (63, BlockKind::SmoothStoneSlab)]);
@@ -125,9 +114,7 @@ fn the_block_below_is_0_500001_down() {
     );
 }
 
-/// In a cobweb: the tick that ends inside it sets the multiplier and resets
-/// the fall distance; the next move is scaled by it and starts from a zero
-/// velocity.
+/// In a cobweb the next move is scaled, from a zero velocity.
 #[test]
 fn cobweb_scales_the_next_move_once() {
     let (w, _k) = world(&[]);
@@ -173,10 +160,7 @@ fn cobweb_scales_the_next_move_once() {
     assert_eq!(out.physics.stuck_speed_multiplier, Vec3::ZERO);
 }
 
-/// The block below is in the supporting block's column (vanilla
-/// `mainSupportingBlockPos`), not the feet's: standing on the edge of stone
-/// with the feet over the lower soul sand next to it, the stone carries the
-/// player and no factor applies (seen in a vanilla client trace).
+/// Supporting block's column decides, not the feet's (vanilla trace).
 #[test]
 fn the_supporting_block_decides_not_the_feet_column() {
     let (w, _k) = world(&[(63, BlockKind::Stone)]);
@@ -201,9 +185,7 @@ fn the_supporting_block_decides_not_the_feet_column() {
     assert_eq!(next.physics.velocity.z, moved * (0.6f32 * 0.91) as f64);
 }
 
-/// Of two blocks under the box, the one whose centre is nearest the
-/// position supports the player; on an exact tie, the greater by vanilla's
-/// `BlockPos.compareTo` (y, then z, then x). Ice at x 0, stone at x 1.
+/// Nearest centre supports; ties go to the greater.
 #[test]
 fn the_nearest_block_supports_and_ties_go_to_the_greater() {
     let (w, _k) = world(&[(63, BlockKind::Stone)]);
@@ -240,8 +222,7 @@ fn the_nearest_block_supports_and_ties_go_to_the_greater() {
     assert!(slide(0.9) > slide(1.1) * 1.5);
 }
 
-/// `Player.getBlockSpeedFactor` is 1 while flying or gliding, and a flying
-/// player is not stuck in a cobweb.
+/// Speed factor is 1 flying or gliding; flying not stuck in cobweb.
 #[test]
 fn flying_or_gliding_ignores_soul_sand_and_cobweb() {
     let (stone, _k1) = world(&[(63, BlockKind::Stone)]);
@@ -297,8 +278,7 @@ fn honey_scales_the_velocity_after_the_move() {
     );
 }
 
-/// Jumping on honey: 0.42 * 0.5. The feet block's factor wins over the
-/// block below's.
+/// Jumping on honey: 0.42 * 0.5; the feet block's factor wins.
 #[test]
 fn honey_halves_the_jump() {
     let jump_y = |w: &World, y: f64| {
@@ -353,9 +333,7 @@ fn honey_wall(w: &World) {
     }
 }
 
-/// Sliding down a honey side faster than -0.13: the horizontal velocity is
-/// scaled by -0.05 / dy, dy becomes -0.05 (as `travel` then scales it by
-/// 0.98 after subtracting gravity) and the fall distance resets.
+/// Sliding down a honey side faster than -0.13 scales the horizontal velocity.
 #[test]
 fn honey_slide_scales_a_fast_fall() {
     let (w, _k) = world(&[]);
@@ -374,8 +352,7 @@ fn honey_slide_scales_a_fast_fall() {
     assert_eq!(s.physics.fall_distance, 0.);
 }
 
-/// Sliding slower than -0.13: only dy becomes -0.05 and the fall distance
-/// resets; the horizontal velocity is kept.
+/// Sliding slower than -0.13 keeps the horizontal velocity.
 #[test]
 fn honey_slide_keeps_a_slow_falls_horizontal_velocity() {
     let (w, _k) = world(&[]);
@@ -386,6 +363,23 @@ fn honey_slide_keeps_a_slow_falls_horizontal_velocity() {
     assert_eq!(s.physics.velocity.y, (-0.05 - 0.08) * 0.9800000190734863);
     assert_eq!(s.physics.velocity.z, 1.2 * 0.91f32 as f64);
     assert_eq!(s.physics.fall_distance, 0.);
+}
+
+/// dy -0.05 next to honey does not slide: it reconstructs to above -0.08.
+#[test]
+fn honey_does_not_slide_a_slow_fall() {
+    let (w, _k) = world(&[]);
+    honey_wall(&w);
+    let mut start = state(
+        Vec3::new(1.7, 70.05, 0.5),
+        Vec3::new(0.3, -0.05, 1.2),
+        false,
+    );
+    start.physics.fall_distance = 5.;
+    let s = stepped(&w, start);
+    assert_eq!(s.physics.velocity.y, (-0.05 - 0.08) * 0.9800000190734863);
+    assert_eq!(s.physics.velocity.z, 1.2 * 0.91f32 as f64);
+    assert!(s.physics.fall_distance > 5. && s.physics.fall_distance < 5.1);
 }
 
 /// In a sweet berry bush: stuck by (0.8, 0.75, 0.8) from the next tick.
@@ -402,13 +396,32 @@ fn sweet_berry_bush_sets_the_stuck_multiplier() {
         Vec3::new(0.8f32 as f64, 0.75, 0.8f32 as f64)
     );
     assert_eq!(first.physics.fall_distance, 0.);
-    let second = stepped(&w, first);
+    let (air, _k2) = world(&[]);
+    let mut free_start = first.clone();
+    free_start.physics.stuck_speed_multiplier = Vec3::ZERO;
+    let free = stepped(&air, free_start);
+    let second = stepped(&w, first.clone());
+    let moved = second.position - first.position;
+    let free_moved = free.position - first.position;
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-12;
+    assert!(
+        near(moved.x, free_moved.x * 0.8f32 as f64),
+        "{moved:?} {free_moved:?}"
+    );
+    assert!(
+        near(moved.z, free_moved.z * 0.8f32 as f64),
+        "{moved:?} {free_moved:?}"
+    );
+    assert!(
+        near(moved.y, free_moved.y * 0.75),
+        "{moved:?} {free_moved:?}"
+    );
+    assert!(free_moved.x.abs() > 0.01 && free_moved.y.abs() > 0.01);
     assert_eq!(second.physics.velocity.x, 0.);
     assert_eq!(second.physics.velocity.z, 0.);
 }
 
-/// Weaving in a cobweb: stuck by (0.5, 0.25, 0.5) instead of
-/// (0.25, 0.05, 0.25).
+/// Weaving raises the cobweb multiplier to (0.5, 0.25, 0.5).
 #[test]
 fn weaving_raises_the_cobweb_stuck_multiplier() {
     let (w, _k) = world(&[]);
@@ -431,8 +444,7 @@ fn boots_env() -> OwnedEnv {
     e
 }
 
-/// Powder snow without boots: no collision, the player sinks in and is
-/// stuck by (0.9, 1.5, 0.9).
+/// Powder snow without boots: no collision, stuck by (0.9, 1.5, 0.9).
 #[test]
 fn powder_snow_sinks_without_boots() {
     let (w, _k) = world(&[(63, BlockKind::PowderSnow)]);
@@ -448,8 +460,7 @@ fn powder_snow_sinks_without_boots() {
     assert_eq!(s.physics.fall_distance, 0.);
 }
 
-/// Powder snow with leather boots, not sneaking: a full block to stand on,
-/// and no stuck multiplier (the feet are above it).
+/// Powder snow with leather boots, not sneaking: a full block to stand on.
 #[test]
 fn boots_stand_on_powder_snow() {
     let (w, _k) = world(&[(63, BlockKind::PowderSnow)]);
@@ -464,14 +475,20 @@ fn boots_stand_on_powder_snow() {
     );
 }
 
-/// Powder snow with leather boots while sneaking: the shape is empty, so
-/// the player sinks in and is stuck.
+/// Powder snow with leather boots while sneaking: the shape is empty.
 #[test]
 fn boots_sneaking_sink_in_powder_snow() {
     let (w, _k) = world(&[(63, BlockKind::PowderSnow)]);
-    let mut start = state(Vec3::new(0.5, 64.2, 0.5), Vec3::new(0., -0.5, 0.), false);
-    start.pose = Pose::Crouching;
-    let s = stepped_with(&w, start, &Inputs::default(), &boots_env());
+    let start = state(Vec3::new(0.5, 64.2, 0.5), Vec3::new(0., -0.5, 0.), false);
+    let s = stepped_with(
+        &w,
+        start,
+        &Inputs {
+            sneak: true,
+            ..Default::default()
+        },
+        &boots_env(),
+    );
     assert!(!s.physics.on_ground());
     assert!(s.position.y < 64., "{s:?}");
     assert_eq!(
@@ -480,8 +497,7 @@ fn boots_sneaking_sink_in_powder_snow() {
     );
 }
 
-/// Falling far (fall distance over 2.5) into powder snow: the shape is a
-/// full block even without boots.
+/// Falling far into powder snow: the shape is the 0.9-high falling shape.
 #[test]
 fn a_long_fall_lands_on_powder_snow() {
     let (w, _k) = world(&[(63, BlockKind::PowderSnow)]);
@@ -489,12 +505,14 @@ fn a_long_fall_lands_on_powder_snow() {
     start.physics.fall_distance = 3.;
     let s = stepped(&w, start);
     assert!(s.physics.on_ground());
-    assert_eq!(s.position.y, 64.);
-    assert_eq!(s.physics.stuck_speed_multiplier, Vec3::ZERO);
+    assert_eq!(s.position.y, 63. + 0.9f32 as f64);
+    assert_eq!(
+        s.physics.stuck_speed_multiplier,
+        Vec3::new(0.9f32 as f64, 1.5, 0.9f32 as f64)
+    );
 }
 
-/// Against a wall with the feet in powder snow: leather boots climb
-/// (y velocity 0.2 before `travel`'s gravity scale), without them not.
+/// Feet in powder snow against a wall: boots climb, else not.
 #[test]
 fn boots_climb_in_powder_snow() {
     let (w, _k) = world(&[]);
@@ -503,7 +521,7 @@ fn boots_climb_in_powder_snow() {
     w.chunks
         .set_block_state(BlockPos::new(2, 70, 0), BlockKind::Stone.into());
     let climb = |e: &OwnedEnv| {
-        let start = state(Vec3::new(1.7, 70.2, 0.5), Vec3::new(0.3, -0.5, 0.), false);
+        let start = state(Vec3::new(1.7, 70.8, 0.5), Vec3::new(0.3, -0.5, 0.), false);
         stepped_with(&w, start, &Inputs::default(), e)
             .physics
             .velocity
@@ -511,4 +529,21 @@ fn boots_climb_in_powder_snow() {
     };
     assert_eq!(climb(&boots_env()), (0.2 - 0.08) * 0.9800000190734863);
     assert_eq!(climb(&env()), (-0.5 - 0.08) * 0.9800000190734863);
+}
+
+/// Flying in a berry bush or powder snow is not stuck.
+#[test]
+fn flying_is_not_stuck_in_bush_or_powder_snow() {
+    let mut flying_env = env();
+    flying_env.abilities.flying = true;
+    let (bush, _k1) = world(&[]);
+    bush.chunks
+        .set_block_state(BlockPos::new(0, 70, 0), BlockKind::SweetBerryBush.into());
+    let in_bush = state(Vec3::new(0.5, 70.2, 0.5), Vec3::new(0.1, -0.5, 0.05), false);
+    let s = stepped_with(&bush, in_bush, &Inputs::default(), &flying_env);
+    assert_eq!(s.physics.stuck_speed_multiplier, Vec3::ZERO);
+    let (snow, _k2) = world(&[(63, BlockKind::PowderSnow)]);
+    let in_snow = state(Vec3::new(0.5, 64.2, 0.5), Vec3::new(0., -0.5, 0.), false);
+    let s = stepped_with(&snow, in_snow, &Inputs::default(), &flying_env);
+    assert_eq!(s.physics.stuck_speed_multiplier, Vec3::ZERO);
 }

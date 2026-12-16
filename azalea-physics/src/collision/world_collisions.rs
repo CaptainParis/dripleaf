@@ -1,4 +1,8 @@
-use std::{borrow::Cow, collections::HashSet, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::HashSet,
+    sync::{Arc, LazyLock},
+};
 
 use azalea_block::{BlockState, fluid_state::FluidState};
 use azalea_core::{
@@ -13,12 +17,15 @@ use bevy_ecs::entity::Entity;
 use parking_lot::RwLock;
 
 use super::{BLOCK_SHAPE, Shapes};
-use crate::collision::{Aabb, BlockWithShape, VoxelShape};
+use crate::collision::{Aabb, BlockWithShape, VoxelShape, box_shape};
+
+static FALLING_POWDER_SNOW_SHAPE: LazyLock<VoxelShape> =
+    LazyLock::new(|| box_shape(0., 0., 0., 1., 0.9f32 as f64, 1.));
 
 pub fn get_block_collisions(
     world: &World,
     aabb: &Aabb,
-    context: EntityCollisionContext,
+    context: &EntityCollisionContext,
 ) -> Vec<VoxelShape> {
     let mut state = BlockCollisionsState::new(world, aabb, context);
     let mut block_collisions = Vec::new();
@@ -46,7 +53,7 @@ pub fn find_supporting_block(
     world: &World,
     position: Vec3,
     aabb: &Aabb,
-    context: EntityCollisionContext,
+    context: &EntityCollisionContext,
 ) -> Option<BlockPos> {
     let mut state = BlockCollisionsState::new(world, aabb, context);
     let mut shapes = Vec::new();
@@ -85,11 +92,8 @@ pub fn find_supporting_block(
 }
 
 pub fn get_block_and_liquid_collisions(world: &World, aabb: &Aabb) -> Vec<VoxelShape> {
-    let mut state = BlockCollisionsState::new(
-        world,
-        aabb,
-        EntityCollisionContext::of(None).with_include_liquids(true),
-    );
+    let context = EntityCollisionContext::of(None).with_include_liquids(true);
+    let mut state = BlockCollisionsState::new(world, aabb, &context);
     let mut block_collisions = Vec::new();
 
     let initial_chunk_pos = ChunkPos::from(state.cursor.origin());
@@ -114,7 +118,7 @@ pub struct BlockCollisionsState<'a> {
     pub entity_shape: VoxelShape,
     pub cursor: Cursor3d,
 
-    context: EntityCollisionContext,
+    context: &'a EntityCollisionContext,
 
     cached_sections: Vec<(ChunkSectionPos, azalea_world::Section)>,
     cached_block_shapes: Vec<(BlockState, &'static VoxelShape)>,
@@ -151,23 +155,24 @@ impl<'a> BlockCollisionsState<'a> {
         // TODO: if self.only_suffocating_blocks, return if the block isn't
         // suffocating
 
-        // `PowderSnowBlock.getCollisionShape`: a full block for an entity
-        // above it wearing leather boots and not sneaking, or falling far;
-        // empty otherwise
+        // `PowderSnowBlock.getCollisionShape`
         if BlockKind::from(block_state) == BlockKind::PowderSnow {
-            let solid = self.context.fall_distance > 2.5
-                || (self.context.can_walk_on_powder_snow
-                    && self.context.entity_bottom > item.pos.y as f64 + 1.0 - 1.0E-5);
-            if !solid {
+            let shape = if self.context.fall_distance > 2.5 {
+                &*FALLING_POWDER_SNOW_SHAPE
+            } else if self.context.can_walk_on_powder_snow
+                && self.context.entity_bottom > item.pos.y as f64 + 1.0 - 1.0E-5f32 as f64
+            {
+                &*BLOCK_SHAPE
+            } else {
                 return;
-            }
+            };
             if !self.aabb.intersects_aabb(&Aabb {
                 min: item.pos.to_vec3_floored(),
                 max: (item.pos + 1).to_vec3_floored(),
             }) {
                 return;
             }
-            block_collisions.push(BLOCK_SHAPE.move_relative(item.pos.to_vec3_floored()));
+            block_collisions.push(shape.move_relative(item.pos.to_vec3_floored()));
             return;
         }
 
@@ -195,7 +200,7 @@ impl<'a> BlockCollisionsState<'a> {
         block_collisions.push(block_shape);
     }
 
-    pub fn new(world: &'a World, aabb: &'a Aabb, context: EntityCollisionContext) -> Self {
+    pub fn new(world: &'a World, aabb: &'a Aabb, context: &'a EntityCollisionContext) -> Self {
         // saturating, unlike Java. A position the server set can be far
         // outside i32. The cast saturates like Java's (int) cast in Mth.floor,
         // and then `- 1` overflowed. Vanilla's int `- 1` and `+ 1` wrap there
@@ -473,7 +478,7 @@ mod tests {
             min: Vec3::new(-1e300, -1e300, -1e300),
             max: Vec3::new(1e300, 1e300, 1e300),
         };
-        let _ = BlockCollisionsState::new(&world, &aabb, EntityCollisionContext::of(None));
+        let _ = BlockCollisionsState::new(&world, &aabb, &EntityCollisionContext::of(None));
     }
 
     // the order the chunks are given in is the same for any box size and

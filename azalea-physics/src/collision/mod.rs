@@ -41,6 +41,9 @@ pub enum MoverType {
 
 // Entity.collide
 fn collide(ctx: &MoveCtx, movement: Vec3) -> Vec3 {
+    if movement.length_squared() == 0.0 {
+        return movement;
+    }
     let entity_bounding_box = ctx.physics.bounding_box;
     let entity_collisions = get_entity_collisions(
         ctx.world,
@@ -49,17 +52,13 @@ fn collide(ctx: &MoveCtx, movement: Vec3) -> Vec3 {
     );
     let world = ctx.world;
     let context = collision_context(ctx, entity_bounding_box.min.y);
-    let collided_delta = if movement.length_squared() == 0.0 {
-        movement
-    } else {
-        collide_bounding_box(
-            movement,
-            &entity_bounding_box,
-            world,
-            &entity_collisions,
-            &context,
-        )
-    };
+    let collided_delta = collide_bounding_box(
+        movement,
+        &entity_bounding_box,
+        world,
+        &entity_collisions,
+        &context,
+    );
 
     let x_collision = movement.x != collided_delta.x;
     let y_collision = movement.y != collided_delta.y;
@@ -136,13 +135,26 @@ pub struct MoveCtx<'a> {
     pub leather_boots: bool,
 }
 
-fn collision_context(ctx: &MoveCtx, entity_bottom: f64) -> EntityCollisionContext {
-    let sneaking =
-        ctx.pose == Some(Pose::Crouching) || ctx.physics_state.is_some_and(|s| s.trying_to_crouch);
+pub(crate) fn collision_context(ctx: &MoveCtx, entity_bottom: f64) -> EntityCollisionContext {
+    let sneaking = ctx.physics_state.is_some_and(|s| s.trying_to_crouch);
+    entity_collision_context(
+        entity_bottom,
+        sneaking,
+        ctx.leather_boots,
+        ctx.physics.fall_distance,
+    )
+}
+
+pub(crate) fn entity_collision_context(
+    entity_bottom: f64,
+    sneaking: bool,
+    leather_boots: bool,
+    fall_distance: f64,
+) -> EntityCollisionContext {
     let mut context = EntityCollisionContext::of(None);
     context.entity_bottom = entity_bottom;
-    context.can_walk_on_powder_snow = ctx.leather_boots && !sneaking;
-    context.fall_distance = ctx.physics.fall_distance;
+    context.can_walk_on_powder_snow = leather_boots && !sneaking;
+    context.fall_distance = fall_distance;
     context
 }
 
@@ -293,12 +305,8 @@ pub fn move_colliding(ctx: &mut MoveCtx, mut movement: Vec3) {
             min: Vec3::new(b.min.x, b.min.y - 1.0E-6, b.min.z),
             max: Vec3::new(b.max.x, b.min.y, b.max.z),
         };
-        let mut found = world_collisions::find_supporting_block(
-            world,
-            **position,
-            &below,
-            supporting_context.clone(),
-        );
+        let mut found =
+            world_collisions::find_supporting_block(world, **position, &below, &supporting_context);
         if found.is_some() || physics.on_ground_no_blocks {
             physics.main_supporting_block_pos = found;
         } else {
@@ -310,7 +318,7 @@ pub fn move_colliding(ctx: &mut MoveCtx, mut movement: Vec3) {
                     min: below.min + back,
                     max: below.max + back,
                 },
-                supporting_context,
+                &supporting_context,
             );
             physics.main_supporting_block_pos = found;
         }
@@ -414,6 +422,7 @@ fn maybe_back_off_from_edge(move_ctx: &mut MoveCtx, mut movement: Vec3) -> Vec3 
         physics: move_ctx.physics,
         world: move_ctx.world,
         colliders: move_ctx.colliders,
+        context: collision_context(move_ctx, move_ctx.physics.bounding_box.min.y),
     };
 
     let Some(abilities) = move_ctx.abilities else {
@@ -483,6 +492,7 @@ pub struct CanFallAtLeastCtx<'a> {
     physics: &'a Physics,
     world: &'a World,
     colliders: &'a dyn EntityColliders,
+    context: EntityCollisionContext,
 }
 
 fn can_fall_at_least(
@@ -504,7 +514,14 @@ fn can_fall_at_least(
             z: aabb.max.z - EPSILON + delta_z,
         },
     };
-    no_collision(ctx.world, ctx.colliders, ctx.physics, &aabb, false)
+    no_collision(
+        ctx.world,
+        ctx.colliders,
+        ctx.physics,
+        &aabb,
+        false,
+        &ctx.context,
+    )
 }
 
 fn collide_bounding_box(
@@ -525,7 +542,7 @@ fn collide_bounding_box(
     let block_collisions = get_block_collisions(
         world,
         &entity_bounding_box.expand_towards(movement),
-        context.clone(),
+        context,
     );
     collision_boxes.extend(block_collisions);
     collide_with_shapes(movement, *entity_bounding_box, &collision_boxes)

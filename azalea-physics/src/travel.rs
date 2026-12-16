@@ -17,7 +17,7 @@ use bevy_ecs::prelude::*;
 use crate::{
     client_movement::ClientMovementState,
     collision::{
-        MoveCtx, MoverType, Shapes,
+        MoveCtx, MoverType, Shapes, collision_context,
         entity_collisions::{
             AabbQuery, CollidableEntityQuery, EcsColliders, EntityColliders, get_entity_collisions,
         },
@@ -243,6 +243,7 @@ fn travel_in_fluid(ctx: &mut MoveCtx) {
     }
 
     let velocity = ctx.physics.velocity;
+    let context = collision_context(ctx, ctx.physics.bounding_box.min.y);
     if ctx.physics.horizontal_collision
         && is_free(
             ctx.world,
@@ -250,6 +251,7 @@ fn travel_in_fluid(ctx: &mut MoveCtx) {
             ctx.physics,
             ctx.physics.bounding_box,
             velocity.up(0.6).down(ctx.position.y).up(y),
+            &context,
         )
     {
         ctx.physics.velocity.y = 0.3;
@@ -344,27 +346,33 @@ fn is_free(
     entity_physics: &Physics,
     bounding_box: Aabb,
     delta: Vec3,
+    context: &EntityCollisionContext,
 ) -> bool {
     let bounding_box = bounding_box.move_relative(delta);
 
-    no_collision(world, colliders, entity_physics, &bounding_box, false)
-        && !contains_any_liquid(world, bounding_box)
+    no_collision(
+        world,
+        colliders,
+        entity_physics,
+        &bounding_box,
+        false,
+        context,
+    ) && !contains_any_liquid(world, bounding_box)
 }
 
-/// `CollisionGetter.noCollision`. The world border (not implemented) is the
-/// only part that differs between an entity and none, so no source entity is
-/// taken.
+/// `CollisionGetter.noCollision`.
 pub fn no_collision(
     world: &World,
     colliders: &dyn EntityColliders,
     entity_physics: &Physics,
     aabb: &Aabb,
     include_liquid_collisions: bool,
+    context: &EntityCollisionContext,
 ) -> bool {
     let collisions = if include_liquid_collisions {
         get_block_and_liquid_collisions(world, aabb)
     } else {
-        get_block_collisions(world, aabb, EntityCollisionContext::of(None))
+        get_block_collisions(world, aabb, context)
     };
 
     for collision in collisions {

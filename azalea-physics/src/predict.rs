@@ -188,8 +188,7 @@ pub fn step(
 
     // `Update` before the tick: `update_on_climbable`
     if env.game_mode != GameMode::Spectator {
-        state.on_climbable =
-            on_climbable_at(world, BlockPos::from(state.position), env.leather_boots);
+        state.on_climbable = on_climbable_at(world, BlockPos::from(state.position));
     }
 
     // azalea-client's movement chain: `tick_controls`,
@@ -241,6 +240,7 @@ pub fn step(
         env.effects,
         Some(world),
         state.movement.trying_to_crouch,
+        state.fall_flying,
     );
     {
         let mut ctx = MoveCtx {
@@ -269,7 +269,7 @@ pub fn step(
         &state.dimensions,
         world,
         env.abilities.flying,
-        env.effects,
+        Some(env.effects),
     );
 
     // after physics: `update_pose`, the sent shift key and input,

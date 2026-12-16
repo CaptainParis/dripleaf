@@ -10,8 +10,13 @@ use azalea_registry::builtin::{EntityKind, MobEffect};
 use azalea_world::World;
 
 use crate::{
-    client_movement::ClientMovementState, collision::entity_collisions::EntityColliders,
-    predict::SentInput, travel::no_collision,
+    client_movement::ClientMovementState,
+    collision::{
+        entity_collision_context, entity_collisions::EntityColliders,
+        world_collisions::EntityCollisionContext,
+    },
+    predict::SentInput,
+    travel::no_collision,
 };
 
 /// `KeyboardInput.tick`: the impulses are -1, 0 or 1 on each axis and are not
@@ -44,6 +49,7 @@ pub fn can_player_fit(
     physics: &Physics,
     position: Vec3,
     pose: Pose,
+    context: &EntityCollisionContext,
 ) -> bool {
     no_collision(
         world,
@@ -53,6 +59,7 @@ pub fn can_player_fit(
             .make_bounding_box(position)
             .deflate_all(1.0e-7),
         false,
+        context,
     )
 }
 
@@ -87,7 +94,22 @@ pub fn local_player_ai_step(
     let is_passenger = false;
     let is_sleeping = env.sleeping;
 
-    let fits = |pose| can_player_fit(env.world, env.colliders, physics, env.position, pose);
+    let context = entity_collision_context(
+        physics.bounding_box.min.y,
+        state.trying_to_crouch,
+        false,
+        physics.fall_distance,
+    );
+    let fits = |pose| {
+        can_player_fit(
+            env.world,
+            env.colliders,
+            physics,
+            env.position,
+            pose,
+            &context,
+        )
+    };
     let new_crouching = !env.abilities.flying
         && !is_swimming
         && !is_passenger
@@ -301,7 +323,22 @@ pub struct PoseEnv<'a> {
 /// 1.21.4 `Player.updatePlayerPose`: the new pose, or `None` to keep the
 /// current one (no room even to swim).
 pub fn update_pose(env: &PoseEnv) -> Option<Pose> {
-    let fits = |pose| can_player_fit(env.world, env.colliders, env.physics, env.position, pose);
+    let context = entity_collision_context(
+        env.physics.bounding_box.min.y,
+        env.trying_to_crouch,
+        false,
+        env.physics.fall_distance,
+    );
+    let fits = |pose| {
+        can_player_fit(
+            env.world,
+            env.colliders,
+            env.physics,
+            env.position,
+            pose,
+            &context,
+        )
+    };
 
     if !fits(Pose::Swimming) {
         return None;
