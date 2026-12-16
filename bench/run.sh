@@ -257,8 +257,8 @@ EXT=$HERE/scripts/external.py
 CLIENT_BIN=$WORK/target/attach-client/release/attach-client
 PLAIN_BIN=$WORK/target/bench-dripleaf/release/dripleaf-bench
 # the bench binary with the passthrough proxy; built from the dripleaf tree's
-# dripleaf-proxy crate unless PROXY_BIN names one built elsewhere
-PROXY_BIN=${PROXY_BIN:-$WORK/target/bench-dripleaf-proxy/release/dripleaf-bench}
+# azalea-attach crate unless PROXY_BIN names one built elsewhere
+PROXY_BIN=${PROXY_BIN:-$WORK/target/bench-dripleaf-attach/release/dripleaf-bench}
 
 sha256_ok() { [ -f "$1" ] && [ "$(sha256sum "$1" | cut -d' ' -f1)" = "$2" ]; }
 
@@ -284,12 +284,12 @@ zenith_get() {
 zenith_build() {
   ln -sfn "$WORK/trees" "$HERE/trees"
   local b
-  for b in dripleaf attach-client dripleaf-proxy; do
-    if [ "$b" = dripleaf-proxy ]; then
+  for b in dripleaf attach-client dripleaf-attach; do
+    if [ "$b" = dripleaf-attach ]; then
       # a PROXY_BIN given from outside is used as it is
-      [ "$PROXY_BIN" = "$WORK/target/bench-dripleaf-proxy/release/dripleaf-bench" ] || continue
-      if [ ! -d "$WORK/trees/dripleaf/dripleaf-proxy" ]; then
-        log "no dripleaf-proxy crate in the dripleaf tree: skipping the proxy rows"
+      [ "$PROXY_BIN" = "$WORK/target/bench-dripleaf-attach/release/dripleaf-bench" ] || continue
+      if [ ! -d "$WORK/trees/dripleaf/azalea-attach" ]; then
+        log "no azalea-attach crate in the dripleaf tree: skipping the proxy rows"
         continue
       fi
     fi
@@ -375,7 +375,7 @@ zenith_one() {
       if [ "$row" = proxy ]; then
         # an empty allow file: the listeners are up, nobody may attach
         : > "$dir/allow.txt"
-        bin=$PROXY_BIN build=dripleaf-proxy
+        bin=$PROXY_BIN build=dripleaf-attach
         extra=(--attach-allow "$dir/allow.txt" --attach-port "$(python3 -I "$MC" freeport)")
       fi
       # shellcheck disable=SC2086
@@ -415,7 +415,7 @@ attach_one() {
       local port
       port=$(python3 -I "$MC" freeport)
       python3 -I "$EXT" offline-uuid attach00 > "$dir/allow.txt"
-      "$PROXY_BIN" --build dripleaf-proxy --mc 1.21.4 --n 1 --rep "$rep" \
+      "$PROXY_BIN" --build dripleaf-attach --mc 1.21.4 --n 1 --rep "$rep" \
         --server "127.0.0.1:$GAME" --rcon "127.0.0.1:$RCON" --rcon-password bench \
         --settle 5 --idle 0 --move-steps 0 --after-move 0 --reconnects 0 --hold 7200 \
         --attach-allow "$dir/allow.txt" --attach-port "$port" --out "$RESULTS/raw/$name.bot.json" \

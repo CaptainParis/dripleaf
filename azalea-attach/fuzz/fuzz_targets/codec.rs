@@ -9,7 +9,7 @@
 //!   settings.
 #![no_main]
 
-use dripleaf_proxy::codec::FrameCodec;
+use azalea_attach::codec::FrameCodec;
 use libfuzzer_sys::fuzz_target;
 
 const MAX_FRAME: usize = 1 << 16;

@@ -50,21 +50,14 @@ Checked tick by tick against a vanilla 1.21.4 client.
 
 ## New API
 
-- `azalea_physics::predict::step`: one player tick as a plain function.
-- `GamePacketHooks`, `AppResources`, `FrameTimeHook`, `decode_errors()`.
-- Session handover hooks used by [`azalea-attach`](../azalea-attach).
-
-## API differences
-
-- 1.21.4 only; newer packets and `HashedStack` removed.
-- Needs nightly Rust and the `simdnbt` patch.
-- `distance_squared_to` returns `f64`; integer vectors wrap; `min`/`max` per axis.
-- `ChunkStorageTrait::block_writes()` required; `Section::new`, no `Clone`/`Default`/`PartialEq`.
-- `ChunkLight` exposes methods, not fields.
-- Movement systems moved to `azalea_physics::player`.
-- `Changed<Physics>` / `Changed<FluidOnEyes>` fire only on change.
-- Clicks during an inventory resync are cancelled (`ClickCancelledByResync`).
-- Signed chat waits 1.5 s after a new session or signed command.
+- `azalea_physics::predict::step` runs one player tick as a plain function. Its result is
+  bit-identical to the client's own tick.
+- `GamePacketHooks` sees each game packet before the client handles it.
+- Metrics: `AppResources` (chunk, entity and light memory per client), `FrameTimeHook`
+  (time per frame), `decode_errors()`.
+- Hooks for handing a running session to a vanilla client: frame tap, forwarded writes,
+  switchable automatic replies, frozen player, stored state. Each is off unless you add
+  its component. [`azalea-attach`](../azalea-attach) uses them.
 
 ## Upstream bugs fixed
 

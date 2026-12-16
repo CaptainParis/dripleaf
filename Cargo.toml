@@ -2,6 +2,7 @@
 members = [
     "azalea",
     "azalea-attach",
+    "azalea-attach/fuzz",
     "azalea-auth",
     "azalea-block",
     "azalea-brigadier",
@@ -18,8 +19,6 @@ members = [
     "azalea-protocol/fuzz",
     "azalea-registry",
     "azalea-world",
-    "dripleaf-proxy",
-    "dripleaf-proxy/fuzz",
 ]
 exclude = ["vendor/simdnbt", "bench"]
 resolver = "3"

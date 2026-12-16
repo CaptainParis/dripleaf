@@ -482,7 +482,7 @@ def zenith_section(machine):
     out.append("")
     out.append("- ZenithProxy %s. JVM build on %s, with the launcher flags (`-Xmx300M`, G1). Native "
                "build with `-Xmx225M`." % (machine.get("zenith", "?"), machine.get("java_zenith", "?")))
-    out.append("- Dripleaf `%s`. The proxy row adds the passthrough proxy (`dripleaf-proxy`), "
+    out.append("- Dripleaf `%s`. The proxy row adds the attach proxy (`azalea-attach`), "
                "with one attach listener per account." % machine.get("rev_dripleaf", "?"))
     out.append("")
     ns = sorted({n for (_, n) in runs})

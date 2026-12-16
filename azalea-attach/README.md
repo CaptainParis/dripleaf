@@ -29,18 +29,19 @@ ClientBuilder::new()
   `allow(uuids)`, `allow_public_bind(bool)`, `refresh(RefreshSettings)`,
   `limits(AttachLimits)`, `has_joined_url(url)`. `check()` runs the safety checks without
   building.
-- `AttachHandle` (from `plugin.handle()`; also a resource in the bot's app, usable from any
-  thread): `detach()`, `attached()` (uuid, name, since, phase), `set_allow(uuids)`,
+- `AttachHandle` (from `plugin.handle()`; also a component on the bot entity, and a resource when the app has one plugin; usable
+  from any thread): `detach()`, `attached()` (uuid, name, since, phase), `set_allow(uuids)`,
   `local_addr()`, `counters()`.
-- `AttachEvent` is a Bevy message in the bot's app: `Attached { uuid, name }` when the
-  client has control, `Detached { uuid, name, reason }` when it is let go, and `Alert(text)`
+- `AttachEvent` is a Bevy message in the bot's app: `Attached { account, uuid, name }` when the
+  client has control, `Detached { account, uuid, name, reason }` when it is let go, and `Alert(text)`
   for things an operator should see (a panic inside the proxy, a listener that couldn't
   bind, a refresh the server ignored).
 - `Controller` is a component on the bot: `Bot`, `Replay`, `Handover` or `Human`. Anything
   that drives the bot should pause unless it is `Bot`. While a client has control the bot is
   `Frozen` and its own gameplay packets are dropped (`GameplayGate`).
 
-Use one `AttachPlugin` per bot app. The proxy works with Minecraft 1.21.4 (protocol 769) on
+In a swarm, add one `AttachPlugin::for_account(name, bind)` per bot, each on its own port,
+all in the same app. The proxy works with Minecraft 1.21.4 (protocol 769) on
 both sides.
 
 ## Safety defaults

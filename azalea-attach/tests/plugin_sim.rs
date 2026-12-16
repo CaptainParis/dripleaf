@@ -3384,3 +3384,142 @@ fn a_detach_before_the_clients_ack_disconnects_in_configuration() {
         cfg_names(&frames)
     );
 }
+
+struct Swarm {
+    sim: Simulation,
+    alice: Entity,
+    bob: Entity,
+    alice_port: Arc<azalea_attach::port::AttachPort>,
+    bob_port: Arc<azalea_attach::port::AttachPort>,
+    /// The client ends of the links, kept open.
+    clients: Vec<TcpStream>,
+}
+
+impl Swarm {
+    fn new() -> Self {
+        let mut sim = Simulation::new(ConnectionProtocol::Game);
+        let alice = sim.entity;
+        let bob = sim.add_client(5678, "bob");
+        let registry = Registry::new(2, || true);
+        let mut ports = Vec::new();
+        for (entity, name) in [(alice, "alice"), (bob, "bob")] {
+            sim.app
+                .world_mut()
+                .entity_mut(entity)
+                .insert(azalea::account::Account::offline(name));
+            let port = registry.port(name);
+            let cfg = AttachConfig {
+                allow: azalea_attach::AllowList::new([PILOT]),
+                refresh: RefreshMode::Off,
+                ..AttachConfig::default()
+            };
+            sim.app
+                .add_plugins(ProxyPlugin::new(port.clone(), cfg).account(name));
+            ports.push(port);
+        }
+        sim.receive_packet(default_login_packet());
+        sim.receive_packet_for(bob, default_login_packet());
+        sim.tick();
+        let mut swarm = Self {
+            sim,
+            alice,
+            bob,
+            bob_port: ports.pop().unwrap(),
+            alice_port: ports.pop().unwrap(),
+            clients: Vec::new(),
+        };
+        for _ in 0..3 {
+            swarm.sim.tick();
+        }
+        swarm
+    }
+
+    fn link(&mut self, bob: bool) {
+        let port = if bob {
+            &self.bob_port
+        } else {
+            &self.alice_port
+        };
+        port.set_status(BotStatus {
+            state: "Play".into(),
+            joinable: Joinable::Session,
+            profile: Some(azalea_auth::game_profile::GameProfile::new(
+                Uuid::from_u128(1),
+                "bot".into(),
+            )),
+            ..BotStatus::new("bot")
+        });
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (stream, peer) = l.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        port.admit(PILOT, "pilot").unwrap().deliver(ClientLink {
+            stream,
+            codec: FrameCodec::new(FRAME_CAP),
+            peer,
+            uuid: PILOT,
+            name: "pilot".into(),
+        });
+        self.clients.push(client);
+        for _ in 0..5 {
+            self.sim.tick();
+        }
+    }
+
+    fn proxied(&self, e: Entity) -> bool {
+        use azalea_client::attach_hooks::{InboundFrameTap, ReplayStorage};
+        let w = self.sim.app.world();
+        w.get::<ReplayStorage>(e).is_some()
+            || w.get::<InboundFrameTap>(e).is_some()
+            || w.get::<Controller>(e)
+                .is_some_and(|c| *c != Controller::Bot)
+    }
+}
+
+#[test]
+fn a_link_on_bobs_port_attaches_bob_only() {
+    let _lock = init();
+    let mut s = Swarm::new();
+    s.link(true);
+    assert!(s.bob_port.attached().is_some());
+    assert!(s.proxied(s.bob));
+    assert!(s.alice_port.attached().is_none());
+    assert!(!s.proxied(s.alice));
+}
+
+#[test]
+fn alices_disconnect_does_not_detach_bob() {
+    let _lock = init();
+    let mut s = Swarm::new();
+    s.link(true);
+    s.sim.disconnect();
+    for _ in 0..5 {
+        s.sim.tick();
+    }
+    assert!(s.bob_port.attached().is_some());
+    assert!(s.proxied(s.bob));
+}
+
+#[test]
+fn a_panic_in_alices_proxy_leaves_bobs_attach() {
+    let _lock = init_expecting_errors();
+    let mut s = Swarm::new();
+    s.link(true);
+    s.link(false);
+    let alice = s.alice;
+    s.sim
+        .app
+        .world_mut()
+        .entity_mut(alice)
+        .insert(azalea_attach::plugin::PanicInProxy);
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    s.sim.tick();
+    s.sim.tick();
+    std::panic::set_hook(prev);
+    assert_eq!(s.alice_port.counter("proxy_panics_total"), 1);
+    assert!(s.alice_port.attached().is_none());
+    assert_eq!(s.bob_port.counter("proxy_panics_total"), 0);
+    assert!(s.bob_port.attached().is_some());
+    assert!(s.proxied(s.bob));
+}

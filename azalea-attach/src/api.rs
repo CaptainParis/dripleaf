@@ -14,6 +14,7 @@ use std::{
 
 use azalea::{
     ClientInformation,
+    account::Account,
     app::{App, Plugin, PostUpdate},
     connection::RawConnection,
     ecs::prelude::*,
@@ -34,7 +35,7 @@ use crate::{
         DEFAULT_REFRESH_VIEW_DISTANCE, DEFAULT_SHARED_STORE_BYTES, DEFAULT_SHARED_STORE_ENTRIES,
         RefreshMode,
     },
-    plugin::{ProxyPlugin, ProxySystems},
+    plugin::{ProxyPlugin, ProxySystems, is_wanted},
     port::{
         AttachInfo, AttachPhase, AttachPort, BotStatus, Intervention, InterventionKind, Joinable,
         Registry, now_ms,
@@ -154,23 +155,30 @@ pub fn process_limits() -> Option<AttachLimits> {
 #[derive(Clone, Debug, Message, PartialEq)]
 pub enum AttachEvent {
     /// A client has control of the bot (the handover is done).
-    Attached { uuid: Uuid, name: String },
+    Attached {
+        account: String,
+        uuid: Uuid,
+        name: String,
+    },
     /// A client was let go (or never got control): it was disconnected and
     /// the bot owns its actuators again.
     Detached {
+        account: String,
         uuid: Uuid,
         name: String,
         reason: String,
     },
-    /// Something the operator should know: a proxy panic, a listener that
-    /// couldn't bind, a full store, a refresh the server ignored.
+    /// Something the operator should know, prefixed with the account: a proxy
+    /// panic, a listener that couldn't bind, a full store, a refresh the
+    /// server ignored.
     Alert(String),
 }
 
 /// Attach a vanilla 1.21.4 client to this bot's live session.
 ///
-/// One per bot app (a `ClientBuilder` app has one bot). Build fails (the
-/// plugin panics) when the settings are unsafe; see [`AttachPlugin::check`].
+/// One per bot. A swarm adds one per bot with [`AttachPlugin::for_account`].
+/// Build fails (the plugin panics) when the settings are unsafe; see
+/// [`AttachPlugin::check`].
 ///
 /// ```no_run
 /// # use azalea_attach::{AttachPlugin, ClientAuth};
@@ -182,6 +190,7 @@ pub enum AttachEvent {
 /// # drop(handle);
 /// ```
 pub struct AttachPlugin {
+    account: Option<String>,
     bind: SocketAddr,
     client_auth: ClientAuth,
     allow_public_bind: bool,
@@ -197,8 +206,22 @@ impl AttachPlugin {
     pub fn new(bind: SocketAddr) -> Self {
         static N: AtomicU64 = AtomicU64::new(0);
         let label = format!("bot-{}", N.fetch_add(1, Ordering::Relaxed));
-        let port = Registry::global().port(&label);
+        Self::with_port(None, Registry::global().port(&label), bind)
+    }
+
+    /// [`AttachPlugin::new`] for the bot of this account name, one of a
+    /// swarm's. Its port is the account's in the process.
+    pub fn for_account(account: &str, bind: SocketAddr) -> Self {
+        Self::with_port(
+            Some(account.to_owned()),
+            Registry::global().port(account),
+            bind,
+        )
+    }
+
+    fn with_port(account: Option<String>, port: Arc<AttachPort>, bind: SocketAddr) -> Self {
         Self {
+            account,
             bind,
             client_auth: ClientAuth::Online,
             allow_public_bind: false,
@@ -365,38 +388,62 @@ impl Plugin for AttachPlugin {
         }
 
         let alerts = port.clone();
-        let mut proxy = ProxyPlugin::new(port, cfg);
+        let mut proxy = ProxyPlugin::new(port, cfg.clone());
+        if let Some(account) = &self.account {
+            proxy = proxy.account(account);
+        }
         proxy.alert = Some(Arc::new(move |what: &str, text: String| {
             alerts.alert(format!("{what}: {text}"));
         }));
-        app.add_plugins(proxy)
-            .add_message::<AttachEvent>()
-            .insert_resource(self.handle.clone())
-            .insert_resource(ListenerGuard(acceptor))
-            .insert_resource(WaitingTtl(self.waiting_ttl))
-            .insert_resource(RefreshCheck(self.config()))
-            .add_systems(
-                PostUpdate,
-                (
-                    publish_status.before(ProxySystems),
-                    check_refresh_view_distance.before(ProxySystems),
-                    bookkeeping.after(ProxySystems),
-                ),
-            );
+        let bot = AttachBot {
+            handle: self.handle.clone(),
+            account: self.account.clone(),
+            cfg,
+            waiting_ttl: self.waiting_ttl,
+            _listener: acceptor,
+            bound: None,
+            joinable: None,
+            checked_view_distance: None,
+        };
+        if let Some(mut bots) = app.world_mut().get_resource_mut::<AttachBots>() {
+            bots.0.push(bot);
+            app.world_mut().remove_resource::<AttachHandle>();
+        } else {
+            app.insert_resource(self.handle.clone())
+                .insert_resource(AttachBots(vec![bot]))
+                .add_message::<AttachEvent>()
+                .add_systems(
+                    PostUpdate,
+                    (
+                        publish_status.before(ProxySystems),
+                        check_refresh_view_distance.before(ProxySystems),
+                        bookkeeping.after(ProxySystems),
+                    ),
+                );
+        }
+        app.add_plugins(proxy);
+    }
+
+    fn is_unique(&self) -> bool {
+        false
     }
 }
 
-/// The settings, for the refresh check against the bot's view distance.
-#[derive(Resource)]
-struct RefreshCheck(AttachConfig);
+/// One plugin's state in the app, with its listener (it stops when the app
+/// goes).
+struct AttachBot {
+    handle: AttachHandle,
+    account: Option<String>,
+    cfg: AttachConfig,
+    waiting_ttl: Duration,
+    _listener: Option<Acceptor>,
+    bound: Option<Entity>,
+    joinable: Option<Joinable>,
+    checked_view_distance: Option<u8>,
+}
 
-/// How long a delivered client waits for the bot to take it.
 #[derive(Resource)]
-struct WaitingTtl(Duration);
-
-/// The listener, owned by the bot's app: it stops when the app goes.
-#[derive(Resource)]
-struct ListenerGuard(#[allow(dead_code)] Option<Acceptor>);
+struct AttachBots(Vec<AttachBot>);
 
 struct HandleInner {
     port: Arc<AttachPort>,
@@ -404,8 +451,8 @@ struct HandleInner {
     bound: Mutex<Option<SocketAddr>>,
 }
 
-/// A handle to one bot's attach, usable from any thread (and a resource in
-/// the bot's app).
+/// A handle to one bot's attach, usable from any thread. A resource in the
+/// app with one plugin, and a component on the bot entity.
 #[derive(Clone, Resource)]
 pub struct AttachHandle(Arc<HandleInner>);
 
@@ -481,41 +528,60 @@ impl AttachHandle {
     }
 }
 
+type StatusData = (
+    Entity,
+    Option<&'static Account>,
+    &'static RawConnection,
+    Option<&'static GameProfileComponent>,
+);
+
 /// What the listener shows and admits, from the bot's connection: on change
 /// only (no lock or allocation while it holds).
 fn publish_status(
-    handle: Res<AttachHandle>,
-    bots: Query<(&RawConnection, Option<&GameProfileComponent>), With<LocalEntity>>,
-    mut last: Local<Option<Joinable>>,
+    mut bots: ResMut<AttachBots>,
+    conns: Query<StatusData, With<LocalEntity>>,
+    mut commands: Commands,
 ) {
-    let (joinable, state, name) = match bots.iter().next() {
-        Some((conn, profile)) => {
-            let name = profile.map(|p| p.0.name.as_str());
-            match conn.state {
-                ConnectionProtocol::Game => (Joinable::Session, "Play", name),
-                ConnectionProtocol::Configuration | ConnectionProtocol::Login => {
-                    (Joinable::Configuration, "Configuration", name)
-                }
-                _ => (Joinable::No, "Offline", name),
+    for bot in &mut bots.0 {
+        let found = conns
+            .iter()
+            .find(|(_, account, ..)| is_wanted(bot.account.as_deref(), *account));
+        let entity = found.map(|(e, ..)| e);
+        if bot.bound != entity {
+            bot.bound = entity;
+            if let Some(e) = entity {
+                commands.entity(e).try_insert(bot.handle.clone());
             }
         }
-        None => (Joinable::No, "Offline", None),
-    };
-    if *last == Some(joinable) {
-        return;
+        let (joinable, state, name) = match found {
+            Some((_, _, conn, profile)) => {
+                let name = profile.map(|p| p.0.name.as_str());
+                match conn.state {
+                    ConnectionProtocol::Game => (Joinable::Session, "Play", name),
+                    ConnectionProtocol::Configuration | ConnectionProtocol::Login => {
+                        (Joinable::Configuration, "Configuration", name)
+                    }
+                    _ => (Joinable::No, "Offline", name),
+                }
+            }
+            None => (Joinable::No, "Offline", None),
+        };
+        if bot.joinable == Some(joinable) {
+            continue;
+        }
+        bot.joinable = Some(joinable);
+        bot.handle.0.port.update_status(|prev| BotStatus {
+            name: name.map_or_else(|| prev.name.clone(), str::to_owned),
+            state: state.into(),
+            joinable,
+            next_attempt_s: None,
+            profile: if joinable == Joinable::No {
+                None
+            } else {
+                prev.profile.clone()
+            },
+        });
     }
-    *last = Some(joinable);
-    handle.0.port.update_status(|prev| BotStatus {
-        name: name.map_or_else(|| prev.name.clone(), str::to_owned),
-        state: state.into(),
-        joinable,
-        next_attempt_s: None,
-        profile: if joinable == Joinable::No {
-            None
-        } else {
-            prev.profile.clone()
-        },
-    });
 }
 
 /// The refresh's view distance must be under the bot's own (else every
@@ -523,63 +589,73 @@ fn publish_status(
 /// client information: checked then, and again whenever it changes, with
 /// one warning and alert per view distance that fails.
 fn check_refresh_view_distance(
-    handle: Res<AttachHandle>,
-    check: Res<RefreshCheck>,
-    bots: Query<Ref<ClientInformation>, With<LocalEntity>>,
-    mut checked: Local<Option<u8>>,
+    mut bots: ResMut<AttachBots>,
+    infos: Query<(Option<&Account>, Ref<ClientInformation>), With<LocalEntity>>,
 ) {
-    let Some(ci) = bots.iter().next() else {
-        return;
-    };
-    if *checked == Some(ci.view_distance) {
-        return;
-    }
-    *checked = Some(ci.view_distance);
-    if let Err(e) = check.0.check_refresh(ci.view_distance) {
-        warn!("{e}");
-        handle.0.port.alert(e);
+    for bot in &mut bots.0 {
+        let Some((_, info)) = infos
+            .iter()
+            .find(|(account, _)| is_wanted(bot.account.as_deref(), *account))
+        else {
+            continue;
+        };
+        let seen = bot.checked_view_distance;
+        if seen == Some(info.view_distance) || seen.is_some() && !info.is_changed() {
+            continue;
+        }
+        bot.checked_view_distance = Some(info.view_distance);
+        if let Err(e) = bot.cfg.check_refresh(info.view_distance) {
+            warn!("{e}");
+            bot.handle.0.port.alert(e);
+        }
     }
 }
 
 /// Attach and detach facts and alerts become [`AttachEvent`]s; a client that
 /// waited [`WAITING_TTL`] without the bot taking it is refused, and is
 /// reported detached like any other client let go.
-fn bookkeeping(
-    handle: Res<AttachHandle>,
-    ttl: Res<WaitingTtl>,
-    mut events: MessageWriter<AttachEvent>,
-) {
-    let port = &handle.0.port;
-    if let Some(link) = port.expire_waiting(ttl.0) {
-        let reason = format!("bot still not in play after {} s", ttl.0.as_secs());
-        info!("[attach] {} never taken: {reason}", link.name);
-        port.intervention(Intervention {
-            account: port.account.clone(),
-            kind: InterventionKind::Detach,
-            uuid: link.uuid,
-            name: link.name.clone(),
-            reason: reason.clone(),
-            phase: AttachPhase::Config,
-            at: now_ms(),
-        });
-        crate::link::refuse(link, &reason);
-    }
-    for i in port.take_interventions() {
-        let e = match i.kind {
-            InterventionKind::Attach => AttachEvent::Attached {
-                uuid: i.uuid,
-                name: i.name,
-            },
-            InterventionKind::Detach => AttachEvent::Detached {
-                uuid: i.uuid,
-                name: i.name,
-                reason: i.reason,
-            },
-        };
-        events.write(e);
-    }
-    for text in port.take_alerts() {
-        warn!("attach alert: {text}");
-        events.write(AttachEvent::Alert(text));
+fn bookkeeping(bots: Res<AttachBots>, mut events: MessageWriter<AttachEvent>) {
+    for bot in &bots.0 {
+        let port = &bot.handle.0.port;
+        let ttl = bot.waiting_ttl;
+        if port.link_waiting()
+            && let Some(link) = port.expire_waiting(ttl)
+        {
+            let reason = format!("bot still not in play after {} s", ttl.as_secs());
+            info!("[attach] {} never taken: {reason}", link.name);
+            port.intervention(Intervention {
+                account: port.account.clone(),
+                kind: InterventionKind::Detach,
+                uuid: link.uuid,
+                name: link.name.clone(),
+                reason: reason.clone(),
+                phase: AttachPhase::Config,
+                at: now_ms(),
+            });
+            crate::link::refuse(link, &reason);
+        }
+        if !port.take_news() {
+            continue;
+        }
+        for i in port.take_interventions() {
+            let account = i.account;
+            events.write(match i.kind {
+                InterventionKind::Attach => AttachEvent::Attached {
+                    account,
+                    uuid: i.uuid,
+                    name: i.name,
+                },
+                InterventionKind::Detach => AttachEvent::Detached {
+                    account,
+                    uuid: i.uuid,
+                    name: i.name,
+                    reason: i.reason,
+                },
+            });
+        }
+        for text in port.take_alerts() {
+            warn!("attach alert: {text}");
+            events.write(AttachEvent::Alert(format!("{}: {text}", port.account)));
+        }
     }
 }

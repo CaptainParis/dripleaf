@@ -15,6 +15,7 @@ use std::{
 
 use azalea::{
     ClientInformation,
+    account::Account,
     app::{App, Plugin, PostUpdate},
     attach_hooks::{
         AutoReplies, GameplayGate, InboundFrameTap, KeepOwnState, KeepSignBlockEntities,
@@ -170,6 +171,8 @@ pub struct ProxyPlugin {
     pub port: Arc<AttachPort>,
     pub cfg: AttachConfig,
     pub alert: Option<Alert>,
+    /// The bot's username; `None`: the first bot.
+    pub account: Option<String>,
 }
 
 impl ProxyPlugin {
@@ -178,18 +181,39 @@ impl ProxyPlugin {
             port,
             cfg,
             alert: None,
+            account: None,
         }
+    }
+
+    #[must_use]
+    pub fn account(mut self, name: impl Into<String>) -> Self {
+        self.account = Some(name.into());
+        self
     }
 }
 
+/// Whether a bot with this account is the one `wanted` names (`None`: any).
+pub(crate) fn is_wanted(wanted: Option<&str>, bot: Option<&Account>) -> bool {
+    wanted.is_none_or(|name| bot.is_some_and(|a| a.username() == name))
+}
+
 impl Plugin for ProxyPlugin {
+    fn is_unique(&self) -> bool {
+        false
+    }
+
     fn build(&self, app: &mut App) {
-        app.insert_resource(ProxyConfig(self.clone())).add_systems(
-            PostUpdate,
-            proxy_system
-                .in_set(ProxySystems)
-                .before(remove_components_from_disconnected_players),
-        );
+        if let Some(mut config) = app.world_mut().get_resource_mut::<ProxyConfig>() {
+            config.0.push(self.clone());
+            return;
+        }
+        app.insert_resource(ProxyConfig(vec![self.clone()]))
+            .add_systems(
+                PostUpdate,
+                proxy_system
+                    .in_set(ProxySystems)
+                    .before(remove_components_from_disconnected_players),
+            );
     }
 }
 
@@ -431,9 +455,9 @@ impl StreamMarks {
     }
 }
 
-/// The plugin's settings, for the proxy system's first run.
+/// The plugins' settings, for the proxy system's first run.
 #[derive(Clone, Resource)]
-struct ProxyConfig(ProxyPlugin);
+struct ProxyConfig(Vec<ProxyPlugin>);
 
 /// See `Proxy::warm`.
 struct Warm {
@@ -654,13 +678,15 @@ fn storage_off(e: &mut EntityWorldMut, keep_replay: bool) {
     e.world_scope(|world| azalea::attach_hooks::reconcile_one(world, bot));
 }
 
+type BotQuery =
+    QueryState<(Entity, Option<&'static Account>), (With<LocalEntity>, With<RawConnection>)>;
+
 /// The proxy's exclusive run (`ProxySystems`, `PostUpdate`); public for tests
 #[doc(hidden)]
 pub fn proxy_system(
     world: &mut World,
-    readers: &mut SystemState<Readers>,
-    bots: &mut QueryState<Entity, (With<LocalEntity>, With<RawConnection>)>,
-    mut state: Local<Option<Proxy>>,
+    bots: &mut BotQuery,
+    mut proxies: Local<Vec<(Proxy, SystemState<Readers>)>>,
 ) {
     // the proxy's state lives in the system, not as a resource: a resource is
     // an entity in bevy 0.20, and taking it out and back every Update moved
@@ -668,21 +694,36 @@ pub fn proxy_system(
     // the panic hook charges a panic inside this scope to the proxy, not the
     // bot (the fallback's detach included)
     IN_PROXY.with(|c| c.set(true));
-    if state.is_none() {
-        let Some(cfg) = world.get_resource::<ProxyConfig>() else {
-            IN_PROXY.with(|c| c.set(false));
-            return;
-        };
-        *state = Some(Proxy::new(cfg.0.clone()));
+    if proxies.is_empty()
+        && let Some(cfg) = world.get_resource::<ProxyConfig>()
+    {
+        let plugins = cfg.0.clone();
+        proxies.extend(
+            plugins
+                .into_iter()
+                .map(|p| (Proxy::new(p), SystemState::new(world))),
+        );
     }
-    let Some(proxy) = state.as_mut() else {
-        IN_PROXY.with(|c| c.set(false));
-        return;
-    };
-    // the bot, by a query state kept between runs (no allocation)
-    let bot = bots.iter(world).next();
-    if let Some(w) = world.get_resource::<azalea::FrameWake>()
-        && !proxy.waker_set
+    for (proxy, readers) in proxies.iter_mut() {
+        // the bot, by a query state kept between runs (no allocation)
+        let wanted = proxy.plugin.account.as_deref();
+        let bot = bots
+            .iter(world)
+            .find(|(_, account)| is_wanted(wanted, *account))
+            .map(|(e, _)| e);
+        run_one(world, proxy, readers, bot);
+    }
+    IN_PROXY.with(|c| c.set(false));
+}
+
+fn run_one(
+    world: &mut World,
+    proxy: &mut Proxy,
+    readers: &mut SystemState<Readers>,
+    bot: Option<Entity>,
+) {
+    if !proxy.waker_set
+        && let Some(w) = world.get_resource::<azalea::FrameWake>()
     {
         // a link delivered to the port runs a frame at once
         proxy.waker_set = true;
@@ -743,7 +784,6 @@ pub fn proxy_system(
             );
         }
     }
-    IN_PROXY.with(|c| c.set(false));
 }
 
 impl Drop for Proxy {
@@ -866,8 +906,11 @@ impl Proxy {
             return;
         };
         if self.bot != Some(bot) {
-            if self.ended {
+            if self.bot.is_some() {
                 // the bot reconnected (a new entity): a new session
+                if !self.ended {
+                    self.session_ended(Some("the bot's entity changed".into()));
+                }
                 self.new_session();
                 self.spawn = None;
             }
@@ -1014,9 +1057,8 @@ impl Proxy {
             && !self.guard.l_outstanding()
             && !self.plugin.port.link_waiting()
             && self.shadow.unshared == self.exported_unshared
-            && !self.profile_moved(world, bot)
+            && !((events || self.profile_ticks.is_none()) && self.profile_moved(world, bot))
         {
-            let _ = (events, world_change);
             return;
         }
 

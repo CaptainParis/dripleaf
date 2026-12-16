@@ -16,7 +16,7 @@ use azalea_protocol::{
     packets::{config::ClientboundConfigPacket, game::ClientboundGamePacket},
     write::serialize_packet,
 };
-use dripleaf_proxy::{codec::decode, shadow::Shadow, store::SharedStore};
+use azalea_attach::{codec::decode, shadow::Shadow, store::SharedStore};
 use libfuzzer_sys::fuzz_target;
 
 fn round_trips(p: &ClientboundGamePacket) {

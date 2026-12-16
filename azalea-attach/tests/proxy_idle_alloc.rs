@@ -2,7 +2,6 @@
 //! attach-enabled bot pays for nothing (the budget is at most +1 %
 //! instructions). Once warmed up, `proxy_system` must not allocate on the
 //! test thread. Allocations on the proxy's other threads aren't counted.
-//! This is a one-test binary because of the counting allocator.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -46,8 +45,38 @@ fn the_proxy_run_allocates_nothing_with_nobody_attached() {
     let registry = Registry::new(2, || true);
     let port = registry.port("azalea");
     sim.app
-        .add_plugins(ProxyPlugin::new(port.clone(), AttachConfig::default()));
+        .add_plugins(ProxyPlugin::new(port, AttachConfig::default()));
     sim.reset(ConnectionProtocol::Configuration);
+    idle_runs_allocate_nothing(&mut sim, None);
+}
+
+#[test]
+fn two_bots_allocate_nothing_with_nobody_attached() {
+    let _lock = init();
+    let mut sim = Simulation::new(ConnectionProtocol::Configuration);
+    let registry = Registry::new(2, || true);
+    for name in ["alice", "bob"] {
+        sim.app.add_plugins(
+            ProxyPlugin::new(registry.port(name), AttachConfig::default()).account(name),
+        );
+    }
+    sim.reset(ConnectionProtocol::Configuration);
+    let bob = sim.add_client(5678, "bob");
+    idle_runs_allocate_nothing(&mut sim, Some(bob));
+}
+
+fn idle_runs_allocate_nothing(sim: &mut Simulation, bob: Option<bevy_ecs::entity::Entity>) {
+    let alice = sim.entity;
+    if let Some(bob) = bob {
+        let world = sim.app.world_mut();
+        world
+            .entity_mut(alice)
+            .insert(azalea_client::account::Account::offline("alice"));
+        world
+            .entity_mut(bob)
+            .insert(azalea_client::account::Account::offline("bob"));
+        sim.receive_packet_for(bob, default_login_packet());
+    }
     sim.receive_packet(ClientboundRegistryData {
         registry_id: azalea_registry::identifier::Identifier::new("minecraft:dimension_type"),
         entries: vec![(

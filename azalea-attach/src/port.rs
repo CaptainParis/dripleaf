@@ -200,6 +200,8 @@ pub struct AttachPort {
     /// A delivered link waits in the slot: the bot app's run reads this
     /// instead of locking the slot every `Update`.
     link_waiting: AtomicBool,
+    /// An intervention or an alert is waiting to be taken.
+    news: AtomicBool,
     /// The account's refreshes, for the rate limits (it outlives the apps).
     refresh_history: Mutex<crate::refresh::History>,
     /// The bot app holds a signature mirror (lazy: from R0 to storage off);
@@ -304,6 +306,7 @@ impl Registry {
                     alerts: Mutex::new(Default::default()),
                     store: self.store.clone(),
                     link_waiting: AtomicBool::new(false),
+                    news: AtomicBool::new(false),
                     waker: Mutex::new(None),
                     refresh_history: Mutex::default(),
                     mirror_live: AtomicBool::new(false),
@@ -682,6 +685,12 @@ impl AttachPort {
             v.remove(0);
         }
         v.push(i);
+        self.news.store(true, Ordering::Release);
+    }
+
+    /// Whether something was pushed since the last call.
+    pub fn take_news(&self) -> bool {
+        self.news.swap(false, Ordering::Acquire)
     }
 
     /// Interventions since the last call (the owner logs and forwards them).
@@ -696,6 +705,7 @@ impl AttachPort {
             a.pop_front();
         }
         a.push_back(text);
+        self.news.store(true, Ordering::Release);
     }
 
     pub fn take_alerts(&self) -> Vec<String> {

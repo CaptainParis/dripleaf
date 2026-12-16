@@ -324,6 +324,7 @@ fn attach_through_the_listener_then_detach_by_the_handle() {
     assert_eq!(
         ev,
         [AttachEvent::Attached {
+            account: r.handle.port().account.clone(),
             uuid: pilot,
             name: "pilot".into()
         }]

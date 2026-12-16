@@ -1,5 +1,5 @@
 [package]
-name = "dripleaf-proxy-fuzz"
+name = "azalea-attach-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2024"
@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-dripleaf-proxy = { path = ".." }
+azalea-attach = { path = ".." }
 azalea-protocol = { path = "../../azalea-protocol", features = ["online-mode", "connecting"] }
 
 [[bin]]

@@ -1,6 +1,6 @@
-# The server bench against the "dripleaf" tree with Dripleaf's passthrough
-# proxy (`dripleaf-proxy`) on every bot: an attach listener per bot, nobody
-# attached unless a client connects. Same scenario code as builds/dripleaf.
+# The server bench against the "dripleaf" tree with Dripleaf's attach proxy
+# (`azalea-attach`) on every bot: an attach listener per bot, nobody attached
+# unless a client connects. Same scenario code as builds/dripleaf.
 [package]
 name = "dripleaf-bench"
 version = "0.1.0"
@@ -19,7 +19,8 @@ proxy = []
 
 [dependencies]
 azalea = { path = "../../trees/dripleaf/azalea" }
-dripleaf-proxy = { path = "../../trees/dripleaf/dripleaf-proxy" }
+azalea-attach = { path = "../../trees/dripleaf/azalea-attach" }
+uuid = "1"
 tokio = { version = "1", features = ["full"] }
 serde_json = "1"
 libc = "0.2"

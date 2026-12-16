@@ -41,10 +41,7 @@ Full data: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Crates
 
-- [`azalea-attach`](azalea-attach): a vanilla client takes over a running bot on its existing connection; allow-listed, session-server checked.
-- [`dripleaf-proxy`](dripleaf-proxy): standalone build of the attach proxy.
-- [`azalea/examples/pearl_puller`](azalea/examples/pearl_puller): pearl stasis bot.
-- [`bench`](bench): benchmark suite.
+The [`azalea-attach`](azalea-attach) crate lets a vanilla 1.21.4 client take over a running bot through the bot's own connection; the server sees no reconnect. The client is checked with Mojang's session server and must be on the bot's allow list. The bot takes back control when the client leaves. See [`azalea-attach/examples/attach.rs`](azalea-attach/examples/attach.rs).
 
 ## Known issues
 
