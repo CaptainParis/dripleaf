@@ -27,7 +27,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
-    acceptor::{Acceptor, Listener, ProxyEvent},
+    acceptor::{Acceptor, Listener, ListenerGuard},
     allow::AllowList,
     config::{
         AttachConfig, ClientAuth, DEFAULT_COMPRESSION_THRESHOLD, DEFAULT_MAX_ATTACHED,
@@ -363,27 +363,13 @@ impl Plugin for AttachPlugin {
             cfg.bind,
             self.has_joined_url.clone(),
         );
-        let acceptor = match Acceptor::start(vec![listener]) {
-            Ok(a) => {
-                let bound = a.addr(&port.account);
-                if bound.is_none() {
-                    let why = a
-                        .observed
-                        .events
-                        .lock()
-                        .iter()
-                        .find_map(|e| match e {
-                            ProxyEvent::BindFailed { error, .. } => Some(error.clone()),
-                            _ => None,
-                        })
-                        .unwrap_or_default();
-                    port.alert(format!("attach listener can't bind {}: {why}", cfg.bind));
-                }
-                *self.handle.0.bound.lock() = bound;
-                Some(a)
+        let guard = match Acceptor::global().and_then(|a| a.add(listener)) {
+            Ok(g) => {
+                *self.handle.0.bound.lock() = Some(g.addr);
+                Some(g)
             }
             Err(e) => {
-                port.alert(format!("attach listener thread didn't start: {e}"));
+                port.alert(format!("attach listener can't start on {}: {e}", cfg.bind));
                 None
             }
         };
@@ -404,7 +390,7 @@ impl Plugin for AttachPlugin {
             account: self.account.clone(),
             cfg,
             waiting_ttl: self.waiting_ttl,
-            _listener: acceptor,
+            _listener: guard,
             bound: None,
             joinable: None,
             checked_view_distance: None,
@@ -441,7 +427,7 @@ struct AttachBot {
     account: Option<String>,
     cfg: AttachConfig,
     waiting_ttl: Duration,
-    _listener: Option<Acceptor>,
+    _listener: Option<ListenerGuard>,
     bound: Option<Entity>,
     joinable: Option<Joinable>,
     checked_view_distance: Option<u8>,

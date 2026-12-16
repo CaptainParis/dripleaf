@@ -5,9 +5,12 @@
 //! hands the link over. Nothing here touches a bot app.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -71,12 +74,6 @@ pub enum ProxyEvent {
     ProbingAlert { account: String },
     /// An IP was banned for 15 minutes.
     Banned { account: String, ip: IpAddr },
-    /// A listener couldn't bind (the bot runs without one).
-    BindFailed {
-        account: String,
-        addr: SocketAddr,
-        error: String,
-    },
     /// A client was admitted and its link handed to the port.
     Admitted {
         account: String,
@@ -152,19 +149,30 @@ struct Shared {
     observed: Arc<Observed>,
 }
 
-/// The acceptor thread.
+/// The acceptor thread: serves the listeners added to it until it and every
+/// guard are dropped.
 pub struct Acceptor {
     pub observed: Arc<Observed>,
-    /// The addresses actually bound (port 0 resolved), by account.
-    pub bound: Vec<(String, SocketAddr)>,
-    /// Set on drop: the thread stops serving and closes its listeners.
-    stop: tokio::sync::watch::Sender<bool>,
-    _thread: std::thread::JoinHandle<()>,
+    commands: tokio::sync::mpsc::UnboundedSender<Command>,
+    next_id: AtomicU64,
 }
 
-impl Drop for Acceptor {
+enum Command {
+    Add(u64, std::net::TcpListener, Arc<Listener>),
+    Remove(u64),
+}
+
+/// A listener on the acceptor: it stops listening when this is dropped.
+pub struct ListenerGuard {
+    /// The address actually bound (port 0 resolved).
+    pub addr: SocketAddr,
+    id: u64,
+    commands: tokio::sync::mpsc::UnboundedSender<Command>,
+}
+
+impl Drop for ListenerGuard {
     fn drop(&mut self) {
-        let _ = self.stop.send(true);
+        let _ = self.commands.send(Command::Remove(self.id));
     }
 }
 
@@ -173,60 +181,56 @@ pub const PANIC_RESTARTS: usize = 3;
 pub const PANIC_WINDOW: Duration = Duration::from_secs(600);
 
 impl Acceptor {
-    /// Bind every listener and serve them on the `attach-acceptor` thread
-    /// (until the acceptor is dropped).
-    pub fn start(listeners: Vec<Listener>) -> std::io::Result<Self> {
+    /// The `attach-acceptor` thread, serving nothing yet.
+    pub fn start() -> std::io::Result<Self> {
         let observed = Arc::new(Observed::default());
-        let mut bound = Vec::new();
-        let mut std_listeners = Vec::new();
-        for l in listeners {
-            match std::net::TcpListener::bind(l.addr) {
-                Ok(s) => {
-                    s.set_nonblocking(true)?;
-                    let addr = s.local_addr()?;
-                    bound.push((l.port.account.clone(), addr));
-                    std_listeners.push((s, Arc::new(l)));
-                }
-                Err(e) => {
-                    warn!(account = l.port.account, addr = %l.addr, "attach listener can't bind: {e}");
-                    observed.event(ProxyEvent::BindFailed {
-                        account: l.port.account.clone(),
-                        addr: l.addr,
-                        error: e.to_string(),
-                    });
-                }
-            }
-        }
         let shared = Arc::new(Shared {
             has_joined: Mutex::new(HasJoinedLimits::new(Instant::now())),
             observed: observed.clone(),
         });
-        let (stop, stopped) = tokio::sync::watch::channel(false);
-        let thread = std::thread::Builder::new()
+        let (commands, inbox) = tokio::sync::mpsc::unbounded_channel();
+        std::thread::Builder::new()
             .name("attach-acceptor".into())
-            .spawn(move || run(std_listeners, shared, stopped))?;
+            .spawn(move || run(inbox, shared))?;
         Ok(Self {
             observed,
-            bound,
-            stop,
-            _thread: thread,
+            commands,
+            next_id: AtomicU64::new(0),
         })
     }
 
-    pub fn addr(&self, account: &str) -> Option<SocketAddr> {
-        self.bound
-            .iter()
-            .find(|(a, _)| a == account)
-            .map(|(_, s)| *s)
+    /// The process's acceptor, started by the first call.
+    pub fn global() -> std::io::Result<Arc<Self>> {
+        static GLOBAL: Mutex<Option<Arc<Acceptor>>> = Mutex::new(None);
+        let mut global = GLOBAL.lock();
+        if let Some(a) = &*global {
+            return Ok(a.clone());
+        }
+        let a = Arc::new(Self::start()?);
+        *global = Some(a.clone());
+        Ok(a)
+    }
+
+    /// Bind the listener here and serve it on the acceptor thread.
+    pub fn add(&self, l: Listener) -> std::io::Result<ListenerGuard> {
+        let socket = std::net::TcpListener::bind(l.addr)?;
+        socket.set_nonblocking(true)?;
+        let addr = socket.local_addr()?;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.commands
+            .send(Command::Add(id, socket, Arc::new(l)))
+            .map_err(|_| std::io::Error::other("the attach acceptor stopped"))?;
+        Ok(ListenerGuard {
+            addr,
+            id,
+            commands: self.commands.clone(),
+        })
     }
 }
 
-fn run(
-    listeners: Vec<(std::net::TcpListener, Arc<Listener>)>,
-    shared: Arc<Shared>,
-    stopped: tokio::sync::watch::Receiver<bool>,
-) {
+fn run(mut inbox: tokio::sync::mpsc::UnboundedReceiver<Command>, shared: Arc<Shared>) {
     let mut panics: Vec<Instant> = Vec::new();
+    let mut listeners: Vec<(u64, std::net::TcpListener, Arc<Listener>)> = Vec::new();
     // each runtime incarnation serves clones of the bound listeners
     loop {
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -235,27 +239,31 @@ fn run(
                 .build()
                 .expect("proxy runtime");
             rt.block_on(async {
-                let mut tasks = Vec::new();
-                for (s, l) in &listeners {
-                    let Ok(s) = s.try_clone() else { continue };
-                    let Ok(tl) = TcpListener::from_std(s) else {
-                        continue;
-                    };
-                    tasks.push(tokio::spawn(accept_loop(tl, l.clone(), shared.clone())));
-                }
-                let all = async {
-                    for t in tasks {
-                        let _ = t.await;
-                    }
+                let mut tasks = HashMap::new();
+                let serve = |id, s: &std::net::TcpListener, l: &Arc<Listener>| {
+                    let tl = TcpListener::from_std(s.try_clone().ok()?).ok()?;
+                    Some((id, tokio::spawn(accept_loop(tl, l.clone(), shared.clone()))))
                 };
-                let mut stopped = stopped.clone();
-                tokio::select! {
-                    () = all => {}
-                    _ = stopped.wait_for(|s| *s) => {}
+                for (id, s, l) in &listeners {
+                    tasks.extend(serve(*id, s, l));
+                }
+                while let Some(cmd) = inbox.recv().await {
+                    match cmd {
+                        Command::Add(id, s, l) => {
+                            tasks.extend(serve(id, &s, &l));
+                            listeners.push((id, s, l));
+                        }
+                        Command::Remove(id) => {
+                            listeners.retain(|(i, ..)| *i != id);
+                            if let Some(t) = tasks.remove(&id) {
+                                t.abort();
+                            }
+                        }
+                    }
                 }
             });
         }));
-        if res.is_ok() || *stopped.borrow() {
+        if res.is_ok() {
             return;
         }
         let now = Instant::now();

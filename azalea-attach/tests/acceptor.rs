@@ -250,17 +250,18 @@ fn offline_status_refusals_admission_and_handoff() {
         "127.0.0.1:0",
         "http://127.0.0.1:1/",
     );
-    let acc = Acceptor::start(vec![a, b, c]).unwrap();
+    let acc = Acceptor::start().unwrap();
+    let (ga, gb, gc) = (
+        acc.add(a).unwrap(),
+        acc.add(b).unwrap(),
+        acc.add(c).unwrap(),
+    );
     let (pa, pb, pc) = (
         s.registry.port("A"),
         s.registry.port("B"),
         s.registry.port("C"),
     );
-    let (aa, ab, ac) = (
-        acc.addr("A").unwrap(),
-        acc.addr("B").unwrap(),
-        acc.addr("C").unwrap(),
-    );
+    let (aa, ab, ac) = (ga.addr, gb.addr, gc.addr);
     let pilot = azalea_crypto::offline::generate_uuid("pilot");
     let rt = rt();
     rt.block_on(async {
@@ -383,9 +384,10 @@ fn pre_auth_frames_over_4_kib_close_without_reply() {
         "127.0.0.1:0",
         "http://127.0.0.1:1/",
     );
-    let acc = Acceptor::start(vec![a]).unwrap();
+    let acc = Acceptor::start().unwrap();
+    let guard = acc.add(a).unwrap();
     rt().block_on(async {
-        let mut cl = Client::connect(acc.addr("A").unwrap()).await;
+        let mut cl = Client::connect(guard.addr).await;
         // a 4097-byte length prefix
         cl.s.write_all(&[0x81, 0x20]).await.unwrap();
         assert!(cl.frame().await.is_none(), "closed, no reply");
@@ -405,7 +407,8 @@ fn loopback_is_rate_limited_never_banned() {
         "127.0.0.1:0",
         "http://127.0.0.1:1/",
     );
-    let acc = Acceptor::start(vec![local]).unwrap();
+    let acc = Acceptor::start().unwrap();
+    let guard = acc.add(local).unwrap();
     let rt = rt();
     let count = |addr: SocketAddr| {
         rt.block_on(async {
@@ -422,17 +425,11 @@ fn loopback_is_rate_limited_never_banned() {
             answered
         })
     };
-    assert!(count(acc.addr("L").unwrap()) <= 3);
+    assert!(count(guard.addr) <= 3);
     std::thread::sleep(Duration::from_secs(7));
-    assert!(
-        count(acc.addr("L").unwrap()) >= 1,
-        "loopback is never banned"
-    );
+    assert!(count(guard.addr) >= 1, "loopback is never banned");
     std::thread::sleep(Duration::from_secs(7));
-    assert!(
-        count(acc.addr("L").unwrap()) >= 1,
-        "loopback is never banned"
-    );
+    assert!(count(guard.addr) >= 1, "loopback is never banned");
     assert!(
         !acc.observed
             .events
@@ -507,8 +504,9 @@ fn online_login_against_the_fake_mojang() {
     let stranger = Uuid::parse_str(&fake.profile("Stranger").uuid).unwrap();
     allow(&s, &[pilot]);
     let a = listener(&s, "A", ClientAuth::Online, "127.0.0.1:0", &url);
-    let acc = Acceptor::start(vec![a]).unwrap();
-    let addr = acc.addr("A").unwrap();
+    let acc = Acceptor::start().unwrap();
+    let guard = acc.add(a).unwrap();
+    let addr = guard.addr;
     let pa = s.registry.port("A");
     joinable(&pa);
     let rt = rt();
@@ -592,8 +590,9 @@ fn a_deadline_during_has_joined_frees_its_in_flight_slot() {
     let pilot = Uuid::parse_str(&fake.profile("Pilot").uuid).unwrap();
     allow(&s, &[pilot]);
     let a = listener(&s, "A", ClientAuth::Online, "127.0.0.1:0", &url);
-    let acc = Acceptor::start(vec![a]).unwrap();
-    let addr = acc.addr("A").unwrap();
+    let acc = Acceptor::start().unwrap();
+    let guard = acc.add(a).unwrap();
+    let addr = guard.addr;
     let pa = s.registry.port("A");
     joinable(&pa);
     for _ in 0..azalea_attach::limits::HAS_JOINED_IN_FLIGHT {
