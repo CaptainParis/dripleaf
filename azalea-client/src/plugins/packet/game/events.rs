@@ -122,11 +122,7 @@ pub fn handle_outgoing_packets_observer(
         let networked = raw_connection.network.is_some();
         // a proxy's packet is stamped as forwarded, so a tap at enqueue can
         // tell it from the bot's own
-        let res = if event.origin == Origin::Proxy {
-            raw_connection.write_from_proxy(event.packet.clone())
-        } else {
-            raw_connection.write(event.packet.clone())
-        };
+        let res = raw_connection.write_game_packet(&event.packet, event.origin == Origin::Proxy);
         match res {
             Ok(()) => {
                 if networked && let Some(mut written) = written {

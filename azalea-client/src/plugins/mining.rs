@@ -8,7 +8,6 @@ use azalea_inventory::ItemStack;
 use azalea_physics::{PhysicsSystems, collision::BlockWithShape};
 use azalea_protocol::packets::game::s_player_action::{self, ServerboundPlayerAction};
 use azalea_registry::builtin::{BlockKind, ItemKind};
-use azalea_world::{WorldName, Worlds};
 use bevy_app::{App, Plugin, Update};
 use bevy_ecs::prelude::*;
 use derive_more::{Deref, DerefMut};
@@ -478,7 +477,7 @@ pub struct FinishMiningBlockEvent {
 pub fn handle_finish_mining_block_observer(
     finish_mining_block: On<FinishMiningBlockEvent>,
     mut query: Query<(
-        &WorldName,
+        &WorldHolder,
         &GameMode,
         &Inventory,
         &PlayerAbilities,
@@ -486,12 +485,11 @@ pub fn handle_finish_mining_block_observer(
         &Position,
         &mut BlockStatePredictionHandler,
     )>,
-    worlds: Res<Worlds>,
 ) {
     let event = finish_mining_block.event();
 
     let Ok((
-        world_name,
+        world_holder,
         &game_mode,
         inventory,
         abilities,
@@ -503,11 +501,7 @@ pub fn handle_finish_mining_block_observer(
         warn!("FinishMiningBlockEvent for an entity without the mining components");
         return;
     };
-    let Some(world_lock) = worlds.get(world_name) else {
-        warn!("FinishMiningBlockEvent, but our world {world_name} isn't loaded");
-        return;
-    };
-    let world = world_lock.read();
+    let world = world_holder.shared.read();
     if check_is_interaction_restricted(&world, event.position, &game_mode, inventory) {
         return;
     }
@@ -598,7 +592,7 @@ pub fn decrement_mine_delay(mut query: Query<&mut MineDelay>) {
 pub fn continue_mining_block(
     mut query: Query<(
         Entity,
-        &WorldName,
+        &WorldHolder,
         &GameMode,
         &Inventory,
         &MineBlockPos,
@@ -615,11 +609,10 @@ pub fn continue_mining_block(
     )>,
     mut commands: Commands,
     mut mine_block_progress_events: MessageWriter<MineBlockProgressEvent>,
-    worlds: Res<Worlds>,
 ) {
     for (
         entity,
-        world_name,
+        world_holder,
         &game_mode,
         inventory,
         current_mining_pos,
@@ -661,11 +654,7 @@ pub fn continue_mining_block(
             )
         {
             trace!("continue mining block at {:?}", mining.pos);
-            let Some(world_lock) = worlds.get(world_name) else {
-                warn!("mining, but our world {world_name} isn't loaded");
-                continue;
-            };
-            let world = world_lock.read();
+            let world = world_holder.shared.read();
             let target_block_state = world.get_block_state(mining.pos).unwrap_or_default();
 
             trace!("target_block_state: {target_block_state:?}");

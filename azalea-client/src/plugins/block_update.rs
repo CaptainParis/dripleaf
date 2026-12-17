@@ -291,6 +291,10 @@ pub fn handle_block_update_event(
 ) {
     for (mut queued, world_holder, mut prediction_handler) in query.iter_mut() {
         let queued = &mut *queued;
+        if queued.list.is_empty() && queued.block_entities.is_empty() && queued.per_chunk.is_empty()
+        {
+            continue;
+        }
         if !std::ptr::eq(queued.world.as_ptr(), Arc::as_ptr(&world_holder.shared)) {
             // a world the client has left: its updates and block entity data
             queued.clear();

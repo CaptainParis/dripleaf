@@ -48,7 +48,7 @@ pub enum WriteSource {
     Ecs,
     /// An attach proxy forwarding an attached client's packets
     /// (`RawConnection::write_forwarded`), or sending for the human through
-    /// the send observer (`Origin::Proxy`, `RawConnection::write_from_proxy`).
+    /// the send observer (`Origin::Proxy`, `RawConnection::write_game_packet`).
     Forwarded,
     /// A writer outside the ECS (the immediate path).
     Immediate,

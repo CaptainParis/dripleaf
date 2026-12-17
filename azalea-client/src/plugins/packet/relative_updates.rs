@@ -112,10 +112,10 @@ pub fn should_apply_entity_update(
         return false;
     }
 
-    let this_client_updates_received = partial_entity_infos
+    let slot = partial_entity_infos
         .updates_received
-        .get(minecraft_entity_id)
-        .copied();
+        .get_mut(minecraft_entity_id);
+    let this_client_updates_received = slot.as_deref().copied();
 
     let can_update = if let Some(updates_received) = &updates_received {
         this_client_updates_received.unwrap_or(1) == ***updates_received
@@ -125,9 +125,14 @@ pub fn should_apply_entity_update(
     };
     if can_update {
         let new_updates_received = this_client_updates_received.unwrap_or(0) + 1;
-        partial_entity_infos
-            .updates_received
-            .insert(*minecraft_entity_id, new_updates_received);
+        match slot {
+            Some(slot) => *slot = new_updates_received,
+            None => {
+                partial_entity_infos
+                    .updates_received
+                    .insert(*minecraft_entity_id, new_updates_received);
+            }
+        }
 
         // every caller runs this once per system run and applies its commands
         // before the next one, so writing in place now gives the same value at

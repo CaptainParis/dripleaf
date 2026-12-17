@@ -232,23 +232,20 @@ static IDS: LazyLock<Ids> = LazyLock::new(|| Ids {
         .id(),
 });
 
-
-
-/// What a frame changes. Returns whether the reader must pause for the
-/// cipher after forwarding it.
-///
-fn is_chat(raw: &[u8]) -> bool {
-    u32::azalea_read_var(&mut Cursor::new(raw)).is_ok_and(|id| CHAT_IDS.contains(&id))
-}
-
 /// Only the packet id is read (and the threshold of `LoginCompression`). If
 /// the ECS fails to decode one of these packets, the bad packet policy closes
 /// the connection (login packets and both configuration switches are
-/// critical), so a disagreement never outlives the connection.
-fn track(raw: &[u8], state: &mut ConnectionProtocol, threshold: &mut Option<u32>) -> bool {
+/// critical), so a disagreement never outlives the connection. Returns
+/// whether the reader must pause for the cipher after forwarding the frame,
+/// and the packet id if one could be read.
+fn track(
+    raw: &[u8],
+    state: &mut ConnectionProtocol,
+    threshold: &mut Option<u32>,
+) -> (bool, Option<u32>) {
     let mut c = Cursor::new(raw);
     let Ok(id) = u32::azalea_read_var(&mut c) else {
-        return false;
+        return (false, None);
     };
     let ids = &*IDS;
     match *state {
@@ -263,7 +260,7 @@ fn track(raw: &[u8], state: &mut ConnectionProtocol, threshold: &mut Option<u32>
             } else if id == ids.login_finished {
                 *state = ConnectionProtocol::Configuration;
             } else if id == ids.hello {
-                return true;
+                return (true, Some(id));
             }
         }
         ConnectionProtocol::Configuration => {
@@ -271,14 +268,12 @@ fn track(raw: &[u8], state: &mut ConnectionProtocol, threshold: &mut Option<u32>
                 *state = ConnectionProtocol::Game;
             }
         }
-        ConnectionProtocol::Game => {
-            if id == ids.start_configuration {
-                *state = ConnectionProtocol::Configuration;
-            }
+        ConnectionProtocol::Game if id == ids.start_configuration => {
+            *state = ConnectionProtocol::Configuration;
         }
         _ => {}
     }
-    false
+    (false, Some(id))
 }
 
 /// A reader handle and the task future that owns `conn`'s read half. Spawn
@@ -339,7 +334,7 @@ async fn read_task(
             };
             // the state the frame was split in (the state it is decoded in)
             let frame_state = state;
-            let pause = track(&raw, &mut state, &mut conn.compression_threshold);
+            let (pause, packet_id) = track(&raw, &mut state, &mut conn.compression_threshold);
             if let Some(hook) = &*shared.hook.read() {
                 let frame = RawFrame {
                     state: frame_state,
@@ -363,7 +358,8 @@ async fn read_task(
             }
             index += 1;
 
-            let wake = frame_state != ConnectionProtocol::Game || is_chat(&raw);
+            let wake = frame_state != ConnectionProtocol::Game
+                || packet_id.is_some_and(|id| CHAT_IDS.contains(&id));
             let permits = raw.len().clamp(1, config.budget) as u32;
             match budget.acquire_many(permits).await {
                 Ok(p) => p.forget(),
@@ -567,12 +563,14 @@ mod tests {
         });
         assert_eq!(chat.id(), CHAT_IDS[2]);
         let raw = serialize_packet(&chat).unwrap();
-        assert!(is_chat(&raw));
+        let mut state = ConnectionProtocol::Game;
+        let mut threshold = None;
+        assert!(CHAT_IDS.contains(&track(&raw, &mut state, &mut threshold).1.unwrap()));
         let raw = serialize_packet(&ClientboundGamePacket::StartConfiguration(
             ClientboundStartConfiguration,
         ))
         .unwrap();
-        assert!(!is_chat(&raw));
+        assert!(!CHAT_IDS.contains(&track(&raw, &mut state, &mut threshold).1.unwrap()));
     }
 
     const KEY: [u8; 16] = [3; 16];
@@ -911,23 +909,23 @@ mod tests {
     fn packet_ids_are_the_state_switches() {
         let mut state = L;
         let mut threshold = None;
-        assert!(track(&hello(), &mut state, &mut threshold));
-        assert!(!track(&login_compression(64), &mut state, &mut threshold));
+        assert!(track(&hello(), &mut state, &mut threshold).0);
+        assert!(!track(&login_compression(64), &mut state, &mut threshold).0);
         assert_eq!(threshold, Some(64));
         // a negative threshold turns compression off (vanilla), not ~4 G
-        assert!(!track(&login_compression(-1), &mut state, &mut threshold));
+        assert!(!track(&login_compression(-1), &mut state, &mut threshold).0);
         assert_eq!(threshold, None);
-        assert!(!track(&login_compression(64), &mut state, &mut threshold));
-        assert!(!track(&login_finished(), &mut state, &mut threshold));
+        assert!(!track(&login_compression(64), &mut state, &mut threshold).0);
+        assert!(!track(&login_finished(), &mut state, &mut threshold).0);
         assert_eq!(state, C);
         // the same ids in another state switch nothing
-        assert!(!track(&config_keep_alive(1), &mut state, &mut threshold));
+        assert!(!track(&config_keep_alive(1), &mut state, &mut threshold).0);
         assert_eq!(state, C);
-        assert!(!track(&finish_configuration(), &mut state, &mut threshold));
+        assert!(!track(&finish_configuration(), &mut state, &mut threshold).0);
         assert_eq!(state, G);
-        assert!(!track(&finish_configuration(), &mut state, &mut threshold));
+        assert!(!track(&finish_configuration(), &mut state, &mut threshold).0);
         assert_eq!(state, G, "{:?}", finish_configuration());
-        assert!(!track(&start_configuration(), &mut state, &mut threshold));
+        assert!(!track(&start_configuration(), &mut state, &mut threshold).0);
         assert_eq!(state, C);
         assert_eq!(threshold, Some(64));
     }

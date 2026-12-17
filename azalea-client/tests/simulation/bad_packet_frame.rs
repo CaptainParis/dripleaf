@@ -90,11 +90,18 @@ fn frame_error_closes_the_connection() {
     assert!(!simulation.has_component::<WorldName>());
 
     // the server sees the connection end at once
-    let n = simulation.rt.block_on(async {
-        let mut buf = [0u8; 64];
-        tokio::time::timeout(Duration::from_secs(2), server.read(&mut buf))
-            .await
-            .expect("server saw the close within 2 s")
+    let eof = simulation.rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut buf = [0u8; 64];
+            loop {
+                match server.read(&mut buf).await {
+                    Ok(0) | Err(_) => return true,
+                    Ok(_) => {}
+                }
+            }
+        })
+        .await
+        .unwrap_or(false)
     });
-    assert!(matches!(n, Ok(0) | Err(_)), "{n:?}");
+    assert!(eof, "the server saw no end of the stream within 2 s");
 }

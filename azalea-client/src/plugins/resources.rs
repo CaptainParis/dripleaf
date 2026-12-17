@@ -162,9 +162,14 @@ pub fn enforce_entity_cap(ecs: &mut World) {
                 (d, id, e)
             })
             .collect();
-        // farthest first
-        candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
-        candidates.truncate(excess);
+        if candidates.is_empty() {
+            continue;
+        }
+        if candidates.len() > excess {
+            // farthest first
+            candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+            candidates.truncate(excess);
+        }
         warn!(
             "client {player:?} knows more than {cap} entities: dropping the {} farthest",
             candidates.len()

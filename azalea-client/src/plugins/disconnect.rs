@@ -148,12 +148,14 @@ pub fn remove_components_from_disconnected_players(
 pub struct IsConnectionAlive(bool);
 
 fn update_read_packets_task_running_component(
-    query: Query<(Entity, &RawConnection)>,
+    query: Query<(Entity, &RawConnection, Option<&IsConnectionAlive>)>,
     mut commands: Commands,
 ) {
-    for (entity, raw_connection) in &query {
+    for (entity, raw_connection, alive) in &query {
         let running = raw_connection.is_alive();
-        commands.entity(entity).insert(IsConnectionAlive(running));
+        if alive.is_none_or(|a| a.0 != running) {
+            commands.entity(entity).insert(IsConnectionAlive(running));
+        }
     }
 }
 
@@ -175,9 +177,7 @@ fn disconnect_on_connection_dead(
             disconnect_events.write(DisconnectEvent {
                 entity,
                 // set when we closed it ourselves (bad packet policy)
-                reason: conn
-                    .and_then(|c| c.close_reason())
-                    .map(|r| FormattedText::from(r)),
+                reason: conn.and_then(|c| c.close_reason()).map(FormattedText::from),
             });
         }
     }

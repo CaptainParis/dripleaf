@@ -371,57 +371,6 @@ pub fn handle_chunk_batch_finished_event(
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct ChunkReceiveSpeedAccumulator {
-    batch_sizes: Vec<u32>,
-    /// as milliseconds
-    batch_durations: Vec<u32>,
-    index: usize,
-    filled_size: usize,
-}
-impl ChunkReceiveSpeedAccumulator {
-    pub fn new(capacity: usize) -> Self {
-        // at least one entry, so the index always has a slot
-        let capacity = capacity.max(1);
-        Self {
-            batch_sizes: vec![0; capacity],
-            batch_durations: vec![0; capacity],
-            index: 0,
-            filled_size: 0,
-        }
-    }
-
-    pub fn accumulate(&mut self, batch_size: u32, batch_duration: Duration) {
-        // network-safe: index is always < len: it starts at 0 and wraps by `%
-        // len`, and new() makes len at least 1
-        self.batch_sizes[self.index] = batch_size;
-        // network-safe: index < len, as above
-        self.batch_durations[self.index] =
-            f32::clamp(batch_duration.as_millis() as f32, 0., 15000.) as u32;
-        // network-safe: len is at least 1 (new())
-        self.index = (self.index + 1) % self.batch_sizes.len();
-        if self.filled_size < self.batch_sizes.len() {
-            self.filled_size += 1;
-        }
-    }
-
-    pub fn get_millis_per_chunk(&self) -> f64 {
-        let mut total_batch_size = 0;
-        let mut total_batch_duration = 0;
-        for i in 0..self.filled_size {
-            // network-safe: i < filled_size <= len
-            total_batch_size += self.batch_sizes[i];
-            // network-safe: i < filled_size <= len
-            total_batch_duration += self.batch_durations[i];
-        }
-        if total_batch_size == 0 {
-            return 0.;
-        }
-        // network-safe: f64 division, the zero total is handled above
-        total_batch_duration as f64 / total_batch_size as f64
-    }
-}
-
 impl Default for ChunkBatchInfo {
     fn default() -> Self {
         Self {

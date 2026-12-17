@@ -149,8 +149,10 @@ pub fn update_attack_strength_scale(
 ) {
     for (ticks_since_last_attack, attributes, mut attack_strength_scale) in query.iter_mut() {
         // look 0.5 ticks into the future because that's what vanilla does
-        **attack_strength_scale =
-            get_attack_strength_scale(ticks_since_last_attack.0, attributes, 0.5);
+        let scale = get_attack_strength_scale(ticks_since_last_attack.0, attributes, 0.5);
+        if scale != **attack_strength_scale {
+            **attack_strength_scale = scale;
+        }
     }
 }
 

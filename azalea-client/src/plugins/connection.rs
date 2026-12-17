@@ -478,19 +478,29 @@ impl RawConnection {
         Ok(())
     }
 
-    /// Write a game packet an attach proxy sends for the human through the
-    /// send observer (`Origin::Proxy`), stamped [`WriteSource::Forwarded`]
-    /// like [`Self::write_forwarded`]'s.
-    pub fn write_from_proxy<P: ProtocolPacket + Debug + 'static>(
+    pub(crate) fn write_game_packet(
         &mut self,
-        packet: impl Packet<P>,
+        packet: &azalea_protocol::packets::game::ServerboundGamePacket,
+        forwarded: bool,
     ) -> Result<(), WritePacketError> {
         let Some(network) = &mut self.network else {
+            if !forwarded {
+                static WARNED: AtomicBool = AtomicBool::new(false);
+                if !WARNED.swap(true, atomic::Ordering::Relaxed) {
+                    debug!(
+                        "tried to write packet to the network but there is no NetworkConnection. if you're trying to send a packet from the handler function, use self.write instead"
+                    );
+                }
+            }
             return Ok(());
         };
-        let packet = packet.into_variant();
-        let raw_packet = serialize_packet(&packet)?;
-        network.write_raw_stamped(Stamp::forwarded(serverbound_state::<P>()), raw_packet)
+        let raw_packet = serialize_packet(packet)?;
+        let stamp = if forwarded {
+            Stamp::forwarded(ConnectionProtocol::Game)
+        } else {
+            Stamp::ecs(ConnectionProtocol::Game)
+        };
+        network.write_raw_stamped(stamp, raw_packet)
     }
 
     /// Write a packet that is already encoded (id and body, as an attached

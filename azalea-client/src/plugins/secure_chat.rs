@@ -171,7 +171,6 @@ impl SignatureCache {
         if let Some(s) = signature {
             queue.push_back(s.clone());
         }
-        let set: Vec<MessageSignature> = queue.iter().cloned().collect();
         let mut i = 0;
         while i < SIGNATURE_CACHE_SIZE {
             let Some(next) = queue.pop_back() else {
@@ -187,7 +186,8 @@ impl SignatureCache {
                 }
             };
             if let Some(old) = old
-                && !set.contains(&old)
+                && !last_seen.contains(&old)
+                && signature != Some(&old)
             {
                 queue.push_front(old);
             }
