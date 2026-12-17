@@ -1,18 +1,11 @@
 use std::cmp::{self, Ordering};
 
-use azalea_core::math::{EPSILON, gcd, lcm};
-
-use super::CubePointRange;
+use azalea_core::math::EPSILON;
 
 #[derive(Debug)]
 pub enum IndexMerger {
     Identical {
         coords: Box<[f64]>,
-    },
-    DiscreteCube {
-        result: CubePointRange,
-        first_div: u32,
-        second_div: u32,
     },
     NonOverlapping {
         lower: Box<[f64]>,
@@ -31,7 +24,6 @@ impl IndexMerger {
     pub fn get_list(&self) -> Box<[f64]> {
         match self {
             IndexMerger::Identical { coords } => coords.clone(),
-            IndexMerger::DiscreteCube { result, .. } => result.iter(),
             IndexMerger::NonOverlapping { lower, upper, .. } => (0..self.size())
                 .map(|i| {
                     if i < lower.len() {
@@ -63,27 +55,6 @@ impl IndexMerger {
             IndexMerger::Identical { coords } => {
                 for coord in 0..(coords.len() - 1) {
                     if !consumer(coord as i32, coord as i32, coord as i32) {
-                        return false;
-                    }
-                }
-                true
-            }
-            IndexMerger::DiscreteCube {
-                result,
-                first_div,
-                second_div,
-            } => {
-                for var3 in 0..(result.size() - 1) {
-                    // network-safe: DiscreteCube is never built
-                    // (new_discrete_cube's only caller is commented out in
-                    // create_index_merger)
-                    if !consumer(
-                        (var3 / second_div).try_into().unwrap(),
-                        // network-safe: the same
-                        (var3 / first_div).try_into().unwrap(),
-                        // network-safe: the same
-                        var3.try_into().unwrap(),
-                    ) {
                         return false;
                     }
                 }
@@ -127,31 +98,8 @@ impl IndexMerger {
     pub fn size(&self) -> usize {
         match self {
             IndexMerger::Identical { coords } => coords.len(),
-            // network-safe: DiscreteCube is never built (see
-            // for_merged_indexes)
-            IndexMerger::DiscreteCube { result, .. } => result.size().try_into().unwrap(),
             IndexMerger::NonOverlapping { lower, upper, .. } => lower.len() + upper.len(),
             IndexMerger::Indirect { result_length, .. } => *result_length,
-        }
-    }
-
-    pub fn new_discrete_cube(a: u32, b: u32) -> Self {
-        let result = CubePointRange {
-            // network-safe: never called (see for_merged_indexes); static shape
-            // resolutions if it were
-            parts: (u32::try_from(lcm(a, b)).expect("lcm should be able to fit in a u32"))
-                .try_into()
-                .expect("lcm should not be 0"),
-        };
-        let gcd = gcd(a, b);
-        // network-safe: the same
-        let first_div = a / gcd;
-        // network-safe: the same
-        let second_div = b / gcd;
-        Self::DiscreteCube {
-            result,
-            first_div,
-            second_div,
         }
     }
 

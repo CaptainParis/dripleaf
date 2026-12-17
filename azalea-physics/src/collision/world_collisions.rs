@@ -4,15 +4,14 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-use azalea_block::{BlockState, fluid_state::FluidState};
+use azalea_block::BlockState;
 use azalea_core::{
     cursor3d::{Cursor3d, CursorIteration, CursorIterationType},
     math::EPSILON,
     position::{BlockPos, ChunkBlockPos, ChunkPos, ChunkSectionBlockPos, ChunkSectionPos, Vec3},
 };
-use azalea_inventory::ItemStack;
 use azalea_registry::builtin::BlockKind;
-use azalea_world::{Chunk, World};
+use azalea_world::{Chunk, World, palette::PalettedContainer};
 use bevy_ecs::entity::Entity;
 use parking_lot::RwLock;
 
@@ -91,10 +90,9 @@ pub fn find_supporting_block(
     best.map(|(p, _)| p)
 }
 
-pub fn get_block_and_liquid_collisions(world: &World, aabb: &Aabb) -> Vec<VoxelShape> {
-    let context = EntityCollisionContext::of(None).with_include_liquids(true);
-    let mut state = BlockCollisionsState::new(world, aabb, &context);
-    let mut block_collisions = Vec::new();
+pub fn any_block_collision(world: &World, aabb: &Aabb, context: &EntityCollisionContext) -> bool {
+    let mut state = BlockCollisionsState::new(world, aabb, context);
+    let mut shape = Vec::new();
 
     let initial_chunk_pos = ChunkPos::from(state.cursor.origin());
     let initial_chunk = world.chunks.get(&initial_chunk_pos);
@@ -103,24 +101,28 @@ pub fn get_block_and_liquid_collisions(world: &World, aabb: &Aabb) -> Vec<VoxelS
     while let Some(item) = state.cursor.next() {
         state.compute_next(
             item,
-            &mut block_collisions,
+            &mut shape,
             initial_chunk_pos,
             initial_chunk.as_deref(),
         );
+        if shape.iter().any(|s| !s.is_empty()) {
+            return true;
+        }
+        shape.clear();
     }
 
-    block_collisions
+    false
 }
 
 pub struct BlockCollisionsState<'a> {
     pub world: &'a World,
     pub aabb: &'a Aabb,
-    pub entity_shape: VoxelShape,
+    pub entity_shape: Option<VoxelShape>,
     pub cursor: Cursor3d,
 
     context: &'a EntityCollisionContext,
 
-    cached_sections: Vec<(ChunkSectionPos, azalea_world::Section)>,
+    cached_sections: Vec<(ChunkSectionPos, PalettedContainer<BlockState>)>,
     cached_block_shapes: Vec<(BlockState, &'static VoxelShape)>,
 }
 
@@ -192,8 +194,11 @@ impl<'a> BlockCollisionsState<'a> {
         let block_shape = self.get_block_shape(block_state, item.pos);
 
         let block_shape = block_shape.move_relative(item.pos.to_vec3_floored());
+        let entity_shape = self
+            .entity_shape
+            .get_or_insert_with(|| VoxelShape::from(self.aabb));
         // if the entity shape and block shape don't collide, continue
-        if !Shapes::matches_anywhere(&block_shape, &self.entity_shape, |a, b| a && b) {
+        if !Shapes::matches_anywhere(&block_shape, entity_shape, |a, b| a && b) {
             return;
         }
 
@@ -226,7 +231,7 @@ impl<'a> BlockCollisionsState<'a> {
         Self {
             world,
             aabb,
-            entity_shape: VoxelShape::from(aabb),
+            entity_shape: None,
             cursor,
 
             context,
@@ -269,9 +274,9 @@ impl<'a> BlockCollisionsState<'a> {
         let section_pos = ChunkSectionPos::from(block_pos);
         let section_block_pos = ChunkSectionBlockPos::from(block_pos);
 
-        for (cached_section_pos, cached_section) in &self.cached_sections {
+        for (cached_section_pos, cached_states) in &self.cached_sections {
             if section_pos == *cached_section_pos {
-                return cached_section.get_block_state(section_block_pos);
+                return cached_states.get(section_block_pos);
             }
         }
 
@@ -289,7 +294,8 @@ impl<'a> BlockCollisionsState<'a> {
             return BlockState::AIR;
         };
 
-        self.cached_sections.push((section_pos, section.clone()));
+        self.cached_sections
+            .push((section_pos, section.states.clone()));
 
         section.get_block_state(section_block_pos)
     }
@@ -318,57 +324,11 @@ impl<'a> BlockCollisionsState<'a> {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct EntityCollisionContext {
-    pub descending: bool,
     pub entity_bottom: f64,
-    pub held_item: ItemStack,
-    can_stand_on_fluid_predicate: CanStandOnFluidPredicate,
-    pub entity: Option<Entity>,
     pub can_walk_on_powder_snow: bool,
     pub fall_distance: f64,
-}
-
-impl EntityCollisionContext {
-    pub fn of(entity: Option<Entity>) -> Self {
-        Self {
-            descending: false,
-            entity_bottom: 0.0,
-            held_item: ItemStack::Empty,
-            can_stand_on_fluid_predicate: CanStandOnFluidPredicate::PassToEntity,
-            entity,
-            can_walk_on_powder_snow: false,
-            fall_distance: 0.,
-        }
-    }
-    pub fn with_include_liquids(mut self, include_liquids: bool) -> Self {
-        self.can_stand_on_fluid_predicate = if include_liquids {
-            CanStandOnFluidPredicate::AlwaysTrue
-        } else {
-            CanStandOnFluidPredicate::PassToEntity
-        };
-        self
-    }
-
-    pub fn can_stand_on_fluid(&self, above: &FluidState, target: &FluidState) -> bool {
-        self.can_stand_on_fluid_predicate.matches(target) && !above.is_same_kind(target)
-    }
-}
-
-#[derive(Clone)]
-enum CanStandOnFluidPredicate {
-    PassToEntity,
-    AlwaysTrue,
-}
-impl CanStandOnFluidPredicate {
-    pub fn matches(&self, _state: &FluidState) -> bool {
-        match self {
-            Self::AlwaysTrue => true,
-            // minecraft sometimes returns true for striders here, false for
-            // every other entity though
-            Self::PassToEntity => false,
-        }
-    }
 }
 
 /// This basically gets all the chunks that an entity colliding with
@@ -478,7 +438,7 @@ mod tests {
             min: Vec3::new(-1e300, -1e300, -1e300),
             max: Vec3::new(1e300, 1e300, 1e300),
         };
-        let _ = BlockCollisionsState::new(&world, &aabb, &EntityCollisionContext::of(None));
+        let _ = BlockCollisionsState::new(&world, &aabb, &EntityCollisionContext::default());
     }
 
     // the order the chunks are given in is the same for any box size and

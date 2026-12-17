@@ -46,7 +46,7 @@ pub fn tick_controls(state: &mut ClientMovementState) {
 pub fn can_player_fit(
     world: &World,
     colliders: &dyn EntityColliders,
-    physics: &Physics,
+    _physics: &Physics,
     position: Vec3,
     pose: Pose,
     context: &EntityCollisionContext,
@@ -54,11 +54,9 @@ pub fn can_player_fit(
     no_collision(
         world,
         colliders,
-        physics,
         &calculate_dimensions(EntityKind::Player, pose)
             .make_bounding_box(position)
             .deflate_all(1.0e-7),
-        false,
         context,
     )
 }
@@ -340,7 +338,8 @@ pub fn update_pose(env: &PoseEnv) -> Option<Pose> {
         )
     };
 
-    if !fits(Pose::Swimming) {
+    let swimming_fits = fits(Pose::Swimming);
+    if !swimming_fits {
         return None;
     }
 
@@ -361,13 +360,24 @@ pub fn update_pose(env: &PoseEnv) -> Option<Pose> {
     let is_passenger = false;
 
     // canPlayerFitWithinBlocksAndEntitiesWhen
-    Some(
-        if env.game_mode == GameMode::Spectator || is_passenger || fits(desired_pose) {
-            desired_pose
-        } else if fits(Pose::Crouching) {
-            Pose::Crouching
-        } else {
-            Pose::Swimming
-        },
-    )
+    if env.game_mode == GameMode::Spectator || is_passenger {
+        return Some(desired_pose);
+    }
+    let mut crouching_fits = None;
+    let desired_fits = match desired_pose {
+        Pose::Swimming => swimming_fits,
+        Pose::Crouching => {
+            let f = fits(Pose::Crouching);
+            crouching_fits = Some(f);
+            f
+        }
+        pose => fits(pose),
+    };
+    if desired_fits {
+        Some(desired_pose)
+    } else if crouching_fits.unwrap_or_else(|| fits(Pose::Crouching)) {
+        Some(Pose::Crouching)
+    } else {
+        Some(Pose::Swimming)
+    }
 }

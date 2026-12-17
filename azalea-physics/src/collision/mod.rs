@@ -6,7 +6,7 @@ mod shape;
 mod shape_offset;
 pub mod world_collisions;
 
-use std::{ops::Add, sync::LazyLock};
+use std::sync::LazyLock;
 
 use azalea_block::{BlockState, fluid_state::FluidState};
 use azalea_core::{
@@ -16,7 +16,7 @@ use azalea_core::{
     position::{BlockPos, Vec3},
 };
 use azalea_entity::{
-    Attributes, Jumping, LookDirection, OnClimbable, Physics, PlayerAbilities, Pose, Position,
+    Attributes, Jumping, LookDirection, OnClimbable, Physics, PlayerAbilities, Pose,
     dimensions::EntityDimensions, metadata::Sprinting,
 };
 use azalea_registry::builtin::BlockKind;
@@ -63,51 +63,43 @@ fn collide(ctx: &MoveCtx, movement: Vec3) -> Vec3 {
     let x_collision = movement.x != collided_delta.x;
     let y_collision = movement.y != collided_delta.y;
     let z_collision = movement.z != collided_delta.z;
+    let bl4 = y_collision && movement.y < 0.;
 
-    let on_ground = ctx.physics.on_ground() || y_collision && movement.y < 0.;
-
-    let max_up_step = 0.6;
-    if max_up_step > 0. && on_ground && (x_collision || z_collision) {
-        let mut step_to_delta = collide_bounding_box(
-            movement.with_y(max_up_step),
-            &entity_bounding_box,
-            world,
-            &entity_collisions,
-            &context,
-        );
-        let directly_up_delta = collide_bounding_box(
-            Vec3::ZERO.with_y(max_up_step),
-            &entity_bounding_box.expand_towards(Vec3::new(movement.x, 0., movement.z)),
-            world,
-            &entity_collisions,
-            &context,
-        );
-        if directly_up_delta.y < max_up_step {
-            let target_movement = collide_bounding_box(
-                movement.with_y(0.),
-                &entity_bounding_box.move_relative(directly_up_delta),
-                world,
-                &entity_collisions,
-                &context,
-            )
-            .add(directly_up_delta);
-            if target_movement.horizontal_distance_squared()
-                > step_to_delta.horizontal_distance_squared()
-            {
-                step_to_delta = target_movement;
+    let max_up_step = get_max_up_step(ctx.attributes);
+    if max_up_step > 0. && (bl4 || ctx.physics.on_ground()) && (x_collision || z_collision) {
+        let aabb2 = if bl4 {
+            entity_bounding_box.move_relative(Vec3::new(0., collided_delta.y, 0.))
+        } else {
+            entity_bounding_box
+        };
+        let mut aabb3 = aabb2.expand_towards(Vec3::new(movement.x, max_up_step as f64, movement.z));
+        if !bl4 {
+            aabb3 = aabb3.expand_towards(Vec3::new(0., -1.0E-5_f32 as f64, 0.));
+        }
+        let list2 = collect_colliders(ctx.world, &entity_collisions, &aabb3, &context);
+        let f = collided_delta.y as f32;
+        let mut candidates: Vec<f32> = Vec::new();
+        for shape in &list2 {
+            for &d in shape.get_coords(Axis::Y) {
+                let h = (d - aabb2.min.y) as f32;
+                if h < 0. || h == f {
+                    continue;
+                }
+                if h > max_up_step {
+                    break;
+                }
+                if !candidates.iter().any(|c| c.to_bits() == h.to_bits()) {
+                    candidates.push(h);
+                }
             }
         }
-
-        if step_to_delta.horizontal_distance_squared()
-            > collided_delta.horizontal_distance_squared()
-        {
-            return step_to_delta.add(collide_bounding_box(
-                Vec3::ZERO.with_y(-step_to_delta.y + movement.y),
-                &entity_bounding_box.move_relative(step_to_delta),
-                world,
-                &entity_collisions,
-                &context,
-            ));
+        candidates.sort_by(f32::total_cmp);
+        for g in candidates {
+            let r = collide_with_shapes(Vec3::new(movement.x, g as f64, movement.z), aabb2, &list2);
+            if r.horizontal_distance_squared() > collided_delta.horizontal_distance_squared() {
+                let d = entity_bounding_box.min.y - aabb2.min.y;
+                return Vec3::new(r.x, r.y - d, r.z);
+            }
         }
     }
 
@@ -151,11 +143,11 @@ pub(crate) fn entity_collision_context(
     leather_boots: bool,
     fall_distance: f64,
 ) -> EntityCollisionContext {
-    let mut context = EntityCollisionContext::of(None);
-    context.entity_bottom = entity_bottom;
-    context.can_walk_on_powder_snow = leather_boots && !sneaking;
-    context.fall_distance = fall_distance;
-    context
+    EntityCollisionContext {
+        entity_bottom,
+        can_walk_on_powder_snow: leather_boots && !sneaking,
+        fall_distance,
+    }
 }
 
 /// A block's speed factor (vanilla `Block.getSpeedFactor`).
@@ -330,15 +322,7 @@ pub fn move_colliding(ctx: &mut MoveCtx, mut movement: Vec3) {
 
     // TODO: minecraft checks for a "minor" horizontal collision here
 
-    let block_pos_below = azalea_entity::on_pos_legacy(&world.chunks, Position::new(**position));
-    let block_state_below = world.get_block_state(block_pos_below).unwrap_or_default();
-
-    check_fall_damage(
-        physics,
-        collide_result.y,
-        block_state_below,
-        block_pos_below,
-    );
+    check_fall_damage(physics, collide_result.y);
 
     // if self.isRemoved() { return; }
 
@@ -397,12 +381,7 @@ pub fn move_colliding(ctx: &mut MoveCtx, mut movement: Vec3) {
     // getFireImmuneTicks()); }
 }
 
-fn check_fall_damage(
-    physics: &mut Physics,
-    delta_y: f64,
-    _block_state_below: BlockState,
-    _block_pos_below: BlockPos,
-) {
+fn check_fall_damage(physics: &mut Physics, delta_y: f64) {
     if !physics.is_in_water() && delta_y < 0. {
         physics.fall_distance -= delta_y as f32 as f64;
     }
@@ -514,14 +493,25 @@ fn can_fall_at_least(
             z: aabb.max.z - EPSILON + delta_z,
         },
     };
-    no_collision(
-        ctx.world,
-        ctx.colliders,
-        ctx.physics,
-        &aabb,
-        false,
-        &ctx.context,
-    )
+    no_collision(ctx.world, ctx.colliders, &aabb, &ctx.context)
+}
+
+fn collect_colliders(
+    world: &World,
+    entity_collisions: &[VoxelShape],
+    aabb: &Aabb,
+    context: &EntityCollisionContext,
+) -> Vec<VoxelShape> {
+    let mut collision_boxes: Vec<VoxelShape> = Vec::with_capacity(entity_collisions.len() + 1);
+
+    if !entity_collisions.is_empty() {
+        collision_boxes.extend_from_slice(entity_collisions);
+    }
+
+    // TODO: world border
+
+    collision_boxes.extend(get_block_collisions(world, aabb, context));
+    collision_boxes
 }
 
 fn collide_bounding_box(
@@ -531,20 +521,12 @@ fn collide_bounding_box(
     entity_collisions: &[VoxelShape],
     context: &EntityCollisionContext,
 ) -> Vec3 {
-    let mut collision_boxes: Vec<VoxelShape> = Vec::with_capacity(entity_collisions.len() + 1);
-
-    if !entity_collisions.is_empty() {
-        collision_boxes.extend_from_slice(entity_collisions);
-    }
-
-    // TODO: world border
-
-    let block_collisions = get_block_collisions(
+    let collision_boxes = collect_colliders(
         world,
+        entity_collisions,
         &entity_bounding_box.expand_towards(movement),
         context,
     );
-    collision_boxes.extend(block_collisions);
     collide_with_shapes(movement, *entity_bounding_box, &collision_boxes)
 }
 
@@ -658,4 +640,126 @@ pub fn legacy_calculate_solid(block: BlockState) -> bool {
     }
     let bounds = shape.bounds();
     bounds.size() >= 0.7291666666666666 || bounds.get_size(Axis::Y) >= 1.0
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use azalea_core::position::ChunkPos;
+    use azalea_entity::dimensions::calculate_dimensions;
+    use azalea_registry::builtin::EntityKind;
+    use azalea_world::Chunk;
+    use parking_lot::RwLock;
+
+    use super::{entity_collisions::NoEntityColliders, *};
+
+    fn world_with(blocks: &[(i32, i32, i32, BlockState)]) -> (World, Vec<Arc<RwLock<Chunk>>>) {
+        let mut world = World::default();
+        let keep = vec![world.chunks.upsert(ChunkPos::new(0, 0), Chunk::default())];
+        for &(x, y, z, b) in blocks {
+            world.chunks.set_block_state(BlockPos::new(x, y, z), b);
+        }
+        (world, keep)
+    }
+
+    fn ground(y: i32) -> Vec<(i32, i32, i32, BlockState)> {
+        let stone: BlockState = BlockKind::Stone.into();
+        (-1..=2).map(|x| (x, y, 0, stone)).collect()
+    }
+
+    fn run(world: &World, pos: Vec3, on_ground: bool, movement: Vec3) -> Vec3 {
+        let dimensions = calculate_dimensions(EntityKind::Player, Pose::Standing);
+        let mut physics = Physics::new(&dimensions, pos);
+        physics.set_on_ground(on_ground);
+        let mut attributes = Attributes::new(EntityKind::Player);
+        attributes.step_height.base = 1.0;
+        let mut position = pos;
+        let colliders = NoEntityColliders;
+        let ctx = MoveCtx {
+            mover_type: MoverType::Own,
+            world,
+            position: &mut position,
+            physics: &mut physics,
+            colliders: &colliders,
+            physics_state: None,
+            attributes: &attributes,
+            abilities: None,
+            dimensions: &dimensions,
+            fall_flying: false,
+            direction: LookDirection::default(),
+            sprinting: Sprinting(false),
+            on_climbable: OnClimbable(false),
+            pose: None,
+            jumping: Jumping(false),
+            leather_boots: false,
+        };
+        collide(&ctx, movement)
+    }
+
+    #[test]
+    fn steps_up_full_block_on_ground() {
+        let stone: BlockState = BlockKind::Stone.into();
+        let mut blocks = ground(63);
+        blocks.push((1, 64, 0, stone));
+        let (world, _keep) = world_with(&blocks);
+        let delta = run(
+            &world,
+            Vec3::new(0.5, 64., 0.5),
+            true,
+            Vec3::new(0.3, -0.25, 0.),
+        );
+        assert_eq!(delta, Vec3::new(0.3, 1.0, 0.));
+    }
+
+    #[test]
+    fn steps_up_slab_on_ground() {
+        let slab: BlockState = azalea_block::blocks::StoneSlab {
+            kind: azalea_block::properties::SlabKind::Bottom,
+            waterlogged: false,
+        }
+        .into();
+        let mut blocks = ground(63);
+        blocks.push((1, 64, 0, slab));
+        let (world, _keep) = world_with(&blocks);
+        let delta = run(
+            &world,
+            Vec3::new(0.5, 64., 0.5),
+            true,
+            Vec3::new(0.3, -0.25, 0.),
+        );
+        assert_eq!(delta, Vec3::new(0.3, 0.5, 0.));
+    }
+
+    #[test]
+    fn jump_beside_head_height_block_gives_no_step() {
+        let stone: BlockState = BlockKind::Stone.into();
+        let mut blocks = ground(63);
+        blocks.push((1, 65, 0, stone));
+        let (world, _keep) = world_with(&blocks);
+        let delta = run(
+            &world,
+            Vec3::new(0.5, 64., 0.5),
+            true,
+            Vec3::new(0.3, 0.42, 0.),
+        );
+        assert_eq!(delta.y, 0.42);
+        assert_eq!(delta.z, 0.);
+        assert!((delta.x - 0.2).abs() < 1e-6, "x delta {delta:?}");
+    }
+
+    #[test]
+    fn falling_onto_ledge_edge_steps_up() {
+        let stone: BlockState = BlockKind::Stone.into();
+        let mut blocks = ground(62);
+        blocks.push((1, 63, 0, stone));
+        let (world, _keep) = world_with(&blocks);
+        let delta = run(
+            &world,
+            Vec3::new(0.5, 63.5, 0.5),
+            false,
+            Vec3::new(0.3, -0.75, 0.),
+        );
+        assert_eq!(delta, Vec3::new(0.3, 0.5, 0.));
+    }
 }

@@ -10,8 +10,6 @@ pub mod player;
 pub mod predict;
 pub mod travel;
 
-use std::collections::HashSet;
-
 use azalea_block::{BlockState, properties};
 use azalea_core::{
     math,
@@ -30,7 +28,7 @@ use azalea_world::{World, WorldName, Worlds};
 use bevy_app::{App, Plugin, Update};
 use bevy_ecs::prelude::*;
 use clip::box_traverse_blocks;
-use collision::{BLOCK_SHAPE, VoxelShape, move_colliding};
+use collision::move_colliding;
 
 use crate::{
     client_movement::ClientMovementState,
@@ -51,7 +49,6 @@ impl Plugin for PhysicsPlugin {
             (
                 fluids::update_in_water_state_and_do_fluid_pushing,
                 update_old_position,
-                fluids::update_swimming,
                 ai_step,
                 travel::travel,
                 apply_effects_from_blocks,
@@ -281,18 +278,12 @@ pub(crate) fn apply_effects_from_blocks_one(
     //     var4.getBlock().stepOn(this.level(), var3, var4, this);
     //  }
 
-    // minecraft adds more entries to the list when the code is running on
-    // the server
-    let movement_this_tick = [EntityMovement {
-        from: physics.old_position,
-        to: position,
-    }];
-
     check_inside_blocks(
         physics,
         dimensions,
         world,
-        &movement_this_tick,
+        physics.old_position,
+        position,
         flying,
         effects,
     );
@@ -302,96 +293,32 @@ fn check_inside_blocks(
     physics: &mut Physics,
     dimensions: &EntityDimensions,
     world: &World,
-    movements: &[EntityMovement],
-    flying: bool,
-    effects: Option<&ActiveEffects>,
-) -> Vec<BlockState> {
-    let mut blocks_inside = Vec::new();
-    // vanilla's `visitedBlocks`: each position once across the movements
-    // (every bubble column cell in the box pushes)
-    let mut visited_blocks = HashSet::<BlockPos>::new();
-
-    for movement in movements {
-        let bounding_box_at_target = dimensions
-            .make_bounding_box(movement.to)
-            .deflate_all(1.0E-5);
-
-        for traversed_block in
-            box_traverse_blocks(movement.from, movement.to, &bounding_box_at_target)
-        {
-            // if (!this.isAlive()) {
-            //     return;
-            // }
-
-            let traversed_block_state = world.get_block_state(traversed_block).unwrap_or_default();
-            if traversed_block_state.is_air() {
-                continue;
-            }
-            if !visited_blocks.insert(traversed_block) {
-                continue;
-            }
-
-            /*
-            VoxelShape var12 = traversedBlockState.getEntityInsideCollisionShape(this.level(), traversedBlock);
-            if (var12 != Shapes.block() && !this.collidedWithShapeMovingFrom(from, to, traversedBlock, var12)) {
-               continue;
-            }
-
-            traversedBlockState.entityInside(this.level(), traversedBlock, this);
-            this.onInsideBlock(traversedBlockState);
-            */
-
-            // this is different for end portal frames and tripwire hooks, i
-            // don't think it actually matters for a client though
-            let entity_inside_collision_shape = &*BLOCK_SHAPE;
-
-            if entity_inside_collision_shape != &*BLOCK_SHAPE
-                && !collided_with_shape_moving_from(
-                    movement.from,
-                    movement.to,
-                    traversed_block,
-                    entity_inside_collision_shape,
-                    dimensions,
-                )
-            {
-                continue;
-            }
-
-            handle_entity_inside_block(
-                &InsideBlock {
-                    world,
-                    flying,
-                    effects,
-                },
-                traversed_block_state,
-                traversed_block,
-                physics,
-                movement.to,
-                dimensions,
-            );
-
-            blocks_inside.push(traversed_block_state);
-        }
-    }
-
-    blocks_inside
-}
-
-fn collided_with_shape_moving_from(
     from: Vec3,
     to: Vec3,
-    traversed_block: BlockPos,
-    entity_inside_collision_shape: &VoxelShape,
-    dimensions: &EntityDimensions,
-) -> bool {
-    let bounding_box_from = dimensions.make_bounding_box(from);
-    let delta = to - from;
-    bounding_box_from.collided_along_vector(
-        delta,
-        &entity_inside_collision_shape
-            .move_relative(traversed_block.to_vec3_floored())
-            .to_aabbs(),
-    )
+    flying: bool,
+    effects: Option<&ActiveEffects>,
+) {
+    let bounding_box_at_target = dimensions.make_bounding_box(to).deflate_all(1.0E-5);
+
+    for traversed_block in box_traverse_blocks(from, to, &bounding_box_at_target) {
+        let traversed_block_state = world.get_block_state(traversed_block).unwrap_or_default();
+        if traversed_block_state.is_air() {
+            continue;
+        }
+
+        handle_entity_inside_block(
+            &InsideBlock {
+                world,
+                flying,
+                effects,
+            },
+            traversed_block_state,
+            traversed_block,
+            physics,
+            to,
+            dimensions,
+        );
+    }
 }
 
 struct InsideBlock<'a> {
@@ -508,11 +435,6 @@ fn slide_on_honey(
     }
     physics.velocity.y = (-0.05 - 0.08) * 0.9800000190734863;
     physics.reset_fall_distance();
-}
-
-pub struct EntityMovement {
-    pub from: Vec3,
-    pub to: Vec3,
 }
 
 pub fn jump_from_ground(

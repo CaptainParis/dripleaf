@@ -1,4 +1,4 @@
-use std::{cmp, num::NonZeroU32, sync::LazyLock};
+use std::{cmp, sync::LazyLock};
 
 use azalea_core::{
     direction::{Axis, AxisCycle, Direction},
@@ -178,19 +178,12 @@ impl Shapes {
         );
         let var8 = BitSetDiscreteVoxelShape::join(a.shape(), b.shape(), &var5, &var6, &var7, op);
 
-        if matches!(var5, IndexMerger::DiscreteCube { .. })
-            && matches!(var6, IndexMerger::DiscreteCube { .. })
-            && matches!(var7, IndexMerger::DiscreteCube { .. })
-        {
-            VoxelShape::Cube(CubeVoxelShape::new(DiscreteVoxelShape::BitSet(var8)))
-        } else {
-            VoxelShape::Array(ArrayVoxelShape::new(
-                DiscreteVoxelShape::BitSet(var8),
-                var5.get_list().into(),
-                var6.get_list().into(),
-                var7.get_list().into(),
-            ))
-        }
+        VoxelShape::Array(ArrayVoxelShape::new(
+            DiscreteVoxelShape::BitSet(var8),
+            var5.get_list().into(),
+            var6.get_list().into(),
+            var7.get_list().into(),
+        ))
     }
 
     /// Check if the op is true anywhere when joining the two shapes
@@ -244,22 +237,15 @@ impl Shapes {
             op_false_true,
         );
 
-        Self::matches_anywhere_with_mergers(
-            x_merger,
-            y_merger,
-            z_merger,
-            a.shape().to_owned(),
-            b.shape().to_owned(),
-            op,
-        )
+        Self::matches_anywhere_with_mergers(x_merger, y_merger, z_merger, a.shape(), b.shape(), op)
     }
 
     pub fn matches_anywhere_with_mergers(
         merged_x: IndexMerger,
         merged_y: IndexMerger,
         merged_z: IndexMerger,
-        shape1: DiscreteVoxelShape,
-        shape2: DiscreteVoxelShape,
+        shape1: &DiscreteVoxelShape,
+        shape2: &DiscreteVoxelShape,
         op: impl Fn(bool, bool) -> bool,
     ) -> bool {
         !merged_x.for_merged_indexes(|x, x2, _x3| {
@@ -283,15 +269,6 @@ impl Shapes {
     ) -> IndexMerger {
         let var5 = coords1.len() - 1;
         let var6 = coords2.len() - 1;
-        // if (&var1 as &dyn Any).is::<CubePointRange>() && (&var2 as &dyn
-        // Any).is::<CubePointRange>() {
-        // return new DiscreteCubeMerger(var0, var5, var6, var3, var4);
-        // let var7: i64 = lcm(var5 as u32, var6 as u32).try_into().unwrap();
-        // //    if ((long)var0 * var7 <= 256L) {
-        // if var0 as i64 * var7 <= 256 {
-        //     return IndexMerger::new_discrete_cube(var5 as u32, var6 as u32);
-        // }
-        // }
 
         // network-safe: coords always have at least one entry (CubeVoxelShape:
         // 0..=size; ArrayVoxelShape: min and max)
@@ -596,9 +573,6 @@ impl From<Aabb> for VoxelShape {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ArrayVoxelShape {
     shape: DiscreteVoxelShape,
-    // TODO: check where faces is used in minecraft
-    #[allow(dead_code)]
-    faces: Option<Box<[VoxelShape]>>,
 
     xs: CompactArray<f64>,
     ys: CompactArray<f64>,
@@ -608,9 +582,6 @@ pub struct ArrayVoxelShape {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CubeVoxelShape {
     shape: DiscreteVoxelShape,
-    // TODO: check where faces is used in minecraft
-    #[allow(dead_code)]
-    faces: Option<Vec<VoxelShape>>,
 
     x_coords: CompactArray<f64>,
     y_coords: CompactArray<f64>,
@@ -634,13 +605,7 @@ impl ArrayVoxelShape {
         debug_assert_eq!(y_size, ys.len() as u32);
         debug_assert_eq!(z_size, zs.len() as u32);
 
-        Self {
-            faces: None,
-            shape,
-            xs,
-            ys,
-            zs,
-        }
+        Self { shape, xs, ys, zs }
     }
 
     fn shape(&self) -> &DiscreteVoxelShape {
@@ -661,7 +626,6 @@ impl CubeVoxelShape {
 
         Self {
             shape,
-            faces: None,
             x_coords,
             y_coords,
             z_coords,
@@ -690,26 +654,6 @@ impl CubeVoxelShape {
     fn find_index(&self, axis: Axis, coord: f64) -> i32 {
         let n = self.shape().size(axis);
         f64::floor(f64::clamp(coord * (n as f64), -1f64, n as f64)) as i32
-    }
-}
-
-#[derive(Debug)]
-pub struct CubePointRange {
-    /// Needs at least 1 part
-    pub parts: NonZeroU32,
-}
-impl CubePointRange {
-    pub fn get_double(&self, index: u32) -> f64 {
-        // network-safe: float division (parts is nonzero)
-        index as f64 / self.parts.get() as f64
-    }
-
-    pub fn size(&self) -> u32 {
-        self.parts.get() + 1
-    }
-
-    pub fn iter(&self) -> Box<[f64]> {
-        (0..=self.parts.get()).map(|i| self.get_double(i)).collect()
     }
 }
 

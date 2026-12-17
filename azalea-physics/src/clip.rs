@@ -99,13 +99,7 @@ pub fn clip(chunk_storage: &ChunkStorage, context: ClipContext) -> BlockHitResul
             let fluid_state = FluidState::from(block_state);
 
             let block_shape = ctx.block_shape(block_state, block_pos);
-            let interaction_clip = clip_with_interaction_override(
-                ctx.from,
-                ctx.to,
-                block_pos,
-                &block_shape,
-                block_state,
-            );
+            let interaction_clip = block_shape.clip(ctx.from, ctx.to, block_pos);
             let fluid_shape = ctx.fluid_shape(fluid_state, chunk_storage, block_pos);
             let fluid_clip = fluid_shape.clip(ctx.from, ctx.to, block_pos);
 
@@ -129,34 +123,6 @@ pub fn clip(chunk_storage: &ChunkStorage, context: ClipContext) -> BlockHitResul
             BlockHitResult::miss(context.to, Direction::nearest(vec))
         },
     )
-}
-
-fn clip_with_interaction_override(
-    from: Vec3,
-    to: Vec3,
-    block_pos: BlockPos,
-    block_shape: &VoxelShape,
-    _block_state: BlockState,
-) -> Option<BlockHitResult> {
-    let block_hit_result = block_shape.clip(from, to, block_pos);
-
-    if let Some(block_hit_result) = block_hit_result {
-        // TODO: minecraft calls .getInteractionShape here
-        // getInteractionShape is empty for almost every shape except cauldons,
-        // compostors, hoppers, and scaffolding.
-        let interaction_shape = &*EMPTY_SHAPE;
-        let interaction_hit_result = interaction_shape.clip(from, to, block_pos);
-        if let Some(interaction_hit_result) = interaction_hit_result
-            && interaction_hit_result.location.distance_squared_to(from)
-                < block_hit_result.location.distance_squared_to(from)
-        {
-            return Some(block_hit_result.with_direction(interaction_hit_result.direction));
-        }
-
-        Some(block_hit_result)
-    } else {
-        None
-    }
 }
 
 pub fn traverse_blocks<C, T>(

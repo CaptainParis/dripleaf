@@ -256,6 +256,54 @@ impl BitSetDiscreteVoxelShape {
         mut consumer: impl IntLineConsumer,
         var2: bool,
     ) {
+        let min = Vec3i {
+            x: var0.first_full(Axis::X),
+            y: var0.first_full(Axis::Y),
+            z: var0.first_full(Axis::Z),
+        };
+        let max = Vec3i {
+            x: var0.last_full(Axis::X),
+            y: var0.last_full(Axis::Y),
+            z: var0.last_full(Axis::Z),
+        };
+        let rectangular = min.x >= 0
+            && min.y >= 0
+            && min.z >= 0
+            && min.x < max.x
+            && min.y < max.y
+            && min.z < max.z
+            && (min.x..max.x).all(|x| {
+                (min.y..max.y)
+                    .all(|y| (min.z..max.z).all(|z| var0.is_full_wide(Vec3i::new(x, y, z))))
+            });
+        if rectangular {
+            if var2 {
+                consumer(
+                    min.x as u32,
+                    min.y as u32,
+                    min.z as u32,
+                    max.x as u32,
+                    max.y as u32,
+                    max.z as u32,
+                );
+            } else {
+                for y in min.y..max.y {
+                    for x in min.x..max.x {
+                        for z in min.z..max.z {
+                            consumer(
+                                x as u32,
+                                y as u32,
+                                z as u32,
+                                (x + 1) as u32,
+                                (y + 1) as u32,
+                                (z + 1) as u32,
+                            );
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let mut var3 = BitSetDiscreteVoxelShape::from(var0);
         for y in 0..var3.y_size {
             for x in 0..var3.x_size {

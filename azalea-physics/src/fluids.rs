@@ -1,13 +1,9 @@
-use azalea_block::{
-    BlockState,
-    fluid_state::{FluidKind, FluidState},
-};
+use azalea_block::fluid_state::{FluidKind, FluidState};
 use azalea_core::{
     direction::Direction,
     position::{BlockPos, Vec3},
 };
 use azalea_entity::{HasClientLoaded, LocalEntity, Physics, Position};
-use azalea_registry::builtin::BlockKind;
 use azalea_world::{World, WorldName, Worlds};
 use bevy_ecs::prelude::*;
 
@@ -52,30 +48,15 @@ pub(crate) fn update_in_water_state_and_do_fluid_pushing_one(
     physics.water_fluid_height = 0.;
     physics.lava_fluid_height = 0.;
 
-    update_in_water_state_and_do_water_current_pushing(physics, world);
-
     let lava_push_factor = if is_ultrawarm {
         0.007
     } else {
         0.0023333333333333335
     };
 
-    update_fluid_height_and_do_fluid_pushing(physics, world, FluidKind::Lava, lava_push_factor);
-}
-fn update_in_water_state_and_do_water_current_pushing(physics: &mut Physics, world: &World) {
-    // TODO: implement vehicles and boats
-    // if vehicle == AbstractBoat {
-    //     if !boat.is_underwater() {
-    //         *was_touching_water = false;
-    //     }
-    // }
+    let water_touching = update_fluid_height_and_do_fluid_pushing(physics, world, lava_push_factor);
 
-    // updateFluidHeightAndDoFluidPushing
-    if update_fluid_height_and_do_fluid_pushing(physics, world, FluidKind::Water, 0.014) {
-        // if !was_touching_water && !first_tick {
-        //     do_water_splash_effect();
-        // }
-
+    if water_touching {
         physics.reset_fall_distance();
         physics.was_touching_water = true;
         physics.clear_fire();
@@ -87,13 +68,8 @@ fn update_in_water_state_and_do_water_current_pushing(physics: &mut Physics, wor
 fn update_fluid_height_and_do_fluid_pushing(
     physics: &mut Physics,
     world: &World,
-    checking_fluid: FluidKind,
-    fluid_push_factor: f64,
+    lava_push_factor: f64,
 ) -> bool {
-    // if touching_unloaded_chunk() {
-    //     return false;
-    // }
-
     let checking_liquids_aabb = physics.bounding_box.deflate_all(0.001);
 
     let min_x = checking_liquids_aabb.min.x.floor() as i32;
@@ -104,11 +80,15 @@ fn update_fluid_height_and_do_fluid_pushing(
     let max_y = checking_liquids_aabb.max.y.ceil() as i32;
     let max_z = checking_liquids_aabb.max.z.ceil() as i32;
 
-    let mut min_height_touching = 0.;
-    let is_entity_pushable_by_fluid = true;
-    let mut touching_fluid = false;
-    let mut additional_player_delta = Vec3::ZERO;
-    let mut num_fluids_being_touched = 0;
+    #[derive(Default)]
+    struct Acc {
+        delta: Vec3,
+        count: i32,
+        min_height_touching: f64,
+        touching: bool,
+    }
+    let mut water = Acc::default();
+    let mut lava = Acc::default();
 
     for cur_x in min_x..max_x {
         for cur_y in min_y..max_y {
@@ -117,33 +97,47 @@ fn update_fluid_height_and_do_fluid_pushing(
                 let Some(fluid_at_cur_pos) = world.get_fluid_state(cur_pos) else {
                     continue;
                 };
-                if fluid_at_cur_pos.kind != checking_fluid {
-                    continue;
-                }
+                let acc = match fluid_at_cur_pos.kind {
+                    FluidKind::Water => &mut water,
+                    FluidKind::Lava => &mut lava,
+                    _ => continue,
+                };
                 let fluid_max_y = (cur_y as f32 + fluid_at_cur_pos.height()) as f64;
                 if fluid_max_y < checking_liquids_aabb.min.y {
                     continue;
                 }
-                touching_fluid = true;
-                min_height_touching = f64::max(
+                acc.touching = true;
+                acc.min_height_touching = f64::max(
                     fluid_max_y - checking_liquids_aabb.min.y,
-                    min_height_touching,
+                    acc.min_height_touching,
                 );
-                if !is_entity_pushable_by_fluid {
-                    continue;
-                }
                 let mut additional_player_delta_for_fluid =
                     get_fluid_flow(&fluid_at_cur_pos, world, cur_pos);
-                if min_height_touching < 0.4 {
-                    additional_player_delta_for_fluid *= min_height_touching;
+                if acc.min_height_touching < 0.4 {
+                    additional_player_delta_for_fluid *= acc.min_height_touching;
                 };
 
-                additional_player_delta += additional_player_delta_for_fluid;
-                num_fluids_being_touched += 1;
+                acc.delta += additional_player_delta_for_fluid;
+                acc.count += 1;
             }
         }
     }
 
+    let water_touching = water.touching;
+    apply_fluid_push(physics, water.delta, water.count, 0.014);
+    physics.water_fluid_height = water.min_height_touching;
+    apply_fluid_push(physics, lava.delta, lava.count, lava_push_factor);
+    physics.lava_fluid_height = lava.min_height_touching;
+
+    water_touching
+}
+
+fn apply_fluid_push(
+    physics: &mut Physics,
+    mut additional_player_delta: Vec3,
+    num_fluids_being_touched: i32,
+    fluid_push_factor: f64,
+) {
     if additional_player_delta.length() > 0. {
         // network-safe: float division (f64 and f32 don't panic)
         additional_player_delta /= num_fluids_being_touched as f64;
@@ -166,19 +160,6 @@ fn update_fluid_height_and_do_fluid_pushing(
 
         physics.velocity += additional_player_delta;
     }
-
-    match checking_fluid {
-        FluidKind::Water => physics.water_fluid_height = min_height_touching,
-        FluidKind::Lava => physics.lava_fluid_height = min_height_touching,
-        // network-safe: the two callers pass Water and Lava
-        FluidKind::Empty => panic!("FluidKind::Empty should not be passed to update_fluid_height"),
-    };
-
-    touching_fluid
-}
-
-pub fn update_swimming() {
-    // TODO: swimming
 }
 
 // FlowingFluid.getFlow
@@ -227,60 +208,7 @@ pub fn get_fluid_flow(fluid: &FluidState, world: &World, pos: BlockPos) -> Vec3 
         }
     }
 
-    let mut flow = Vec3::new(x_flow, 0., z_flow);
-    if fluid.falling {
-        for direction in Direction::HORIZONTAL {
-            let adjacent_block_pos = pos.offset_with_direction(direction);
-            if is_solid_face(fluid, world, adjacent_block_pos, direction)
-                || is_solid_face(fluid, world, adjacent_block_pos.up(1), direction)
-            {
-                flow = flow.normalize() + Vec3::new(0., -6., 0.);
-                break;
-            }
-        }
-    }
+    let flow = Vec3::new(x_flow, 0., z_flow);
 
     flow.normalize()
-}
-
-// i don't really get what this is for
-fn is_solid_face(
-    fluid: &FluidState,
-    world: &World,
-    adjacent_pos: BlockPos,
-    direction: Direction,
-) -> bool {
-    let block_state = world.get_block_state(adjacent_pos).unwrap_or_default();
-    let fluid_state = world.get_fluid_state(adjacent_pos).unwrap_or_default();
-    if fluid_state.is_same_kind(fluid) {
-        return false;
-    }
-    if direction == Direction::Up {
-        return true;
-    }
-    let registry_block = BlockKind::from(block_state);
-    if matches!(
-        registry_block,
-        // frosted ice is from frost walker
-        BlockKind::Ice | BlockKind::FrostedIce
-    ) {
-        return false;
-    }
-    is_face_sturdy(block_state, world, adjacent_pos, direction)
-}
-
-fn is_face_sturdy(
-    _block_state: BlockState,
-    _world: &World,
-    _pos: BlockPos,
-    _direction: Direction,
-) -> bool {
-    // TODO: this does a whole bunch of physics shape checks for waterlogged
-    // blocks that i honestly cannot be bothered to implement right now
-
-    // see BlockBehavior.isFaceSturdy in the decompiled minecraft source
-
-    // also, this probably should be in a module other than fluids.rs
-
-    false
 }

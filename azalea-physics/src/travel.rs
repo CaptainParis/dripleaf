@@ -17,14 +17,12 @@ use bevy_ecs::prelude::*;
 use crate::{
     client_movement::ClientMovementState,
     collision::{
-        MoveCtx, MoverType, Shapes, collision_context,
+        MoveCtx, MoverType, collision_context,
         entity_collisions::{
             AabbQuery, CollidableEntityQuery, EcsColliders, EntityColliders, get_entity_collisions,
         },
         move_colliding,
-        world_collisions::{
-            EntityCollisionContext, get_block_and_liquid_collisions, get_block_collisions,
-        },
+        world_collisions::{EntityCollisionContext, any_block_collision},
     },
     handle_relative_friction_and_calculate_movement,
 };
@@ -163,16 +161,11 @@ fn travel_in_air(ctx: &mut MoveCtx) {
     //     this.setDeltaMovement(movement.x * (double)inertia, yMovement *
     // 0.9800000190734863D, movement.z * (double)inertia); }
 
-    // if should_discard_friction(self) {
-    if false {
-        ctx.physics.velocity = movement;
-    } else {
-        ctx.physics.velocity = Vec3 {
-            x: movement.x * inertia as f64,
-            y: movement.y * 0.9800000190734863f64,
-            z: movement.z * inertia as f64,
-        };
-    }
+    ctx.physics.velocity = Vec3 {
+        x: movement.x * inertia as f64,
+        y: movement.y * 0.9800000190734863f64,
+        z: movement.z * inertia as f64,
+    };
 }
 
 fn travel_in_fluid(ctx: &mut MoveCtx) {
@@ -248,7 +241,6 @@ fn travel_in_fluid(ctx: &mut MoveCtx) {
         && is_free(
             ctx.world,
             ctx.colliders,
-            ctx.physics,
             ctx.physics.bounding_box,
             velocity.up(0.6).down(ctx.position.y).up(y),
             &context,
@@ -343,60 +335,28 @@ fn get_fluid_falling_adjusted_movement(
 fn is_free(
     world: &World,
     colliders: &dyn EntityColliders,
-    entity_physics: &Physics,
     bounding_box: Aabb,
     delta: Vec3,
     context: &EntityCollisionContext,
 ) -> bool {
     let bounding_box = bounding_box.move_relative(delta);
 
-    no_collision(
-        world,
-        colliders,
-        entity_physics,
-        &bounding_box,
-        false,
-        context,
-    ) && !contains_any_liquid(world, bounding_box)
+    no_collision(world, colliders, &bounding_box, context)
+        && !contains_any_liquid(world, bounding_box)
 }
 
 /// `CollisionGetter.noCollision`.
 pub fn no_collision(
     world: &World,
     colliders: &dyn EntityColliders,
-    entity_physics: &Physics,
     aabb: &Aabb,
-    include_liquid_collisions: bool,
     context: &EntityCollisionContext,
 ) -> bool {
-    let collisions = if include_liquid_collisions {
-        get_block_and_liquid_collisions(world, aabb)
-    } else {
-        get_block_collisions(world, aabb, context)
-    };
-
-    for collision in collisions {
-        if !collision.is_empty() {
-            return false;
-        }
+    if any_block_collision(world, aabb, context) {
+        return false;
     }
 
-    if !get_entity_collisions(world, aabb, colliders).is_empty() {
-        false
-    } else {
-        let collision = border_collision(entity_physics, aabb);
-        if let Some(collision) = collision {
-            !Shapes::matches_anywhere(&collision.into(), &aabb.into(), |a, b| a && b)
-        } else {
-            true
-        }
-    }
-}
-
-fn border_collision(_entity_physics: &Physics, _aabb: &Aabb) -> Option<Aabb> {
-    // TODO: implement world border, see CollisionGetter.borderCollision
-
-    None
+    get_entity_collisions(world, aabb, colliders).is_empty()
 }
 
 fn contains_any_liquid(world: &World, bounding_box: Aabb) -> bool {
