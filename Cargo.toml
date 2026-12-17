@@ -14,6 +14,7 @@ members = [
     "azalea-entity",
     "azalea-inventory",
     "azalea-language",
+    "azalea-lua",
     "azalea-physics",
     "azalea-protocol",
     "azalea-protocol/fuzz",

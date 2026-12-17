@@ -43,6 +43,8 @@ Full data: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 The [`azalea-attach`](azalea-attach) crate lets a vanilla 1.21.4 client take over a running bot through the bot's own connection; the server sees no reconnect. The client is checked with Mojang's session server and must be on the bot's allow list. The bot takes back control when the client leaves. See [`azalea-attach/examples/attach.rs`](azalea-attach/examples/attach.rs).
 
+The [`azalea-lua`](azalea-lua) crate runs a bot's logic in Lua, see [`azalea-lua/examples/lua_bot.rs`](azalea-lua/examples/lua_bot.rs).
+
 ## Known issues
 
 - A handover can miss data near the bot (block entity contents, item frames, paintings, equipment). World refreshes are rate-limited; the player is told.
