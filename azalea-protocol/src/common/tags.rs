@@ -21,13 +21,18 @@ impl AzBuf for TagMap {
         // an identifier and a count are at least 2 bytes
         let length = azalea_buf::limits::read_collection_len(buf, 2)?;
         azalea_buf::limits::charge_memory::<(Identifier, Vec<Tags>)>(length)?;
-        let mut data = IndexMap::new();
+        let mut data = IndexMap::with_capacity(azalea_buf::limits::initial_capacity::<(
+            Identifier,
+            Vec<Tags>,
+        )>(buf, length, 2));
         for _ in 0..length {
             let tag_type = Identifier::azalea_read(buf)?;
             // a name and an element count are at least 2 bytes
             let tags_count = azalea_buf::limits::read_collection_len(buf, 2)?;
             azalea_buf::limits::charge_memory::<Tags>(tags_count)?;
-            let mut tags_vec = Vec::new();
+            let mut tags_vec = Vec::with_capacity(azalea_buf::limits::initial_capacity::<Tags>(
+                buf, tags_count, 2,
+            ));
             for _ in 0..tags_count {
                 let tags = Tags::azalea_read(buf)?;
                 tags_vec.push(tags);

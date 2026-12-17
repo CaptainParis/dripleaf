@@ -30,87 +30,48 @@ pub struct PlayerInfoEntry {
     pub update_hat: bool,
 }
 
-#[derive(AzBuf, Clone, Debug)]
-pub struct AddPlayerAction {
-    pub name: String,
-    pub properties: GameProfileProperties,
-}
-#[derive(AzBuf, Clone, Debug)]
-pub struct InitializeChatAction {
-    pub chat_session: Option<RemoteChatSessionData>,
-}
-#[derive(AzBuf, Clone, Debug)]
-pub struct UpdateGameModeAction {
-    pub game_mode: GameMode,
-}
-#[derive(AzBuf, Clone, Debug)]
-pub struct UpdateListedAction {
-    pub listed: bool,
-}
-#[derive(AzBuf, Clone, Debug)]
-pub struct UpdateLatencyAction {
-    #[var]
-    pub latency: i32,
-}
-#[derive(AzBuf, Clone, Debug)]
-pub struct UpdateDisplayNameAction {
-    pub display_name: Option<Box<FormattedText>>,
-}
-#[derive(AzBuf, Clone, Debug)]
-pub struct UpdateHatAction {
-    pub update_hat: bool,
-}
-#[derive(AzBuf, Clone, Debug)]
-pub struct UpdateListOrderAction {
-    #[var]
-    pub list_order: i32,
-}
-
 impl AzBuf for ClientboundPlayerInfoUpdate {
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let actions = ActionEnumSet::azalea_read(buf)?;
-        let mut entries = Vec::new();
 
         // every entry starts with its 16-byte uuid
         let entry_count = azalea_buf::limits::read_collection_len(buf, 16)?;
         azalea_buf::limits::charge_memory::<PlayerInfoEntry>(entry_count)?;
+        let mut entries = Vec::with_capacity(azalea_buf::limits::initial_capacity::<
+            PlayerInfoEntry,
+        >(buf, entry_count, 16));
         for _ in 0..entry_count {
             let profile_id = Uuid::azalea_read(buf)?;
             let mut entry = PlayerInfoEntry::default();
             entry.profile.uuid = profile_id;
 
             if actions.add_player {
-                let action = AddPlayerAction::azalea_read(buf)?;
-                entry.profile.name = action.name;
-                entry.profile.properties = Arc::new(action.properties);
+                entry.profile.name = String::azalea_read(buf)?;
+                entry.profile.properties =
+                    Arc::new(GameProfileProperties::azalea_read(buf)?);
             }
             if actions.initialize_chat {
-                let action = InitializeChatAction::azalea_read(buf)?;
-                entry.chat_session = action.chat_session;
+                entry.chat_session =
+                    Option::<RemoteChatSessionData>::azalea_read(buf)?;
             }
             if actions.update_game_mode {
-                let action = UpdateGameModeAction::azalea_read(buf)?;
-                entry.game_mode = action.game_mode;
+                entry.game_mode = GameMode::azalea_read(buf)?;
             }
             if actions.update_listed {
-                let action = UpdateListedAction::azalea_read(buf)?;
-                entry.listed = action.listed;
+                entry.listed = bool::azalea_read(buf)?;
             }
             if actions.update_latency {
-                let action = UpdateLatencyAction::azalea_read(buf)?;
-                entry.latency = action.latency;
+                entry.latency = i32::azalea_read_var(buf)?;
             }
             if actions.update_display_name {
-                let action = UpdateDisplayNameAction::azalea_read(buf)?;
-                entry.display_name = action.display_name;
+                entry.display_name =
+                    Option::<Box<FormattedText>>::azalea_read(buf)?;
             }
             if actions.update_list_order {
-                let action = UpdateListOrderAction::azalea_read(buf)?;
-                entry.list_order = action.list_order;
+                entry.list_order = i32::azalea_read_var(buf)?;
             }
             if actions.update_hat {
-                let action = UpdateHatAction::azalea_read(buf)?;
-                entry.update_hat = action.update_hat;
+                entry.update_hat = bool::azalea_read(buf)?;
             }
 
             entries.push(entry);
@@ -126,53 +87,29 @@ impl AzBuf for ClientboundPlayerInfoUpdate {
             entry.profile.uuid.azalea_write(buf)?;
 
             if self.actions.add_player {
-                AddPlayerAction {
-                    name: entry.profile.name.clone(),
-                    properties: (*entry.profile.properties).clone(),
-                }
-                .azalea_write(buf)?;
+                entry.profile.name.azalea_write(buf)?;
+                entry.profile.properties.azalea_write(buf)?;
             }
             if self.actions.initialize_chat {
-                InitializeChatAction {
-                    chat_session: entry.chat_session.clone(),
-                }
-                .azalea_write(buf)?;
+                entry.chat_session.azalea_write(buf)?;
             }
             if self.actions.update_game_mode {
-                UpdateGameModeAction {
-                    game_mode: entry.game_mode,
-                }
-                .azalea_write(buf)?;
+                entry.game_mode.azalea_write(buf)?;
             }
             if self.actions.update_listed {
-                UpdateListedAction {
-                    listed: entry.listed,
-                }
-                .azalea_write(buf)?;
+                entry.listed.azalea_write(buf)?;
             }
             if self.actions.update_latency {
-                UpdateLatencyAction {
-                    latency: entry.latency,
-                }
-                .azalea_write(buf)?;
+                entry.latency.azalea_write_var(buf)?;
             }
             if self.actions.update_display_name {
-                UpdateDisplayNameAction {
-                    display_name: entry.display_name.clone(),
-                }
-                .azalea_write(buf)?;
+                entry.display_name.azalea_write(buf)?;
             }
             if self.actions.update_list_order {
-                UpdateListOrderAction {
-                    list_order: entry.list_order,
-                }
-                .azalea_write(buf)?;
+                entry.list_order.azalea_write_var(buf)?;
             }
             if self.actions.update_hat {
-                UpdateHatAction {
-                    update_hat: entry.update_hat,
-                }
-                .azalea_write(buf)?;
+                entry.update_hat.azalea_write(buf)?;
             }
         }
 

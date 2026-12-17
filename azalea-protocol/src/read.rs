@@ -1,20 +1,19 @@
 //! Read packets from a stream.
 #![allow(clippy::redundant_field_names, reason = "Triggered by `Error` derive")]
 
-use std::{backtrace::Backtrace, cell::RefCell, env, fmt::Debug, io, io::Cursor, sync::LazyLock};
+use std::{
+    backtrace::Backtrace, cell::RefCell, env, fmt::Debug, io, io::Cursor, ops::Range,
+    sync::LazyLock,
+};
 
 use azalea_buf::{AzBufVar, BufReadError};
 use azalea_core::decode_errors::{DecodeErrorKind, record_decode_error};
 use azalea_crypto::Aes128CfbDec;
 use flate2::{Decompress, FlushDecompress, Status};
-use futures::StreamExt;
 use futures_lite::future;
 use thiserror::Error;
-use tokio::io::AsyncRead;
-use tokio_util::{
-    bytes::Buf,
-    codec::{BytesCodec, FramedRead},
-};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio_util::bytes::Buf;
 use tracing::trace;
 
 use crate::packets::ProtocolPacket;
@@ -110,7 +109,12 @@ fn read_frame_length(data: &[u8]) -> Result<Option<(usize, usize)>, FrameSplitte
 ///
 /// A length prefix wider than 3 bytes is an error before anything more is
 /// buffered, so a frame is never longer than [`MAX_FRAME_LENGTH`].
-fn parse_frame(buffer: &mut Cursor<Vec<u8>>) -> Result<Option<Box<[u8]>>, FrameSplitterError> {
+///
+/// On success returns the range of the frame's bytes in the buffer (after
+/// the length prefix). The caller reads them from the buffer before the
+/// next call; consumed bytes are dropped then, or by
+/// [`reset_if_consumed`] once the range was read out.
+fn parse_frame(buffer: &mut Cursor<Vec<u8>>) -> Result<Option<Range<usize>>, FrameSplitterError> {
     let start = (buffer.position() as usize).min(buffer.get_ref().len());
     // network-safe: start is at most the length (min above)
     let available = &buffer.get_ref()[start..];
@@ -118,14 +122,22 @@ fn parse_frame(buffer: &mut Cursor<Vec<u8>>) -> Result<Option<Box<[u8]>>, FrameS
         compact(buffer, start);
         return Ok(None);
     };
-    let Some(data) = available.get(prefix_length..prefix_length + length) else {
+    if available
+        .get(prefix_length..prefix_length + length)
+        .is_none()
+    {
         // the rest of the frame hasn't arrived yet
         compact(buffer, start);
         return Ok(None);
-    };
-    let data: Box<[u8]> = data.into();
+    }
+    let frame_start = start + prefix_length;
+    let frame_end = frame_start + length;
     buffer.advance(prefix_length + length);
+    Ok(Some(frame_start..frame_end))
+}
 
+/// Drop the consumed frame once its bytes were read out of the buffer.
+fn reset_if_consumed(buffer: &mut Cursor<Vec<u8>>) {
     if buffer.position() == buffer.get_ref().len() as u64 {
         // reset the inner vec once we've reached the end of the buffer so we
         // don't keep leaking memory
@@ -139,8 +151,6 @@ fn parse_frame(buffer: &mut Cursor<Vec<u8>>) -> Result<Option<Box<[u8]>>, FrameS
 
         buffer.set_position(0);
     }
-
-    Ok(Some(data))
 }
 
 /// Drops the frames already split from the front of the buffer before more
@@ -161,7 +171,9 @@ fn compact(buffer: &mut Cursor<Vec<u8>>, start: usize) {
     }
 }
 
-fn frame_splitter(buffer: &mut Cursor<Vec<u8>>) -> Result<Option<Box<[u8]>>, FrameSplitterError> {
+fn frame_splitter(
+    buffer: &mut Cursor<Vec<u8>>,
+) -> Result<Option<Range<usize>>, FrameSplitterError> {
     // https://tokio.rs/tokio/tutorial/framing
     parse_frame(buffer)
 }
@@ -424,8 +436,21 @@ where
             return Ok(buf);
         };
 
-        let bytes = read_and_decrypt_frame(stream, cipher).await?;
-        buffer.get_mut().extend_from_slice(&bytes);
+        buffer.get_mut().reserve(4096);
+        let old_len = buffer.get_ref().len();
+        let read = stream
+            .read_buf(buffer.get_mut())
+            .await
+            .map_err(ReadPacketError::from)?;
+        if read == 0 {
+            return Err(Box::new(ReadPacketError::ConnectionClosed));
+        }
+        if let Some(cipher) = cipher {
+            // network-safe: old_len was the buffer length before the read
+            // appended to it
+            let new_data = &mut buffer.get_mut()[old_len..];
+            azalea_crypto::decrypt_packet(cipher, new_data);
+        }
     }
 }
 /// Read a packet from the stream, then if necessary decrypt it, decompress
@@ -444,63 +469,23 @@ where
             // we got a full packet!!
             return Ok(Some(buf));
         };
-        let Some(bytes) = try_read_and_decrypt_frame(stream, cipher)? else {
-            // no data received
+        buffer.get_mut().reserve(4096);
+        let old_len = buffer.get_ref().len();
+        let Some(read) = future::block_on(future::poll_once(stream.read_buf(buffer.get_mut())))
+        else {
             return Ok(None);
         };
-        // we got some data, so add it to the buffer and try again
-        buffer.get_mut().extend_from_slice(&bytes);
+        let read = read.map_err(ReadPacketError::from)?;
+        if read == 0 {
+            return Err(Box::new(ReadPacketError::ConnectionClosed));
+        }
+        if let Some(cipher) = cipher {
+            // network-safe: old_len was the buffer length before the read
+            // appended to it
+            let new_data = &mut buffer.get_mut()[old_len..];
+            azalea_crypto::decrypt_packet(cipher, new_data);
+        }
     }
-}
-
-async fn read_and_decrypt_frame<R>(
-    stream: &mut R,
-    cipher: &mut Option<Aes128CfbDec>,
-) -> Result<Box<[u8]>, Box<ReadPacketError>>
-where
-    R: AsyncRead + Unpin + Send + Sync,
-{
-    let mut framed = FramedRead::new(stream, BytesCodec::new());
-
-    let Some(message) = framed.next().await else {
-        return Err(Box::new(ReadPacketError::ConnectionClosed));
-    };
-    let bytes = message.map_err(ReadPacketError::from)?;
-
-    let mut bytes = bytes.to_vec().into_boxed_slice();
-
-    // decrypt if necessary
-    if let Some(cipher) = cipher {
-        azalea_crypto::decrypt_packet(cipher, &mut bytes);
-    }
-
-    Ok(bytes)
-}
-fn try_read_and_decrypt_frame<R>(
-    stream: &mut R,
-    cipher: &mut Option<Aes128CfbDec>,
-) -> Result<Option<Box<[u8]>>, Box<ReadPacketError>>
-where
-    R: AsyncRead + Unpin + Send + Sync,
-{
-    let mut framed = FramedRead::new(stream, BytesCodec::new());
-
-    let Some(message) = future::block_on(future::poll_once(framed.next())) else {
-        // nothing yet
-        return Ok(None);
-    };
-    let Some(message) = message else {
-        return Err(Box::new(ReadPacketError::ConnectionClosed));
-    };
-    let bytes = message.map_err(ReadPacketError::from)?;
-    let mut bytes = bytes.to_vec().into_boxed_slice();
-
-    // decrypt if necessary
-    if let Some(cipher) = cipher {
-        azalea_crypto::decrypt_packet(cipher, &mut bytes);
-    }
-
-    Ok(Some(bytes))
 }
 
 pub fn read_raw_packet_from_buffer<R>(
@@ -512,7 +497,7 @@ where
 {
     // decode error hook: frame decode failures (bad length prefix or bad
     // compression)
-    let Some(mut buf) = frame_splitter(buffer).map_err(|e| {
+    let Some(frame) = frame_splitter(buffer).map_err(|e| {
         record_decode_error(match e {
             FrameSplitterError::BadLength { .. } => DecodeErrorKind::FrameLength,
             _ => DecodeErrorKind::Frame,
@@ -524,15 +509,24 @@ where
         return Ok(None);
     };
 
-    if let Some(compression_threshold) = compression_threshold {
-        // network-safe: a full-range slice
-        buf = compression_decoder(&mut Cursor::new(&buf[..]), compression_threshold).map_err(
-            |e| {
-                record_decode_error(e.kind());
-                ReadPacketError::from(e)
-            },
-        )?;
-    }
+    let buf = if let Some(compression_threshold) = compression_threshold {
+        // network-safe: frame is a range parse_frame found in the buffer
+        let decoded = compression_decoder(
+            &mut Cursor::new(&buffer.get_ref()[frame]),
+            compression_threshold,
+        )
+        .map_err(|e| {
+            record_decode_error(e.kind());
+            ReadPacketError::from(e)
+        });
+        reset_if_consumed(buffer);
+        decoded?
+    } else {
+        // network-safe: frame is a range parse_frame found in the buffer
+        let buf: Box<[u8]> = buffer.get_ref()[frame].into();
+        reset_if_consumed(buffer);
+        buf
+    };
 
     if tracing::enabled!(tracing::Level::TRACE) {
         static DO_NOT_CUT_OFF_PACKET_LOGS: LazyLock<bool> = LazyLock::new(|| {
@@ -578,7 +572,7 @@ mod tests {
             buffer.get_mut().extend_from_slice(&[0, 7, 2]);
             let mut n = 0;
             while let Some(frame) = super::parse_frame(&mut buffer).unwrap() {
-                assert_eq!(&*frame, &[0, 7]);
+                assert_eq!(&buffer.get_ref()[frame], &[0, 7]);
                 n += 1;
             }
             assert_eq!(n, 1);

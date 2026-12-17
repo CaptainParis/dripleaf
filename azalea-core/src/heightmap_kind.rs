@@ -20,31 +20,42 @@ pub enum HeightmapKind {
     MotionBlockingNoLeaves,
 }
 
+impl HeightmapKind {
+    pub const ALL: [Self; 6] = [
+        Self::WorldSurfaceWg,
+        Self::WorldSurface,
+        Self::OceanFloorWg,
+        Self::OceanFloor,
+        Self::MotionBlocking,
+        Self::MotionBlockingNoLeaves,
+    ];
+
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::WorldSurfaceWg => "WORLD_SURFACE_WG",
+            Self::WorldSurface => "WORLD_SURFACE",
+            Self::OceanFloorWg => "OCEAN_FLOOR_WG",
+            Self::OceanFloor => "OCEAN_FLOOR",
+            Self::MotionBlocking => "MOTION_BLOCKING",
+            Self::MotionBlockingNoLeaves => "MOTION_BLOCKING_NO_LEAVES",
+        }
+    }
+}
+
 impl FromStr for HeightmapKind {
     type Err = ();
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "WORLD_SURFACE_WG" => Ok(HeightmapKind::WorldSurfaceWg),
-            "WORLD_SURFACE" => Ok(HeightmapKind::WorldSurface),
-            "OCEAN_FLOOR_WG" => Ok(HeightmapKind::OceanFloorWg),
-            "OCEAN_FLOOR" => Ok(HeightmapKind::OceanFloor),
-            "MOTION_BLOCKING" => Ok(HeightmapKind::MotionBlocking),
-            "MOTION_BLOCKING_NO_LEAVES" => Ok(HeightmapKind::MotionBlockingNoLeaves),
-            _ => Err(()),
-        }
+        HeightmapKind::ALL
+            .iter()
+            .find(|kind| kind.as_str() == s)
+            .copied()
+            .ok_or(())
     }
 }
 
 impl Display for HeightmapKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            HeightmapKind::WorldSurfaceWg => write!(f, "WORLD_SURFACE_WG"),
-            HeightmapKind::WorldSurface => write!(f, "WORLD_SURFACE"),
-            HeightmapKind::OceanFloorWg => write!(f, "OCEAN_FLOOR_WG"),
-            HeightmapKind::OceanFloor => write!(f, "OCEAN_FLOOR"),
-            HeightmapKind::MotionBlocking => write!(f, "MOTION_BLOCKING"),
-            HeightmapKind::MotionBlockingNoLeaves => write!(f, "MOTION_BLOCKING_NO_LEAVES"),
-        }
+        f.write_str(self.as_str())
     }
 }

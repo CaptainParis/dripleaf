@@ -177,46 +177,39 @@ impl RawReadConnection {
 }
 
 impl RawWriteConnection {
+    async fn finish_write(&mut self, result: io::Result<()>) -> io::Result<()> {
+        // detect broken pipe
+        if let Err(e) = &result
+            && e.kind() == io::ErrorKind::BrokenPipe
+        {
+            info!("Broken pipe, shutting down connection.");
+            if let Err(e) = self.shutdown().await {
+                error!("Couldn't shut down: {}", e);
+            }
+        }
+        result
+    }
+
     pub async fn write(&mut self, packet: &[u8]) -> io::Result<()> {
-        if let Err(e) = write_raw_packet(
+        let result = write_raw_packet(
             packet,
             &mut self.write_stream,
             self.compression_threshold,
             &mut self.enc_cipher,
         )
-        .await
-        {
-            // detect broken pipe
-            if e.kind() == io::ErrorKind::BrokenPipe {
-                info!("Broken pipe, shutting down connection.");
-                if let Err(e) = self.shutdown().await {
-                    error!("Couldn't shut down: {}", e);
-                }
-            }
-            return Err(e);
-        }
-        Ok(())
+        .await;
+        self.finish_write(result).await
     }
 
     pub async fn write_batch(&mut self, packets: impl Iterator<Item = &[u8]>) -> io::Result<()> {
-        if let Err(e) = write_raw_packets(
+        let result = write_raw_packets(
             packets,
             &mut self.write_stream,
             self.compression_threshold,
             &mut self.enc_cipher,
         )
-        .await
-        {
-            // detect broken pipe
-            if e.kind() == io::ErrorKind::BrokenPipe {
-                info!("Broken pipe, shutting down connection.");
-                if let Err(e) = self.shutdown().await {
-                    error!("Couldn't shut down: {}", e);
-                }
-            }
-            return Err(e);
-        }
-        Ok(())
+        .await;
+        self.finish_write(result).await
     }
 
     /// End the connection.
@@ -287,6 +280,30 @@ where
     /// Ok(None) if there's no packet to read.
     pub fn try_read(&mut self) -> Result<Option<R>, Box<ReadPacketError>> {
         self.reader.try_read()
+    }
+
+    /// Set our compression threshold, i.e. the maximum size that a packet is
+    /// allowed to be without getting compressed.
+    ///
+    /// Setting it to 0 means every packet will be compressed. If you set it to
+    /// less than 0 then compression is disabled.
+    pub fn set_compression_threshold(&mut self, threshold: i32) {
+        if threshold >= 0 {
+            self.reader.raw.compression_threshold = Some(threshold as u32);
+            self.writer.raw.compression_threshold = Some(threshold as u32);
+        } else {
+            self.reader.raw.compression_threshold = None;
+            self.writer.raw.compression_threshold = None;
+        }
+    }
+
+    /// Set the encryption key that is used to encrypt and decrypt packets.
+    ///
+    /// It's the same for both reading and writing.
+    pub fn set_encryption_key(&mut self, key: [u8; 16]) {
+        let (enc_cipher, dec_cipher) = azalea_crypto::create_cipher(&key);
+        self.reader.raw.dec_cipher = Some(dec_cipher);
+        self.writer.raw.enc_cipher = Some(enc_cipher);
     }
 
     /// Write a packet to the other side of the connection.
@@ -433,31 +450,6 @@ impl Connection<ClientboundHandshakePacket, ServerboundHandshakePacket> {
 }
 
 impl Connection<ClientboundLoginPacket, ServerboundLoginPacket> {
-    /// Set our compression threshold, i.e. the maximum size that a packet is
-    /// allowed to be without getting compressed.
-    ///
-    /// Setting it to 0 means every packet will be compressed. If you set it to
-    /// less than 0 then compression is disabled.
-    pub fn set_compression_threshold(&mut self, threshold: i32) {
-        // if you pass a threshold of less than 0, compression is disabled
-        if threshold >= 0 {
-            self.reader.raw.compression_threshold = Some(threshold as u32);
-            self.writer.raw.compression_threshold = Some(threshold as u32);
-        } else {
-            self.reader.raw.compression_threshold = None;
-            self.writer.raw.compression_threshold = None;
-        }
-    }
-
-    /// Set the encryption key that is used to encrypt and decrypt packets.
-    ///
-    /// It's the same for both reading and writing.
-    pub fn set_encryption_key(&mut self, key: [u8; 16]) {
-        let (enc_cipher, dec_cipher) = azalea_crypto::create_cipher(&key);
-        self.reader.raw.dec_cipher = Some(dec_cipher);
-        self.writer.raw.enc_cipher = Some(enc_cipher);
-    }
-
     /// Change our state from login to configuration.
     ///
     /// This is the state where the server sends us the registries and the
@@ -560,30 +552,6 @@ impl Connection<ServerboundHandshakePacket, ClientboundHandshakePacket> {
 }
 
 impl Connection<ServerboundLoginPacket, ClientboundLoginPacket> {
-    /// Set our compression threshold, i.e. the maximum size that a packet is
-    /// allowed to be without getting compressed.
-    ///
-    /// If you set it to less than 0 then compression gets disabled.
-    pub fn set_compression_threshold(&mut self, threshold: i32) {
-        // if you pass a threshold of less than 0, compression is disabled
-        if threshold >= 0 {
-            self.reader.raw.compression_threshold = Some(threshold as u32);
-            self.writer.raw.compression_threshold = Some(threshold as u32);
-        } else {
-            self.reader.raw.compression_threshold = None;
-            self.writer.raw.compression_threshold = None;
-        }
-    }
-
-    /// Set the encryption key that is used to encrypt and decrypt packets.
-    ///
-    /// It's the same for both reading and writing.
-    pub fn set_encryption_key(&mut self, key: [u8; 16]) {
-        let (enc_cipher, dec_cipher) = azalea_crypto::create_cipher(&key);
-        self.reader.raw.dec_cipher = Some(dec_cipher);
-        self.writer.raw.enc_cipher = Some(enc_cipher);
-    }
-
     /// Change our state from login to game.
     ///
     /// This is the state that's used when the client is actually in the game.

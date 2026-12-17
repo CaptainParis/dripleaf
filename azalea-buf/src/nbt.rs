@@ -32,8 +32,41 @@ const COMPOUND: u8 = 10;
 const INT_ARRAY: u8 = 11;
 const LONG_ARRAY: u8 = 12;
 
+enum CompoundKeys<'a> {
+    Small([&'a [u8]; 8], usize),
+    Large(HashSet<&'a [u8]>),
+}
+
+impl<'a> CompoundKeys<'a> {
+    fn new() -> Self {
+        Self::Small([&[]; 8], 0)
+    }
+
+    fn insert(&mut self, key: &'a [u8]) -> bool {
+        match self {
+            Self::Large(set) => set.insert(key),
+            Self::Small(keys, len) => {
+                if keys.get(..*len).is_some_and(|keys| keys.contains(&key)) {
+                    return false;
+                }
+                if *len < keys.len() {
+                    // network-safe: len < keys.len() checked above
+                    keys[*len] = key;
+                    *len += 1;
+                } else {
+                    let mut set = HashSet::with_capacity(keys.len() + 1);
+                    set.extend(keys.iter().copied());
+                    set.insert(key);
+                    *self = Self::Large(set);
+                }
+                true
+            }
+        }
+    }
+}
+
 enum Frame<'a> {
-    Compound { keys: HashSet<&'a [u8]> },
+    Compound { keys: CompoundKeys<'a> },
     List { element_type: u8, remaining: u32 },
 }
 
@@ -195,7 +228,7 @@ impl<'a> Checker<'a> {
             }
             COMPOUND => {
                 self.push(Frame::Compound {
-                    keys: HashSet::new(),
+                    keys: CompoundKeys::new(),
                 })?;
                 self.account(48)?;
             }

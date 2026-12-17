@@ -72,12 +72,20 @@ impl TryFrom<&str> for ServerAddr {
         if string.is_empty() {
             return Err(ServerAddrParseError);
         }
-        let mut parts = string.split(':');
-        let host = parts.next().ok_or(ServerAddrParseError)?.to_owned();
-        // default the port to 25565
-        let port = parts.next().unwrap_or("25565");
+        let (host, port) = match string.split_once(':') {
+            Some((host, port)) => {
+                if host.is_empty() || port.contains(':') {
+                    return Err(ServerAddrParseError);
+                }
+                (host, port)
+            }
+            None => (string, "25565"),
+        };
         let port = u16::from_str(port).ok().ok_or(ServerAddrParseError)?;
-        Ok(ServerAddr { host, port })
+        Ok(ServerAddr {
+            host: host.to_owned(),
+            port,
+        })
     }
 }
 impl TryFrom<String> for ServerAddr {
@@ -151,5 +159,19 @@ impl ResolvedAddr {
         let server = server.into();
         let socket = resolve_address(&server).await?;
         Ok(Self { server, socket })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ServerAddr;
+
+    #[test]
+    fn rejects_extra_colon_and_empty_host() {
+        assert!(ServerAddr::try_from("localhost:25565:extra").is_err());
+        assert!(ServerAddr::try_from(":25565").is_err());
+        assert!(ServerAddr::try_from("").is_err());
+        assert_eq!(ServerAddr::try_from("localhost").unwrap().port, 25565);
+        assert_eq!(ServerAddr::try_from("localhost:1234").unwrap().port, 1234);
     }
 }

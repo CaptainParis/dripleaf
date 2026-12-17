@@ -12,7 +12,7 @@ use azalea_core::{
 };
 use azalea_protocol_macros::ClientboundGamePacket;
 use azalea_registry::builtin::BlockEntityKind;
-use simdnbt::owned::{Nbt, NbtCompound, NbtTag};
+use simdnbt::owned::{Nbt, NbtCompound};
 use tracing::warn;
 
 use super::c_light_update::ClientboundLightUpdatePacketData;
@@ -54,8 +54,48 @@ impl Deref for Heightmaps {
     }
 }
 
+fn read_heightmaps_fast(buf: &mut Cursor<&[u8]>) -> Option<Heightmaps> {
+    azalea_buf::nbt::check_network_nbt(buf).ok()?;
+    if u8::azalea_read(buf).ok()? != 10 {
+        return None;
+    }
+    let mut heightmaps = Vec::with_capacity(6);
+    loop {
+        let id = u8::azalea_read(buf).ok()?;
+        if id == 0 {
+            break;
+        }
+        if id != 12 {
+            return None;
+        }
+        let name_len = u16::azalea_read(buf).ok()? as usize;
+        let name_start = (buf.position() as usize).min(buf.get_ref().len());
+        let name_bytes = buf.get_ref().get(name_start..name_start + name_len)?;
+        let kind = std::str::from_utf8(name_bytes)
+            .ok()
+            .and_then(|name| HeightmapKind::from_str(name).ok())?;
+        buf.set_position((name_start + name_len) as u64);
+        let len = i32::azalea_read(buf).ok()?;
+        if len < 0 {
+            return None;
+        }
+        let mut data = Vec::with_capacity(len as usize);
+        for _ in 0..len {
+            data.push(i64::azalea_read(buf).ok()? as u64);
+        }
+        let data: Box<[u64]> = data.into_boxed_slice();
+        heightmaps.push((kind, data));
+    }
+    Some(Heightmaps(heightmaps))
+}
+
 impl AzBuf for Heightmaps {
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
+        let start = buf.position();
+        if let Some(heightmaps) = read_heightmaps_fast(buf) {
+            return Ok(heightmaps);
+        }
+        buf.set_position(start);
         let compound = NbtCompound::azalea_read(buf)?;
         let mut heightmaps = Vec::new();
         for (name, tag) in compound.iter() {
@@ -75,14 +115,19 @@ impl AzBuf for Heightmaps {
         Ok(Heightmaps(heightmaps))
     }
     fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
-        let values = self
-            .iter()
-            .map(|(kind, data)| {
-                let data = data.iter().map(|&n| n as i64).collect();
-                (kind.to_string().into(), NbtTag::LongArray(data))
-            })
-            .collect();
-        NbtCompound::from_values(values).azalea_write(buf)
+        10u8.azalea_write(buf)?;
+        for (kind, data) in self.iter() {
+            let name = kind.as_str();
+            12u8.azalea_write(buf)?;
+            (name.len() as u16).azalea_write(buf)?;
+            buf.write_all(name.as_bytes())?;
+            (data.len() as i32).azalea_write(buf)?;
+            for &n in data.iter() {
+                (n as i64).azalea_write(buf)?;
+            }
+        }
+        0u8.azalea_write(buf)?;
+        Ok(())
     }
 }
 
@@ -92,4 +137,42 @@ pub struct BlockEntity {
     pub y: u16,
     pub kind: BlockEntityKind,
     pub data: Nbt,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use azalea_buf::AzBuf as _;
+
+    use super::{HeightmapKind, Heightmaps};
+
+    #[test]
+    fn heightmaps_roundtrip_and_unknown_kind_skipped() {
+        let heightmaps = Heightmaps(vec![
+            (
+                HeightmapKind::MotionBlocking,
+                vec![1u64, 2, u64::MAX].into_boxed_slice(),
+            ),
+            (
+                HeightmapKind::WorldSurface,
+                vec![3u64].into_boxed_slice(),
+            ),
+        ]);
+        let mut buf = Vec::new();
+        heightmaps.azalea_write(&mut buf).unwrap();
+        let mut cursor = Cursor::new(&buf[..]);
+        assert_eq!(Heightmaps::azalea_read(&mut cursor).unwrap(), heightmaps);
+        assert_eq!(cursor.position() as usize, buf.len());
+
+        let mut with_unknown = vec![10u8, 12, 0, 3, b'X', b'Y', b'Z'];
+        with_unknown.extend_from_slice(&1i32.to_be_bytes());
+        with_unknown.extend_from_slice(&9i64.to_be_bytes());
+        with_unknown.extend_from_slice(&buf[1..]);
+        let mut cursor = Cursor::new(&with_unknown[..]);
+        assert_eq!(
+            Heightmaps::azalea_read(&mut cursor).unwrap(),
+            heightmaps
+        );
+    }
 }
