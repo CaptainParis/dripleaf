@@ -317,7 +317,7 @@ impl Simulation {
     /// Put a real loopback socket under the client, in the game state
     /// (no compression, no encryption), and return the server's end.
     pub fn connect_socket(&mut self) -> tokio::net::TcpStream {
-        let (server, raw_conn, socket) = self.rt.block_on(async {
+        let (server, read, write, socket) = self.rt.block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let client = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -330,12 +330,9 @@ impl Simulation {
                 .game();
             let (read, write) = conn.into_split_raw();
             let socket = read.socket.clone().unwrap();
-            (
-                server,
-                RawConnection::new(read, write, ConnectionProtocol::Game),
-                socket,
-            )
+            (server, read, write, socket)
         });
+        let raw_conn = RawConnection::new(read, write, ConnectionProtocol::Game);
         self.app
             .world_mut()
             .entity_mut(self.entity)
@@ -352,7 +349,7 @@ impl Simulation {
     ) -> (Self, tokio::net::TcpStream) {
         let mut app = create_simulation_app();
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let (server, raw_conn, socket) = rt.block_on(async {
+        let (server, read, write, socket) = rt.block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let client = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -363,12 +360,9 @@ impl Simulation {
                 .login();
             let (read, write) = conn.into_split_raw();
             let socket = read.socket.clone().unwrap();
-            (
-                server,
-                RawConnection::new(read, write, ConnectionProtocol::Login),
-                socket,
-            )
+            (server, read, write, socket)
         });
+        let raw_conn = RawConnection::new(read, write, ConnectionProtocol::Login);
         let mut entity = app.world_mut().spawn_empty();
         let id = entity.id();
         let mut player = create_local_player_bundle(id, ConnectionProtocol::Login);
