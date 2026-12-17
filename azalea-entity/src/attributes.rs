@@ -168,6 +168,10 @@ impl AttributeInstance {
         // network-safe: HashMap::remove by key, not an index
         self.modifiers_by_id.as_deref_mut()?.remove(id)
     }
+
+    pub fn clear_modifiers(&mut self) {
+        self.modifiers_by_id = None;
+    }
 }
 
 pub fn sprinting_modifier() -> AttributeModifier {

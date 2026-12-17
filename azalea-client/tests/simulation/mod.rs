@@ -57,4 +57,5 @@ mod simulation_reset;
 mod teleport_movement;
 mod teleport_without_physics;
 mod ticks_alive;
+mod update_attributes;
 mod win_game_respawn;

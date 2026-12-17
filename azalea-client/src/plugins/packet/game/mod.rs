@@ -10,8 +10,8 @@ use azalea_core::{
     position::{ChunkPos, Vec3},
 };
 use azalea_entity::{
-    Dead, EntityBundle, EntityKindComponent, HasClientLoaded, LoadedBy, LocalEntity, LookDirection,
-    Physics, PlayerAbilities, Position,
+    Attributes, Dead, EntityBundle, EntityKindComponent, HasClientLoaded, LoadedBy, LocalEntity,
+    LookDirection, Physics, PlayerAbilities, Position,
     effect_events::{AddEffectEvent, RemoveEffectsEvent},
     indexing::{EntityIdIndex, EntityUuidIndex},
     inventory::Inventory,
@@ -1050,6 +1050,38 @@ impl GamePacketHandler<'_> {
         // merged in place only for an entity the client keeps: nothing is
         // copied otherwise
         self.store_for_entity(p.entity_id, |s| s.merge_attributes(&p.values));
+
+        let (entity, unknown_kind) = {
+            let Some(entity_id_index) = self.ecs.get::<EntityIdIndex>(self.player) else {
+                record_decode_error(DecodeErrorKind::HandlerState);
+                return;
+            };
+            (
+                entity_id_index.get_by_minecraft_entity(p.entity_id),
+                entity_id_index.unknown_kind(p.entity_id),
+            )
+        };
+        let Some(entity) = entity else {
+            debug!(
+                "Got update attributes packet for unknown entity id {}",
+                p.entity_id.0
+            );
+            record_decode_error(unknown_kind);
+            return;
+        };
+        let Some(mut attributes) = self.ecs.get_mut::<Attributes>(entity) else {
+            record_decode_error(DecodeErrorKind::HandlerState);
+            return;
+        };
+        for value in &p.values {
+            if let Some(instance) = attributes.get_mut(value.attribute) {
+                instance.base = value.base;
+                instance.clear_modifiers();
+                for modifier in &value.modifiers {
+                    instance.insert(modifier.clone());
+                }
+            }
+        }
     }
 
     pub fn set_entity_motion(&mut self, p: &ClientboundSetEntityMotion) {
