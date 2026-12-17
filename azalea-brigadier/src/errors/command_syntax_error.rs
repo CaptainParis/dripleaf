@@ -57,14 +57,14 @@ impl CommandSyntaxError {
             && let Some(cursor) = self.cursor
         {
             let mut builder = String::new();
-            let cursor = cmp::min(input.len(), cursor);
+            let cursor = input.floor_char_boundary(cmp::min(input.len(), cursor));
 
             if cursor > CONTEXT_AMOUNT {
                 builder.push_str("...");
             }
 
             builder.push_str(
-                &input[(cmp::max(0, cursor as isize - CONTEXT_AMOUNT as isize) as usize)..cursor],
+                &input[input.floor_char_boundary(cursor.saturating_sub(CONTEXT_AMOUNT))..cursor],
             );
             builder.push_str("<--[HERE]");
 
@@ -89,5 +89,18 @@ impl CommandSyntaxError {
 impl Debug for CommandSyntaxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.message())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_with_non_ascii_cursor_does_not_panic() {
+        let input = "éééééééééééé";
+        let error =
+            CommandSyntaxError::new(BuiltInError::ReaderExpectedInt, "bad".to_owned(), input, 13);
+        assert_eq!(error.context(), Some("...ééééé<--[HERE]".to_owned()));
     }
 }

@@ -97,7 +97,7 @@ pub async fn join_with_server_id_hash(
 ) -> Result<(), ClientSessionServerError> {
     join_with_server_id_hash_at(
         client,
-        &crate::endpoints::AuthEndpoints::default().session_join,
+        crate::endpoints::SESSION_JOIN_URL,
         access_token,
         uuid,
         server_hash,
@@ -171,7 +171,7 @@ pub async fn serverside_auth(
     ));
 
     let url = reqwest::Url::parse_with_params(
-        &crate::endpoints::AuthEndpoints::default().session_has_joined,
+        crate::endpoints::SESSION_HAS_JOINED_URL,
         if let Some(ip) = ip {
             vec![("username", username), ("serverId", &hash), ("ip", ip)]
         } else {
@@ -180,7 +180,8 @@ pub async fn serverside_auth(
     )
     .expect("URL should always be valid");
 
-    let res = reqwest::get(url).await?;
+    static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
+    let res = HTTP_CLIENT.get(url).send().await?;
 
     match res.status() {
         StatusCode::OK => {}

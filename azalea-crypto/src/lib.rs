@@ -11,23 +11,6 @@ use aes::{
 use rand::{TryRng, rngs::SysRng};
 use sha1::{Digest, Sha1};
 
-#[cfg(feature = "signing")]
-#[doc(hidden)]
-#[deprecated = "moved to `signing::MessageSignature`."]
-pub type MessageSignature = signing::MessageSignature;
-
-#[cfg(feature = "signing")]
-#[doc(hidden)]
-#[deprecated = "moved to `signing::SignChatMessageOptions`."]
-pub type SignChatMessageOptions = signing::SignChatMessageOptions;
-
-#[cfg(feature = "signing")]
-#[doc(hidden)]
-#[deprecated = "moved to `signing::make_salt`."]
-pub fn make_salt() -> u64 {
-    signing::make_salt()
-}
-
 fn generate_secret_key() -> [u8; 16] {
     let mut key = [0u8; 16];
     SysRng.try_fill_bytes(&mut key).unwrap();

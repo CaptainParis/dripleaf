@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use chrono::{DateTime, Utc};
 pub use rsa::RsaPrivateKey;
 use serde::Deserialize;
@@ -21,7 +23,7 @@ pub async fn fetch_certificates(
     minecraft_access_token: &str,
 ) -> Result<Certificates, FetchCertificatesError> {
     fetch_certificates_at(
-        &crate::endpoints::AuthEndpoints::default().mc_certificates,
+        crate::endpoints::MC_CERTIFICATES_URL,
         minecraft_access_token,
     )
     .await
@@ -34,7 +36,8 @@ pub async fn fetch_certificates_at(
     url: &str,
     minecraft_access_token: &str,
 ) -> Result<Certificates, FetchCertificatesError> {
-    let client = reqwest::Client::new();
+    static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
+    let client = HTTP_CLIENT.clone();
 
     let res = client
         .post(url)

@@ -172,9 +172,7 @@ impl<S, R> ArgumentBuilder<S, R> {
             redirect: self.target,
             modifier: self.modifier,
             forks: self.forks,
-            arguments: Default::default(),
             children: Default::default(),
-            literals: Default::default(),
         };
 
         for argument in self.arguments.children.values() {

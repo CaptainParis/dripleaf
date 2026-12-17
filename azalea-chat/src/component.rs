@@ -56,7 +56,7 @@ impl FormattedText {
         json: &serde_json::Value,
     ) -> Result<Option<FormattedText>, serde_json::Error> {
         if let Some(separator) = json.get("separator") {
-            return Ok(Some(FormattedText::deserialize(separator)?));
+            return Self::from_value(separator).map(Some);
         }
         Ok(None)
     }
@@ -251,17 +251,23 @@ impl FormattedText {
                 (
                     format!(
                         "<span style=\"{}\">",
-                        running.merged_with(new).get_html_style()
+                        running.merged_for_render(new).get_html_style()
                     ),
                     "</span>".to_owned(),
                 )
             },
             |text| {
-                text.replace("&", "&amp;")
-                    .replace("<", "&lt;")
-                    // usually unnecessary but good for compatibility
-                    .replace(">", "&gt;")
-                    .replace("\n", "<br>")
+                let mut escaped = String::with_capacity(text.len());
+                for c in text.chars() {
+                    match c {
+                        '&' => escaped.push_str("&amp;"),
+                        '<' => escaped.push_str("&lt;"),
+                        '>' => escaped.push_str("&gt;"),
+                        '\n' => escaped.push_str("<br>"),
+                        c => escaped.push(c),
+                    }
+                }
+                escaped
             },
             |_| "".to_owned(),
             &DEFAULT_STYLE,
@@ -293,8 +299,14 @@ impl<'de> Deserialize<'de> for FormattedText {
         D: Deserializer<'de>,
     {
         let json: serde_json::Value = serde::Deserialize::deserialize(de)?;
+        Self::from_value(&json).map_err(de::Error::custom)
+    }
+}
 
-        // we create a component that we might add siblings to
+impl FormattedText {
+    pub(crate) fn from_value(json: &serde_json::Value) -> Result<Self, serde_json::Error> {
+        use serde::de::Error as _;
+
         let mut component: FormattedText;
 
         // if it's primitive, make it a text component
@@ -311,13 +323,15 @@ impl<'de> Deserialize<'de> for FormattedText {
             } else if let Some(translate) = json.get("translate") {
                 let translate = translate
                     .as_str()
-                    .ok_or_else(|| de::Error::custom("\"translate\" must be a string"))?
+                    .ok_or_else(|| serde_json::Error::custom("\"translate\" must be a string"))?
                     .into();
                 let fallback = if let Some(fallback) = json.get("fallback") {
                     Some(
                         fallback
                             .as_str()
-                            .ok_or_else(|| de::Error::custom("\"fallback\" must be a string"))?
+                            .ok_or_else(|| {
+                                serde_json::Error::custom("\"fallback\" must be a string")
+                            })?
                             .to_owned(),
                     )
                 } else {
@@ -326,10 +340,11 @@ impl<'de> Deserialize<'de> for FormattedText {
                 if let Some(with) = json.get("with") {
                     let with_array = with
                         .as_array()
-                        .ok_or_else(|| de::Error::custom("\"with\" must be an array"))?
+                        .ok_or_else(|| serde_json::Error::custom("\"with\" must be an array"))?
                         .iter()
                         .map(|item| {
-                            PrimitiveOrComponent::deserialize(item).map_err(de::Error::custom)
+                            PrimitiveOrComponent::deserialize(item)
+                                .map_err(serde_json::Error::custom)
                         })
                         .collect::<Result<Vec<PrimitiveOrComponent>, _>>()?;
 
@@ -348,34 +363,34 @@ impl<'de> Deserialize<'de> for FormattedText {
             } else if let Some(score) = json.get("score") {
                 // object = GsonHelper.getAsJsonObject(jsonObject, "score");
                 if score.get("name").is_none() || score.get("objective").is_none() {
-                    return Err(de::Error::missing_field(
+                    return Err(serde_json::Error::missing_field(
                         "A score component needs at least a name and an objective",
                     ));
                 }
                 // TODO
-                return Err(de::Error::custom(
+                return Err(serde_json::Error::custom(
                     "score text components aren't yet supported",
                 ));
             } else if json.get("selector").is_some() {
-                return Err(de::Error::custom(
+                return Err(serde_json::Error::custom(
                     "selector text components aren't yet supported",
                 ));
             } else if json.get("keybind").is_some() {
-                return Err(de::Error::custom(
+                return Err(serde_json::Error::custom(
                     "keybind text components aren't yet supported",
                 ));
             } else if json.get("object").is_some() {
-                return Err(de::Error::custom(
+                return Err(serde_json::Error::custom(
                     "object text components aren't yet supported",
                 ));
             } else {
                 let Some(_nbt) = json.get("nbt") else {
-                    return Err(de::Error::custom(
+                    return Err(serde_json::Error::custom(
                         format!("Don't know how to turn {json} into a FormattedText").as_str(),
                     ));
                 };
                 let _separator =
-                    FormattedText::parse_separator(&json).map_err(de::Error::custom)?;
+                    FormattedText::parse_separator(json).map_err(serde_json::Error::custom)?;
 
                 let _interpret = match json.get("interpret") {
                     // A value that isn't a bool counts as false. Unwrapping it
@@ -384,46 +399,47 @@ impl<'de> Deserialize<'de> for FormattedText {
                     None => false,
                 };
                 if let Some(_block) = json.get("block") {}
-                return Err(de::Error::custom(
+                return Err(serde_json::Error::custom(
                     "nbt text components aren't yet supported",
                 ));
             }
             if let Some(extra) = json.get("extra") {
                 let Some(extra) = extra.as_array() else {
-                    return Err(de::Error::custom("Extra isn't an array"));
+                    return Err(serde_json::Error::custom("Extra isn't an array"));
                 };
                 if extra.is_empty() {
-                    return Err(de::Error::custom("Unexpected empty array of components"));
+                    return Err(serde_json::Error::custom(
+                        "Unexpected empty array of components",
+                    ));
                 }
                 for extra_component in extra {
-                    let sibling =
-                        FormattedText::deserialize(extra_component).map_err(de::Error::custom)?;
+                    let sibling = Self::from_value(extra_component)?;
                     component.append(sibling);
                 }
             }
 
-            let style = Style::deserialize(&json);
+            let style = Style::deserialize(json);
             *component.get_base_mut().style = style;
 
             return Ok(component);
         }
         // ok so it's not an object, if it's an array deserialize every item
         else if !json.is_array() {
-            return Err(de::Error::custom(
+            return Err(serde_json::Error::custom(
                 format!("Don't know how to turn {json} into a FormattedText").as_str(),
             ));
         }
         let Some(json_array) = json.as_array() else {
-            return Err(de::Error::custom("Expected an array"));
+            return Err(serde_json::Error::custom("Expected an array"));
         };
         // the first item in the array is the one that we're gonna return, the
         // others are siblings
         let Some((first, rest)) = json_array.split_first() else {
             return Ok(FormattedText::default());
         };
-        let mut component = FormattedText::deserialize(first).map_err(de::Error::custom)?;
+        let mut component = Self::from_value(first)?;
         for item in rest {
-            component.append(FormattedText::deserialize(item).map_err(de::Error::custom)?);
+            component.append(Self::from_value(item)?);
         }
         Ok(component)
     }
@@ -458,7 +474,23 @@ pub(crate) fn component_compound(component: &FormattedText) -> simdnbt::owned::N
                 use simdnbt::ToNbtTag;
                 compound.insert(
                     "with",
-                    collect_nbt_list(c.args.iter().cloned().map(|a| a.to_nbt_tag()).collect()),
+                    collect_nbt_list(
+                        c.args
+                            .iter()
+                            .map(|a| match a {
+                                PrimitiveOrComponent::Boolean(v) => (*v).to_nbt_tag(),
+                                PrimitiveOrComponent::Short(v) => (*v).to_nbt_tag(),
+                                PrimitiveOrComponent::Integer(v) => (*v).to_nbt_tag(),
+                                PrimitiveOrComponent::Long(v) => (*v).to_nbt_tag(),
+                                PrimitiveOrComponent::Float(v) => (*v).to_nbt_tag(),
+                                PrimitiveOrComponent::Double(v) => (*v).to_nbt_tag(),
+                                PrimitiveOrComponent::String(v) => {
+                                    simdnbt::owned::NbtTag::String(v.as_str().into())
+                                }
+                                PrimitiveOrComponent::FormattedText(v) => v.to_vanilla_nbt_tag(),
+                            })
+                            .collect(),
+                    ),
                 );
             }
         }
@@ -802,7 +834,6 @@ impl AzBuf for FormattedText {
         }
     }
     fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
-        // Network NBT is the tag type id, then the unnamed payload.
         let mut out = Vec::new();
         self.to_vanilla_nbt_tag().write(&mut out);
         buf.write_all(&out)

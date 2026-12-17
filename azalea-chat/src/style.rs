@@ -1,7 +1,6 @@
 use std::{
-    collections::HashMap,
+    borrow::Cow,
     fmt::{self, Display},
-    sync::LazyLock,
 };
 
 #[cfg(feature = "azalea-buf")]
@@ -31,7 +30,10 @@ impl Serialize for TextColor {
 #[cfg(feature = "simdnbt")]
 impl simdnbt::ToNbtTag for TextColor {
     fn to_nbt_tag(self) -> simdnbt::owned::NbtTag {
-        NbtTag::String(self.serialize().into())
+        match self.serialize() {
+            Cow::Borrowed(s) => NbtTag::String(s.into()),
+            Cow::Owned(s) => NbtTag::String(s.into()),
+        }
     }
 }
 
@@ -40,11 +42,15 @@ impl TextColor {
         Self { value, name }
     }
 
-    fn serialize(&self) -> String {
+    fn serialize(&self) -> Cow<'_, str> {
         if let Some(name) = &self.name {
-            name.to_ascii_lowercase()
+            if name.bytes().all(|b| !b.is_ascii_uppercase()) {
+                Cow::Borrowed(name)
+            } else {
+                Cow::Owned(name.to_ascii_lowercase())
+            }
         } else {
-            self.format_value()
+            Cow::Owned(self.format_value())
         }
     }
 
@@ -56,19 +62,25 @@ impl TextColor {
     ///
     /// This supports named colors and hex codes.
     pub fn parse(value: &str) -> Option<TextColor> {
-        if value.starts_with('#') {
-            let n = value.chars().skip(1).collect::<String>();
-            let n = u32::from_str_radix(&n, 16).ok()?;
+        if let Some(hex) = value.strip_prefix('#') {
+            let n = u32::from_str_radix(hex, 16).ok()?;
             return Some(TextColor::from_rgb(n));
         }
-        let color_option = NAMED_COLORS.get(&value.to_ascii_lowercase());
-        if let Some(color) = color_option {
-            return Some(color.clone());
+        for formatter in &ChatFormatting::FORMATTERS {
+            if formatter.is_format() {
+                continue;
+            }
+            if formatter.name().eq_ignore_ascii_case(value) {
+                return Some(TextColor {
+                    value: formatter.color()?,
+                    name: Some(formatter.name().to_owned()),
+                });
+            }
         }
         None
     }
 
-    fn from_rgb(value: u32) -> TextColor {
+    pub(crate) fn from_rgb(value: u32) -> TextColor {
         TextColor { value, name: None }
     }
 }
@@ -78,34 +90,6 @@ impl Display for TextColor {
         write!(f, "{}", self.serialize())
     }
 }
-
-static LEGACY_FORMAT_TO_COLOR: LazyLock<HashMap<&'static ChatFormatting, TextColor>> =
-    LazyLock::new(|| {
-        let mut legacy_format_to_color = HashMap::new();
-        for formatter in &ChatFormatting::FORMATTERS {
-            if formatter.is_format() || *formatter == ChatFormatting::Reset {
-                continue;
-            }
-            legacy_format_to_color.insert(
-                formatter,
-                TextColor {
-                    // network-safe: the table is static, and every formatter
-                    // that isn't a format or reset has a color
-                    value: formatter.color().unwrap(),
-                    name: Some(formatter.name().to_owned()),
-                },
-            );
-        }
-        legacy_format_to_color
-    });
-static NAMED_COLORS: LazyLock<HashMap<String, TextColor>> = LazyLock::new(|| {
-    let mut named_colors = HashMap::new();
-    for color in LEGACY_FORMAT_TO_COLOR.values() {
-        // network-safe: every color in the static table above has a name
-        named_colors.insert(color.name.clone().unwrap(), color.clone());
-    }
-    named_colors
-});
 
 pub struct Ansi;
 impl Ansi {
@@ -358,15 +342,6 @@ macro_rules! define_style_struct {
                     }
                 )*
                 Ok(())
-            }
-
-            /// Apply another style to this one
-            pub fn apply(&mut self, style: &Style) {
-                $(
-                    if let Some(value) = &style.$field {
-                        self.$field = Some(value.clone());
-                    }
-                )*
             }
         }
 

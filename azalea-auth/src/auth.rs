@@ -3,6 +3,7 @@
 use std::{
     collections::HashMap,
     path::PathBuf,
+    sync::LazyLock,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -100,7 +101,8 @@ pub async fn auth(cache_key: &str, opts: AuthOpts<'_>) -> Result<AuthResult, Aut
         let fresh_id = opts.client_id.unwrap_or(CLIENT_ID);
         let scope = opts.scope.unwrap_or(SCOPE);
 
-        let client = reqwest::Client::new();
+        static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
+        let client = HTTP_CLIENT.clone();
         let (mut msa, mut client_id, rest) = if let Some(account) = cached_account {
             // a cache without the field predates it: it was made with the
             // caller's own client ID, or Switch when that's the launcher one
@@ -644,6 +646,8 @@ pub enum XboxLiveAuthError {
     Http(#[from] reqwest::Error),
     #[error("Invalid expiry date: {0}")]
     InvalidExpiryDate(String),
+    #[error("unexpected answer from Xbox Live: {0}")]
+    Decode(String),
 }
 
 async fn auth_with_xbox_live(
@@ -680,10 +684,19 @@ async fn auth_with_xbox_live(
         .map_err(|e| XboxLiveAuthError::InvalidExpiryDate(format!("{}: {e}", res.not_after)))?
         .with_timezone(&Utc)
         .timestamp() as u64;
+    let user_hash = res
+        .display_claims
+        .get("xui")
+        .and_then(|x| x.first())
+        .and_then(|x| x.get("uhs"))
+        .cloned()
+        .ok_or_else(|| {
+            XboxLiveAuthError::Decode("no xui[0].uhs claim in Xbox Live response".into())
+        })?;
     Ok(ExpiringValue {
         data: XboxLiveAuth {
             token: res.token,
-            user_hash: res.display_claims["xui"].first().unwrap()["uhs"].clone(),
+            user_hash,
         },
         expires_at,
     })

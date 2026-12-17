@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     fmt::{self, Debug},
     hash::{Hash, Hasher},
     ptr,
@@ -28,10 +28,9 @@ pub type Command<S, R> =
 pub struct CommandNode<S, R = i32> {
     pub value: ArgumentBuilderType<S, R>,
 
-    // this is a BTreeMap because children need to be ordered when getting command suggestions
+    // this is a BTreeMap because children need to be ordered when getting
+    // command suggestions
     pub children: BTreeMap<String, Arc<RwLock<CommandNode<S, R>>>>,
-    pub literals: HashMap<String, Arc<RwLock<CommandNode<S, R>>>>,
-    pub arguments: HashMap<String, Arc<RwLock<CommandNode<S, R>>>>,
 
     pub command: Command<S, R>,
     pub requirement: Arc<dyn Fn(&S) -> bool + Send + Sync>,
@@ -45,8 +44,6 @@ impl<S, R> Clone for CommandNode<S, R> {
         Self {
             value: self.value.clone(),
             children: self.children.clone(),
-            literals: self.literals.clone(),
-            arguments: self.arguments.clone(),
             command: self.command.clone(),
             requirement: self.requirement.clone(),
             redirect: self.redirect.clone(),
@@ -84,31 +81,46 @@ impl<S, R> CommandNode<S, R> {
         }
     }
 
+    fn argument_children(&self) -> Vec<Arc<RwLock<CommandNode<S, R>>>> {
+        self.children
+            .values()
+            .filter(|child| matches!(child.read().value, ArgumentBuilderType::Argument(_)))
+            .cloned()
+            .collect()
+    }
+
     pub fn get_relevant_nodes(
         &self,
         input: &mut StringReader,
     ) -> Vec<Arc<RwLock<CommandNode<S, R>>>> {
-        let literals = &self.literals;
+        let has_literal = self
+            .children
+            .values()
+            .any(|child| matches!(child.read().value, ArgumentBuilderType::Literal(_)));
 
-        if literals.is_empty() {
-            self.arguments.values().cloned().collect()
+        if !has_literal {
+            self.argument_children()
         } else {
             let cursor = input.cursor();
             while input.can_read() && input.peek() != ' ' {
                 input.skip();
             }
-            let text: String = input
-                .string()
-                .chars()
-                .skip(cursor)
-                .take(input.cursor() - cursor)
-                .collect();
+            let end = input.cursor();
+            let literal = {
+                let text = &input.string()[cursor..end];
+                match self.children.get(text) {
+                    Some(literal)
+                        if matches!(literal.read().value, ArgumentBuilderType::Literal(_)) =>
+                    {
+                        Some(literal.clone())
+                    }
+                    _ => None,
+                }
+            };
             input.cursor = cursor;
-            let literal = literals.get(&text);
-            if let Some(literal) = literal {
-                vec![literal.clone()]
-            } else {
-                self.arguments.values().cloned().collect()
+            match literal {
+                Some(literal) => vec![literal],
+                None => self.argument_children(),
             }
         }
     }
@@ -130,14 +142,6 @@ impl<S, R> CommandNode<S, R> {
         } else {
             self.children
                 .insert(node.read().name().to_owned(), node.clone());
-            match &node.read().value {
-                ArgumentBuilderType::Literal(literal) => {
-                    self.literals.insert(literal.value.clone(), node.clone());
-                }
-                ArgumentBuilderType::Argument(argument) => {
-                    self.arguments.insert(argument.name.clone(), node.clone());
-                }
-            }
         }
     }
 
@@ -268,8 +272,6 @@ impl<S, R> Default for CommandNode<S, R> {
             value: ArgumentBuilderType::Literal(Literal::default()),
 
             children: BTreeMap::new(),
-            literals: HashMap::new(),
-            arguments: HashMap::new(),
 
             command: None,
             requirement: Arc::new(|_| true),
@@ -298,7 +300,9 @@ impl<S, R> PartialEq for CommandNode<S, R> {
             return false;
         }
         for (k, v) in &self.children {
-            let other_child = other.children.get(k).unwrap();
+            let Some(other_child) = other.children.get(k) else {
+                return false;
+            };
             if !Arc::ptr_eq(v, other_child) {
                 return false;
             }

@@ -56,43 +56,38 @@ pub fn legacy_color_code_to_text_component(legacy_color_code: &str) -> TextCompo
 
     let mut cur_component = TextComponent::new("");
 
-    // we don't use a normal for loop since we need to be able to skip after
-    // reading the formatter code symbol. The chars are collected once up
-    // front. Calling `chars().nth(i)` in the loop is quadratic in the text
-    // length, and one long network string with the symbol would hang.
-    let chars = legacy_color_code.chars().collect::<Vec<char>>();
-    let mut i = 0;
-    while let Some(&c) = chars.get(i) {
+    let mut chars = legacy_color_code.chars().peekable();
+    while let Some(c) = chars.next() {
         if c == LEGACY_FORMATTING_CODE_SYMBOL {
-            let Some(&formatting_code) = chars.get(i + 1) else {
-                i += 1;
-                continue;
+            let Some(&formatting_code) = chars.peek() else {
+                break;
             };
             if formatting_code == '#' {
-                // 7 to include the #
-                let color = chars.iter().skip(i + 1).take(7).collect::<String>();
-
+                chars.next();
+                let hex: String = chars.by_ref().take(6).collect();
                 if !cur_component.text.is_empty() {
-                    // we need to split this into a new component
-                    components.push(cur_component.clone());
-                    cur_component.text = "".to_owned();
-                };
-                cur_component.base.style.color = TextColor::parse(&color);
-
-                i += 6;
+                    components.push(TextComponent {
+                        text: std::mem::take(&mut cur_component.text),
+                        base: cur_component.base.clone(),
+                    });
+                }
+                cur_component.base.style.color =
+                    u32::from_str_radix(&hex, 16).ok().map(TextColor::from_rgb);
             } else if let Some(formatter) = ChatFormatting::from_code(formatting_code) {
+                chars.next();
                 if !cur_component.text.is_empty() || formatter == ChatFormatting::Reset {
-                    // we need to split this into a new component
-                    components.push(cur_component.clone());
-                    cur_component.text = "".to_owned();
+                    components.push(TextComponent {
+                        text: std::mem::take(&mut cur_component.text),
+                        base: cur_component.base.clone(),
+                    });
                 };
                 cur_component.base.style.apply_formatting(&formatter);
+            } else {
+                chars.next();
             }
-            i += 1;
         } else {
             cur_component.text.push(c);
         };
-        i += 1;
     }
 
     components.push(cur_component);

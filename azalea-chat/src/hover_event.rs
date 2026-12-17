@@ -307,18 +307,26 @@ impl HoverEvent {
         }
     }
 
-    /// Parse a hover event from JSON. `show_text` and `show_item` are
-    /// supported.
+    /// Parse a hover event from JSON.
     pub fn deserialize(json: &serde_json::Value) -> Option<Self> {
         let contents = json.get("contents")?;
         match json.get("action")?.as_str()? {
             "show_text" => {
-                let value = serde_json::from_value(contents.clone()).ok()?;
+                let value = crate::FormattedText::from_value(contents).ok()?;
                 Some(HoverEvent::ShowText {
                     value: Box::new(value),
                 })
             }
             "show_item" => Some(HoverEvent::ShowItem(ItemStackInfo::deserialize(contents)?)),
+            "show_entity" => {
+                let kind = contents.get("type")?.as_str()?.to_owned();
+                let id = contents.get("id")?.as_str()?.to_owned();
+                let name = match contents.get("name") {
+                    Some(n) => Some(Box::new(crate::FormattedText::from_value(n).ok()?)),
+                    None => None,
+                };
+                Some(HoverEvent::ShowEntity { kind, id, name })
+            }
             _ => None,
         }
     }
@@ -490,6 +498,33 @@ mod tests {
         assert_eq!(item.count, 1);
         assert!(matches!(&item.components, Some(ItemComponents::Json(m)) if m.len() == 2));
         assert_eq!(serde_json::to_value(&c).unwrap(), j);
+    }
+
+    #[test]
+    fn json_show_entity_round_trips() {
+        let j = json!({
+            "text": "CorpusBot1",
+            "hoverEvent": {
+                "action": "show_entity",
+                "contents": {
+                    "type": "minecraft:player",
+                    "id": "76c4497e-481e-3492-89da-2c512999bba5",
+                    "name": {"text": "CorpusBot1"}
+                }
+            }
+        });
+        let c: FormattedText = serde_json::from_value(j.clone()).unwrap();
+        let FormattedText::Text(t) = &c else {
+            panic!("{c:?}")
+        };
+        let Some(HoverEvent::ShowEntity { kind, id, name }) = &t.base.style.hover_event else {
+            panic!("hover dropped: {c:?}")
+        };
+        assert_eq!(kind, "minecraft:player");
+        assert_eq!(id, "76c4497e-481e-3492-89da-2c512999bba5");
+        assert_eq!(name.as_deref(), Some(&FormattedText::from("CorpusBot1")));
+        let written = serde_json::to_value(&c).unwrap();
+        assert_eq!(serde_json::from_value::<FormattedText>(written).unwrap(), c);
     }
 
     #[test]

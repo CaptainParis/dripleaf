@@ -106,18 +106,18 @@ impl AzBuf for Suggestions {
     fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
         (self.range.start() as u32).azalea_write_var(buf)?;
         (self.range.length() as u32).azalea_write_var(buf)?;
-        // self.suggestions.azalea_write(buf)?;
+        (self.suggestions.len() as u32).azalea_write_var(buf)?;
 
-        self.suggestions
-            .iter()
-            .map(|s| {
-                (
-                    s.value.to_string(),
-                    s.tooltip.clone().map(FormattedText::from),
-                )
-            })
-            .collect::<Box<_>>()
-            .azalea_write(buf)?;
+        for suggestion in &self.suggestions {
+            match &suggestion.value {
+                SuggestionValue::Text(text) => text.azalea_write(buf)?,
+                SuggestionValue::Integer(value) => value.to_string().azalea_write(buf)?,
+            }
+            match &suggestion.tooltip {
+                Some(tooltip) => Some(FormattedText::from(tooltip.as_str())).azalea_write(buf)?,
+                None => None::<FormattedText>.azalea_write(buf)?,
+            }
+        }
 
         Ok(())
     }

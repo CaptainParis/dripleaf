@@ -9,7 +9,6 @@ use crate::{
 pub struct ContextChain<S, R> {
     modifiers: Vec<Rc<CommandContext<S, R>>>,
     executable: Rc<CommandContext<S, R>>,
-    next_stage_cache: Option<Rc<ContextChain<S, R>>>,
 }
 
 impl<S, R: CommandResultTrait> ContextChain<S, R> {
@@ -23,7 +22,6 @@ impl<S, R: CommandResultTrait> ContextChain<S, R> {
         Self {
             modifiers,
             executable,
-            next_stage_cache: None,
         }
     }
 
@@ -149,40 +147,4 @@ impl<S, R: CommandResultTrait> ContextChain<S, R> {
 
         Ok(R::new(summed))
     }
-
-    pub fn stage(&self) -> Stage {
-        if self.modifiers.is_empty() {
-            Stage::Execute
-        } else {
-            Stage::Modify
-        }
-    }
-
-    pub fn top_context(&self) -> Rc<CommandContext<S, R>> {
-        self.modifiers
-            .first()
-            .cloned()
-            .unwrap_or_else(|| self.executable.clone())
-    }
-
-    pub fn next_stage(&mut self) -> Option<Rc<ContextChain<S, R>>> {
-        let modifier_count = self.modifiers.len();
-        if modifier_count == 0 {
-            return None;
-        }
-
-        if self.next_stage_cache.is_none() {
-            self.next_stage_cache = Some(Rc::new(ContextChain::new(
-                self.modifiers[1..].to_vec(),
-                self.executable.clone(),
-            )));
-        }
-
-        self.next_stage_cache.clone()
-    }
-}
-
-pub enum Stage {
-    Modify,
-    Execute,
 }

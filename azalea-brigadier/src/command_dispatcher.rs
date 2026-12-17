@@ -77,9 +77,13 @@ impl<S, R: CommandResultTrait> CommandDispatcher<S, R> {
         let cursor = original_reader.cursor();
 
         for child in node.read().get_relevant_nodes(&mut original_reader.clone()) {
-            if !child.read().can_use(&source) {
-                continue;
-            }
+            let (command, redirect) = {
+                let guard = child.read();
+                if !guard.can_use(&source) {
+                    continue;
+                }
+                (guard.command.clone(), guard.redirect.clone())
+            };
             let mut context = context_so_far.clone();
             let mut reader = original_reader.clone();
 
@@ -105,18 +109,14 @@ impl<S, R: CommandResultTrait> CommandDispatcher<S, R> {
                 continue;
             }
 
-            context.with_command(&child.read().command);
-            if reader.can_read_length(if child.read().redirect.is_none() {
-                2
-            } else {
-                1
-            }) {
+            context.with_command(&command);
+            if reader.can_read_length(if redirect.is_none() { 2 } else { 1 }) {
                 reader.skip();
-                match &child.read().redirect {
+                match &redirect {
                     Some(redirect) => {
                         let child_context = CommandContextBuilder::new(
                             self,
-                            source,
+                            source.clone(),
                             redirect.clone(),
                             reader.cursor,
                         );

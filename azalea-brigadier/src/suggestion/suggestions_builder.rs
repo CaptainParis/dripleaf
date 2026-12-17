@@ -1,15 +1,13 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 use super::{Suggestion, SuggestionValue, Suggestions};
 use crate::context::StringRange;
 
 #[derive(Debug, PartialEq)]
 pub struct SuggestionsBuilder {
-    input: String,
-    input_lowercase: String,
+    input: Arc<str>,
+    input_lowercase: Arc<str>,
     start: usize,
-    remaining: String,
-    remaining_lowercase: String,
     result: HashSet<Suggestion>,
 }
 
@@ -21,10 +19,17 @@ impl SuggestionsBuilder {
     pub fn new_with_lowercase(input: &str, input_lowercase: &str, start: usize) -> Self {
         Self {
             start,
-            input: input.to_owned(),
-            input_lowercase: input_lowercase.to_owned(),
-            remaining: input[start..].to_owned(),
-            remaining_lowercase: input_lowercase[start..].to_owned(),
+            input: Arc::from(input),
+            input_lowercase: Arc::from(input_lowercase),
+            result: HashSet::new(),
+        }
+    }
+
+    fn from_arcs(input: Arc<str>, input_lowercase: Arc<str>, start: usize) -> Self {
+        Self {
+            start,
+            input,
+            input_lowercase,
             result: HashSet::new(),
         }
     }
@@ -40,11 +45,11 @@ impl SuggestionsBuilder {
     }
 
     pub fn remaining(&self) -> &str {
-        &self.remaining
+        &self.input[self.start..]
     }
 
     pub fn remaining_lowercase(&self) -> &str {
-        &self.remaining_lowercase
+        &self.input_lowercase[self.start..]
     }
 
     pub fn build(&self) -> Suggestions {
@@ -52,7 +57,7 @@ impl SuggestionsBuilder {
     }
 
     pub fn suggest(mut self, text: &str) -> Self {
-        if text == self.remaining {
+        if text == self.remaining() {
             return self;
         }
         self.result.insert(Suggestion {
@@ -64,7 +69,7 @@ impl SuggestionsBuilder {
     }
 
     pub fn suggest_with_tooltip(mut self, text: &str, tooltip: String) -> Self {
-        if text == self.remaining {
+        if text == self.remaining() {
             return self;
         }
         self.result.insert(Suggestion {
@@ -100,7 +105,7 @@ impl SuggestionsBuilder {
     }
 
     pub fn create_offset(&self, start: usize) -> SuggestionsBuilder {
-        SuggestionsBuilder::new_with_lowercase(&self.input, &self.input_lowercase, start)
+        Self::from_arcs(self.input.clone(), self.input_lowercase.clone(), start)
     }
 
     pub fn restart(&self) -> SuggestionsBuilder {

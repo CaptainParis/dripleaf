@@ -30,6 +30,12 @@ pub struct AuthEndpoints {
     pub session_has_joined: String,
 }
 
+pub(crate) const MC_CERTIFICATES_URL: &str =
+    "https://api.minecraftservices.com/player/certificates";
+pub(crate) const SESSION_JOIN_URL: &str = "https://sessionserver.mojang.com/session/minecraft/join";
+pub(crate) const SESSION_HAS_JOINED_URL: &str =
+    "https://sessionserver.mojang.com/session/minecraft/hasJoined";
+
 impl Default for AuthEndpoints {
     fn default() -> Self {
         Self {
@@ -40,10 +46,9 @@ impl Default for AuthEndpoints {
             mc_login: "https://api.minecraftservices.com/authentication/login_with_xbox".into(),
             mc_entitlements: "https://api.minecraftservices.com/entitlements/mcstore".into(),
             mc_profile: "https://api.minecraftservices.com/minecraft/profile".into(),
-            mc_certificates: "https://api.minecraftservices.com/player/certificates".into(),
-            session_join: "https://sessionserver.mojang.com/session/minecraft/join".into(),
-            session_has_joined: "https://sessionserver.mojang.com/session/minecraft/hasJoined"
-                .into(),
+            mc_certificates: MC_CERTIFICATES_URL.into(),
+            session_join: SESSION_JOIN_URL.into(),
+            session_has_joined: SESSION_HAS_JOINED_URL.into(),
         }
     }
 }

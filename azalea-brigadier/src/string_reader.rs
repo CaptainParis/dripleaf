@@ -1,10 +1,10 @@
-use std::str::FromStr;
+use std::{str::FromStr, sync::Arc};
 
 use crate::errors::{BuiltInError, CommandSyntaxError};
 
 #[derive(Clone)]
 pub struct StringReader {
-    string: String,
+    string: Arc<str>,
     pub cursor: usize,
 }
 
@@ -14,13 +14,16 @@ const SYNTAX_SINGLE_QUOTE: char = '\'';
 
 impl From<String> for StringReader {
     fn from(string: String) -> Self {
-        Self { string, cursor: 0 }
+        Self {
+            string: Arc::from(string.into_boxed_str()),
+            cursor: 0,
+        }
     }
 }
 impl From<&str> for StringReader {
     fn from(string: &str) -> Self {
         Self {
-            string: string.to_owned(),
+            string: Arc::from(string),
             cursor: 0,
         }
     }
@@ -56,11 +59,11 @@ impl StringReader {
     }
 
     pub fn peek(&self) -> char {
-        self.string.chars().nth(self.cursor).unwrap()
+        self.remaining().chars().next().unwrap()
     }
 
     pub fn peek_offset(&self, offset: usize) -> char {
-        self.string.chars().nth(self.cursor + offset).unwrap()
+        self.remaining().chars().nth(offset).unwrap()
     }
 
     pub fn cursor(&self) -> usize {
@@ -69,12 +72,12 @@ impl StringReader {
 
     pub fn read(&mut self) -> char {
         let c = self.peek();
-        self.cursor += 1;
+        self.cursor += c.len_utf8();
         c
     }
 
     pub fn skip(&mut self) {
-        self.cursor += 1;
+        self.cursor += self.peek().len_utf8();
     }
 
     pub fn is_allowed_number(c: char) -> bool {
@@ -91,88 +94,50 @@ impl StringReader {
         }
     }
 
-    pub fn read_int(&mut self) -> Result<i32, CommandSyntaxError> {
+    fn read_number<T: FromStr>(
+        &mut self,
+        expected: BuiltInError,
+        invalid: impl FnOnce(String) -> BuiltInError,
+    ) -> Result<T, CommandSyntaxError> {
         let start = self.cursor;
         while self.can_read() && StringReader::is_allowed_number(self.peek()) {
             self.skip();
         }
         let number = &self.string[start..self.cursor];
         if number.is_empty() {
-            return Err(BuiltInError::ReaderExpectedInt.create_with_context(self));
+            return Err(expected.create_with_context(self));
         }
-        let result = i32::from_str(number);
-        if result.is_err() {
-            self.cursor = start;
-            return Err(BuiltInError::ReaderInvalidInt {
-                value: number.to_owned(),
+        match T::from_str(number) {
+            Ok(result) => Ok(result),
+            Err(_) => {
+                self.cursor = start;
+                Err(invalid(number.to_owned()).create_with_context(self))
             }
-            .create_with_context(self));
         }
+    }
 
-        Ok(result.unwrap())
+    pub fn read_int(&mut self) -> Result<i32, CommandSyntaxError> {
+        self.read_number(BuiltInError::ReaderExpectedInt, |value| {
+            BuiltInError::ReaderInvalidInt { value }
+        })
     }
 
     pub fn read_long(&mut self) -> Result<i64, CommandSyntaxError> {
-        let start = self.cursor;
-        while self.can_read() && StringReader::is_allowed_number(self.peek()) {
-            self.skip();
-        }
-        let number = &self.string[start..self.cursor];
-        if number.is_empty() {
-            return Err(BuiltInError::ReaderExpectedLong.create_with_context(self));
-        }
-        let result = i64::from_str(number);
-        if result.is_err() {
-            self.cursor = start;
-            return Err(BuiltInError::ReaderInvalidLong {
-                value: number.to_owned(),
-            }
-            .create_with_context(self));
-        }
-
-        Ok(result.unwrap())
+        self.read_number(BuiltInError::ReaderExpectedLong, |value| {
+            BuiltInError::ReaderInvalidLong { value }
+        })
     }
 
     pub fn read_double(&mut self) -> Result<f64, CommandSyntaxError> {
-        let start = self.cursor;
-        while self.can_read() && StringReader::is_allowed_number(self.peek()) {
-            self.skip();
-        }
-        let number = &self.string[start..self.cursor];
-        if number.is_empty() {
-            return Err(BuiltInError::ReaderExpectedDouble.create_with_context(self));
-        }
-        let result = f64::from_str(number);
-        if result.is_err() {
-            self.cursor = start;
-            return Err(BuiltInError::ReaderInvalidDouble {
-                value: number.to_owned(),
-            }
-            .create_with_context(self));
-        }
-
-        Ok(result.unwrap())
+        self.read_number(BuiltInError::ReaderExpectedDouble, |value| {
+            BuiltInError::ReaderInvalidDouble { value }
+        })
     }
 
     pub fn read_float(&mut self) -> Result<f32, CommandSyntaxError> {
-        let start = self.cursor;
-        while self.can_read() && StringReader::is_allowed_number(self.peek()) {
-            self.skip();
-        }
-        let number = &self.string[start..self.cursor];
-        if number.is_empty() {
-            return Err(BuiltInError::ReaderExpectedFloat.create_with_context(self));
-        }
-        let result = f32::from_str(number);
-        if result.is_err() {
-            self.cursor = start;
-            return Err(BuiltInError::ReaderInvalidFloat {
-                value: number.to_owned(),
-            }
-            .create_with_context(self));
-        }
-
-        Ok(result.unwrap())
+        self.read_number(BuiltInError::ReaderExpectedFloat, |value| {
+            BuiltInError::ReaderInvalidFloat { value }
+        })
     }
 
     pub fn is_allowed_in_unquoted_string(c: char) -> bool {
@@ -215,7 +180,7 @@ impl StringReader {
                     result.push(c);
                     escaped = false;
                 } else {
-                    self.cursor -= 1;
+                    self.cursor -= c.len_utf8();
                     return Err(BuiltInError::ReaderInvalidEscape { character: c }
                         .create_with_context(self));
                 }

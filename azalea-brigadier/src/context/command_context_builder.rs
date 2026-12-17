@@ -86,8 +86,9 @@ impl<'a, S, R> CommandContextBuilder<'a, S, R> {
             range,
         });
         self.range = StringRange::encompassing(&self.range, &range);
-        self.modifier.clone_from(&node.read().modifier);
-        self.forks = node.read().forks;
+        let node_guard = node.read();
+        self.modifier.clone_from(&node_guard.modifier);
+        self.forks = node_guard.forks;
         self
     }
 

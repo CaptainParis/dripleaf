@@ -1,6 +1,6 @@
 use std::{
     cell::Cell,
-    fmt::{self, Display},
+    fmt::{self, Display, Write},
 };
 
 use serde::{Deserialize, Serialize};
@@ -131,8 +131,7 @@ impl TranslatableComponent {
                 's' => {
                     chars.next();
 
-                    components.push(TextComponent::new(built_text.clone()));
-                    built_text.clear();
+                    components.push(TextComponent::new(std::mem::take(&mut built_text)));
                     let arg = match (self.args.get(matched), rendered.get_mut(matched)) {
                         // A component renders once, from the cache, and is
                         // charged to the budget.
@@ -295,7 +294,8 @@ fn cached<'a>(slot: &'a mut Option<String>, arg: &PrimitiveOrComponent) -> &'a s
         if Render::spent() {
             return String::new();
         }
-        let mut s = arg.to_string();
+        let mut s = String::new();
+        let _ = write!(s, "{arg}");
         truncate_at_char(&mut s, MAX_TRANSLATED_LEN);
         s
     })
@@ -509,6 +509,15 @@ mod tests {
             t.elapsed()
         );
         assert!(c.to_string().len() <= MAX_TRANSLATED_LEN);
+    }
+
+    #[test]
+    fn nested_error_argument_does_not_panic() {
+        let c: FormattedText = serde_json::from_str(
+            r#"{"translate":"%s","with":[{"text":"a","extra":[{"translate":"x","fallback":"%0r"}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(c.to_string(), "a");
     }
 
     /// `%0$s` names no argument 0 and must not panic by underflowing `d - 1`.
