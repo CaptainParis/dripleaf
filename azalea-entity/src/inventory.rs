@@ -2,7 +2,7 @@ use std::{cmp, collections::HashSet};
 
 use azalea_chat::FormattedText;
 use azalea_inventory::{
-    ItemStack, ItemStackData, Menu,
+    ItemStack, Menu,
     components::EquipmentSlot,
     item::MaxStackSizeExt,
     operations::{
@@ -158,7 +158,11 @@ impl Inventory {
             }
             if self.quick_craft_status == QuickCraftStatusKind::Start {
                 self.quick_craft_kind = quick_craft.kind.clone();
-                if self.quick_craft_kind == QuickCraftKind::Middle && player_abilities.instant_break
+                if matches!(
+                    self.quick_craft_kind,
+                    QuickCraftKind::Left | QuickCraftKind::Right
+                ) || (self.quick_craft_kind == QuickCraftKind::Middle
+                    && player_abilities.instant_break)
                 {
                     self.quick_craft_status = QuickCraftStatusKind::Add;
                     self.quick_craft_slots.clear();
@@ -172,13 +176,11 @@ impl Inventory {
                 if let Some(slot_item) = slot_item
                     && let ItemStack::Present(carried) = &self.carried
                 {
-                    // minecraft also checks slot.may_place(carried) and
-                    // menu.can_drag_to(slot)
-                    // but they always return true so they're not relevant for
-                    // us
                     if can_item_quick_replace(slot_item, &self.carried, true)
-                        && (self.quick_craft_kind == QuickCraftKind::Right
-                            || carried.count as usize > self.quick_craft_slots.len())
+                        && self.menu().may_place(slot as usize, carried)
+                        && (self.quick_craft_kind == QuickCraftKind::Middle
+                            || carried.count > self.quick_craft_slots.len() as i32)
+                        && self.menu().can_drag_to(slot as usize)
                     {
                         self.quick_craft_slots.insert(slot);
                     }
@@ -187,114 +189,71 @@ impl Inventory {
             }
             if self.quick_craft_status == QuickCraftStatusKind::End {
                 if !self.quick_craft_slots.is_empty() {
-                    if self.quick_craft_slots.len() == 1 {
-                        // if we only clicked one slot, then turn this
-                        // QuickCraftClick into a PickupClick
-                        // network-safe: len() == 1 checked above
-                        let slot = *self.quick_craft_slots.iter().next().unwrap();
+                    if self.quick_craft_slots.len() == 1
+                        && let Some(&slot) = self.quick_craft_slots.iter().next()
+                    {
+                        let kind = self.quick_craft_kind.clone();
                         self.reset_quick_craft();
-                        self.simulate_click(
-                            &match self.quick_craft_kind {
-                                QuickCraftKind::Left => {
-                                    PickupClick::Left { slot: Some(slot) }.into()
-                                }
-                                QuickCraftKind::Right => {
-                                    PickupClick::Left { slot: Some(slot) }.into()
-                                }
-                                QuickCraftKind::Middle => {
-                                    // idk just do nothing i guess
-                                    return;
-                                }
-                            },
-                            player_abilities,
-                        );
+                        match kind {
+                            QuickCraftKind::Left => self.simulate_click(
+                                &PickupClick::Left { slot: Some(slot) }.into(),
+                                player_abilities,
+                            ),
+                            QuickCraftKind::Right => self.simulate_click(
+                                &PickupClick::Right { slot: Some(slot) }.into(),
+                                player_abilities,
+                            ),
+                            QuickCraftKind::Middle => {}
+                        }
                         return;
                     }
 
                     let ItemStack::Present(mut carried) = self.carried.clone() else {
-                        // this should never happen
                         return self.reset_quick_craft();
                     };
 
                     let mut carried_count = carried.count;
-                    let mut quick_craft_slots_iter = self.quick_craft_slots.iter();
-
-                    loop {
-                        let mut slot: &ItemStack;
-                        let mut slot_index: u16;
-                        let mut item_stack: &ItemStack;
-
-                        loop {
-                            let Some(&next_slot) = quick_craft_slots_iter.next() else {
-                                carried.count = carried_count;
-                                self.carried = ItemStack::Present(carried);
-                                return self.reset_quick_craft();
-                            };
-
-                            // the menu can have changed since the slot was
-                            // added (the server opened another one)
-                            let Some(next) = self.menu().slot(next_slot as usize) else {
-                                return self.reset_quick_craft();
-                            };
-                            slot = next;
-                            slot_index = next_slot;
-                            item_stack = &self.carried;
-
-                            if slot.is_present()
-                                    && can_item_quick_replace(slot, item_stack, true)
-                                    // this always returns true in most cases
-                                    // && slot.may_place(item_stack)
-                                    && (
-                                        self.quick_craft_kind == QuickCraftKind::Middle
-                                        || item_stack.count()  >= self.quick_craft_slots.len() as i32
-                                    )
-                            {
-                                break;
-                            }
-                        }
-
-                        // get the ItemStackData for the slot
-                        let ItemStack::Present(slot) = slot else {
-                            // network-safe: the loop above only breaks on a
-                            // present slot
-                            unreachable!("the loop above requires the slot to be present to break")
+                    let slot_ids: Vec<u16> = self.quick_craft_slots.iter().copied().collect();
+                    for &slot_id in &slot_ids {
+                        let slot = slot_id as usize;
+                        let Some(slot_item) = self.menu().slot(slot).cloned() else {
+                            continue;
                         };
-
-                        // if self.can_drag_to(slot) {
-                        let mut new_carried = carried.clone();
-                        let slot_item_count = slot.count;
-                        get_quick_craft_slot_count(
-                            &self.quick_craft_slots,
-                            &self.quick_craft_kind,
-                            &mut new_carried,
-                            slot_item_count,
-                        );
-                        let max_stack_size = i32::min(
-                            new_carried.kind.max_stack_size(),
-                            i32::min(
-                                new_carried.kind.max_stack_size(),
-                                slot.kind.max_stack_size(),
-                            ),
-                        );
-                        if new_carried.count > max_stack_size {
-                            new_carried.count = max_stack_size;
+                        if !can_item_quick_replace(&slot_item, &self.carried, true)
+                            || !self.menu().may_place(slot, &carried)
+                            || !(self.quick_craft_kind == QuickCraftKind::Middle
+                                || self.carried.count() >= slot_ids.len() as i32)
+                            || !self.menu().can_drag_to(slot)
+                        {
+                            continue;
                         }
-
-                        // counts come from the server (any positive i32)
-                        carried_count = carried_count
-                            .saturating_sub(new_carried.count.saturating_sub(slot_item_count));
-                        // we have to inline self.menu_mut() here to avoid the
-                        // borrow checker complaining
-                        let menu = match &mut self.container_menu {
-                            Some(menu) => menu,
-                            _ => &mut self.inventory_menu,
+                        let slot_item_count = slot_item.count();
+                        let place_count = match self.quick_craft_kind {
+                            QuickCraftKind::Left => carried
+                                .count
+                                .checked_div(slot_ids.len() as i32)
+                                .unwrap_or(carried.count),
+                            QuickCraftKind::Right => 1,
+                            QuickCraftKind::Middle => carried.kind.max_stack_size(),
                         };
-                        // network-safe: the slot was read from this menu at
-                        // this index in the loop above
-                        *menu.slot_mut(slot_index as usize).unwrap() =
-                            ItemStack::Present(new_carried);
+                        let limit = cmp::min(
+                            carried.kind.max_stack_size(),
+                            self.menu().max_stack_size(slot),
+                        );
+                        let new_count =
+                            cmp::min(place_count.saturating_add(slot_item_count), limit);
+                        carried_count =
+                            carried_count.saturating_sub(new_count.saturating_sub(slot_item_count));
+                        let mut placed = carried.clone();
+                        placed.count = new_count;
+                        if let Some(target) = self.menu_mut().slot_mut(slot) {
+                            *target = ItemStack::from(placed);
+                        }
                     }
+                    carried.count = carried_count;
+                    self.carried = ItemStack::from(carried);
                 }
+                return self.reset_quick_craft();
             } else {
                 return self.reset_quick_craft();
             }
@@ -707,43 +666,23 @@ fn can_item_quick_replace(
     item: &ItemStack,
     ignore_item_count: bool,
 ) -> bool {
+    if target_slot.is_empty() {
+        return true;
+    }
     let ItemStack::Present(target_slot) = target_slot else {
         return false;
     };
     let ItemStack::Present(item) = item else {
-        // i *think* this is what vanilla does
-        // not 100% sure lol probably doesn't matter though
         return false;
     };
 
     if !item.is_same_item_and_components(target_slot) {
         return false;
     }
-    let count = target_slot.count as u16
-        + if ignore_item_count {
-            0
-        } else {
-            item.count as u16
-        };
-    count <= item.kind.max_stack_size() as u16
-}
-
-fn get_quick_craft_slot_count(
-    quick_craft_slots: &HashSet<u16>,
-    quick_craft_kind: &QuickCraftKind,
-    item: &mut ItemStackData,
-    slot_item_count: i32,
-) {
-    item.count = match quick_craft_kind {
-        // no slots: nothing is split (vanilla never asks with none)
-        QuickCraftKind::Left => item
-            .count
-            .checked_div(quick_craft_slots.len() as i32)
-            .unwrap_or(item.count),
-        QuickCraftKind::Right => 1,
-        QuickCraftKind::Middle => item.kind.max_stack_size(),
-    };
-    item.count = item.count.saturating_add(slot_item_count);
+    let count = target_slot
+        .count
+        .saturating_add(if ignore_item_count { 0 } else { item.count });
+    count <= item.kind.max_stack_size()
 }
 
 impl Default for Inventory {
@@ -766,7 +705,10 @@ impl Default for Inventory {
 
 #[cfg(test)]
 mod tests {
-    use azalea_inventory::{SlotList, operations::SwapClick};
+    use azalea_inventory::{
+        SlotList,
+        operations::{QuickCraftClick, SwapClick},
+    };
     use azalea_registry::builtin::ItemKind;
 
     use super::*;
@@ -917,6 +859,124 @@ mod tests {
         let slots = inventory.menu().slots();
         assert_eq!(slots[0], ItemStack::new(ItemKind::Stone, 64));
         assert_eq!(slots[1], ItemStack::new(ItemKind::Stone, 64));
+        assert_eq!(inventory.quick_craft_status, QuickCraftStatusKind::Start);
+    }
+
+    fn quick_craft_drag(
+        inventory: &mut Inventory,
+        kind: QuickCraftKind,
+        slots: &[u16],
+        abilities: &PlayerAbilities,
+    ) {
+        let mut statuses = vec![QuickCraftStatus::Start];
+        statuses.extend(
+            slots
+                .iter()
+                .map(|slot| QuickCraftStatus::Add { slot: *slot }),
+        );
+        statuses.push(QuickCraftStatus::End);
+        for status in statuses {
+            inventory.simulate_click(
+                &ClickOperation::QuickCraft(QuickCraftClick {
+                    kind: kind.clone(),
+                    status,
+                }),
+                abilities,
+            );
+        }
+    }
+
+    #[test]
+    fn test_quick_craft_left_drag_over_empty_slots() {
+        let mut inventory = with_shulker(&[], &[]);
+        inventory.carried = ItemStack::new(ItemKind::Stone, 11);
+        quick_craft_drag(
+            &mut inventory,
+            QuickCraftKind::Left,
+            &[0, 1],
+            &PlayerAbilities::default(),
+        );
+        let slots = inventory.menu().slots();
+        assert_eq!(slots[0], ItemStack::new(ItemKind::Stone, 5));
+        assert_eq!(slots[1], ItemStack::new(ItemKind::Stone, 5));
+        assert_eq!(inventory.carried, ItemStack::new(ItemKind::Stone, 1));
+        assert_eq!(inventory.quick_craft_status, QuickCraftStatusKind::Start);
+    }
+
+    #[test]
+    fn test_quick_craft_right_drag_over_empty_slots() {
+        let mut inventory = with_shulker(&[], &[]);
+        inventory.carried = ItemStack::new(ItemKind::Stone, 3);
+        quick_craft_drag(
+            &mut inventory,
+            QuickCraftKind::Right,
+            &[0, 1, 2],
+            &PlayerAbilities::default(),
+        );
+        let slots = inventory.menu().slots();
+        assert_eq!(slots[0], ItemStack::new(ItemKind::Stone, 1));
+        assert_eq!(slots[1], ItemStack::new(ItemKind::Stone, 1));
+        assert_eq!(slots[2], ItemStack::new(ItemKind::Stone, 1));
+        assert_eq!(inventory.carried, ItemStack::Empty);
+        assert_eq!(inventory.quick_craft_status, QuickCraftStatusKind::Start);
+    }
+
+    #[test]
+    fn test_quick_craft_single_slot_drag() {
+        let mut inventory = with_shulker(&[], &[]);
+        inventory.carried = ItemStack::new(ItemKind::Stone, 10);
+        quick_craft_drag(
+            &mut inventory,
+            QuickCraftKind::Right,
+            &[0],
+            &PlayerAbilities::default(),
+        );
+        assert_eq!(
+            inventory.menu().slot(0),
+            Some(&ItemStack::new(ItemKind::Stone, 1))
+        );
+        assert_eq!(inventory.carried, ItemStack::new(ItemKind::Stone, 9));
+
+        let mut inventory = with_shulker(&[], &[]);
+        inventory.carried = ItemStack::new(ItemKind::Stone, 10);
+        quick_craft_drag(
+            &mut inventory,
+            QuickCraftKind::Left,
+            &[0],
+            &PlayerAbilities::default(),
+        );
+        assert_eq!(
+            inventory.menu().slot(0),
+            Some(&ItemStack::new(ItemKind::Stone, 10))
+        );
+        assert_eq!(inventory.carried, ItemStack::Empty);
+
+        let mut inventory = with_shulker(&[], &[]);
+        inventory.carried = ItemStack::new(ItemKind::Stone, 10);
+        let abilities = PlayerAbilities {
+            instant_break: true,
+            ..PlayerAbilities::default()
+        };
+        quick_craft_drag(&mut inventory, QuickCraftKind::Middle, &[0], &abilities);
+        assert_eq!(inventory.menu().slot(0), Some(&ItemStack::Empty));
+        assert_eq!(inventory.carried, ItemStack::new(ItemKind::Stone, 10));
+    }
+
+    #[test]
+    fn test_quick_craft_drag_skips_different_item_slot() {
+        let mut inventory = with_shulker(&[(1, ItemStack::new(ItemKind::Dirt, 3))], &[]);
+        inventory.carried = ItemStack::new(ItemKind::Stone, 10);
+        quick_craft_drag(
+            &mut inventory,
+            QuickCraftKind::Left,
+            &[0, 1, 2],
+            &PlayerAbilities::default(),
+        );
+        let slots = inventory.menu().slots();
+        assert_eq!(slots[0], ItemStack::new(ItemKind::Stone, 5));
+        assert_eq!(slots[1], ItemStack::new(ItemKind::Dirt, 3));
+        assert_eq!(slots[2], ItemStack::new(ItemKind::Stone, 5));
+        assert_eq!(inventory.carried, ItemStack::Empty);
         assert_eq!(inventory.quick_craft_status, QuickCraftStatusKind::Start);
     }
 

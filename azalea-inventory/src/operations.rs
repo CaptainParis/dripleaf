@@ -600,6 +600,10 @@ impl Menu {
         true
     }
 
+    pub fn can_drag_to(&self, _target_slot_index: usize) -> bool {
+        true
+    }
+
     /// Whether the item in the given slot could be clicked and picked up.
     ///
     /// TODO: right now this always returns true
