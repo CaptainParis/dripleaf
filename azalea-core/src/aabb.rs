@@ -179,14 +179,9 @@ impl Aabb {
         let mut dir = None;
         let delta = to - from;
 
+        let offset = pos.to_vec3_floored();
         for aabb in boxes {
-            dir = Self::get_direction_aabb(
-                &aabb.move_relative(pos.to_vec3_floored()),
-                from,
-                &mut t,
-                dir,
-                delta,
-            );
+            dir = Self::get_direction_aabb(&aabb.move_relative(offset), from, &mut t, dir, delta);
         }
         let dir = dir?;
         Some(BlockHitResult {
@@ -403,12 +398,13 @@ impl Aabb {
         let center = self.get_center();
         let new_center = center + vector;
 
+        let inflate_by = Vec3::new(
+            self.get_size(Axis::X) * 0.5,
+            self.get_size(Axis::Y) * 0.5,
+            self.get_size(Axis::Z) * 0.5,
+        );
         for aabb in boxes {
-            let inflated = aabb.inflate(Vec3::new(
-                self.get_size(Axis::X) * 0.5,
-                self.get_size(Axis::Y) * 0.5,
-                self.get_size(Axis::Z) * 0.5,
-            ));
+            let inflated = aabb.inflate(inflate_by);
             if inflated.contains(new_center) || inflated.contains(center) {
                 return true;
             }

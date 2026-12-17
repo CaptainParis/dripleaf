@@ -141,7 +141,7 @@ is breaking anyways, semantic versioning is not followed.
 - `ItemStack` now has a `get_component` function that supports default components.
 - `Client::nearest_entity_by`.
 - Blocks now have functions for getting property keys and values as strings. (@urisinger)
-- `BitSet::len`, `BitSet::get`, `BitSet::iter_ones`.
+- `BitSet::len`, `BitSet::get`.
 - All packets are now `PartialEq`.
 - The `fallback` field was implemented for chat messages. (@Tert0)
 - Interactive auth now appends `?otc={code}` to the login URL to skip having to manually paste the auth code.

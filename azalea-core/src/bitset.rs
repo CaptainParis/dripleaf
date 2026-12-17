@@ -137,11 +137,6 @@ impl BitSet {
         self.data[bit_index / 64] |= 1u64 << (bit_index % 64);
     }
 
-    /// Returns the indices of all bits that are set to `true`.
-    pub fn iter_ones(&self) -> impl Iterator<Item = usize> {
-        (0..self.len()).filter(|i| self.index(*i))
-    }
-
     /// Returns the maximum number of items that could be in this `BitSet`.
     ///
     /// This will always be a multiple of 64.

@@ -12,7 +12,9 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use azalea_core::position::{BlockPos, ChunkPos};
+use azalea_block::BlockState;
+use azalea_core::position::{BlockPos, ChunkBiomePos, ChunkBlockPos, ChunkPos};
+use azalea_registry::data::Biome;
 use nohash_hasher::IntMap;
 use parking_lot::RwLock;
 
@@ -95,6 +97,42 @@ impl ChunkStorageTrait for SnapshotChunkStorage {
     }
     fn block_writes(&self) -> u64 {
         self.writes.get().wrapping_add(unowned_block_writes())
+    }
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+    fn get_block_state(&self, pos: BlockPos) -> Option<BlockState> {
+        if !self.in_square(&ChunkPos::from(pos)) {
+            self.read_outside.store(true, Ordering::Relaxed);
+            return None;
+        }
+        let chunk = self.map.get(&ChunkPos::from(pos))?;
+        chunk
+            .read()
+            .get_block_state(&ChunkBlockPos::from(pos), self.min_y)
+    }
+    fn set_block_state(&self, pos: BlockPos, state: BlockState) -> Option<BlockState> {
+        if pos.y < self.min_y || pos.y >= self.min_y + self.height as i32 {
+            return None;
+        }
+        if !self.in_square(&ChunkPos::from(pos)) {
+            self.read_outside.store(true, Ordering::Relaxed);
+            return None;
+        }
+        let chunk = self.map.get(&ChunkPos::from(pos))?;
+        Some(
+            chunk
+                .write()
+                .get_and_set_block_state(&ChunkBlockPos::from(pos), state, self.min_y),
+        )
+    }
+    fn get_biome(&self, pos: BlockPos) -> Option<Biome> {
+        if !self.in_square(&ChunkPos::from(pos)) {
+            self.read_outside.store(true, Ordering::Relaxed);
+            return None;
+        }
+        let chunk = self.map.get(&ChunkPos::from(pos))?;
+        chunk.read().get_biome(ChunkBiomePos::from(pos), self.min_y)
     }
 }
 

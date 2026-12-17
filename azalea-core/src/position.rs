@@ -681,8 +681,8 @@ impl Add<ChunkPos> for ChunkPos {
 
     fn add(self, rhs: Self) -> Self::Output {
         Self {
-            x: self.x + rhs.x,
-            z: self.z + rhs.z,
+            x: self.x.wrapping_add(rhs.x),
+            z: self.z.wrapping_add(rhs.z),
         }
     }
 }
@@ -691,9 +691,9 @@ impl Add<ChunkBlockPos> for ChunkPos {
 
     fn add(self, rhs: ChunkBlockPos) -> Self::Output {
         BlockPos {
-            x: self.x * 16 + rhs.x as i32,
+            x: self.x.wrapping_mul(16).wrapping_add(rhs.x as i32),
             y: rhs.y,
-            z: self.z * 16 + rhs.z as i32,
+            z: self.z.wrapping_mul(16).wrapping_add(rhs.z as i32),
         }
     }
 }
@@ -1275,6 +1275,14 @@ mod tests {
         assert_eq!(
             BlockPos::new(i32::MIN, 0, 0).length_manhattan(),
             i32::MIN as u32
+        );
+        assert_eq!(
+            ChunkPos::new(i32::MAX, i32::MIN) + ChunkPos::new(1, -1),
+            ChunkPos::new(i32::MIN, i32::MAX)
+        );
+        assert_eq!(
+            ChunkPos::new(i32::MAX, i32::MIN) + ChunkBlockPos::new(1, 0, 2),
+            BlockPos::new(-15, 0, 2)
         );
         // floats unchanged
         assert_eq!(

@@ -101,11 +101,18 @@ pub struct SquareChunkIterator {
     segment_passed: u32,
     current_iter: u32,
 }
+fn number_of_points(max_distance: u32) -> u32 {
+    max_distance
+        .saturating_mul(2)
+        .saturating_sub(1)
+        .saturating_pow(2)
+}
+
 impl SquareChunkIterator {
     pub fn new(start: ChunkPos, max_distance: u32) -> Self {
         Self {
             start,
-            number_of_points: u32::pow(max_distance * 2 - 1, 2),
+            number_of_points: number_of_points(max_distance),
 
             dir: ChunkPos { x: 1, z: 0 },
 
@@ -132,14 +139,14 @@ impl SquareChunkIterator {
     /// }
     /// ```
     pub fn set_max_distance(&mut self, max_distance: u32) {
-        self.number_of_points = u32::pow(max_distance * 2 - 1, 2);
+        self.number_of_points = number_of_points(max_distance);
     }
 }
 impl Iterator for SquareChunkIterator {
     type Item = ChunkPos;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.current_iter > self.number_of_points {
+        if self.number_of_points == 0 || self.current_iter > self.number_of_points {
             return None;
         }
 
@@ -200,7 +207,7 @@ impl Iterator for ChunkIterator {
     type Item = ChunkPos;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.layer == self.max_distance {
+        if self.max_distance == 0 || self.layer == self.max_distance {
             return None;
         }
 
@@ -249,5 +256,19 @@ impl Iterator for ChunkIterator {
             _ => unreachable!(),
         }
         Some(self.start + self.pos)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_distance_iterates_over_nothing() {
+        assert_eq!(SquareChunkIterator::new(ChunkPos::default(), 0).count(), 0);
+        assert_eq!(ChunkIterator::new(ChunkPos::default(), 0).count(), 0);
+        let mut iter = SquareChunkIterator::new(ChunkPos::default(), 2);
+        iter.set_max_distance(0);
+        assert_eq!(iter.count(), 0);
     }
 }

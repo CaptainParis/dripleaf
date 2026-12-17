@@ -2,6 +2,9 @@ use crate::position::BlockPos;
 
 pub struct Cursor3d {
     index: usize,
+    x: usize,
+    y: usize,
+    z: usize,
 
     origin: BlockPos,
 
@@ -25,16 +28,19 @@ impl Iterator for Cursor3d {
         if self.index == self.end {
             return None;
         }
-        // network-safe: width and height are at least 1 (new() uses 1 for an
-        // empty or oversized range)
-        let x = self.index % self.width;
-        // network-safe: width is at least 1, see above
-        let r = self.index / self.width;
-        // network-safe: height is at least 1, see above
-        let y = r % self.height;
-        // network-safe: height is at least 1, see above
-        let z = r / self.height;
+        let x = self.x;
+        let y = self.y;
+        let z = self.z;
         self.index += 1;
+        self.x += 1;
+        if self.x == self.width {
+            self.x = 0;
+            self.y += 1;
+            if self.y == self.height {
+                self.y = 0;
+                self.z += 1;
+            }
+        }
 
         let mut iteration_type = 0;
         if x == 0 || x == self.width - 1 {
@@ -93,6 +99,9 @@ impl Cursor3d {
         if volume == 0 || volume > Self::MAX_VOLUME {
             return Self {
                 index: 0,
+                x: 0,
+                y: 0,
+                z: 0,
                 origin,
                 width: 1,
                 height: 1,
@@ -103,6 +112,9 @@ impl Cursor3d {
 
         Self {
             index: 0,
+            x: 0,
+            y: 0,
+            z: 0,
 
             origin,
 

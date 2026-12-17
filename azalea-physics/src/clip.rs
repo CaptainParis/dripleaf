@@ -6,6 +6,7 @@ use azalea_block::{
 };
 use azalea_core::{
     aabb::Aabb,
+    cursor3d::Cursor3d,
     direction::{Axis, Direction},
     hit_result::BlockHitResult,
     math::{self, EPSILON, lerp},
@@ -253,9 +254,9 @@ impl TraversedBlocks {
 /// order (the swept ones first), each once.
 pub fn box_traverse_blocks(from: Vec3, to: Vec3, aabb: &Aabb) -> Vec<BlockPos> {
     let delta = to - from;
-    let traversed_blocks = BlockPos::between_closed_aabb(aabb);
+    let traversed_blocks = Cursor3d::new(BlockPos::from(aabb.min), BlockPos::from(aabb.max));
     if delta.length_squared() < (0.99999_f32 * 0.99999) as f64 {
-        return traversed_blocks;
+        return traversed_blocks.map(|c| c.pos).collect();
     }
 
     let mut traversed_and_collided_blocks = TraversedBlocks::default();
@@ -267,7 +268,7 @@ pub fn box_traverse_blocks(from: Vec3, to: Vec3, aabb: &Aabb) -> Vec<BlockPos> {
         target_min_pos,
         *aabb,
     );
-    for pos in traversed_blocks {
+    for pos in traversed_blocks.map(|c| c.pos) {
         traversed_and_collided_blocks.insert(pos);
     }
     traversed_and_collided_blocks.into_vec()

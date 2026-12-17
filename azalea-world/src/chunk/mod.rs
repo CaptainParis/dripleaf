@@ -235,6 +235,31 @@ impl Chunk {
         self.writes = Some(writes);
     }
 
+    fn set_block_state_inner(
+        &mut self,
+        pos: &ChunkBlockPos,
+        state: BlockState,
+        min_y: i32,
+    ) -> Option<BlockState> {
+        let section_index = section_index(pos.y, min_y);
+        let Some(section) = self.sections.get_mut(section_index as usize) else {
+            warn!(
+                "Tried to set block state {state:?} at out-of-bounds relative chunk position {pos:?}"
+            );
+            return None;
+        };
+        let chunk_section_pos = ChunkSectionBlockPos::from(pos);
+        let previous_state = section.get_and_set_block_state_uncounted(chunk_section_pos, state);
+        count_block_write(self.writes.as_ref());
+
+        for heightmap in self.heightmaps.values_mut() {
+            heightmap.update(pos, state, &self.sections);
+        }
+        self.block_changed(pos, previous_state, state);
+
+        Some(previous_state)
+    }
+
     #[must_use = "Use Chunk::set_block_state instead if you don't need the previous state"]
     pub fn get_and_set_block_state(
         &mut self,
@@ -242,41 +267,12 @@ impl Chunk {
         state: BlockState,
         min_y: i32,
     ) -> BlockState {
-        let section_index = section_index(pos.y, min_y);
-        let Some(section) = self.sections.get_mut(section_index as usize) else {
-            warn!(
-                "Tried to get and set block state {state:?} at out-of-bounds relative chunk position {pos:?}",
-            );
-            return BlockState::AIR;
-        };
-        let chunk_section_pos = ChunkSectionBlockPos::from(pos);
-        let previous_state = section.get_and_set_block_state_uncounted(chunk_section_pos, state);
-        count_block_write(self.writes.as_ref());
-
-        for heightmap in self.heightmaps.values_mut() {
-            heightmap.update(pos, state, &self.sections);
-        }
-        self.block_changed(pos, previous_state, state);
-
-        previous_state
+        self.set_block_state_inner(pos, state, min_y)
+            .unwrap_or(BlockState::AIR)
     }
 
     pub fn set_block_state(&mut self, pos: &ChunkBlockPos, state: BlockState, min_y: i32) {
-        let section_index = section_index(pos.y, min_y);
-        let Some(section) = self.sections.get_mut(section_index as usize) else {
-            warn!(
-                "Tried to set block state {state:?} at out-of-bounds relative chunk position {pos:?}",
-            );
-            return;
-        };
-        let chunk_section_pos = ChunkSectionBlockPos::from(pos);
-        let previous_state = section.get_and_set_block_state_uncounted(chunk_section_pos, state);
-        count_block_write(self.writes.as_ref());
-
-        for heightmap in self.heightmaps.values_mut() {
-            heightmap.update(pos, state, &self.sections);
-        }
-        self.block_changed(pos, previous_state, state);
+        let _ = self.set_block_state_inner(pos, state, min_y);
     }
 
     /// Get the biome at the given position, or `None` if it's out of bounds.
@@ -438,12 +434,6 @@ impl Section {
     pub fn get_biome(&self, pos: ChunkSectionBiomePos) -> Biome {
         self.biomes.get(pos)
     }
-    pub fn set_biome(&mut self, pos: ChunkSectionBiomePos, biome: Biome) {
-        self.biomes.set(pos, biome);
-    }
-    pub fn get_and_set_biome(&mut self, pos: ChunkSectionBiomePos, biome: Biome) -> Biome {
-        self.biomes.get_and_set(pos, biome)
-    }
 }
 
 /// A world's block-write count: how many single-block writes the chunks of
@@ -566,7 +556,7 @@ mod tests {
         let v = c.sections[0].block_version();
         let b0 = ChunkSectionBiomePos::new(0, 0, 0);
         let b = c.sections[0].get_biome(b0);
-        c.sections[0].set_biome(b0, b);
+        c.sections[0].biomes.set(b0, b);
         assert_eq!(c.sections[0].block_version(), v);
     }
 

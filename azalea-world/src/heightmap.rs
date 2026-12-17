@@ -3,12 +3,12 @@ use azalea_core::{
     decode_errors::{DecodeErrorKind, record_decode_error},
     heightmap_kind::HeightmapKind as HeightmapKind_,
     math,
-    position::ChunkBlockPos,
+    position::{ChunkBlockPos, ChunkSectionBlockPos},
 };
 use azalea_registry::tags::blocks::LEAVES;
 use tracing::warn;
 
-use crate::{BitStorage, Section, chunk::get_block_state_from_sections};
+use crate::{BitStorage, Section, chunk::section_index};
 
 // TODO: when removing this deprecated marker, also rename `HeightmapKind_` back
 // to `HeightmapKind`.
@@ -53,21 +53,24 @@ pub fn is_heightmap_opaque(heightmap: HeightmapKind_, block_state: BlockState) -
 impl Heightmap {
     pub fn new(kind: HeightmapKind_, dimension_height: u32, min_y: i32, data: Box<[u64]>) -> Self {
         let bits = math::ceil_log2(dimension_height + 1);
-        let mut bit_storage = BitStorage::new(bits as usize, 16 * 16, None)
-            // network-safe: dimension heights are at most 4064 (dimension
-            // type bounds), so bits is 1..=12
-            .expect("data is empty, so this can't fail");
-        if bit_storage.data.len() != data.len() {
+        let expected = match 64usize.checked_div(bits as usize) {
+            Some(per_word) if per_word > 0 => 256usize.div_ceil(per_word),
+            _ => 0,
+        };
+        let data = if data.len() == expected {
+            Some(data)
+        } else {
             warn!(
                 "Ignoring heightmap data, size does not match; expected: {}, got: {}",
-                bit_storage.data.len(),
+                expected,
                 data.len()
             );
             record_decode_error(DecodeErrorKind::Chunk);
-        } else {
-            // network-safe: the lengths were compared just above
-            bit_storage.data.copy_from_slice(&data);
-        }
+            None
+        };
+        // network-safe: dimension heights are 16..=4064 (dimension type
+        // bounds), so bits is 5..=12, and the data length was checked above
+        let bit_storage = BitStorage::new(bits as usize, 16 * 16, data).expect("valid bit storage");
         Self {
             kind,
             data: bit_storage,
@@ -85,10 +88,6 @@ impl Heightmap {
 
     pub fn get_first_available(&self, x: u8, z: u8) -> i32 {
         self.get_first_available_at_index(Self::get_index(x, z))
-    }
-
-    pub fn get_highest_taken(&self, x: u8, z: u8) -> i32 {
-        self.get_first_available(x, z) - 1
     }
 
     pub fn set_height(&mut self, x: u8, z: u8, height: i32) {
@@ -114,19 +113,30 @@ impl Heightmap {
                 return true;
             }
         } else if first_available_y - 1 == pos.y {
-            // decrease y
-            for y in (self.min_y..pos.y).rev() {
-                if is_heightmap_opaque(
-                    self.kind,
-                    get_block_state_from_sections(
-                        sections,
-                        &ChunkBlockPos::new(pos.x, y, pos.z),
-                        self.min_y,
-                    )
-                    .unwrap_or_default(),
-                ) {
-                    self.set_height(pos.x, pos.z, y + 1);
-                    return true;
+            if pos.y >= self.min_y {
+                let top_section = section_index(pos.y, self.min_y) as usize;
+                for sec_idx in (0..=top_section).rev() {
+                    let Some(section) = sections.get(sec_idx) else {
+                        continue;
+                    };
+                    if let Some(entries) = section.states.palette_entries()
+                        && !entries.iter().any(|s| is_heightmap_opaque(self.kind, *s))
+                    {
+                        continue;
+                    }
+                    let sec_bottom = self.min_y + sec_idx as i32 * 16;
+                    let hi = pos.y.saturating_sub(1).min(sec_bottom + 15);
+                    for y in (sec_bottom..=hi).rev() {
+                        let state = section.get_block_state(ChunkSectionBlockPos::new(
+                            pos.x,
+                            (y - sec_bottom) as u8,
+                            pos.z,
+                        ));
+                        if is_heightmap_opaque(self.kind, state) {
+                            self.set_height(pos.x, pos.z, y + 1);
+                            return true;
+                        }
+                    }
                 }
             }
 
@@ -135,24 +145,5 @@ impl Heightmap {
         }
 
         false
-    }
-
-    /// Get an iterator over the top available block positions in this
-    /// heightmap.
-    pub fn iter_first_available(&self) -> impl Iterator<Item = ChunkBlockPos> + '_ {
-        self.data.iter().enumerate().map(move |(index, height)| {
-            let x = (index % 16) as u8;
-            let z = (index / 16) as u8;
-            ChunkBlockPos::new(x, height as i32 + self.min_y, z)
-        })
-    }
-
-    /// Get an iterator over the top block positions in this heightmap.
-    pub fn iter_highest_taken(&self) -> impl Iterator<Item = ChunkBlockPos> + '_ {
-        self.data.iter().enumerate().map(move |(index, height)| {
-            let x = (index % 16) as u8;
-            let z = (index / 16) as u8;
-            ChunkBlockPos::new(x, height as i32 + self.min_y - 1, z)
-        })
     }
 }

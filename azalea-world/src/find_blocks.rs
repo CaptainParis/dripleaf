@@ -1,10 +1,7 @@
-use azalea_block::{BlockState, BlockStates};
+use azalea_block::BlockStates;
 use azalea_core::position::{BlockPos, ChunkPos};
 
-use crate::{
-    Chunk, World, chunk::storage::ChunkStorage, iterators::ChunkIterator,
-    palette::PalettedContainer,
-};
+use crate::{Chunk, World, chunk::storage::ChunkStorage, iterators::ChunkIterator};
 
 impl World {
     /// Find the coordinates of a block in the world.
@@ -52,7 +49,7 @@ pub struct FindBlocks<'a> {
     chunks: &'a ChunkStorage,
     block_states: &'a BlockStates,
 
-    queued: Vec<BlockPos>,
+    queued: Vec<(BlockPos, u32)>,
 }
 
 impl<'a> FindBlocks<'a> {
@@ -78,7 +75,7 @@ impl Iterator for FindBlocks<'_> {
     type Item = BlockPos;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(queued) = self.queued.pop() {
+        if let Some((queued, _)) = self.queued.pop() {
             return Some(queued);
         }
 
@@ -137,11 +134,10 @@ impl Iterator for FindBlocks<'_> {
             }
         }
 
-        // sort so nearest is at the end
-        found.sort_unstable_by_key(|(_, distance)| u32::MAX - distance);
+        found.sort_unstable_by_key(|(_, distance)| std::cmp::Reverse(*distance));
 
-        self.queued = found.into_iter().map(|(pos, _)| pos).collect();
-        self.queued.pop()
+        self.queued = found;
+        self.queued.pop().map(|(pos, _)| pos)
     }
 }
 
@@ -158,37 +154,53 @@ pub fn find_blocks_in_chunk(
     mut cb: impl FnMut(BlockPos),
 ) {
     for (section_index, section) in chunk.sections.iter().enumerate() {
-        let maybe_has_block = palette_maybe_has_block(&section.states, block_states);
-        if !maybe_has_block {
-            continue;
-        }
-
-        for i in 0..4096 {
-            let block_state = section.states.get_at_index(i);
-
-            if block_states.contains(&block_state) {
-                let section_pos = section.states.pos_from_index(i);
-                let (x, y, z) = (
-                    chunk_pos.x * 16 + (section_pos.x as i32),
-                    min_y + (section_index * 16) as i32 + section_pos.y as i32,
-                    chunk_pos.z * 16 + (section_pos.z as i32),
-                );
-                let this_block_pos = BlockPos { x, y, z };
-
-                cb(this_block_pos);
+        let mut emit = |i: usize| {
+            let section_pos = section.states.pos_from_index(i);
+            cb(BlockPos {
+                x: chunk_pos.x * 16 + section_pos.x as i32,
+                y: min_y + (section_index * 16) as i32 + section_pos.y as i32,
+                z: chunk_pos.z * 16 + section_pos.z as i32,
+            });
+        };
+        match (section.states.palette_entries(), section.states.storage()) {
+            (Some(entries), Some(storage)) => {
+                let mut matched = [false; 256];
+                for (slot, id) in matched.iter_mut().zip(entries.iter()) {
+                    *slot = block_states.contains(id);
+                }
+                let limit = entries.len().min(256);
+                let Some(matched) = matched.get(..limit) else {
+                    continue;
+                };
+                if !matched.iter().any(|&m| m) {
+                    continue;
+                }
+                for i in 0..4096 {
+                    let id = storage.get(i) as usize;
+                    let hit = matched
+                        .get(id)
+                        .copied()
+                        .unwrap_or_else(|| block_states.contains(&section.states.get_at_index(i)));
+                    if hit {
+                        emit(i);
+                    }
+                }
+            }
+            (Some(entries), None) => {
+                if entries.first().is_some_and(|id| block_states.contains(id)) {
+                    for i in 0..4096 {
+                        emit(i);
+                    }
+                }
+            }
+            _ => {
+                for i in 0..4096 {
+                    if block_states.contains(&section.states.get_at_index(i)) {
+                        emit(i);
+                    }
+                }
             }
         }
-    }
-}
-
-fn palette_maybe_has_block(
-    states: &PalettedContainer<BlockState>,
-    block_states: &BlockStates,
-) -> bool {
-    match states.palette_entries() {
-        Some(ids) => ids.iter().any(|id| block_states.contains(id)),
-        // the global palette
-        None => true,
     }
 }
 

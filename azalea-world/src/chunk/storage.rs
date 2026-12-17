@@ -255,7 +255,7 @@ impl Debug for ChunkStorage {
         f.debug_struct("ChunkStorage")
             .field("min_y", &self.0.min_y())
             .field("height", &self.0.height())
-            .field("chunk_count", &self.0.chunks().len())
+            .field("chunk_count", &self.0.len())
             .finish()
     }
 }

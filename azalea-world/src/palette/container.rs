@@ -1,6 +1,7 @@
 use std::{
     fmt::Debug,
     io::{self, Cursor, Write},
+    sync::Arc,
 };
 
 use azalea_block::BlockState;
@@ -33,7 +34,7 @@ enum Repr<S: PalletedContainerKind> {
     /// palette is always this.
     Single(S),
     /// Never a single value palette.
-    Multi(Box<Multi<S>>),
+    Multi(Arc<Multi<S>>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -204,39 +205,39 @@ impl<S: PalletedContainerKind> PalettedContainer<S> {
             )));
         }
         let size = S::size();
-
-        let mut storage = BitStorage::new(
-            bits_per_entry as usize,
-            size,
-            if bits_per_entry == 0 {
-                Some(Box::new([]))
-            } else {
-                // we're going to update the data after creating the bitstorage
-                None
-            },
-        )
-        .map_err(|e| BufReadError::Custom(format!("Failed to create bit storage: {e:?}")))?;
-
-        // now read the data. 1.21.4 prefixes the long array with its length
-        // (PalettedContainer.read -> FriendlyByteBuf.readLongArray(long[])). if
-        // the length doesn't match the storage we expect, vanilla reads the
-        // longs into a new array and throws it away, so the storage stays
-        // zeroed. we do the same.
+        let expected_len = match 64usize.checked_div(bits_per_entry as usize) {
+            Some(per_word) if per_word > 0 => size.div_ceil(per_word),
+            _ => 0,
+        };
         let data_len = azalea_buf::limits::read_collection_len(buf, 8)?;
-        if data_len == storage.data.len() {
-            for word in storage.data.iter_mut() {
-                *word = u64::azalea_read(buf)?;
+        let storage_result = if data_len == expected_len {
+            let mut words = Vec::with_capacity(data_len);
+            for _ in 0..data_len {
+                words.push(u64::azalea_read(buf)?);
             }
+            BitStorage::new(
+                bits_per_entry as usize,
+                size,
+                Some(words.into_boxed_slice()),
+            )
         } else {
             debug!(
-                "Paletted container data length {data_len} doesn't match expected {}, ignoring the data",
-                storage.data.len()
+                "Paletted container data length {data_len} doesn't match expected {expected_len}, ignoring the data"
             );
             record_decode_error(DecodeErrorKind::Chunk);
-            // network-safe: read_collection_len checked that data_len * 8
-            // bytes are left
             buf.set_position(buf.position() + data_len as u64 * 8);
-        }
+            BitStorage::new(
+                bits_per_entry as usize,
+                size,
+                if bits_per_entry == 0 {
+                    Some(Box::new([]))
+                } else {
+                    None
+                },
+            )
+        };
+        let storage = storage_result
+            .map_err(|e| BufReadError::Custom(format!("Failed to create bit storage: {e:?}")))?;
 
         let repr = match palette {
             // a single value palette only comes with 0 sent bits, which every
@@ -245,7 +246,7 @@ impl<S: PalletedContainerKind> PalettedContainer<S> {
                 debug_assert_eq!(bits_per_entry, 0);
                 Repr::Single(value)
             }
-            palette => Repr::Multi(Box::new(Multi {
+            palette => Repr::Multi(Arc::new(Multi {
                 bits_per_entry,
                 palette,
                 storage,
@@ -350,10 +351,10 @@ impl<S: PalletedContainerKind> PalettedContainer<S> {
             if single.into() == value.into() {
                 return Err(single);
             }
-            self.repr = Repr::Multi(Multi::single(single));
+            self.repr = Repr::Multi(Arc::new(Multi::single(single)));
         }
         match &mut self.repr {
-            Repr::Multi(m) => Ok(m),
+            Repr::Multi(m) => Ok(Arc::make_mut(m)),
             // network-safe: a single value was replaced just above
             Repr::Single(_) => unreachable!("upgraded above"),
         }
@@ -407,13 +408,13 @@ impl<S: PalletedContainerKind> Multi<S> {
     /// A single value in the boxed form, only to be resized right away by
     /// [`Self::id_for`] with another value.
     #[cold]
-    fn single(value: S) -> Box<Self> {
-        Box::new(Multi {
+    fn single(value: S) -> Self {
+        Multi {
             bits_per_entry: 0,
             palette: Palette::SingleValue(value),
             // network-safe: empty data with 0 bits is always valid
             storage: BitStorage::new(0, S::size(), Some(Box::new([]))).unwrap(),
-        })
+        }
     }
 
     #[inline]
@@ -483,9 +484,29 @@ impl<S: PalletedContainerKind> Multi<S> {
     }
 
     fn copy_from(&mut self, palette: &Palette<S>, storage: &BitStorage) {
+        if matches!(palette, Palette::Global) {
+            for i in 0..storage.size() {
+                let value = palette.value_for(storage.get(i) as usize);
+                let id = self.id_for(value) as u64;
+                self.storage.set(i, id);
+            }
+            return;
+        }
+        let mut lut = [0u64; 256];
+        let mut seen = [false; 256];
         for i in 0..storage.size() {
-            let value = palette.value_for(storage.get(i) as usize);
-            let id = self.id_for(value) as u64;
+            let old_id = storage.get(i) as usize;
+            debug_assert!(old_id < 256, "non-global palette ids fit in 8 bits");
+            if let (Some(slot), Some(seen_old)) = (lut.get_mut(old_id), seen.get_mut(old_id))
+                && !*seen_old
+            {
+                *seen_old = true;
+                *slot = self.id_for(palette.value_for(old_id)) as u64;
+            }
+        }
+        for i in 0..storage.size() {
+            let old_id = storage.get(i) as usize;
+            let id = lut.get(old_id).copied().unwrap_or_default();
             self.storage.set(i, id);
         }
     }
@@ -503,7 +524,7 @@ impl<S: PalletedContainerKind> Multi<S> {
                 if let Some(index) = palette.iter().position(|&v| v.into() == value.into()) {
                     return index;
                 }
-                let capacity = 2usize.pow(self.bits_per_entry.into());
+                let capacity = 1usize << self.bits_per_entry;
                 if capacity > palette.len() {
                     palette.push(value);
                     palette.len() - 1
@@ -517,7 +538,7 @@ impl<S: PalletedContainerKind> Multi<S> {
                 if let Some(index) = palette.iter().position(|v| (*v).into() == value.into()) {
                     return index;
                 }
-                let capacity = 2usize.pow(self.bits_per_entry.into());
+                let capacity = 1usize << self.bits_per_entry;
                 if capacity > palette.len() {
                     palette.push(value);
                     palette.len() - 1

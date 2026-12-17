@@ -70,22 +70,22 @@ impl PaletteKind {
         fn entry<S: PalletedContainerKind>(id: u32) -> Result<S, BufReadError> {
             S::try_from(id).map_err(|_| BufReadError::Custom(format!("Invalid palette entry {id}")))
         }
+        fn collection<S: PalletedContainerKind>(
+            buf: &mut Cursor<&[u8]>,
+        ) -> Result<Vec<S>, BufReadError> {
+            let len = azalea_buf::limits::read_collection_len(buf, 1)?;
+            azalea_buf::limits::charge_memory::<u32>(len)?;
+            let mut values =
+                Vec::with_capacity(azalea_buf::limits::initial_capacity::<S>(buf, len, 1));
+            for _ in 0..len {
+                values.push(entry(u32::azalea_read_var(buf)?)?);
+            }
+            Ok(values)
+        }
         Ok(match self {
-            // since they're read as varints it's actually fine to just use
-            // BlockStateIntegerRepr instead of the correct type (u32)
             PaletteKind::SingleValue => Palette::SingleValue(entry(u32::azalea_read_var(buf)?)?),
-            PaletteKind::Linear => Palette::Linear(
-                Vec::<u32>::azalea_read_var(buf)?
-                    .into_iter()
-                    .map(entry)
-                    .collect::<Result<_, _>>()?,
-            ),
-            PaletteKind::Hashmap => Palette::Hashmap(
-                Vec::<u32>::azalea_read_var(buf)?
-                    .into_iter()
-                    .map(entry)
-                    .collect::<Result<_, _>>()?,
-            ),
+            PaletteKind::Linear => Palette::Linear(collection(buf)?),
+            PaletteKind::Hashmap => Palette::Hashmap(collection(buf)?),
             PaletteKind::Global => Palette::Global,
         })
     }
