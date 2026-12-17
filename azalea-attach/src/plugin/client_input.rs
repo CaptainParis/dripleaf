@@ -200,35 +200,19 @@ impl Proxy {
                 if let Some(own) = world.get::<ClientInformation>(bot) {
                     ci.client_information.view_distance = own.view_distance;
                 }
-                self.forward(
-                    world,
-                    bot,
-                    &serialize_packet(&S::ClientInformation(ci)).unwrap_or_default(),
-                );
+                self.forward_packet(world, bot, &S::ClientInformation(ci));
             }
             S::UseItemOn(mut u) if human => {
                 u.seq = self.rewrite_seq(u.seq);
-                self.forward(
-                    world,
-                    bot,
-                    &serialize_packet(&S::UseItemOn(u)).unwrap_or_default(),
-                );
+                self.forward_packet(world, bot, &S::UseItemOn(u));
             }
             S::UseItem(mut u) if human => {
                 u.seq = self.rewrite_seq(u.seq);
-                self.forward(
-                    world,
-                    bot,
-                    &serialize_packet(&S::UseItem(u)).unwrap_or_default(),
-                );
+                self.forward_packet(world, bot, &S::UseItem(u));
             }
             S::PlayerAction(mut u) if human => {
                 u.seq = self.rewrite_seq(u.seq);
-                self.forward(
-                    world,
-                    bot,
-                    &serialize_packet(&S::PlayerAction(u)).unwrap_or_default(),
-                );
+                self.forward_packet(world, bot, &S::PlayerAction(u));
             }
             other if human => {
                 if !self.mirror(world, bot, &other) {
@@ -249,6 +233,16 @@ impl Proxy {
             .port
             .count_labeled(ctr::REWRITTEN, "sequence", 1);
         s
+    }
+
+    pub(super) fn forward_packet(
+        &mut self,
+        world: &mut World,
+        bot: Entity,
+        p: &ServerboundGamePacket,
+    ) {
+        let raw = serialize_packet(p).unwrap_or_default();
+        self.forward(world, bot, &raw);
     }
 
     pub(super) fn forward(&mut self, world: &mut World, bot: Entity, raw: &[u8]) {

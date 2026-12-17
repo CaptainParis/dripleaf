@@ -373,18 +373,7 @@ impl Proxy {
         if let Some(s) = world.get::<ReplayEntityState>(bot)
             && !s.metadata.is_empty()
         {
-            early.push(game(ClientboundSetEntityData {
-                id: own_id,
-                packed_items: azalea::entity::EntityMetadataItems(
-                    s.metadata
-                        .iter()
-                        .map(|(i, v)| azalea::entity::EntityDataItem {
-                            index: *i,
-                            value: v.clone(),
-                        })
-                        .collect(),
-                ),
-            }));
+            early.push(game(encode::entity_data(own_id, &s.metadata)));
         }
         early.extend(one(One::Health));
         early.extend(one(One::Experience));

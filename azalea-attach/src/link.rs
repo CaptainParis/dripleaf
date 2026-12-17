@@ -110,11 +110,6 @@ impl Link {
             }
         }
         while p.frames.len() < FRAMES_PER_POLL && p.inflated < INFLATED_PER_POLL {
-            // the declared size is checked against the frame cap before
-            // anything is inflated
-            if self.inner.codec.next_inflated_len()?.is_none() {
-                break;
-            }
             let Some(f) = self.inner.codec.next_frame()? else {
                 break;
             };

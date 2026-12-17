@@ -132,6 +132,24 @@ pub struct EntityNow<'a> {
     pub velocity: azalea::Vec3,
 }
 
+pub(crate) fn entity_data(
+    id: MinecraftEntityId,
+    metadata: &std::collections::BTreeMap<u8, azalea::entity::EntityDataValue>,
+) -> ClientboundSetEntityData {
+    ClientboundSetEntityData {
+        id,
+        packed_items: EntityMetadataItems(
+            metadata
+                .iter()
+                .map(|(i, v)| EntityDataItem {
+                    index: *i,
+                    value: v.clone(),
+                })
+                .collect(),
+        ),
+    }
+}
+
 /// The packets that spawn an entity as it is now (position, rotation,
 /// head yaw, velocity as of the snapshot; merged metadata, equipment,
 /// attributes) as one bundle, as Paper's pairing, without passengers and
@@ -166,21 +184,10 @@ pub fn entity_packets(e: &EntityNow) -> Vec<ClientboundGamePacket> {
         ClientboundGamePacket::AddEntity(add),
     ];
     if !e.state.metadata.is_empty() {
-        out.push(ClientboundGamePacket::SetEntityData(
-            ClientboundSetEntityData {
-                id,
-                packed_items: EntityMetadataItems(
-                    e.state
-                        .metadata
-                        .iter()
-                        .map(|(i, v)| EntityDataItem {
-                            index: *i,
-                            value: v.clone(),
-                        })
-                        .collect(),
-                ),
-            },
-        ));
+        out.push(ClientboundGamePacket::SetEntityData(entity_data(
+            id,
+            &e.state.metadata,
+        )));
     }
     if !e.state.equipment.is_empty() {
         out.push(ClientboundGamePacket::SetEquipment(

@@ -361,7 +361,7 @@ async fn serve(mut s: TcpStream, peer: SocketAddr, l: &Listener, shared: &Shared
         }
     }
     if intent.protocol_version != PROTOCOL_VERSION {
-        refuse(
+        return refuse(
             &mut s,
             &mut c,
             &ctx,
@@ -371,7 +371,6 @@ async fn serve(mut s: TcpStream, peer: SocketAddr, l: &Listener, shared: &Shared
             None,
         )
         .await;
-        return None;
     }
     let ServerboundLoginPacket::Hello(hello) = decode(&read_frame(&mut s, &mut c).await?).ok()?
     else {
@@ -383,7 +382,7 @@ async fn serve(mut s: TcpStream, peer: SocketAddr, l: &Listener, shared: &Shared
         ClientAuth::Offline => {
             let u = azalea_crypto::offline::generate_uuid(&hello.name);
             if !allow::allowed(allow_path, u) {
-                refuse(
+                return refuse(
                     &mut s,
                     &mut c,
                     &ctx,
@@ -393,14 +392,13 @@ async fn serve(mut s: TcpStream, peer: SocketAddr, l: &Listener, shared: &Shared
                     Some(u),
                 )
                 .await;
-                return None;
             }
             (u, hello.name.clone())
         }
         ClientAuth::Online => {
             // the claim is only a pre-check: strangers never cost a Mojang call
             if !allow::allowed(allow_path, hello.profile_id) {
-                refuse(
+                return refuse(
                     &mut s,
                     &mut c,
                     &ctx,
@@ -410,7 +408,6 @@ async fn serve(mut s: TcpStream, peer: SocketAddr, l: &Listener, shared: &Shared
                     None,
                 )
                 .await;
-                return None;
             }
             let key = ServerKey::get().ok()?;
             let token: [u8; 4] = rand::random();
@@ -437,7 +434,7 @@ async fn serve(mut s: TcpStream, peer: SocketAddr, l: &Listener, shared: &Shared
             // the slot is given back when this guard drops: after the call,
             // or when the login deadline drops this future mid-call
             let Some(_in_flight) = InFlight::start(&shared.has_joined) else {
-                refuse(
+                return refuse(
                     &mut s,
                     &mut c,
                     &ctx,
@@ -447,7 +444,6 @@ async fn serve(mut s: TcpStream, peer: SocketAddr, l: &Listener, shared: &Shared
                     None,
                 )
                 .await;
-                return None;
             };
             let joined = auth::has_joined(&l.has_joined_url, &hello.name, &hash).await;
             drop(_in_flight);
@@ -463,7 +459,7 @@ async fn serve(mut s: TcpStream, peer: SocketAddr, l: &Listener, shared: &Shared
                                 account: account.clone(),
                             });
                         }
-                        refuse(
+                        return refuse(
                             &mut s,
                             &mut c,
                             &ctx,
@@ -473,13 +469,12 @@ async fn serve(mut s: TcpStream, peer: SocketAddr, l: &Listener, shared: &Shared
                             Some(profile.uuid),
                         )
                         .await;
-                        return None;
                     }
                     // the verified name, not the one the client sent
                     (profile.uuid, profile.name)
                 }
                 Joined::No => {
-                    refuse(
+                    return refuse(
                         &mut s,
                         &mut c,
                         &ctx,
@@ -489,11 +484,10 @@ async fn serve(mut s: TcpStream, peer: SocketAddr, l: &Listener, shared: &Shared
                         None,
                     )
                     .await;
-                    return None;
                 }
                 Joined::Unreachable(e) => {
                     warn!(account, "hasJoined: {e}");
-                    refuse(
+                    return refuse(
                         &mut s,
                         &mut c,
                         &ctx,
@@ -503,7 +497,6 @@ async fn serve(mut s: TcpStream, peer: SocketAddr, l: &Listener, shared: &Shared
                         None,
                     )
                     .await;
-                    return None;
                 }
             }
         }
@@ -511,8 +504,7 @@ async fn serve(mut s: TcpStream, peer: SocketAddr, l: &Listener, shared: &Shared
     let reservation = match l.port.admit(uuid, &name) {
         Ok(r) => r,
         Err(text) => {
-            refuse(&mut s, &mut c, &ctx, "admission", text, claimed, Some(uuid)).await;
-            return None;
+            return refuse(&mut s, &mut c, &ctx, "admission", text, claimed, Some(uuid)).await;
         }
     };
     let Some(profile) = l.port.status().profile else {
@@ -640,7 +632,7 @@ async fn refuse(
     text: String,
     claimed: Option<(String, Uuid)>,
     verified: Option<Uuid>,
-) {
+) -> Option<()> {
     let account = ctx.l.port.account.clone();
     // only refusals the client caused count toward the ban, not our own
     // limits, admission or Mojang being down
@@ -665,6 +657,7 @@ async fn refuse(
         });
     }
     disconnect(s, c, &text).await;
+    None
 }
 
 #[cfg(test)]

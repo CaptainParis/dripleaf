@@ -338,70 +338,6 @@ pub mod game_sb {
     pub const TELEPORT_TO_ENTITY: u32 = 0x3b;
     pub const USE_ITEM_ON: u32 = 0x3c;
     pub const USE_ITEM: u32 = 0x3d;
-    pub const NAMES: [&str; 62] = [
-        "accept_teleportation",
-        "block_entity_tag_query",
-        "bundle_item_selected",
-        "change_difficulty",
-        "chat_ack",
-        "chat_command",
-        "chat_command_signed",
-        "chat",
-        "chat_session_update",
-        "chunk_batch_received",
-        "client_command",
-        "client_tick_end",
-        "client_information",
-        "command_suggestion",
-        "configuration_acknowledged",
-        "container_button_click",
-        "container_click",
-        "container_close",
-        "container_slot_state_changed",
-        "cookie_response",
-        "custom_payload",
-        "debug_sample_subscription",
-        "edit_book",
-        "entity_tag_query",
-        "interact",
-        "jigsaw_generate",
-        "keep_alive",
-        "lock_difficulty",
-        "move_player_pos",
-        "move_player_pos_rot",
-        "move_player_rot",
-        "move_player_status_only",
-        "move_vehicle",
-        "paddle_boat",
-        "pick_item_from_block",
-        "pick_item_from_entity",
-        "ping_request",
-        "place_recipe",
-        "player_abilities",
-        "player_action",
-        "player_command",
-        "player_input",
-        "player_loaded",
-        "pong",
-        "recipe_book_change_settings",
-        "recipe_book_seen_recipe",
-        "rename_item",
-        "resource_pack",
-        "seen_advancements",
-        "select_trade",
-        "set_beacon",
-        "set_carried_item",
-        "set_command_block",
-        "set_command_minecart",
-        "set_creative_mode_slot",
-        "set_jigsaw_block",
-        "set_structure_block",
-        "sign_update",
-        "swing",
-        "teleport_to_entity",
-        "use_item_on",
-        "use_item",
-    ];
 }
 
 /// Clientbound config packet ids.
@@ -456,16 +392,6 @@ pub mod config_sb {
     pub const PONG: u32 = 0x05;
     pub const RESOURCE_PACK: u32 = 0x06;
     pub const SELECT_KNOWN_PACKS: u32 = 0x07;
-    pub const NAMES: [&str; 8] = [
-        "client_information",
-        "cookie_response",
-        "custom_payload",
-        "finish_configuration",
-        "keep_alive",
-        "pong",
-        "resource_pack",
-        "select_known_packs",
-    ];
 }
 
 /// A frame's packet id and where its body starts (`None`: no whole varint).

@@ -790,12 +790,6 @@ impl<T> ByteQueue<T> {
     pub fn front(&self) -> Option<&T> {
         self.items.front().map(|(t, _)| t)
     }
-    pub fn len(&self) -> usize {
-        self.items.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
     pub fn clear(&mut self) {
         self.items.clear();
         self.bytes = 0;

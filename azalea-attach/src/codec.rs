@@ -232,10 +232,12 @@ impl FrameCodec {
         }
         // the frame's length prefix goes right before its payload
         let len = out.len() - PREFIX_ROOM;
-        let mut prefix = Vec::with_capacity(5);
-        let _ = (len as u32).azalea_write_var(&mut prefix);
-        let start = PREFIX_ROOM - prefix.len();
-        out[start..PREFIX_ROOM].copy_from_slice(&prefix);
+        let mut prefix = [0u8; 5];
+        let mut rest = &mut prefix[..];
+        let _ = (len as u32).azalea_write_var(&mut rest);
+        let n = 5 - rest.len();
+        let start = PREFIX_ROOM - n;
+        out[start..PREFIX_ROOM].copy_from_slice(&prefix[..n]);
         out.drain(..start);
         if let Some(cipher) = &mut self.enc {
             azalea_crypto::encrypt_packet(cipher, &mut out);

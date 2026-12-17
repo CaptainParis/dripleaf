@@ -95,18 +95,7 @@ impl Proxy {
         if let (Some(id), Some(s)) = (own, world.get::<ReplayEntityState>(bot))
             && !s.metadata.is_empty()
         {
-            sync.push(game(ClientboundSetEntityData {
-                id,
-                packed_items: azalea::entity::EntityMetadataItems(
-                    s.metadata
-                        .iter()
-                        .map(|(i, v)| azalea::entity::EntityDataItem {
-                            index: *i,
-                            value: v.clone(),
-                        })
-                        .collect(),
-                ),
-            }));
+            sync.push(game(encode::entity_data(id, &s.metadata)));
         }
         let pos = world
             .get::<LastSentPosition>(bot)
@@ -175,17 +164,19 @@ impl Proxy {
             }));
         }
         let reason = format!("attach by {}", a.name);
-        let i = Intervention {
-            account: self.plugin.port.account.clone(),
-            kind: InterventionKind::Attach,
-            uuid: a.uuid,
-            name: a.name.clone(),
-            reason,
-            phase: AttachPhase::Human,
-            at: now_ms(),
-        };
-        info!(account = %i.account, "intervention: {} ({})", "attach", i.reason);
-        self.plugin.port.intervention(i);
+        let Some(a) = self.attach.as_ref() else { return };
+        self.intervention(a, InterventionKind::Attach, reason);
+    }
+
+    fn end_attach(&mut self, a: &mut Attach, text: &str, reason: String, count: bool) {
+        disconnect_client(a, text);
+        if count {
+            self.plugin.port.count(ctr::DETACHES, 1);
+        }
+        self.intervention(a, InterventionKind::Detach, reason);
+        let _ = self.plugin.port.take_notices();
+        self.plugin.port.release_for(self.generation);
+        self.plugin.port.disarm_for(self.generation);
     }
 
     pub(super) fn detach(&mut self, world: &mut World, reason: String) {
@@ -319,12 +310,7 @@ impl Proxy {
             }
         }
         let text = format!("[attach] detached: {reason}");
-        disconnect_client(&mut a, &text);
-        self.intervention(&a, InterventionKind::Detach, reason);
-        // notices raised for this pilot don't reach the next one
-        let _ = self.plugin.port.take_notices();
-        self.plugin.port.release_for(self.generation);
-        self.plugin.port.disarm_for(self.generation);
+        self.end_attach(&mut a, &text, reason, false);
     }
 
     /// The bot's session ended while attached (the client is disconnected;
@@ -345,13 +331,7 @@ impl Proxy {
             "[attach] {} lost its session: {server}. Attach again when the server list shows it in play.",
             self.plugin.port.status_name()
         );
-        disconnect_client(&mut a, &text);
-        self.plugin.port.count(ctr::DETACHES, 1);
-        self.intervention(&a, InterventionKind::Detach, "session ended".into());
-        // notices raised for this pilot don't reach the next one
-        let _ = self.plugin.port.take_notices();
-        self.plugin.port.release_for(self.generation);
-        self.plugin.port.disarm_for(self.generation);
+        self.end_attach(&mut a, &text, "session ended".into(), true);
     }
 }
 

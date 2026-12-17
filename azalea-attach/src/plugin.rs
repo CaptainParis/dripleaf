@@ -46,7 +46,7 @@ use azalea::{
             game::{
                 ClientboundContainerSetContent, ClientboundDeleteChat, ClientboundGameEvent,
                 ClientboundGamePacket, ClientboundPlayerPosition, ClientboundSetChunkCacheCenter,
-                ClientboundSetEntityData, ClientboundSetHeldSlot, ClientboundStartConfiguration,
+                ClientboundSetHeldSlot, ClientboundStartConfiguration,
                 ClientboundSystemChat, ServerboundAcceptTeleportation,
                 ServerboundChunkBatchReceived, ServerboundClientInformation,
                 ServerboundContainerClick, ServerboundContainerClose, ServerboundGamePacket,
@@ -1673,6 +1673,15 @@ impl Proxy {
         matches!(self.plugin.port.armed_for(self.generation), Some(p) if p == phase || p == crate::port::ANY_PHASE)
     }
 
+    fn detach_if_ended(&mut self, world: &mut World) -> bool {
+        if let Some(r) = self.attach.as_ref().and_then(|a| a.end.clone()) {
+            self.detach(world, r);
+            true
+        } else {
+            false
+        }
+    }
+
     fn step(&mut self, world: &mut World, bot: Entity, now: Instant) {
         // client input
         self.client_input(world, bot, now);
@@ -1732,8 +1741,7 @@ impl Proxy {
                 }
             }
         }
-        if let Some(r) = self.attach.as_ref().and_then(|a| a.end.clone()) {
-            self.detach(world, r);
+        if self.detach_if_ended(world) {
             return;
         }
         // a detach requested now, or one armed for this phase
@@ -1748,8 +1756,7 @@ impl Proxy {
         }
 
         self.advance(world, bot, now);
-        if let Some(r) = self.attach.as_ref().and_then(|a| a.end.clone()) {
-            self.detach(world, r);
+        if self.detach_if_ended(world) {
             return;
         }
         self.flush_live();
@@ -1763,9 +1770,7 @@ impl Proxy {
             self.flush_live();
             self.write_out(now);
         }
-        if let Some(r) = self.attach.as_ref().and_then(|a| a.end.clone()) {
-            self.detach(world, r);
-        }
+        self.detach_if_ended(world);
     }
 
     /// Write toward the client as far as the socket takes; the caps that
@@ -1808,7 +1813,7 @@ impl Proxy {
             return;
         }
         loop {
-            let ready = match a.live.peek_state() {
+            let ready = match a.live.front().map(|l| l.state) {
                 Some(s) => {
                     (s == ConnectionProtocol::Game && a.link_state == LinkState::Play)
                         || (s == ConnectionProtocol::Configuration
@@ -1900,16 +1905,6 @@ fn tab_entries(
         .collect();
     out.sort_by_key(|e| Some(e.profile.uuid) != own);
     out
-}
-
-trait PeekState {
-    fn peek_state(&self) -> Option<ConnectionProtocol>;
-}
-
-impl PeekState for ByteQueue<Live> {
-    fn peek_state(&self) -> Option<ConnectionProtocol> {
-        self.front().map(|l| l.state)
-    }
 }
 
 #[cfg(test)]
