@@ -119,7 +119,7 @@ impl TryFrom<u32> for BlockState {
 
     /// Safely converts a u32 state ID to a block state.
     fn try_from(state_id: u32) -> Result<Self, Self::Error> {
-        let state_id = state_id as BlockStateIntegerRepr;
+        let state_id = BlockStateIntegerRepr::try_from(state_id).map_err(|_| ())?;
         if Self::is_valid_state(state_id) {
             Ok(BlockState { id: state_id })
         } else {
@@ -191,6 +191,10 @@ mod tests {
 
         assert!(BlockState::try_from(BlockState::MAX_STATE).is_ok());
         assert!(BlockState::try_from(BlockState::MAX_STATE + 1).is_err());
+        assert!(BlockState::try_from(65536u32).is_err());
+        assert!(BlockState::try_from(65536u32 + BlockState::MAX_STATE as u32).is_err());
+        assert!(BlockState::try_from(-65536i32).is_err());
+        assert!(BlockState::try_from(-1i32).is_err());
     }
 
     #[test]

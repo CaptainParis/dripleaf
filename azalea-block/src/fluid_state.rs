@@ -134,11 +134,38 @@ impl From<FluidState> for BlockState {
         match state.kind {
             FluidKind::Empty => BlockState::AIR,
             FluidKind::Water => BlockState::from(crate::blocks::Water {
-                level: crate::properties::WaterLevel::from(state.amount as BlockStateIntegerRepr),
+                level: crate::properties::WaterLevel::from(to_or_from_legacy_fluid_level(
+                    state.amount,
+                )
+                    as BlockStateIntegerRepr),
             }),
             FluidKind::Lava => BlockState::from(crate::blocks::Lava {
-                level: crate::properties::LavaLevel::from(state.amount as BlockStateIntegerRepr),
+                level: crate::properties::LavaLevel::from(to_or_from_legacy_fluid_level(
+                    state.amount,
+                )
+                    as BlockStateIntegerRepr),
             }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fluid_block_state_roundtrip() {
+        for kind in [FluidKind::Water, FluidKind::Lava] {
+            for amount in 0..=8u8 {
+                let fluid = FluidState {
+                    kind,
+                    amount,
+                    falling: false,
+                };
+                let roundtripped = FluidState::from(BlockState::from(fluid));
+                assert_eq!(roundtripped.kind, kind);
+                assert_eq!(roundtripped.amount, amount);
+            }
         }
     }
 }

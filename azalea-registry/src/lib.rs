@@ -130,6 +130,9 @@ pub enum HolderSet<D: Registry, Identifier: AzBuf> {
 impl<D: Registry, Identifier: AzBuf> AzBuf for HolderSet<D, Identifier> {
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let size = i32::azalea_read_var(buf)?.wrapping_sub(1);
+        if size < -1 {
+            return Err(BufReadError::UnexpectedEnumVariant { id: size });
+        }
         if size == -1 {
             let key = Identifier::azalea_read(buf)?;
             Ok(Self::Named {
@@ -208,7 +211,9 @@ impl<D: Registry, Identifier: AzBuf + From<D> + PartialEq> HolderSet<D, Identifi
     pub fn contains(&self, value: D) -> bool {
         match self {
             HolderSet::Direct { contents } => contents.contains(&value),
-            HolderSet::Named { key: _, contents } => contents.contains(&Identifier::from(value)),
+            HolderSet::Named { key: _, contents } => {
+                !contents.is_empty() && contents.contains(&Identifier::from(value))
+            }
         }
     }
 }
@@ -326,5 +331,36 @@ impl<T: DataRegistry> Registry for T {
 
     fn to_u32(&self) -> u32 {
         self.protocol_id()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+    use crate::builtin::BlockKind;
+
+    #[test]
+    fn holder_set_rejects_size_below_minus_one() {
+        let encoded = [0xff, 0xff, 0xff, 0xff, 0x0f];
+        let mut buf = Cursor::new(&encoded[..]);
+        assert!(HolderSet::<BlockKind, Identifier>::azalea_read(&mut buf).is_err());
+    }
+
+    #[test]
+    fn holder_set_named_contains() {
+        let set = HolderSet::<BlockKind, Identifier>::Named {
+            key: Identifier::new("test:tag"),
+            contents: vec![Identifier::from(BlockKind::Stone)],
+        };
+        assert!(set.contains(BlockKind::Stone));
+        assert!(!set.contains(BlockKind::Dirt));
+
+        let empty = HolderSet::<BlockKind, Identifier>::Named {
+            key: Identifier::new("test:tag"),
+            contents: Vec::new(),
+        };
+        assert!(!empty.contains(BlockKind::Stone));
     }
 }

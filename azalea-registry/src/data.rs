@@ -97,7 +97,12 @@ macro_rules! data_registry {
                 Self::from(ident)
             }
             fn into_ident(self) -> Identifier {
-                crate::DataRegistryKey::into_ident(self.to_owned())
+                match self {
+                    $(
+                        Self::$variant => Identifier::new($variant_name)
+                    ),*,
+                    Self::Other(ident) => ident.clone(),
+                }
             }
         }
         impl From<Identifier> for $enum_name {

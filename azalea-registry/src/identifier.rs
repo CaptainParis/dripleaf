@@ -8,7 +8,7 @@ use std::{
     str::FromStr,
 };
 
-use azalea_buf::{AzBuf, BufReadError};
+use azalea_buf::{AzBuf, AzBufVar, BufReadError};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use simdnbt::{FromNbtTag, ToNbtTag, owned::NbtTag};
@@ -33,21 +33,25 @@ static DEFAULT_NAMESPACE: &str = "minecraft";
 
 impl Identifier {
     pub fn new(resource_string: impl Into<String>) -> Identifier {
-        let mut resource_string = resource_string.into();
+        Self::from_owned(resource_string.into())
+    }
 
+    fn from_owned(mut resource_string: String) -> Identifier {
         let colon_index = resource_string.find(':');
         let colon_index = if let Some(colon_index) = colon_index {
             if colon_index == 0 {
                 resource_string = resource_string.split_off(1);
+                None
+            } else {
+                NonZeroUsize::new(colon_index)
             }
-            NonZeroUsize::new(colon_index)
         } else {
             None
         };
 
         Self {
             colon_index,
-            inner: resource_string.into(),
+            inner: resource_string.into_boxed_str(),
         }
     }
 
@@ -111,10 +115,30 @@ impl From<&str> for Identifier {
 impl AzBuf for Identifier {
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let location_string = String::azalea_read(buf)?;
-        Ok(Identifier::new(&location_string))
+        Ok(Identifier::from_owned(location_string))
     }
     fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
-        self.to_string().azalea_write(buf)
+        let prefix_len = if self.colon_index.is_some() {
+            0
+        } else {
+            DEFAULT_NAMESPACE.len() + 1
+        };
+        let len = self.inner.len() + prefix_len;
+        if len > 32767 {
+            let units = prefix_len + self.inner.encode_utf16().count();
+            if units > 32767 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("String too big (was {units} characters, max 32767)"),
+                ));
+            }
+        }
+        (len as u32).azalea_write_var(buf)?;
+        if self.colon_index.is_none() {
+            buf.write_all(DEFAULT_NAMESPACE.as_bytes())?;
+            buf.write_all(b":")?;
+        }
+        buf.write_all(self.inner.as_bytes())
     }
 }
 
@@ -136,7 +160,7 @@ impl<'de> Deserialize<'de> for Identifier {
     {
         let s = String::deserialize(deserializer)?;
         if s.contains(':') {
-            Ok(Identifier::new(&s))
+            Ok(Identifier::from_owned(s))
         } else {
             Err(de::Error::invalid_value(
                 de::Unexpected::Str(&s),
@@ -200,5 +224,21 @@ mod tests {
             Identifier::azalea_read(&mut buf).unwrap(),
             Identifier::new("minecraft:dirt")
         );
+    }
+
+    #[test]
+    fn azbuf_identifier_no_namespace() {
+        let mut buf = Vec::new();
+        Identifier::new("dirt").azalea_write(&mut buf).unwrap();
+        let mut expected = Vec::new();
+        String::from("minecraft:dirt")
+            .azalea_write(&mut expected)
+            .unwrap();
+        assert_eq!(buf, expected);
+        let mut buf = Cursor::new(&buf[..]);
+        let read = Identifier::azalea_read(&mut buf).unwrap();
+        assert_eq!(read, Identifier::new("minecraft:dirt"));
+        assert_eq!(read.namespace(), "minecraft");
+        assert_eq!(read.path(), "dirt");
     }
 }

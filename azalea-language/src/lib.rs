@@ -20,9 +20,7 @@ static STORAGE: LazyLock<Box<[(CompactString, CompactString)]>> = LazyLock::new(
 ///
 /// This just does a lookup in Minecraft's `en_us.json` file.
 pub fn get(key: &str) -> Option<&str> {
-    let key = CompactString::from(key);
     let storage = &*STORAGE;
-    // more memory efficient than a hashmap lookup
-    let index = storage.binary_search_by(|(k, _)| k.cmp(&key));
+    let index = storage.binary_search_by(|(k, _)| k.as_str().cmp(key));
     index.ok().map(|i| storage[i].1.as_str())
 }

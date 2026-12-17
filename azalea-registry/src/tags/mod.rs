@@ -56,7 +56,7 @@ impl<R: Registry + 'static> RegistryTag<R> {
     // this exists for convenience since we can't always do HashSet::from if
     // it's a LazyLock
     pub fn into_hashset(&self) -> HashSet<R> {
-        self.clone().into_iter().collect()
+        self.iter().copied().collect()
     }
 }
 impl<R: Registry> IntoIterator for RegistryTag<R> {
@@ -71,7 +71,7 @@ impl<R: Registry> IntoIterator for RegistryTag<R> {
 
 impl<R: Registry> From<RegistryTag<R>> for HashSet<R> {
     fn from(tag: RegistryTag<R>) -> Self {
-        tag.into_hashset()
+        tag.entries.into_iter().collect()
     }
 }
 
