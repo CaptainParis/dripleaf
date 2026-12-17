@@ -10,8 +10,9 @@
 //! make a separate one, so neither a collision nor a hostile server can make
 //! one bot replay another bot's data. The index holds `Weak`s: an entry goes
 //! when the last bot set or replay holding it drops it, and each insert
-//! prunes the dead ones. Past a bound the frame is kept as an unshared copy
-//! for the caller (counted; the caller alerts), so an attach still works.
+//! prunes only its own key's dead entries. Past a bound the frame is kept as
+//! an unshared copy for the caller (counted; the caller alerts), so an attach
+//! still works.
 //!
 //! One mutex, held only for an insert: configuration phases and attach
 //! starts, never per play frame.
@@ -72,6 +73,27 @@ impl Index {
         self.entries = entries;
         self.bytes = bytes;
     }
+
+    fn prune_key(&mut self, key: &Key) {
+        let (mut dead_entries, mut dead_bytes) = (0, 0);
+        let mut empty = false;
+        if let Some(list) = self.map.get_mut(key) {
+            list.retain(|(w, n)| {
+                let live = w.strong_count() > 0;
+                if !live {
+                    dead_entries += 1;
+                    dead_bytes += *n;
+                }
+                live
+            });
+            empty = list.is_empty();
+        }
+        if empty {
+            self.map.remove(key);
+        }
+        self.entries -= dead_entries;
+        self.bytes -= dead_bytes;
+    }
 }
 
 pub struct SharedStore {
@@ -84,9 +106,10 @@ pub struct SharedStore {
 
 impl std::fmt::Debug for SharedStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (entries, bytes) = self.counts();
         f.debug_struct("SharedStore")
-            .field("entries", &self.entries())
-            .field("bytes", &self.bytes())
+            .field("entries", &entries)
+            .field("bytes", &bytes)
             .finish()
     }
 }
@@ -128,7 +151,7 @@ impl SharedStore {
         let id = crate::ids::frame_id(&raw).map_or(u32::MAX, |(id, _)| id);
         let key = (state as u8, id, (self.hasher)(&raw));
         let mut index = self.index.lock();
-        index.prune();
+        index.prune_key(&key);
         if let Some(found) = index.map.get(&key).and_then(|list| {
             list.iter()
                 .filter_map(|(w, _)| w.upgrade())
@@ -141,6 +164,11 @@ impl SharedStore {
         }
         let len = raw.len();
         let entry = Arc::new(Entry { state, raw });
+        if index.entries + 1 > self.cap_entries.load(Ordering::Relaxed)
+            || index.bytes.saturating_add(len) > self.cap_bytes.load(Ordering::Relaxed)
+        {
+            index.prune();
+        }
         if index.entries + 1 > self.cap_entries.load(Ordering::Relaxed)
             || index.bytes.saturating_add(len) > self.cap_bytes.load(Ordering::Relaxed)
         {
@@ -175,6 +203,12 @@ impl SharedStore {
         let mut i = self.index.lock();
         i.prune();
         i.bytes
+    }
+
+    pub fn counts(&self) -> (usize, usize) {
+        let mut i = self.index.lock();
+        i.prune();
+        (i.entries, i.bytes)
     }
 
     /// Frames kept unshared because a bound was reached

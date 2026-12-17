@@ -36,20 +36,18 @@ impl SpawnInfo {
         self.login.player_id
     }
 
-    /// Apply a server packet. Returns `true` if it changed the world (a
-    /// `Login` or `Respawn`: the world epoch rises).
-    pub fn apply(this: &mut Option<Self>, p: &ClientboundGamePacket) -> bool {
+    /// Apply a server packet.
+    pub fn apply(this: &mut Option<Self>, p: &ClientboundGamePacket) {
         if let ClientboundGamePacket::Login(l) = p {
             *this = Some(Self::new(l.clone()));
-            return true;
+            return;
         }
         let Some(s) = this else {
-            return false;
+            return;
         };
         match p {
             ClientboundGamePacket::Respawn(r) => {
                 s.login.common = r.common.clone();
-                return true;
             }
             ClientboundGamePacket::SetChunkCacheRadius(r) => s.chunk_cache_radius = r.radius,
             ClientboundGamePacket::SetSimulationDistance(d) => {
@@ -77,7 +75,6 @@ impl SpawnInfo {
             },
             _ => {}
         }
-        false
     }
 
     /// The packet that opens the replayed play phase: the
@@ -143,26 +140,19 @@ mod tests {
     #[test]
     fn every_replayed_field_follows_the_stream() {
         let mut s = None;
-        assert!(!SpawnInfo::apply(
-            &mut s,
-            &ev(EventType::ChangeGameMode, 1.)
-        ));
+        SpawnInfo::apply(&mut s, &ev(EventType::ChangeGameMode, 1.));
         assert!(s.is_none(), "nothing before a Login");
-        assert!(SpawnInfo::apply(
-            &mut s,
-            &ClientboundGamePacket::Login(login())
-        ));
+        SpawnInfo::apply(&mut s, &ClientboundGamePacket::Login(login()));
         let mut nether = common("minecraft:the_nether", GameMode::Survival);
         nether.dimension_type = DimensionKind::new_raw(1);
         nether.seed = 99;
-        let world_changed = SpawnInfo::apply(
+        SpawnInfo::apply(
             &mut s,
             &ClientboundGamePacket::Respawn(ClientboundRespawn {
                 common: nether,
                 data_to_keep: 0,
             }),
         );
-        assert!(world_changed);
         for p in [
             ev(EventType::ChangeGameMode, 2.),
             ev(EventType::ImmediateRespawn, 1.),
@@ -187,7 +177,7 @@ mod tests {
                 simulation_distance: 5,
             }),
         ] {
-            assert!(!SpawnInfo::apply(&mut s, &p));
+            SpawnInfo::apply(&mut s, &p);
         }
         let s = s.unwrap();
         let l = &s.login;
@@ -218,10 +208,7 @@ mod tests {
         ));
         // a new Login replaces everything
         let mut s = Some(s);
-        assert!(SpawnInfo::apply(
-            &mut s,
-            &ClientboundGamePacket::Login(login())
-        ));
+        SpawnInfo::apply(&mut s, &ClientboundGamePacket::Login(login()));
         assert_eq!(s.as_ref().unwrap().login_packets().len(), 1);
         assert!(matches!(
             &s.as_ref().unwrap().view_packets()[..],

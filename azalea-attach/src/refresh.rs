@@ -390,6 +390,10 @@ impl Refresh {
         matches!(self.phase, Phase::Low { .. } | Phase::Restore { .. })
     }
 
+    pub fn wants_s0(&self) -> bool {
+        matches!(self.phase, Phase::Restore { .. })
+    }
+
     pub fn on_forget(&mut self, now: Instant) {
         if let Phase::Low { .. } = self.phase {
             self.forgets += 1;

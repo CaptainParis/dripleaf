@@ -578,7 +578,7 @@ async fn status(s: &mut TcpStream, c: &mut FrameCodec, l: &Listener) -> Option<(
             favicon: l.port.favicon(),
             players: Players {
                 max: 1,
-                online: i32::from(l.port.attached().is_some()),
+                online: i32::from(l.port.is_attached()),
                 sample: Vec::new(),
             },
             version: Version {

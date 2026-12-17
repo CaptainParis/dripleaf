@@ -152,12 +152,6 @@ impl FrameCodec {
         Ok(Some((prefix, len, inflated)))
     }
 
-    /// The next frame's inflated size, if it is wholly buffered (an error
-    /// for a frame over the caps, before anything is inflated).
-    pub fn next_inflated_len(&self) -> Result<Option<usize>, CodecError> {
-        Ok(self.peek()?.map(|(_, _, n)| n))
-    }
-
     /// Bytes received from the socket (encrypted if encryption is on).
     pub fn feed(&mut self, bytes: &[u8]) {
         let start = self.buffer.len();
@@ -176,10 +170,6 @@ impl FrameCodec {
         azalea_crypto::decrypt_packet(&mut dec, &mut self.buffer[self.pos..]);
         self.enc = Some(enc);
         self.dec = Some(dec);
-    }
-
-    pub fn encrypted(&self) -> bool {
-        self.enc.is_some()
     }
 
     /// Bytes buffered and not yet returned as frames.
@@ -210,39 +200,41 @@ impl FrameCodec {
 
     /// Encode a frame (packet id and body) for the wire.
     pub fn encode(&mut self, raw: &[u8]) -> Vec<u8> {
-        // the length prefix is at most 5 bytes: room for it first, so the
-        // frame is built in one buffer
-        let mut out = vec![0u8; PREFIX_ROOM];
+        let mut out = Vec::new();
+        let range = self.encode_into(raw, &mut out);
+        out.drain(..range.start);
+        out
+    }
+
+    pub fn encode_into(&mut self, raw: &[u8], out: &mut Vec<u8>) -> std::ops::Range<usize> {
+        let base = out.len();
+        out.resize(base + PREFIX_ROOM, 0);
         match self.threshold {
             Some(t) if raw.len() >= t as usize => {
-                // network-safe: writing into a Vec can't fail
-                let _ = (raw.len() as u32).azalea_write_var(&mut out);
-                if !self.deflate(raw, &mut out) {
-                    // can't happen with a Vec sink; send it uncompressed
-                    out.truncate(PREFIX_ROOM);
-                    let _ = 0_u32.azalea_write_var(&mut out);
+                let _ = (raw.len() as u32).azalea_write_var(out);
+                if !self.deflate(raw, out) {
+                    out.truncate(base + PREFIX_ROOM);
+                    let _ = 0_u32.azalea_write_var(out);
                     out.extend_from_slice(raw);
                 }
             }
             Some(_) => {
-                let _ = 0_u32.azalea_write_var(&mut out);
+                let _ = 0_u32.azalea_write_var(out);
                 out.extend_from_slice(raw);
             }
             None => out.extend_from_slice(raw),
         }
-        // the frame's length prefix goes right before its payload
-        let len = out.len() - PREFIX_ROOM;
+        let len = out.len() - (base + PREFIX_ROOM);
         let mut prefix = [0u8; 5];
         let mut rest = &mut prefix[..];
         let _ = (len as u32).azalea_write_var(&mut rest);
         let n = 5 - rest.len();
-        let start = PREFIX_ROOM - n;
-        out[start..PREFIX_ROOM].copy_from_slice(&prefix[..n]);
-        out.drain(..start);
+        let start = base + PREFIX_ROOM - n;
+        out[start..base + PREFIX_ROOM].copy_from_slice(&prefix[..n]);
         if let Some(cipher) = &mut self.enc {
-            azalea_crypto::encrypt_packet(cipher, &mut out);
+            azalea_crypto::encrypt_packet(cipher, &mut out[start..]);
         }
-        out
+        start..out.len()
     }
 
     /// Deflate `raw` (a zlib stream) onto the end of `out`.

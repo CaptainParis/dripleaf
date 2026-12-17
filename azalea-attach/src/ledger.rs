@@ -45,7 +45,6 @@ struct Slot {
     /// The server half this slot answers, if it is a `Client` entry.
     server_seq: Option<u64>,
     owner: Owner,
-    epoch: u64,
 }
 
 /// What to do with a client's reply.
@@ -110,7 +109,6 @@ impl Ledger {
         self.slots.entry(kind).or_default().push_back(Slot {
             server_seq: server_seq.filter(|_| owner == Owner::Client),
             owner,
-            epoch: self.e_sent,
         });
     }
 

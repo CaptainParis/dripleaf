@@ -338,7 +338,12 @@ impl Proxy {
                 }
             }
             K::Running => {
-                let view = self.refresh_view(world, bot);
+                let wants_s0 = self
+                    .attach
+                    .as_mut()
+                    .and_then(|a| a.refresh.running())
+                    .is_some_and(|r| r.wants_s0());
+                let view = self.refresh_view(world, bot, wants_s0);
                 let acts = self
                     .attach
                     .as_mut()
@@ -390,7 +395,7 @@ impl Proxy {
         }
     }
 
-    fn refresh_view(&self, world: &World, bot: Entity) -> View {
+    fn refresh_view(&self, world: &World, bot: Entity, wants_s0: bool) -> View {
         let Some(a) = &self.attach else {
             return View::default();
         };
@@ -411,12 +416,12 @@ impl Proxy {
             .map_or(u32::MAX, |c| u32::from(c.view_distance));
         let r_eff = a.refresh.r_srv0.min(own);
         let reach = i32::try_from(r_eff.saturating_sub(1)).unwrap_or(i32::MAX);
-        let s0_back = a
-            .refresh
-            .s0
-            .iter()
-            .filter(|p| (p.x - center.x).abs() <= reach && (p.z - center.z).abs() <= reach)
-            .all(|p| partial.chunks.limited_get(p).is_some());
+        let s0_back = wants_s0
+            && a.refresh
+                .s0
+                .iter()
+                .filter(|p| (p.x - center.x).abs() <= reach && (p.z - center.z).abs() <= reach)
+                .all(|p| partial.chunks.limited_get(p).is_some());
         View {
             loaded: partial.chunks.loaded_count(),
             s0_back,

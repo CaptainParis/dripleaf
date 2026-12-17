@@ -79,8 +79,7 @@ struct Team {
 #[derive(Clone, Debug)]
 struct Map {
     data: ClientboundMapItemData,
-    colors: Box<[u8; 128 * 128]>,
-    colors_set: bool,
+    colors: Option<Box<[u8; 128 * 128]>>,
     used: u64,
 }
 
@@ -290,11 +289,23 @@ impl Shadow {
                 return;
             }
             P::SetScore(s) => {
+                use std::collections::btree_map::Entry;
                 let key = (s.owner.clone(), s.objective_name.clone());
-                if self.scores.len() >= SCORES_CAP && !self.scores.contains_key(&key) {
-                    self.capped += 1;
-                } else {
-                    self.scores.insert(key, s.clone());
+                let full = self.scores.len() >= SCORES_CAP;
+                match self.scores.entry(key) {
+                    Entry::Occupied(mut e) => {
+                        let v = e.get_mut();
+                        v.score = s.score;
+                        v.display.clone_from(&s.display);
+                        v.number_format.clone_from(&s.number_format);
+                    }
+                    Entry::Vacant(e) => {
+                        if full {
+                            self.capped += 1;
+                        } else {
+                            e.insert(s.clone());
+                        }
+                    }
                 }
                 return;
             }
@@ -595,8 +606,7 @@ impl Shadow {
                 decorations: None,
                 color_patch: OptionalMapPatch(None),
             },
-            colors: Box::new([0; 128 * 128]),
-            colors_set: false,
+            colors: None,
             used: clock,
         });
         e.used = clock;
@@ -606,7 +616,7 @@ impl Shadow {
             e.data.decorations.clone_from(&m.decorations);
         }
         if let Some(p) = &m.color_patch.0 {
-            e.colors_set = true;
+            let colors = e.colors.get_or_insert_with(|| Box::new([0; 128 * 128]));
             for row in 0..usize::from(p.height) {
                 for col in 0..usize::from(p.width) {
                     let x = usize::from(p.start_x) + col;
@@ -615,7 +625,7 @@ impl Shadow {
                         x < 128 && y < 128,
                         p.map_colors.get(row * usize::from(p.width) + col),
                     ) {
-                        e.colors[y * 128 + x] = *c;
+                        colors[y * 128 + x] = *c;
                     }
                 }
             }
@@ -673,13 +683,13 @@ impl Shadow {
         maps.into_iter()
             .map(|m| {
                 let mut d = m.data.clone();
-                if m.colors_set {
+                if let Some(colors) = &m.colors {
                     d.color_patch = OptionalMapPatch(Some(MapPatch {
                         width: 128,
                         height: 128,
                         start_x: 0,
                         start_y: 0,
-                        map_colors: m.colors.to_vec(),
+                        map_colors: colors.to_vec(),
                     }));
                 }
                 ClientboundGamePacket::MapItemData(d)

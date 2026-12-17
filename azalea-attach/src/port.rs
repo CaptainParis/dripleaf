@@ -344,9 +344,10 @@ impl Registry {
     /// the store itself (the ports' counters only add).
     pub fn gauges(&self) -> [(&'static str, u64); 2] {
         let to = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        let (entries, bytes) = self.store.counts();
         [
-            ("proxy_shared_store_bytes", to(self.store.bytes())),
-            ("proxy_shared_store_entries", to(self.store.entries())),
+            ("proxy_shared_store_bytes", to(bytes)),
+            ("proxy_shared_store_entries", to(entries)),
         ]
     }
 }
@@ -448,6 +449,10 @@ impl AttachPort {
         self.slot.lock().attached.clone()
     }
 
+    pub(crate) fn is_attached(&self) -> bool {
+        self.slot.lock().attached.is_some()
+    }
+
     pub fn set_motd(&self, motd: Option<String>) {
         *self.motd.lock() = motd;
     }
@@ -462,12 +467,13 @@ impl AttachPort {
 
     /// The status ping's description: the bot app's text, if it set one.
     pub fn description(&self) -> String {
-        if let Some(motd) = self.motd.lock().clone() {
-            return motd;
+        if let Some(motd) = self.motd.lock().as_ref() {
+            return motd.clone();
         }
-        let s = self.status();
+        let s = self.status.lock();
         let mut d = format!("{}: {}", s.name, s.state);
-        if self.attached().is_some() {
+        drop(s);
+        if self.is_attached() {
             d.push_str(" attached");
         }
         d

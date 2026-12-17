@@ -128,8 +128,9 @@ impl Link {
                     return Ok(());
                 };
                 self.out_bytes -= raw.len();
-                self.wire = self.inner.codec.encode(&raw);
-                self.wire_pos = 0;
+                self.wire.clear();
+                let range = self.inner.codec.encode_into(&raw, &mut self.wire);
+                self.wire_pos = range.start;
             }
             match self.inner.stream.write(&self.wire[self.wire_pos..]) {
                 Ok(0) => return Err("client socket wrote 0 bytes".into()),

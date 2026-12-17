@@ -21,8 +21,8 @@ pub const BAN: Duration = Duration::from_secs(900);
 /// raise the probing alert.
 pub const PROBES_FOR_ALERT: usize = 3;
 pub const PROBE_WINDOW: Duration = Duration::from_secs(3600);
-/// At most this many source IPs are remembered per listener (the oldest
-/// idle one goes first), so a spray of addresses can't grow the map.
+/// At most this many source IPs are remembered per listener; eviction
+/// scans a bounded front segment, preferring non-banned idle entries.
 pub const IPS_REMEMBERED: usize = 4096;
 
 /// A token bucket: `burst` tokens, one more every `every`.
@@ -81,7 +81,6 @@ struct PerIp {
     login: Bucket,
     refusals: VecDeque<Instant>,
     banned_until: Option<Instant>,
-    last_seen: Instant,
 }
 
 impl PerIp {
@@ -92,7 +91,6 @@ impl PerIp {
             login: Bucket::new(Duration::from_secs(3), 3, now),
             refusals: VecDeque::new(),
             banned_until: None,
-            last_seen: now,
         }
     }
 }
@@ -102,36 +100,41 @@ impl PerIp {
 pub struct ListenerLimits {
     pre_auth: usize,
     ips: HashMap<IpAddr, PerIp>,
+    order: VecDeque<IpAddr>,
     probes: VecDeque<Instant>,
 }
 
 impl ListenerLimits {
     fn ip(&mut self, ip: IpAddr, now: Instant) -> &mut PerIp {
         if !self.ips.contains_key(&ip) && self.ips.len() >= IPS_REMEMBERED {
-            self.prune(now);
-            if self.ips.len() >= IPS_REMEMBERED
-                && let Some(oldest) = self
-                    .ips
-                    .iter()
-                    .filter(|(_, p)| p.pre_auth == 0)
-                    .min_by_key(|(_, p)| p.last_seen)
-                    .map(|(ip, _)| *ip)
-            {
-                self.ips.remove(&oldest);
+            let scan = self.order.len().min(64);
+            let mut victim = None;
+            let mut fallback = None;
+            for i in 0..scan {
+                let cand = self.order[i];
+                let Some(p) = self.ips.get(&cand) else {
+                    continue;
+                };
+                if p.pre_auth == 0 {
+                    if fallback.is_none() {
+                        fallback = Some(i);
+                    }
+                    if !p.banned_until.is_some_and(|u| u > now) {
+                        victim = Some(i);
+                        break;
+                    }
+                }
+            }
+            if let Some(i) = victim.or(fallback) {
+                let cand = self.order[i];
+                self.ips.remove(&cand);
+                let _ = self.order.remove(i);
             }
         }
-        let p = self.ips.entry(ip).or_insert_with(|| PerIp::new(now));
-        p.last_seen = now;
-        p
-    }
-
-    /// Forget IPs with nothing open, no ban and nothing in the windows.
-    pub fn prune(&mut self, now: Instant) {
-        self.ips.retain(|_, p| {
-            p.pre_auth > 0
-                || p.banned_until.is_some_and(|u| u > now)
-                || now.saturating_duration_since(p.last_seen) < REFUSAL_WINDOW
-        });
+        if !self.ips.contains_key(&ip) {
+            self.order.push_back(ip);
+        }
+        self.ips.entry(ip).or_insert_with(|| PerIp::new(now))
     }
 
     fn banned(p: &PerIp, ip: IpAddr, now: Instant) -> bool {
@@ -387,6 +390,34 @@ mod tests {
         for i in 0..(IPS_REMEMBERED as u32 + 100) {
             let ip = IpAddr::V4(std::net::Ipv4Addr::from(0x0b00_0000 + i));
             l.status(ip, t);
+        }
+        assert!(l.ips_remembered() <= IPS_REMEMBERED);
+    }
+
+    #[test]
+    fn a_ban_survives_an_ip_spray() {
+        let t = Instant::now();
+        let mut l = ListenerLimits::default();
+        for i in 0..REFUSALS_FOR_BAN {
+            l.refused(REMOTE, t + Duration::from_secs(i as u64));
+        }
+        for i in 0..(IPS_REMEMBERED as u32 + 100) {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::from(0x0b00_0000 + i));
+            l.status(ip, t);
+        }
+        assert_eq!(l.accept(REMOTE, t), Verdict::Banned);
+        assert!(l.ips_remembered() <= IPS_REMEMBERED);
+    }
+
+    #[test]
+    fn banned_ips_do_not_grow_the_map_past_the_bound() {
+        let t = Instant::now();
+        let mut l = ListenerLimits::default();
+        for i in 0..20_000u32 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::from(0x0b00_0000 + i));
+            for _ in 0..REFUSALS_FOR_BAN {
+                l.refused(ip, t);
+            }
         }
         assert!(l.ips_remembered() <= IPS_REMEMBERED);
     }
