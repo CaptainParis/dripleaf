@@ -76,17 +76,21 @@ where
         max_distance: f64,
     ) -> Option<Entity> {
         let mut nearest_entity = None;
-        let mut min_distance = max_distance;
+        let mut min_distance_squared = if max_distance <= 0. {
+            -1.
+        } else {
+            max_distance * max_distance
+        };
 
         for (target_entity, e_world, e_pos) in self.filtered_entities.iter() {
             if e_world != world_name {
                 continue;
             }
 
-            let target_distance = position.distance_to(**e_pos);
-            if target_distance < min_distance {
+            let target_distance_squared = position.distance_squared_to(**e_pos);
+            if target_distance_squared < min_distance_squared {
                 nearest_entity = Some(target_entity);
-                min_distance = target_distance;
+                min_distance_squared = target_distance_squared;
             }
         }
 
@@ -104,7 +108,11 @@ where
         };
 
         let mut nearest_entity = None;
-        let mut min_distance = max_distance;
+        let mut min_distance_squared = if max_distance <= 0. {
+            -1.
+        } else {
+            max_distance * max_distance
+        };
 
         for (target_entity, e_world, e_pos) in self.filtered_entities.iter() {
             if entity == target_entity {
@@ -115,10 +123,10 @@ where
                 continue;
             }
 
-            let target_distance = position.distance_to(**e_pos);
-            if target_distance < min_distance {
+            let target_distance_squared = position.distance_squared_to(**e_pos);
+            if target_distance_squared < min_distance_squared {
                 nearest_entity = Some(target_entity);
-                min_distance = target_distance;
+                min_distance_squared = target_distance_squared;
             }
         }
 
@@ -138,6 +146,11 @@ where
         world_name: &'a WorldName,
         max_distance: f64,
     ) -> impl Iterator<Item = (Entity, f64)> + 'a {
+        let max_distance_squared = if max_distance <= 0. {
+            -1.
+        } else {
+            max_distance * max_distance
+        };
         self.filtered_entities
             .iter()
             .filter_map(move |(target_entity, e_world, e_pos)| {
@@ -145,9 +158,9 @@ where
                     return None;
                 }
 
-                let distance = position.distance_to(**e_pos);
-                if distance < max_distance {
-                    Some((target_entity, distance))
+                let distance_squared = position.distance_squared_to(**e_pos);
+                if distance_squared < max_distance_squared {
+                    Some((target_entity, distance_squared.sqrt()))
                 } else {
                     None
                 }
@@ -176,6 +189,11 @@ where
             world_name = None;
         };
 
+        let max_distance_squared = if max_distance <= 0. {
+            -1.
+        } else {
+            max_distance * max_distance
+        };
         self.filtered_entities
             .iter()
             .filter_map(move |(target_entity, e_world, e_pos)| {
@@ -187,9 +205,9 @@ where
                     return None;
                 }
 
-                let distance = position.distance_to(**e_pos);
-                if distance < max_distance {
-                    Some((target_entity, distance))
+                let distance_squared = position.distance_squared_to(**e_pos);
+                if distance_squared < max_distance_squared {
+                    Some((target_entity, distance_squared.sqrt()))
                 } else {
                     None
                 }

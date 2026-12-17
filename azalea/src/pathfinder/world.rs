@@ -185,22 +185,21 @@ impl CachedWorld {
             if !bounded_chunk_cache[cache_idx].1.is_empty() {
                 if bounded_chunk_cache[cache_idx].0 != chunk_pos {
                     // switch to the unbounded cache :(
-
                     for (moving_chunk_pos, moving_chunk) in bounded_chunk_cache.iter_mut() {
                         if !moving_chunk.is_empty() {
                             unbounded_chunk_cache
                                 .insert(*moving_chunk_pos, mem::take(moving_chunk));
                         }
                     }
+                } else {
+                    let sections = &bounded_chunk_cache[cache_idx].1;
+                    if section_index >= sections.len() {
+                        // y position is out of bounds
+                        return None;
+                    };
+                    let section = &sections[section_index];
+                    return Some(f(section));
                 }
-
-                let sections = &bounded_chunk_cache[cache_idx].1;
-                if section_index >= sections.len() {
-                    // y position is out of bounds
-                    return None;
-                };
-                let section = &sections[section_index];
-                return Some(f(section));
             }
         } else if let Some(sections) = unbounded_chunk_cache.get(&chunk_pos) {
             if section_index >= sections.len() {
@@ -239,16 +238,51 @@ impl CachedWorld {
         Some(r)
     }
 
-    fn calculate_bitsets_for_section(&self, section_pos: SmallChunkSectionPos) -> CachedSection {
-        let bitsets = self
-            .with_section(section_pos, |section| {
-                let mut bitsets = SectionBitsets {
-                    passable: FastFixedBitSet::<4096>::new(),
-                    solid: FastFixedBitSet::<4096>::new(),
-                    standable: FastFixedBitSet::<4096>::new(),
-                    water: FastFixedBitSet::<4096>::new(),
-                };
+    fn calculate_bitsets_for_section(
+        &self,
+        section_pos: SmallChunkSectionPos,
+    ) -> Option<CachedSection> {
+        let bitsets = self.with_section(section_pos, |section| {
+            let mut bitsets = SectionBitsets {
+                passable: FastFixedBitSet::<4096>::new(),
+                solid: FastFixedBitSet::<4096>::new(),
+                standable: FastFixedBitSet::<4096>::new(),
+                water: FastFixedBitSet::<4096>::new(),
+            };
+            let block_flags = |block_state: BlockState| {
+                [
+                    is_block_state_passable(block_state),
+                    is_block_state_solid(block_state),
+                    is_block_state_standable(block_state),
+                    is_block_state_water(block_state),
+                ]
+            };
 
+            if let Some(entries) = section.palette_entries() {
+                let entry_flags: Vec<[bool; 4]> =
+                    entries.iter().map(|entry| block_flags(*entry)).collect();
+                let default_flags = block_flags(BlockState::default());
+                let storage = section.storage();
+                for i in 0..4096 {
+                    let entry_index = storage.map_or(0, |storage| storage.get(i) as usize);
+                    let flags = entry_flags
+                        .get(entry_index)
+                        .copied()
+                        .unwrap_or(default_flags);
+                    if flags[0] {
+                        bitsets.passable.set(i);
+                    }
+                    if flags[1] {
+                        bitsets.solid.set(i);
+                    }
+                    if flags[2] {
+                        bitsets.standable.set(i);
+                    }
+                    if flags[3] {
+                        bitsets.water.set(i);
+                    }
+                }
+            } else {
                 for i in 0..4096 {
                     let block_state = section.get_at_index(i);
                     if is_block_state_passable(block_state) {
@@ -264,14 +298,14 @@ impl CachedWorld {
                         bitsets.water.set(i);
                     }
                 }
-                Box::new(bitsets)
-            })
-            .unwrap_or_default();
+            }
+            Box::new(bitsets)
+        })?;
 
-        CachedSection {
+        Some(CachedSection {
             pos: section_pos,
             bitsets,
-        }
+        })
     }
 
     fn check_bitset_for_block(
@@ -290,7 +324,12 @@ impl CachedWorld {
             return cb(&cached.bitsets, index);
         }
 
-        let cached = self.calculate_bitsets_for_section(section_pos);
+        let cached = self.calculate_bitsets_for_section(section_pos).unwrap_or_else(|| {
+            CachedSection {
+                pos: section_pos,
+                bitsets: Default::default(),
+            }
+        });
         let passable = cb(&cached.bitsets, index);
         cached_blocks.insert(cached);
         passable
@@ -722,7 +761,7 @@ pub fn is_block_state_water(block_state: BlockState) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use azalea_world::{Chunk, ChunkStorage, PartialWorld};
+    use azalea_world::{Chunk, ChunkStorage, PartialChunkStorage, PartialWorld};
 
     use super::*;
 
@@ -795,5 +834,32 @@ mod tests {
         assert!(ctx.is_standable_at_block_pos(BlockPos::new(0, 1, 0)));
         assert!(!ctx.is_standable_at_block_pos(BlockPos::new(0, 0, 0)));
         assert!(!ctx.is_standable_at_block_pos(BlockPos::new(0, 2, 0)));
+    }
+
+    #[test]
+    fn test_chunk_slot_collision_does_not_poison_bitsets() {
+        let mut partial_world = PartialWorld {
+            chunks: PartialChunkStorage::new(32),
+            ..Default::default()
+        };
+        let mut world = ChunkStorage::default();
+        for chunk_x in [0, 32] {
+            partial_world.chunks.set(
+                &ChunkPos { x: chunk_x, z: 0 },
+                Some(Chunk::default()),
+                &mut world,
+            );
+            partial_world.chunks.set_block_state(
+                BlockPos::new(chunk_x * 16, 0, 0),
+                BlockKind::Stone.into(),
+                &world,
+            );
+        }
+
+        let ctx = CachedWorld::new(Arc::new(RwLock::new(world.into())), BlockPos::default());
+        assert!(ctx.is_block_pos_solid(BlockPos::new(0, 0, 0)));
+        assert!(ctx.is_block_pos_solid(BlockPos::new(32 * 16, 0, 0)));
+        assert!(ctx.is_block_pos_solid(BlockPos::new(0, 0, 0)));
+        assert!(!ctx.is_block_pos_passable(BlockPos::new(32 * 16, 0, 0)));
     }
 }

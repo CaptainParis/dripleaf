@@ -70,7 +70,7 @@ use crate::{
         system::{Commands, Query, Res},
     },
     pathfinder::{
-        astar::{PathfinderTimeout, a_star},
+        astar::{PathfinderTimeout, a_star_edges},
         execute::{DefaultPathfinderExecutionPlugin, simulation::SimulatingPathState},
         moves::MovesCtx,
         world::CachedWorld,
@@ -528,26 +528,23 @@ pub fn calculate_path(ctx: CalculatePathCtx) -> Option<PathFoundEvent> {
 
     let origin = ctx.start;
     let cached_world = CachedWorld::new(ctx.world_lock, origin);
-    let successors = |pos: RelBlockPos| {
-        call_successors_fn(
-            &cached_world,
-            &ctx.mining_cache,
-            &ctx.custom_state.0.read(),
-            ctx.opts.successors_fn,
-            pos,
-        )
-    };
 
     let start_time = Instant::now();
 
-    let astar::Path {
-        movements,
-        is_partial,
-        cost,
-    } = a_star(
+    let (edges, is_partial, cost) = a_star_edges(
         RelBlockPos::get_origin(origin),
         |n| ctx.goal.heuristic(n.apply(origin)),
-        successors,
+        |pos, out| {
+            let custom_state = ctx.custom_state.0.read();
+            call_successors_fn_into(
+                &cached_world,
+                &ctx.mining_cache,
+                &custom_state,
+                ctx.opts.successors_fn,
+                pos,
+                out,
+            );
+        },
         |n| ctx.goal.success(n.apply(origin)),
         ctx.opts.min_timeout,
         ctx.opts.max_timeout,
@@ -556,7 +553,7 @@ pub fn calculate_path(ctx: CalculatePathCtx) -> Option<PathFoundEvent> {
     debug!("partial: {is_partial:?}, cost: {cost}");
     let duration = end_time - start_time;
     if is_partial {
-        if movements.is_empty() {
+        if edges.is_empty() {
             info!("Pathfinder took {duration:?} (empty path)");
         } else {
             info!("Pathfinder took {duration:?} (incomplete path)");
@@ -566,11 +563,11 @@ pub fn calculate_path(ctx: CalculatePathCtx) -> Option<PathFoundEvent> {
     }
 
     debug!("Path:");
-    for movement in &movements {
-        debug!("  {}", movement.target.apply(origin));
+    for edge in &edges {
+        debug!("  {}", edge.movement.target.apply(origin));
     }
 
-    let path = movements.into_iter().collect::<VecDeque<_>>();
+    let path = edges;
 
     let goto_id_now = ctx.goto_id_atomic.load(atomic::Ordering::SeqCst);
     if goto_id != goto_id_now {
@@ -584,32 +581,16 @@ pub fn calculate_path(ctx: CalculatePathCtx) -> Option<PathFoundEvent> {
         debug!("this path is empty, we might be stuck :(");
     }
 
-    let mut mapped_path = VecDeque::with_capacity(path.len());
-    let mut current_position = RelBlockPos::get_origin(origin);
-    for movement in path {
-        let mut found_edge = None;
-        for edge in successors(current_position) {
-            if edge.movement.target == movement.target {
-                found_edge = Some(edge);
-                break;
-            }
-        }
-
-        let found_edge = found_edge.expect(
-            "path should always still be possible because we're using the same world cache",
-        );
-        current_position = found_edge.movement.target;
-
-        // we don't just clone the found_edge because we're using BlockPos
-        // instead of RelBlockPos as the target type
-        mapped_path.push_back(Edge {
+    let mapped_path = path
+        .into_iter()
+        .map(|edge| Edge {
             movement: astar::Movement {
-                target: movement.target.apply(origin),
-                data: movement.data,
+                target: edge.movement.target.apply(origin),
+                data: edge.movement.data,
             },
-            cost: found_edge.cost,
-        });
-    }
+            cost: edge.cost,
+        })
+        .collect::<VecDeque<_>>();
 
     Some(PathFoundEvent {
         entity: ctx.entity,
@@ -903,12 +884,31 @@ pub fn call_successors_fn(
     pos: RelBlockPos,
 ) -> Vec<astar::Edge<RelBlockPos, moves::MoveData>> {
     let mut edges = Vec::with_capacity(16);
+    call_successors_fn_into(
+        cached_world,
+        mining_cache,
+        custom_state,
+        successors_fn,
+        pos,
+        &mut edges,
+    );
+    edges
+}
+
+pub(crate) fn call_successors_fn_into(
+    cached_world: &CachedWorld,
+    mining_cache: &MiningCache,
+    custom_state: &CustomPathfinderStateRef,
+    successors_fn: SuccessorsFn,
+    pos: RelBlockPos,
+    edges: &mut Vec<astar::Edge<RelBlockPos, moves::MoveData>>,
+) {
+    edges.clear();
     let mut ctx = MovesCtx {
-        edges: &mut edges,
+        edges,
         world: cached_world,
         mining_cache,
         custom_state,
     };
     successors_fn(&mut ctx, pos);
-    edges
 }

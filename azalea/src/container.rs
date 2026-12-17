@@ -217,13 +217,15 @@ impl ContainerHandleRef {
     /// actually cause any packets to be sent. If you're trying to modify your
     /// inventory, use [`Self::click`] instead
     pub fn menu(&self) -> AzaleaResult<Option<Menu>> {
-        self.map_inventory(|inv| {
-            if self.id == 0 {
-                (*inv.inventory_menu).clone()
-            } else {
-                inv.container_menu.as_deref().cloned().unwrap()
-            }
-        })
+        self.map_inventory(|inv| self.selected_menu(inv).clone())
+    }
+
+    fn selected_menu<'a>(&self, inv: &'a Inventory) -> &'a Menu {
+        if self.id == 0 {
+            &inv.inventory_menu
+        } else {
+            inv.container_menu.as_deref().unwrap()
+        }
     }
 
     fn map_inventory<R>(&self, f: impl FnOnce(&Inventory) -> R) -> AzaleaResult<Option<R>> {
@@ -242,14 +244,15 @@ impl ContainerHandleRef {
     ///
     /// If the container is closed, this will return `None`.
     pub fn contents(&self) -> Option<Vec<ItemStack>> {
-        Some(self.menu().ok()??.contents())
+        self.map_inventory(|inv| self.selected_menu(inv).contents())
+            .ok()?
     }
 
     /// Return the contents of the menu, including the player's inventory.
     ///
     /// If the container is closed, this will return `None`.
     pub fn slots(&self) -> Option<Vec<ItemStack>> {
-        Some(self.menu().ok()??.slots())
+        self.map_inventory(|inv| self.selected_menu(inv).slots()).ok()?
     }
 
     /// Returns the title of the container, or `None` if no container is open.

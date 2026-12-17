@@ -102,7 +102,7 @@ pub fn tick_execute_path(
                 is_currently_mining: mining.is_some(),
                 can_mine: true,
                 world: world_holder.shared.clone(),
-                menu: (*inventory.inventory_menu).clone(),
+                menu: &inventory.inventory_menu,
 
                 commands: &mut commands,
                 look_at_events: &mut look_at_events,
@@ -146,15 +146,9 @@ pub fn check_node_reached(
             // wasn't necessary
 
             // see if we already reached any future nodes and can skip ahead
-            for (i, edge) in executing_path
-                .path
-                .clone()
-                .into_iter()
-                .enumerate()
-                .take(60)
-                .rev()
-            {
-                let movement = edge.movement;
+            let mut reached = None;
+            for i in (0..executing_path.path.len().min(60)).rev() {
+                let movement = &executing_path.path[i].movement;
                 let is_reached_ctx = IsReachedCtx {
                     target: movement.target,
                     start: executing_path.last_reached_node,
@@ -205,50 +199,55 @@ pub fn check_node_reached(
                 };
 
                 if (movement.data.is_reached)(is_reached_ctx) && extra_check {
-                    executing_path.path = executing_path.path.split_off(i + 1);
-                    executing_path.last_reached_node = movement.target;
-                    executing_path.ticks_since_last_node_reached = 0;
-                    trace!("reached node {}", movement.target);
+                    reached = Some((i, movement.target));
+                    break;
+                }
+            }
 
-                    if let Some(new_path) = executing_path.queued_path.take() {
-                        debug!(
-                            "swapped path to {:?}",
-                            new_path.iter().take(10).collect::<Vec<_>>()
-                        );
-                        executing_path.path = new_path;
+            if let Some((i, movement_target)) = reached {
+                executing_path.path = executing_path.path.split_off(i + 1);
+                executing_path.last_reached_node = movement_target;
+                executing_path.ticks_since_last_node_reached = 0;
+                trace!("reached node {}", movement_target);
 
-                        if executing_path.path.is_empty() {
-                            info!("the path we just swapped to was empty, so reached end of path");
-                            walk_events.write(StartWalkEvent {
-                                entity,
-                                direction: WalkDirection::None,
-                            });
-                            commands.entity(entity).remove::<ExecutingPath>();
-                            break;
-                        }
-
-                        // run the function again since we just swapped
-                        continue 'skip;
-                    }
+                if let Some(new_path) = executing_path.queued_path.take() {
+                    debug!(
+                        "swapped path to {:?}",
+                        new_path.iter().take(10).collect::<Vec<_>>()
+                    );
+                    executing_path.path = new_path;
 
                     if executing_path.path.is_empty() {
-                        debug!("pathfinder path is now empty");
+                        info!("the path we just swapped to was empty, so reached end of path");
                         walk_events.write(StartWalkEvent {
                             entity,
                             direction: WalkDirection::None,
                         });
                         commands.entity(entity).remove::<ExecutingPath>();
-                        if let Some(goal) = pathfinder.goal.clone()
-                            && goal.success(movement.target)
-                        {
-                            info!("goal was reached!");
-                            pathfinder.goal = None;
-                            pathfinder.opts = None;
-                        }
+                        break;
                     }
 
-                    break;
+                    // run the function again since we just swapped
+                    continue 'skip;
                 }
+
+                if executing_path.path.is_empty() {
+                    debug!("pathfinder path is now empty");
+                    walk_events.write(StartWalkEvent {
+                        entity,
+                        direction: WalkDirection::None,
+                    });
+                    commands.entity(entity).remove::<ExecutingPath>();
+                    if let Some(goal) = pathfinder.goal.clone()
+                        && goal.success(movement_target)
+                    {
+                        info!("goal was reached!");
+                        pathfinder.goal = None;
+                        pathfinder.opts = None;
+                    }
+                }
+
+                break;
             }
             break;
         }

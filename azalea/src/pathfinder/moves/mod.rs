@@ -76,7 +76,7 @@ pub struct ExecuteCtx<'s, 'w1, 'w2, 'w3, 'w4, 'w5, 'w6, 'a> {
     pub is_currently_mining: bool,
     pub can_mine: bool,
     pub world: Arc<RwLock<World>>,
-    pub menu: Menu,
+    pub menu: &'a Menu,
 
     pub commands: &'a mut Commands<'w1, 's>,
     pub look_at_events: &'a mut MessageWriter<'w2, LookAtEvent>,
@@ -159,17 +159,21 @@ impl ExecuteCtx<'_, '_, '_, '_, '_, '_, '_, '_> {
     ///
     /// Returns whether the block is being mined.
     pub fn mine(&mut self, block: BlockPos) -> bool {
+        let block_state = self.world.read().get_block_state(block).unwrap_or_default();
+        self.mine_with_state(block, block_state)
+    }
+
+    fn mine_with_state(&mut self, block: BlockPos, block_state: BlockState) -> bool {
         if !self.can_mine {
             return false;
         }
 
-        let block_state = self.world.read().get_block_state(block).unwrap_or_default();
         if is_block_state_passable(block_state) {
             // block is already passable, no need to mine it
             return false;
         }
 
-        let best_tool_result = best_tool_in_hotbar_for_block(block_state, &self.menu);
+        let best_tool_result = best_tool_in_hotbar_for_block(block_state, self.menu);
         trace!("best tool for {block_state:?}: {best_tool_result:?}");
 
         self.commands.trigger(SetSelectedHotbarSlotEvent {
@@ -199,10 +203,11 @@ impl ExecuteCtx<'_, '_, '_, '_, '_, '_, '_, '_> {
         let at_start_position = player_pos_to_block_pos(self.position) == self.start
             && horizontal_distance_from_start < 0.25;
 
-        if self.should_mine(block) {
+        let block_state = self.world.read().get_block_state(block).unwrap_or_default();
+        if should_mine_block_state(block_state) {
             if at_start_position {
                 self.look_at(block.center());
-                self.mine(block);
+                self.mine_with_state(block, block_state);
             } else {
                 self.look_at(self.start.center());
                 self.walk(WalkDirection::Forward);

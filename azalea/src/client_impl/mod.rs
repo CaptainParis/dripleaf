@@ -461,8 +461,8 @@ impl Client {
     /// You can chain this with [`Client::entity_by_uuid`] to get the ECS
     /// `Entity` for the player.
     pub fn player_uuid_by_username(&self, username: &str) -> AzaleaResult<Option<Uuid>> {
-        Ok(self
-            .tab_list()?
+        let tab_list = self.component::<TabList>()?;
+        Ok(tab_list
             .values()
             .find(|player| player.profile.name == username)
             .map(|player| player.profile.uuid))

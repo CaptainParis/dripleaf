@@ -54,6 +54,35 @@ where
     SuccessorsFn: FnMut(P) -> Vec<Edge<P, M>>,
     SuccessFn: Fn(P) -> bool,
 {
+    let (edges, is_partial, cost) = a_star_edges(
+        start,
+        heuristic,
+        |node, out| out.extend(successors(node)),
+        success,
+        min_timeout,
+        max_timeout,
+    );
+    Path {
+        movements: edges.into_iter().map(|edge| edge.movement).collect(),
+        is_partial,
+        cost,
+    }
+}
+
+pub(crate) fn a_star_edges<P, M, HeuristicFn, SuccessorsFn, SuccessFn>(
+    start: P,
+    heuristic: HeuristicFn,
+    mut successors: SuccessorsFn,
+    success: SuccessFn,
+    min_timeout: PathfinderTimeout,
+    max_timeout: PathfinderTimeout,
+) -> (Vec<Edge<P, M>>, bool, f32)
+where
+    P: Eq + Hash + Copy + Debug,
+    HeuristicFn: Fn(P) -> f32,
+    SuccessorsFn: FnMut(P, &mut Vec<Edge<P, M>>),
+    SuccessFn: Fn(P) -> bool,
+{
     let start_time = Instant::now();
 
     let mut open_set = PathfinderHeap::new();
@@ -76,6 +105,7 @@ where
 
     let mut num_nodes = 0_usize;
     let mut num_movements = 0;
+    let mut scratch: Vec<Edge<P, M>> = Vec::new();
 
     while let Some(WeightedNode { index, g_score, .. }) = open_set.pop() {
         let (&node, node_data) = nodes.get_index(index).unwrap();
@@ -89,14 +119,16 @@ where
             let best_path = index;
             log_perf_info(start_time, num_nodes, num_movements);
 
-            return Path {
-                movements: reconstruct_path(nodes, best_path, successors),
-                is_partial: false,
-                cost: g_score,
-            };
+            return (
+                reconstruct_edges(nodes, best_path, &mut successors, &mut scratch),
+                false,
+                g_score,
+            );
         }
 
-        for neighbor in successors(node) {
+        scratch.clear();
+        successors(node, &mut scratch);
+        for neighbor in scratch.drain(..) {
             let tentative_g_score = g_score + neighbor.cost;
             // let neighbor_heuristic = heuristic(neighbor.movement.target);
             let neighbor_heuristic;
@@ -186,11 +218,16 @@ where
 
     let best_path_idx = determine_best_path_idx(best_paths, 0);
     log_perf_info(start_time, num_nodes, num_movements);
-    Path {
-        movements: reconstruct_path(nodes, best_paths[best_path_idx], successors),
-        is_partial: true,
-        cost: best_path_scores[best_path_idx],
-    }
+    (
+        reconstruct_edges(
+            nodes,
+            best_paths[best_path_idx],
+            &mut successors,
+            &mut scratch,
+        ),
+        true,
+        best_path_scores[best_path_idx],
+    )
 }
 
 fn log_perf_info(start_time: Instant, num_nodes: usize, num_movements: usize) {
@@ -221,14 +258,15 @@ fn determine_best_path_idx(best_paths: [u32; 7], start: u32) -> usize {
     0
 }
 
-fn reconstruct_path<P, M, SuccessorsFn>(
+fn reconstruct_edges<P, M, SuccessorsFn>(
     nodes: NodeMap<P>,
     mut current_index: u32,
-    mut successors: SuccessorsFn,
-) -> Vec<Movement<P, M>>
+    successors: &mut SuccessorsFn,
+    scratch: &mut Vec<Edge<P, M>>,
+) -> Vec<Edge<P, M>>
 where
     P: Eq + Hash + Copy + Debug,
-    SuccessorsFn: FnMut(P) -> Vec<Edge<P, M>>,
+    SuccessorsFn: FnMut(P, &mut Vec<Edge<P, M>>),
 {
     let mut path = Vec::new();
     while let Some((&node_position, node)) = nodes.get_index(current_index) {
@@ -237,15 +275,20 @@ where
         }
         let came_from_position = *nodes.get_index(node.came_from).unwrap().0;
 
-        // find the movement data for this successor, we have to do this again
-        // because we don't include the movement data in the Node (as an
-        // optimization)
+        scratch.clear();
+        successors(came_from_position, scratch);
         let mut best_successor = None;
         let mut best_successor_cost = f32::INFINITY;
-        for successor in successors(came_from_position) {
-            if successor.movement.target == node_position && successor.cost < best_successor_cost {
-                best_successor_cost = successor.cost;
-                best_successor = Some(successor);
+        let mut first_successor_cost = None;
+        for successor in scratch.drain(..) {
+            if successor.movement.target == node_position {
+                if first_successor_cost.is_none() {
+                    first_successor_cost = Some(successor.cost);
+                }
+                if successor.cost < best_successor_cost {
+                    best_successor_cost = successor.cost;
+                    best_successor = Some(successor);
+                }
             }
         }
         let Some(found_successor) = best_successor else {
@@ -255,9 +298,12 @@ where
             return vec![];
         };
 
-        path.push(Movement {
-            target: node_position,
-            data: found_successor.movement.data,
+        path.push(Edge {
+            movement: Movement {
+                target: node_position,
+                data: found_successor.movement.data,
+            },
+            cost: first_successor_cost.unwrap(),
         });
 
         current_index = node.came_from;

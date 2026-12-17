@@ -216,7 +216,14 @@ impl Client {
         &self,
         predicate: impl EntityPredicate<Q, F>,
     ) -> AzaleaResult<Option<Entity>> {
-        Ok(self.nearest_entity_ids_by(predicate)?.first().copied())
+        let (world_name, position) = {
+            let world_name = self.component::<WorldName>()?;
+            let position = self.component::<Position>()?;
+
+            (world_name.clone(), **position)
+        };
+
+        Ok(predicate.find_nearest(self.ecs.clone(), &world_name, position))
     }
 
     /// Returns an array of all [`EntityRef`]s in the world that match the
@@ -337,6 +344,16 @@ pub trait EntityPredicate<Q: QueryData, Filter: QueryFilter> {
         world_name: &WorldName,
         nearest_to: Vec3,
     ) -> Box<[Entity]>;
+    fn find_nearest(
+        &self,
+        ecs_lock: Arc<RwLock<World>>,
+        world_name: &WorldName,
+        nearest_to: Vec3,
+    ) -> Option<Entity> {
+        self.find_all_sorted(ecs_lock, world_name, nearest_to)
+            .first()
+            .copied()
+    }
 }
 impl<F, Q: QueryData, Filter: QueryFilter> EntityPredicate<Q, Filter> for F
 where
@@ -350,6 +367,29 @@ where
             .iter(&ecs)
             .find(|(_, e_world_name, q)| *e_world_name == world_name && (self)(*q))
             .map(|(e, _, _)| e)
+    }
+
+    fn find_nearest(
+        &self,
+        ecs_lock: Arc<RwLock<World>>,
+        world_name: &WorldName,
+        nearest_to: Vec3,
+    ) -> Option<Entity> {
+        let mut ecs = ecs_lock.write();
+        let mut query = ecs.query_filtered::<(Entity, &WorldName, &Position, Q), Filter>();
+        let mut nearest = None;
+        let mut nearest_distance_squared = f64::INFINITY;
+        for (entity, e_world_name, position, q) in query.iter(&ecs) {
+            if e_world_name != world_name || !(self)(q) {
+                continue;
+            }
+            let distance_squared = Vec3::from(position).distance_squared_to(nearest_to);
+            if nearest.is_none() || distance_squared < nearest_distance_squared {
+                nearest = Some(entity);
+                nearest_distance_squared = distance_squared;
+            }
+        }
+        nearest
     }
 
     fn find_all_sorted(

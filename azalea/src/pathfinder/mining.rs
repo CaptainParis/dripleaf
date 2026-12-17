@@ -1,4 +1,4 @@
-use std::{cell::UnsafeCell, ops::RangeInclusive};
+use std::{cell::UnsafeCell, ops::RangeInclusive, sync::LazyLock};
 
 use azalea_block::{
     BlockState, BlockStates, block_state::BlockStateIntegerRepr, properties::Waterlogged,
@@ -17,63 +17,60 @@ pub struct MiningCache {
     water_block_state_range: RangeInclusive<BlockStateIntegerRepr>,
     lava_block_state_range: RangeInclusive<BlockStateIntegerRepr>,
 
-    falling_blocks: Vec<BlockState>,
+    falling_blocks: &'static [BlockState],
 }
+
+fn block_state_range(kind: BlockKind) -> RangeInclusive<BlockStateIntegerRepr> {
+    let mut min = BlockStateIntegerRepr::MAX;
+    let mut max = BlockStateIntegerRepr::MIN;
+    for state in BlockStates::from(kind) {
+        min = min.min(state.id());
+        max = max.max(state.id());
+    }
+    min..=max
+}
+
+static WATER_BLOCK_STATE_RANGE: LazyLock<RangeInclusive<BlockStateIntegerRepr>> =
+    LazyLock::new(|| block_state_range(BlockKind::Water));
+static LAVA_BLOCK_STATE_RANGE: LazyLock<RangeInclusive<BlockStateIntegerRepr>> =
+    LazyLock::new(|| block_state_range(BlockKind::Lava));
+static FALLING_BLOCKS: LazyLock<Box<[BlockState]>> = LazyLock::new(|| {
+    let mut falling_blocks: Vec<BlockState> = vec![
+        BlockKind::Sand.into(),
+        BlockKind::RedSand.into(),
+        BlockKind::Gravel.into(),
+        BlockKind::Anvil.into(),
+        BlockKind::ChippedAnvil.into(),
+        BlockKind::DamagedAnvil.into(),
+        BlockKind::WhiteConcretePowder.into(),
+        BlockKind::OrangeConcretePowder.into(),
+        BlockKind::MagentaConcretePowder.into(),
+        BlockKind::LightBlueConcretePowder.into(),
+        BlockKind::YellowConcretePowder.into(),
+        BlockKind::LimeConcretePowder.into(),
+        BlockKind::PinkConcretePowder.into(),
+        BlockKind::GrayConcretePowder.into(),
+        BlockKind::LightGrayConcretePowder.into(),
+        BlockKind::CyanConcretePowder.into(),
+        BlockKind::PurpleConcretePowder.into(),
+        BlockKind::BlueConcretePowder.into(),
+        BlockKind::BrownConcretePowder.into(),
+        BlockKind::GreenConcretePowder.into(),
+        BlockKind::RedConcretePowder.into(),
+        BlockKind::BlackConcretePowder.into(),
+    ];
+    falling_blocks.sort_unstable_by_key(|block| block.id());
+    falling_blocks.into_boxed_slice()
+});
 
 impl MiningCache {
     pub fn new(inventory_menu: Option<Menu>) -> Self {
-        let water_block_states = BlockStates::from(BlockKind::Water);
-        let lava_block_states = BlockStates::from(BlockKind::Lava);
-
-        let mut water_block_state_range_min = BlockStateIntegerRepr::MAX;
-        let mut water_block_state_range_max = BlockStateIntegerRepr::MIN;
-        for state in water_block_states {
-            water_block_state_range_min = water_block_state_range_min.min(state.id());
-            water_block_state_range_max = water_block_state_range_max.max(state.id());
-        }
-        let water_block_state_range = water_block_state_range_min..=water_block_state_range_max;
-
-        let mut lava_block_state_range_min = BlockStateIntegerRepr::MAX;
-        let mut lava_block_state_range_max = BlockStateIntegerRepr::MIN;
-        for state in lava_block_states {
-            lava_block_state_range_min = lava_block_state_range_min.min(state.id());
-            lava_block_state_range_max = lava_block_state_range_max.max(state.id());
-        }
-        let lava_block_state_range = lava_block_state_range_min..=lava_block_state_range_max;
-
-        let mut falling_blocks: Vec<BlockState> = vec![
-            BlockKind::Sand.into(),
-            BlockKind::RedSand.into(),
-            BlockKind::Gravel.into(),
-            BlockKind::Anvil.into(),
-            BlockKind::ChippedAnvil.into(),
-            BlockKind::DamagedAnvil.into(),
-            // concrete powders
-            BlockKind::WhiteConcretePowder.into(),
-            BlockKind::OrangeConcretePowder.into(),
-            BlockKind::MagentaConcretePowder.into(),
-            BlockKind::LightBlueConcretePowder.into(),
-            BlockKind::YellowConcretePowder.into(),
-            BlockKind::LimeConcretePowder.into(),
-            BlockKind::PinkConcretePowder.into(),
-            BlockKind::GrayConcretePowder.into(),
-            BlockKind::LightGrayConcretePowder.into(),
-            BlockKind::CyanConcretePowder.into(),
-            BlockKind::PurpleConcretePowder.into(),
-            BlockKind::BlueConcretePowder.into(),
-            BlockKind::BrownConcretePowder.into(),
-            BlockKind::GreenConcretePowder.into(),
-            BlockKind::RedConcretePowder.into(),
-            BlockKind::BlackConcretePowder.into(),
-        ];
-        falling_blocks.sort_unstable_by_key(|block| block.id());
-
         Self {
             block_state_id_costs: UnsafeCell::new(IntMap::default()),
             inventory_menu,
-            water_block_state_range,
-            lava_block_state_range,
-            falling_blocks,
+            water_block_state_range: WATER_BLOCK_STATE_RANGE.clone(),
+            lava_block_state_range: LAVA_BLOCK_STATE_RANGE.clone(),
+            falling_blocks: &FALLING_BLOCKS,
         }
     }
 
