@@ -68,6 +68,10 @@ impl ItemStack {
 
     /// Remove `count` items from this slot, returning the removed items.
     pub fn split(&mut self, count: u32) -> ItemStack {
+        let returning_count = i32::min(i32::try_from(count).unwrap_or(i32::MAX), self.count());
+        if returning_count == self.count() {
+            return core::mem::replace(self, ItemStack::Empty);
+        }
         match self {
             ItemStack::Empty => ItemStack::Empty,
             ItemStack::Present(i) => {
@@ -298,7 +302,7 @@ impl From<(ItemKind, i32)> for ItemStackData {
 /// and Azalea does not implement that yet.
 #[derive(Default)]
 pub struct DataComponentPatch {
-    components: Box<IndexMap<DataComponentKind, Option<DataComponentUnion>>>,
+    components: Option<Box<IndexMap<DataComponentKind, Option<DataComponentUnion>>>>,
 }
 
 static EMPTY_DATA_COMPONENT_PATCH: LazyLock<DataComponentPatch> =
@@ -326,7 +330,7 @@ impl DataComponentPatch {
         &self,
         kind: DataComponentKind,
     ) -> Option<&dyn components::EncodableDataComponent> {
-        self.components.get(&kind).and_then(|c| {
+        self.components.as_deref()?.get(&kind).and_then(|c| {
             c.as_ref().map(|c| {
                 // SAFETY: we just got the component from the map, so it must be
                 // the correct kind
@@ -361,12 +365,17 @@ impl DataComponentPatch {
             Option<&'a dyn components::EncodableDataComponent>,
         ),
     > + 'a {
-        self.components.iter().map(|(&kind, component)| {
-            component.as_ref().map_or_else(
-                || (kind, None),
-                |c| (kind, unsafe { Some(c.as_kind(kind)) }),
-            )
-        })
+        self.components
+            .as_deref()
+            .map(|components| {
+                components.iter().map(|(&kind, component)| {
+                    component
+                        .as_ref()
+                        .map_or((kind, None), |c| (kind, unsafe { Some(c.as_kind(kind)) }))
+                })
+            })
+            .into_iter()
+            .flatten()
     }
     /// Insert a new component into this patch, or mark a component as removed.
     ///
@@ -377,7 +386,10 @@ impl DataComponentPatch {
         kind: DataComponentKind,
         value: Option<DataComponentUnion>,
     ) {
-        let existing = self.components.insert(kind, value);
+        let components = self
+            .components
+            .get_or_insert_with(|| Box::new(IndexMap::new()));
+        let existing = components.insert(kind, value);
         if let Some(Some(mut existing)) = existing {
             // SAFETY: we just got it from self.components, so it must already
             // be the correct type
@@ -389,7 +401,10 @@ impl DataComponentPatch {
 impl Drop for DataComponentPatch {
     fn drop(&mut self) {
         // the component values are ManuallyDrop since they're in a union
-        for (kind, component) in self.components.iter_mut() {
+        let Some(components) = self.components.as_deref_mut() else {
+            return;
+        };
+        for (kind, component) in components.iter_mut() {
             if let Some(component) = component {
                 // SAFETY: we got the kind and component from the map
                 unsafe { component.drop_as(*kind) };
@@ -428,31 +443,36 @@ impl AzBuf for DataComponentPatch {
     fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
         let mut components_with_data_count: u32 = 0;
         let mut components_without_data_count: u32 = 0;
-        for component in self.components.values() {
-            if component.is_some() {
-                components_with_data_count += 1;
-            } else {
-                components_without_data_count += 1;
+        if let Some(components) = self.components.as_deref() {
+            for component in components.values() {
+                if component.is_some() {
+                    components_with_data_count += 1;
+                } else {
+                    components_without_data_count += 1;
+                }
             }
         }
 
         components_with_data_count.azalea_write_var(buf)?;
         components_without_data_count.azalea_write_var(buf)?;
 
+        let Some(components) = self.components.as_deref() else {
+            return Ok(());
+        };
         let mut component_buf = Vec::new();
-        for (kind, component) in self.components.iter() {
+        for (kind, component) in components.iter() {
             if let Some(component) = component {
                 kind.azalea_write(buf)?;
 
                 component_buf.clear();
                 // SAFETY: we got the component from the map and are passing in
                 // the same kind
-                unsafe { component.azalea_write_as(*kind, &mut component_buf) }?;
+                unsafe { component.as_kind(*kind).encode(&mut component_buf) }?;
                 buf.write_all(&component_buf)?;
             }
         }
 
-        for (kind, component) in self.components.iter() {
+        for (kind, component) in components.iter() {
             if component.is_none() {
                 kind.azalea_write(buf)?;
             }
@@ -464,30 +484,43 @@ impl AzBuf for DataComponentPatch {
 
 impl Clone for DataComponentPatch {
     fn clone(&self) -> Self {
-        let mut components = IndexMap::with_capacity(self.components.len());
-        for (kind, component) in self.components.iter() {
-            components.insert(
+        let Some(components) = self.components.as_deref() else {
+            return Self::default();
+        };
+        let mut cloned = IndexMap::with_capacity(components.len());
+        for (kind, component) in components.iter() {
+            cloned.insert(
                 *kind,
                 component.as_ref().map(|c| unsafe { c.clone_as(*kind) }),
             );
         }
         DataComponentPatch {
-            components: Box::new(components),
+            components: Some(Box::new(cloned)),
         }
     }
 }
 impl Debug for DataComponentPatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_set().entries(self.components.keys()).finish()
+        if let Some(components) = self.components.as_deref() {
+            f.debug_set().entries(components.keys()).finish()
+        } else {
+            f.debug_set().finish()
+        }
     }
 }
 impl PartialEq for DataComponentPatch {
     fn eq(&self, other: &Self) -> bool {
-        if self.components.len() != other.components.len() {
+        let (Some(components), Some(other_components)) =
+            (self.components.as_deref(), other.components.as_deref())
+        else {
+            return self.components.as_deref().map_or(0, IndexMap::len)
+                == other.components.as_deref().map_or(0, IndexMap::len);
+        };
+        if components.len() != other_components.len() {
             return false;
         }
-        for (kind, component) in self.components.iter() {
-            let Some(other_component) = other.components.get(kind) else {
+        for (kind, component) in components.iter() {
+            let Some(other_component) = other_components.get(kind) else {
                 return false;
             };
             // we can't use PartialEq, but we can use our own eq method
@@ -514,8 +547,9 @@ impl Serialize for DataComponentPatch {
     where
         S: serde::Serializer,
     {
-        let mut s = serializer.serialize_map(Some(self.components.len()))?;
-        for (kind, component) in self.components.iter() {
+        let components = self.components.as_deref();
+        let mut s = serializer.serialize_map(Some(components.map_or(0, IndexMap::len)))?;
+        for (kind, component) in components.into_iter().flatten() {
             if let Some(component) = component {
                 unsafe { component.serialize_entry_as(&mut s, *kind) }?;
             } else {

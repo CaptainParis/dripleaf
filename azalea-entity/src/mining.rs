@@ -28,15 +28,17 @@ pub fn get_mine_progress(
     if destroy_time == -1. {
         return 0.;
     }
-    let divisor = if has_correct_tool_for_drops(block, held_item) {
-        30
-    } else {
-        100
-    };
+    let tool = held_item.get_component::<Tool>();
+    let divisor =
+        if has_correct_tool_for_drops(block.as_block_kind(), &block_behavior, tool.as_deref()) {
+            30
+        } else {
+            100
+        };
 
     let base_destroy_speed = destroy_speed(
         block.as_block_kind(),
-        held_item,
+        tool.as_deref(),
         fluid_on_eyes,
         physics,
         attributes,
@@ -47,14 +49,17 @@ pub fn get_mine_progress(
     (base_destroy_speed / destroy_time) / (divisor as f32)
 }
 
-fn has_correct_tool_for_drops(block: &dyn BlockTrait, item: &ItemStack) -> bool {
-    if !block.behavior().requires_correct_tool_for_drops {
+fn has_correct_tool_for_drops(
+    registry_block: BlockKind,
+    block_behavior: &BlockBehavior,
+    tool: Option<&Tool>,
+) -> bool {
+    if !block_behavior.requires_correct_tool_for_drops {
         return true;
     }
-    let Some(tool) = item.get_component::<Tool>() else {
+    let Some(tool) = tool else {
         return false;
     };
-    let registry_block = block.as_block_kind();
     for rule in &tool.rules {
         if let Some(correct) = rule.correct_for_drops
             && rule.blocks.contains(registry_block)
@@ -73,7 +78,7 @@ fn has_correct_tool_for_drops(block: &dyn BlockTrait, item: &ItemStack) -> bool 
 /// `ItemKind::Air`.
 fn destroy_speed(
     block: BlockKind,
-    tool: &ItemStack,
+    tool: Option<&Tool>,
     _fluid_on_eyes: &FluidOnEyes,
     physics: &Physics,
     attributes: &Attributes,
@@ -117,8 +122,7 @@ fn destroy_speed(
     speed
 }
 
-fn base_destroy_speed(block: BlockKind, item: &ItemStack) -> f32 {
-    let tool = item.get_component::<Tool>();
+fn base_destroy_speed(block: BlockKind, tool: Option<&Tool>) -> f32 {
     let Some(tool) = tool else { return 1. };
     for rule in &tool.rules {
         if let Some(speed) = rule.speed

@@ -60,7 +60,9 @@ pub struct EntityIdIndex {
     id_by_entity: HashMap<Entity, MinecraftEntityId>,
     /// Ids the client's entity cap dropped, most recent last (at most
     /// [`CAPPED_IDS`]): later packets about them aren't unknown entities.
-    capped: std::collections::VecDeque<MinecraftEntityId>,
+    capped: std::collections::VecDeque<(MinecraftEntityId, u64)>,
+    capped_gens: IntMap<MinecraftEntityId, u64>,
+    capped_seq: u64,
 }
 
 /// How many entity-cap-dropped ids an index remembers.
@@ -95,15 +97,20 @@ impl EntityIdIndex {
 
     /// Remember that the entity cap dropped `id` (bounded, oldest first out).
     pub fn mark_capped(&mut self, id: MinecraftEntityId) {
-        if self.capped.len() >= CAPPED_IDS {
-            self.capped.pop_front();
+        if self.capped.len() >= CAPPED_IDS
+            && let Some((evicted, evicted_gen)) = self.capped.pop_front()
+            && self.capped_gens.get(&evicted) == Some(&evicted_gen)
+        {
+            self.capped_gens.remove(&evicted);
         }
-        self.capped.push_back(id);
+        self.capped_seq = self.capped_seq.wrapping_add(1);
+        self.capped.push_back((id, self.capped_seq));
+        self.capped_gens.insert(id, self.capped_seq);
     }
 
     /// Whether the entity cap dropped `id` (and it wasn't added again).
     pub fn was_capped(&self, id: MinecraftEntityId) -> bool {
-        self.capped.contains(&id)
+        self.capped_gens.contains_key(&id)
     }
 
     /// The decode error kind for a packet about `id` that isn't in the
@@ -122,8 +129,9 @@ impl EntityIdIndex {
     }
 
     pub fn insert(&mut self, id: MinecraftEntityId, entity: Entity) {
-        // added again by the server: not capped anymore
-        self.capped.retain(|c| *c != id);
+        // added again by the server: not capped anymore (its entries in
+        // `capped` are stale and are ignored when they are evicted)
+        self.capped_gens.remove(&id);
         // keep the maps one to one (upstream 7bdfa625): an id given to a new
         // entity drops the old entity's reverse entry, and an entity under a
         // new id drops its old id
@@ -292,12 +300,11 @@ pub fn remove_despawned_entities_from_indexes(
             continue;
         };
 
-        let mut world = world_lock.write();
-
-        // if the entity is being loaded by any of our clients, don't despawn it
         if !loaded_by.is_empty() {
             continue;
         }
+
+        let mut world = world_lock.write();
 
         // remove the entity from the chunk index
         let chunk = ChunkPos::from(position);

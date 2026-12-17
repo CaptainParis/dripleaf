@@ -140,9 +140,8 @@ impl Inventory {
         player_abilities: &PlayerAbilities,
     ) {
         if let ClickOperation::QuickCraft(quick_craft) = operation {
-            let last_quick_craft_status_tmp = self.quick_craft_status.clone();
-            self.quick_craft_status = last_quick_craft_status_tmp.clone();
-            let last_quick_craft_status = last_quick_craft_status_tmp;
+            let last_quick_craft_status = self.quick_craft_status.clone();
+            self.quick_craft_status = quick_craft.status.clone().into();
 
             // no carried item, reset
             if self.carried.is_empty() {
@@ -335,10 +334,6 @@ impl Inventory {
                     return;
                 };
 
-                if self.try_item_click_behavior_override(operation, slot) {
-                    return;
-                }
-
                 let is_left_click = matches!(pickup, PickupClick::Left { .. });
 
                 match slot_item {
@@ -415,17 +410,7 @@ impl Inventory {
                 // -999 but i don't think that's ever possible so it's not
                 // covered here
                 let slot = slot as usize;
-                loop {
-                    let new_slot_item = self.menu_mut().quick_move_stack(slot);
-                    // a slot the menu doesn't have (the server can open a
-                    // different menu than the bot expects)
-                    let Some(slot_item) = self.menu().slot(slot) else {
-                        break;
-                    };
-                    if new_slot_item.is_empty() || slot_item.kind() != new_slot_item.kind() {
-                        break;
-                    }
-                }
+                self.menu_mut().quick_move_stack(slot);
             }
             ClickOperation::Swap(s) => {
                 // 1.21.4 AbstractContainerMenu.doClick, SWAP: the button is a
@@ -580,13 +565,9 @@ impl Inventory {
                 };
 
                 for round in 0..2 {
-                    let iterator: Box<dyn Iterator<Item = usize>> = if *reversed {
-                        Box::new((0..self.menu().len()).rev())
-                    } else {
-                        Box::new(0..self.menu().len())
-                    };
-
-                    for i in iterator {
+                    let len = self.menu().len();
+                    for idx in 0..len {
+                        let i = if *reversed { len - 1 - idx } else { idx };
                         if target_slot_item.count < target_slot_item.kind.max_stack_size() {
                             // network-safe: i < menu len
                             let checking_slot = self.menu().slot(i).unwrap();
@@ -633,15 +614,6 @@ impl Inventory {
             // network-safe: selected_hotbar_slot is at most 8 (set_held_slot
             // checks it) and every menu has 9 hotbar slots
             .expect("The main hand item should always be present")
-    }
-
-    /// TODO: implement bundles
-    fn try_item_click_behavior_override(
-        &self,
-        _operation: &ClickOperation,
-        _slot_item_index: usize,
-    ) -> bool {
-        false
     }
 
     fn safe_insert(&mut self, slot: usize, src_item: ItemStack, take_count: i32) -> ItemStack {
@@ -912,6 +884,42 @@ mod tests {
 
     // 1.21.4 doClick SWAP: the button is a player inventory index (40 is the
     // offhand), swapped with the clicked slot; nothing is duplicated
+    #[test]
+    fn test_quick_craft_middle_end_distributes() {
+        use azalea_inventory::operations::QuickCraftClick;
+
+        let mut inventory = with_shulker(
+            &[
+                (0, ItemStack::new(ItemKind::Stone, 5)),
+                (1, ItemStack::new(ItemKind::Stone, 5)),
+            ],
+            &[],
+        );
+        inventory.carried = ItemStack::new(ItemKind::Stone, 10);
+        let abilities = PlayerAbilities {
+            instant_break: true,
+            ..PlayerAbilities::default()
+        };
+        for status in [
+            QuickCraftStatus::Start,
+            QuickCraftStatus::Add { slot: 0 },
+            QuickCraftStatus::Add { slot: 1 },
+            QuickCraftStatus::End,
+        ] {
+            inventory.simulate_click(
+                &ClickOperation::QuickCraft(QuickCraftClick {
+                    kind: QuickCraftKind::Middle,
+                    status,
+                }),
+                &abilities,
+            );
+        }
+        let slots = inventory.menu().slots();
+        assert_eq!(slots[0], ItemStack::new(ItemKind::Stone, 64));
+        assert_eq!(slots[1], ItemStack::new(ItemKind::Stone, 64));
+        assert_eq!(inventory.quick_craft_status, QuickCraftStatusKind::Start);
+    }
+
     #[test]
     fn test_swap_to_offhand_in_inventory_menu() {
         let mut inventory = Inventory::default();

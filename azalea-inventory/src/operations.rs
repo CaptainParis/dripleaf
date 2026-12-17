@@ -652,15 +652,15 @@ impl Menu {
     ) -> bool {
         // network-safe: callers (quick_move_stack) checked the slot exists
         let mut item = self.slot(item_slot_index).unwrap().clone();
-        let order: Vec<usize> = if reverse {
-            target_slot_indexes.rev().collect()
-        } else {
-            target_slot_indexes.collect()
-        };
+        let start = *target_slot_indexes.start();
+        let end = *target_slot_indexes.end();
+        let len = end.saturating_add(1).saturating_sub(start);
+        let at = |i: usize| if reverse { end - i } else { start + i };
         let mut moved = false;
 
         if item.kind().stackable() {
-            for &target in &order {
+            for idx in 0..len {
+                let target = at(idx);
                 let ItemStack::Present(src) = &mut item else {
                     break;
                 };
@@ -692,7 +692,8 @@ impl Menu {
         }
 
         if let ItemStack::Present(src) = &mut item {
-            for &target in &order {
+            for idx in 0..len {
+                let target = at(idx);
                 if self.slot(target).is_some_and(|s| s.is_empty()) && self.may_place(target, src) {
                     let limit = self.max_stack_size(target).min(src.kind.max_stack_size());
                     let placed = src.split(i32::min(src.count, limit) as u32);

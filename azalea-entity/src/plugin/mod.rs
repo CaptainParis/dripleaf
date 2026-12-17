@@ -108,7 +108,11 @@ fn debug_new_entity(query: Query<(Entity, Option<&LocalEntity>), Added<Minecraft
 /// This will be present if an entity is doing the death animation.
 ///
 /// Entities that are dead cannot be revived.
-pub fn add_dead(mut commands: Commands, query: Query<(Entity, &Health), Changed<Health>>) {
+#[allow(clippy::type_complexity)]
+pub fn add_dead(
+    mut commands: Commands,
+    query: Query<(Entity, &Health), (Changed<Health>, Without<Dead>)>,
+) {
     for (entity, health) in query.iter() {
         if **health <= 0.0 {
             commands.entity(entity).insert(Dead);
@@ -222,7 +226,10 @@ pub fn update_on_climbable(
 
         let world = world.read();
 
-        **on_climbable = on_climbable_at(&world, BlockPos::from(position));
+        let new_on_climbable = on_climbable_at(&world, BlockPos::from(position));
+        if **on_climbable != new_on_climbable {
+            **on_climbable = new_on_climbable;
+        }
     }
 }
 
@@ -363,7 +370,9 @@ pub fn update_in_loaded_chunk(
     for (entity, world_name, position, last_in_loaded_chunk) in &query {
         let player_chunk_pos = ChunkPos::from(position);
         if !reads.select(&worlds, world_name) {
-            commands.entity(entity).remove::<InLoadedChunk>();
+            if last_in_loaded_chunk.is_some() {
+                commands.entity(entity).remove::<InLoadedChunk>();
+            }
             continue;
         }
 
@@ -397,27 +406,13 @@ pub fn on_pos_legacy(chunk_storage: &ChunkStorage, position: Position) -> BlockP
 //    }
 // }
 // return var5;
-pub fn on_pos(offset: f32, chunk_storage: &ChunkStorage, pos: Position) -> BlockPos {
+pub fn on_pos(offset: f32, _chunk_storage: &ChunkStorage, pos: Position) -> BlockPos {
     let x = pos.x.floor() as i32;
     let y = (pos.y - offset as f64).floor() as i32;
     let z = pos.z.floor() as i32;
     let pos = BlockPos { x, y, z };
 
     // TODO: check if block below is a fence, wall, or fence gate
-    let block_pos = pos.down(1);
-    let block_state = chunk_storage.get_block_state(block_pos);
-    if block_state == Some(BlockState::AIR) {
-        let block_pos_below = block_pos.down(1);
-        let block_state_below = chunk_storage.get_block_state(block_pos_below);
-        if let Some(_block_state_below) = block_state_below {
-            // if block_state_below.is_fence()
-            //     || block_state_below.is_wall()
-            //     || block_state_below.is_fence_gate()
-            // {
-            //     return block_pos_below;
-            // }
-        }
-    }
 
     pos
 }

@@ -56,9 +56,10 @@ impl Attributes {
 /// An individual attribute for an entity, which may have any number of
 /// modifiers attached to it.
 #[derive(Clone, Debug)]
+#[allow(clippy::box_collection)]
 pub struct AttributeInstance {
     pub base: f64,
-    modifiers_by_id: HashMap<Identifier, AttributeModifier>,
+    modifiers_by_id: Option<Box<HashMap<Identifier, AttributeModifier>>>,
     /// The attribute's range (vanilla's `RangedAttribute`), see
     /// [`AttributeInstance::calculate`].
     min: f64,
@@ -86,7 +87,7 @@ impl AttributeInstance {
     pub fn ranged(base: f64, min: f64, max: f64) -> Self {
         Self {
             base,
-            modifiers_by_id: HashMap::new(),
+            modifiers_by_id: None,
             min,
             max,
         }
@@ -106,8 +107,15 @@ impl AttributeInstance {
     /// of the physics.
     pub fn calculate(&self) -> f64 {
         use AttributeModifierOperation::*;
+        let Some(modifiers_by_id) = self.modifiers_by_id.as_deref() else {
+            return if self.base.is_nan() {
+                self.min
+            } else {
+                self.base.clamp(self.min, self.max)
+            };
+        };
         let of = |op: AttributeModifierOperation| {
-            self.modifiers_by_id
+            modifiers_by_id
                 .values()
                 .filter(move |m| m.operation == op)
                 .map(|m| m.amount)
@@ -133,13 +141,19 @@ impl AttributeInstance {
     /// Add a new modifier to this attribute and return the previous value, if
     /// present.
     pub fn insert(&mut self, modifier: AttributeModifier) -> Option<AttributeModifier> {
-        self.modifiers_by_id.insert(modifier.id.clone(), modifier)
+        self.modifiers_by_id
+            .get_or_insert_with(|| Box::new(HashMap::new()))
+            .insert(modifier.id.clone(), modifier)
     }
 
     /// Insert the given modifier if it's not already present, otherwise returns
     /// [`AlreadyPresentError`].
     pub fn try_insert(&mut self, modifier: AttributeModifier) -> Result<(), AlreadyPresentError> {
-        match self.modifiers_by_id.entry(modifier.id.clone()) {
+        match self
+            .modifiers_by_id
+            .get_or_insert_with(|| Box::new(HashMap::new()))
+            .entry(modifier.id.clone())
+        {
             hash_map::Entry::Occupied(_) => Err(AlreadyPresentError),
             hash_map::Entry::Vacant(entry) => {
                 entry.insert(modifier);
@@ -152,7 +166,7 @@ impl AttributeInstance {
     /// the previous modifier is present.
     pub fn remove(&mut self, id: &Identifier) -> Option<AttributeModifier> {
         // network-safe: HashMap::remove by key, not an index
-        self.modifiers_by_id.remove(id)
+        self.modifiers_by_id.as_deref_mut()?.remove(id)
     }
 }
 
