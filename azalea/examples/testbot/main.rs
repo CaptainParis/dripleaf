@@ -194,23 +194,22 @@ async fn handle(bot: Client, event: azalea::Event, state: State) -> eyre::Result
         azalea::Event::Tick => {
             killaura::tick(bot.clone(), state.clone())?;
 
-            if bot.ticks_connected().is_multiple_of(5) {
-                if let Some(following) = &*state.following_entity.lock()
-                    && following.is_alive()
-                {
-                    let goal = RadiusGoal::new(following.position()?, 3.);
-                    if bot.is_calculating_path() {
-                        // keep waiting
-                    } else if !goal.success(bot.position()?.into()) || bot.is_executing_path() {
-                        bot.start_goto_with_opts(
-                            goal,
-                            PathfinderOpts::new()
-                                .retry_on_no_path(false)
-                                .max_timeout(Duration::from_secs(1)),
-                        );
-                    } else {
-                        following.look_at()?;
-                    }
+            if bot.ticks_connected().is_multiple_of(5)
+                && let Some(following) = &*state.following_entity.lock()
+                && following.is_alive()
+            {
+                let goal = RadiusGoal::new(following.position()?, 3.);
+                if bot.is_calculating_path() {
+                    // keep waiting
+                } else if !goal.success(bot.position()?.into()) || bot.is_executing_path() {
+                    bot.start_goto_with_opts(
+                        goal,
+                        PathfinderOpts::new()
+                            .retry_on_no_path(false)
+                            .max_timeout(Duration::from_secs(1)),
+                    );
+                } else {
+                    following.look_at()?;
                 }
             }
         }
@@ -263,7 +262,7 @@ fn parse_args() -> Args {
             }
             "--account" | "-A" => {
                 for account in args.next().expect("Missing account").split(',') {
-                    accounts.push(account.to_string());
+                    accounts.push(account.to_owned());
                 }
             }
             "--server" | "-S" => {

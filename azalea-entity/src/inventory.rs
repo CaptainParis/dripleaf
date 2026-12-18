@@ -175,15 +175,13 @@ impl Inventory {
                 let slot_item = self.menu().slot(slot as usize);
                 if let Some(slot_item) = slot_item
                     && let ItemStack::Present(carried) = &self.carried
+                    && can_item_quick_replace(slot_item, &self.carried, true)
+                    && self.menu().may_place(slot as usize, carried)
+                    && (self.quick_craft_kind == QuickCraftKind::Middle
+                        || carried.count > self.quick_craft_slots.len() as i32)
+                    && self.menu().can_drag_to(slot as usize)
                 {
-                    if can_item_quick_replace(slot_item, &self.carried, true)
-                        && self.menu().may_place(slot as usize, carried)
-                        && (self.quick_craft_kind == QuickCraftKind::Middle
-                            || carried.count > self.quick_craft_slots.len() as i32)
-                        && self.menu().can_drag_to(slot as usize)
-                    {
-                        self.quick_craft_slots.insert(slot);
-                    }
+                    self.quick_craft_slots.insert(slot);
                 }
                 return;
             }

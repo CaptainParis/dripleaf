@@ -445,14 +445,13 @@ mod tests {
             Vec3::new(edge + 3., 64., 0.),
             &aabb,
         );
-        let n = traverse_blocks(
+        traverse_blocks(
             Vec3::new(edge - 3., 64., 0.),
             Vec3::new(edge + 3., 64., 0.),
             (),
             |_, _| None::<()>,
             |_| (),
         );
-        let _ = n;
     }
 
     // a ray through NaN, or between far-apart points, ends

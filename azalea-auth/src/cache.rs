@@ -243,7 +243,8 @@ pub async fn remove_account_in_cache(cache_file: &Path, cache_key: &str) -> Resu
 mod tests {
     use super::*;
 
-    /// A placeholder from ZenithProxy's refresh key: must parse, keep client ID, be expired.
+    /// A placeholder from ZenithProxy's refresh key: must parse, keep client
+    /// ID, be expired.
     #[test]
     fn setup_placeholder_parses_expired() {
         let text = r#"[{"cache_key": "CloudyV3", "client_id": "00000000402b5328",

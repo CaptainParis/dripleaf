@@ -73,8 +73,7 @@ mod tests {
             .add_systems(Update, check_ready);
         app.update();
         {
-            let mut state =
-                SystemState::<ResMut<Messages<SwarmReadyEvent>>>::new(app.world_mut());
+            let mut state = SystemState::<ResMut<Messages<SwarmReadyEvent>>>::new(app.world_mut());
             let mut messages = state.get_mut(app.world_mut()).unwrap();
             assert_eq!(messages.drain().count(), 0);
         }

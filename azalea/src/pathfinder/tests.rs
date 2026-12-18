@@ -113,7 +113,11 @@ fn test_simple_forward() {
 /// pathfinder's section positions used to wrap and it found no path at all.
 #[test]
 fn test_walk_a_million_blocks_out() {
-    for (x, z) in [(1_059_242, 261_160), (-1_059_242, -261_160), (600_000, -600_000)] {
+    for (x, z) in [
+        (1_059_242, 261_160),
+        (-1_059_242, -261_160),
+        (600_000, -600_000),
+    ] {
         let mut partial_chunks = PartialChunkStorage::default();
         partial_chunks.update_view_center(ChunkPos::from(&BlockPos::new(x, 70, z)));
         let mut simulation = setup_blockposgoal_simulation(

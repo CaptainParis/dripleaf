@@ -1097,7 +1097,7 @@ mod tests {
         );
         assert_eq!(
             w.map(|(_, c, _, o)| (c, o)),
-            Some(("W".to_string(), Origin::Bot)),
+            Some(("W".to_owned(), Origin::Bot)),
             "the bot command goes at once"
         );
         // the human's chat waits for the bot command's fence, then the pairs
@@ -1231,8 +1231,8 @@ mod tests {
             let now = t + ms(100 * step);
             let (r, _) = h.release(now, &|_| SETTLED);
             for n in names(&r) {
-                sent.insert(n.to_string(), now);
-                order.push(n.to_string());
+                sent.insert(n.to_owned(), now);
+                order.push(n.to_owned());
             }
             // bot commands 700 ms apart: two go behind the head before it
             // leaves

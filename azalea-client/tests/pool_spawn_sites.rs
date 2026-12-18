@@ -28,7 +28,7 @@ fn pool_uses(code: &str) -> Vec<(usize, String)> {
         .take_while(|(_, l)| !l.trim_start().starts_with("#[cfg(test)]"))
         .filter(|(_, l)| !l.trim_start().starts_with("//"))
         .filter(|(_, l)| POOLS.iter().any(|p| l.contains(p)))
-        .map(|(i, l)| (i + 1, l.trim().to_string()))
+        .map(|(i, l)| (i + 1, l.trim().to_owned()))
         .collect()
 }
 

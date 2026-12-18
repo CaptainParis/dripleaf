@@ -49,8 +49,7 @@ pub struct CachedWorld {
 // we store `PalettedContainer`s instead of `Chunk`s or `Section`s because it
 // doesn't contain any unnecessary data like heightmaps or biomes.
 type CachedChunk = Box<[Option<PalettedContainer<BlockState>>]>;
-type BoundedChunkCacheArray =
-    Box<[(ChunkPos, CachedChunk); MAX_VIEW_DISTANCE * MAX_VIEW_DISTANCE]>;
+type BoundedChunkCacheArray = Box<[(ChunkPos, CachedChunk); MAX_VIEW_DISTANCE * MAX_VIEW_DISTANCE]>;
 
 pub struct CachedSections {
     pub fast_sections: Box<[Option<CachedSection>; FAST_SECTIONS_CACHE_SIZE]>,

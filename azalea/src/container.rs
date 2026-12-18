@@ -252,7 +252,8 @@ impl ContainerHandleRef {
     ///
     /// If the container is closed, this will return `None`.
     pub fn slots(&self) -> Option<Vec<ItemStack>> {
-        self.map_inventory(|inv| self.selected_menu(inv).slots()).ok()?
+        self.map_inventory(|inv| self.selected_menu(inv).slots())
+            .ok()?
     }
 
     /// Returns the title of the container, or `None` if no container is open.

@@ -1,10 +1,11 @@
-//! The attach proxy's shadow (what it keeps of the server's stream to replay to a vanilla
-//! client) over any decoded packet sequence, then every replay producer. Checks: no panic, and
-//! every packet the replay would send survives a byte-exact serialize, decode, serialize round
-//! trip. The vanilla client must parse what the proxy re-encodes.
+//! The attach proxy's shadow (what it keeps of the server's stream to replay to
+//! a vanilla client) over any decoded packet sequence, then every replay
+//! producer. Checks: no panic, and every packet the replay would send survives
+//! a byte-exact serialize, decode, serialize round trip. The vanilla client
+//! must parse what the proxy re-encodes.
 //!
-//! Input: frames of `[kind byte][u16 LE length][packet id and body]`. An odd kind is a
-//! configuration packet, an even one a game packet.
+//! Input: frames of `[kind byte][u16 LE length][packet id and body]`. An odd
+//! kind is a configuration packet, an even one a game packet.
 #![no_main]
 
 use std::{
@@ -12,11 +13,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use azalea_attach::{codec::decode, shadow::Shadow, store::SharedStore};
 use azalea_protocol::{
     packets::{config::ClientboundConfigPacket, game::ClientboundGamePacket},
     write::serialize_packet,
 };
-use azalea_attach::{codec::decode, shadow::Shadow, store::SharedStore};
 use libfuzzer_sys::fuzz_target;
 
 fn round_trips(p: &ClientboundGamePacket) {
@@ -24,7 +25,10 @@ fn round_trips(p: &ClientboundGamePacket) {
     let back = decode::<ClientboundGamePacket>(&raw)
         .unwrap_or_else(|e| panic!("the replay's {p:?} doesn't decode: {e}"));
     let again = serialize_packet(&back).expect("serialize");
-    assert_eq!(raw, again, "the replay's packet changes on a round trip: {p:?}");
+    assert_eq!(
+        raw, again,
+        "the replay's packet changes on a round trip: {p:?}"
+    );
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -47,7 +51,12 @@ fuzz_target!(|data: &[u8]| {
             shadow.game_packet(&Arc::new(p), Some(1), now);
         }
     }
-    for p in shadow.own_player(now).iter().chain(shadow.maps().iter()).chain(shadow.hud(now).iter()) {
+    for p in shadow
+        .own_player(now)
+        .iter()
+        .chain(shadow.maps().iter())
+        .chain(shadow.hud(now).iter())
+    {
         round_trips(p);
     }
     if let Some(b) = shadow.border(now) {

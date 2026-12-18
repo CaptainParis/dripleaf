@@ -164,7 +164,9 @@ impl Proxy {
             }));
         }
         let reason = format!("attach by {}", a.name);
-        let Some(a) = self.attach.as_ref() else { return };
+        let Some(a) = self.attach.as_ref() else {
+            return;
+        };
         self.intervention(a, InterventionKind::Attach, reason);
     }
 
