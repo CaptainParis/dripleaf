@@ -53,13 +53,6 @@ rand.workspace = true
 bevy_log.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-base64.workspace = true
-# the pearl_puller example's optional attach listener
-azalea-attach = { path = "../azalea-attach" }
-# the pearl_puller example's webhooks
-reqwest = { workspace = true, default-features = false, features = ["json", "rustls"] }
-# the pearl_puller example's server list icon (the bot's face)
-png = "0.17"
 
 [features]
 default = ["log", "serde", "packet-event", "online-mode"]
@@ -80,10 +73,6 @@ name = "testbot"
 # setting this to true for one example makes it work for all of them.
 # see https://doc.rust-lang.org/nightly/cargo/reference/unstable.html#scrape-examples
 doc-scrape-examples = true
-
-[[example]]
-name = "pearl_puller"
-path = "examples/pearl_puller/main.rs"
 
 [[bench]]
 name = "pathfinder"

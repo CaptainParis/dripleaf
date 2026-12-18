@@ -8,7 +8,7 @@ Dripleaf `4be52f39` (1.21.4), azalea main `0fdf1fc7` (26.4), ZenithProxy 3.8.3 (
 
 ### Pearl pullers
 
-Dripleaf `pearl_puller` against ZenithProxy with the PearlPlus plugin, on one Paper 1.21.4
+Dripleaf [`pearl_puller`](https://github.com/CaptainParis/pearl-puller) against ZenithProxy with the PearlPlus plugin, on one Paper 1.21.4
 server (build 232, same jar and `server.properties` for both, view distance 8, simulation
 distance 8, creative, offline mode, flat world, no server plugins). Both bots got the same
 chamber (bubble column under two oak trapdoors at 14, -50, 0), the same account name, and

@@ -37,7 +37,7 @@ vs [ZenithProxy](https://github.com/rfresh2/ZenithProxy) 3.8.3:
 | Per extra account: RSS (MiB) | 11 | 296 | 196 |
 | Moving, 5 accounts: CPU (ms/account/s) | 7.3 | 61 | 24 |
 
-Full data: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+[Pearl puller](https://github.com/CaptainParis/pearl-puller), idle: 40 MiB RSS, 7 ms/s CPU. ZenithProxy with PearlPlus: 301 MiB, 29 ms/s.
 
 ## Crates
 
