@@ -18,7 +18,10 @@ use std::{
     future::Future,
     io::Cursor,
     panic::AssertUnwindSafe,
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -127,9 +130,18 @@ pub(crate) enum ReaderControl {
 #[derive(Default)]
 pub(crate) struct ReaderShared {
     pub hook: RwLock<Option<Arc<dyn RawFrameHook>>>,
+    pub hook_present: AtomicBool,
     /// Woken after each frame outside of play, so login and configuration
     /// don't wait for the next tick.
     pub wake: std::sync::OnceLock<crate::FrameWake>,
+}
+
+impl ReaderShared {
+    pub(crate) fn set_hook(&self, hook: Option<Arc<dyn RawFrameHook>>) {
+        let present = hook.is_some();
+        *self.hook.write() = hook;
+        self.hook_present.store(present, Ordering::SeqCst);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -335,7 +347,9 @@ async fn read_task(
             // the state the frame was split in (the state it is decoded in)
             let frame_state = state;
             let (pause, packet_id) = track(&raw, &mut state, &mut conn.compression_threshold);
-            if let Some(hook) = &*shared.hook.read() {
+            if shared.hook_present.load(Ordering::SeqCst)
+                && let Some(hook) = &*shared.hook.read()
+            {
                 let frame = RawFrame {
                     state: frame_state,
                     raw: &raw,
@@ -855,7 +869,7 @@ mod tests {
             },
         );
         let hook = Arc::new(Count(AtomicUsize::new(0), StdMutex::new(Vec::new())));
-        *r.handle.shared.hook.write() = Some(hook.clone());
+        r.handle.shared.set_hook(Some(hook.clone()));
         let raws: Vec<Box<[u8]>> = (0..10)
             .map(|i| {
                 let mut v = game_keep_alive(i).to_vec();
@@ -887,7 +901,7 @@ mod tests {
     fn the_hook_writes_before_the_ecs_reads() {
         let mut r = harness(G, ReaderConfig::default());
         let hook = Arc::new(Count(AtomicUsize::new(0), StdMutex::new(Vec::new())));
-        *r.handle.shared.hook.write() = Some(hook.clone());
+        r.handle.shared.set_hook(Some(hook.clone()));
         r.send(&wire(&[&game_keep_alive(77)], None));
         // nobody drains the reader: the reply comes from the hook alone
         let reply = r.rt.block_on(async {
@@ -972,7 +986,7 @@ mod tests {
     fn a_panicking_hook_stops_the_reader_with_its_reason() {
         let _lock = crate::test_utils::tracing::init_expecting_errors();
         let mut r = harness(G, ReaderConfig::default());
-        *r.handle.shared.hook.write() = Some(Arc::new(Panics));
+        r.handle.shared.set_hook(Some(Arc::new(Panics)));
         r.send(&wire(&[&game_keep_alive(1)], None));
         let end = Instant::now() + Duration::from_secs(2);
         let reason = loop {

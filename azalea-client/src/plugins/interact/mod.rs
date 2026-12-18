@@ -25,7 +25,7 @@ use azalea_entity::{
     indexing::EntityIdIndex,
     inventory::Inventory,
 };
-use azalea_inventory::{ItemStack, ItemStackData, components};
+use azalea_inventory::{ItemStack, ItemStackData};
 use azalea_physics::{
     PhysicsSystems, client_movement::ClientMovementState,
     collision::entity_collisions::update_last_bounding_box,
@@ -225,29 +225,23 @@ impl BlockStatePredictionHandler {
     }
 
     pub fn end_prediction_up_to(&mut self, seq: u32, world: &World) {
-        let mut to_remove = Vec::new();
-        for (pos, state) in &self.server_state {
+        self.server_state.retain(|pos, state| {
             if state.seq > seq {
-                continue;
+                return true;
             }
-            to_remove.push(*pos);
 
             // syncBlockState
             let client_block_state = world.get_block_state(*pos).unwrap_or_default();
             let server_block_state = state.block_state;
-            if client_block_state == server_block_state {
-                continue;
+            if client_block_state != server_block_state {
+                world.set_block_state(*pos, server_block_state);
+                // TODO: implement these two functions
+                // if is_colliding(player, *pos, server_block_state) {
+                //     abs_snap_to(state.player_pos);
+                // }
             }
-            world.set_block_state(*pos, server_block_state);
-            // TODO: implement these two functions
-            // if is_colliding(player, *pos, server_block_state) {
-            //     abs_snap_to(state.player_pos);
-            // }
-        }
-
-        for pos in to_remove {
-            self.server_state.remove(&pos);
-        }
+            false
+        });
     }
 }
 
@@ -494,7 +488,7 @@ pub fn check_is_interaction_restricted(
                         // block isn't loaded so just say that it is restricted
                         return true;
                     };
-                    check_block_can_be_broken_by_item_in_adventure_mode(item, &block)
+                    !check_block_can_be_broken_by_item_in_adventure_mode(item, &block)
                 }
                 _ => true,
             }
@@ -504,27 +498,13 @@ pub fn check_is_interaction_restricted(
     }
 }
 
-/// Check if the item has the `CanDestroy` tag for the block.
+/// Check if the item's `can_break` component allows the block. Not parsed yet,
+/// so always false.
 pub fn check_block_can_be_broken_by_item_in_adventure_mode(
-    item: &ItemStackData,
+    _item: &ItemStackData,
     _block: &BlockState,
 ) -> bool {
-    // minecraft caches the last checked block but that's kind of an unnecessary
-    // optimization and makes the code too complicated
-
-    if item.get_component::<components::CanBreak>().is_none() {
-        // no CanDestroy tag
-        return false;
-    };
-
     false
-
-    // for block_predicate in can_destroy {
-    //     // TODO
-    //     // defined in BlockPredicateArgument.java
-    // }
-
-    // true
 }
 
 pub fn can_use_game_master_blocks(

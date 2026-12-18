@@ -4,7 +4,7 @@
 
 use std::{
     io::Cursor,
-    sync::{Arc, Weak},
+    sync::{Arc, LazyLock, Weak},
     time::{Duration, Instant},
 };
 
@@ -38,6 +38,9 @@ use crate::{
     packet::game::SendGamePacketEvent,
     respawn::perform_respawn,
 };
+
+pub(crate) static BIOME_REGISTRY_ID: LazyLock<Identifier> =
+    LazyLock::new(|| Identifier::new("minecraft:worldgen/biome"));
 
 pub struct ChunksPlugin;
 impl Plugin for ChunksPlugin {
@@ -163,7 +166,7 @@ pub fn handle_receive_chunk_event(
         let biome_registry_size = world
             .registries
             .extra
-            .get(&Identifier::new("minecraft:worldgen/biome"))
+            .get(&*BIOME_REGISTRY_ID)
             .map(|r| r.map.len());
         if let Err(e) = partial_world
             .chunks

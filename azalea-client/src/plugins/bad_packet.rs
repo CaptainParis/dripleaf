@@ -1042,11 +1042,10 @@ fn inventory_resync_timers(
     for (entity, unknown, pending) in &mut query {
         let elapsed = unknown.since.elapsed();
         if let Some(mut pending) = pending {
-            let (expired, held) = std::mem::take(&mut pending.0)
-                .into_iter()
-                .partition(|c| c.at.elapsed() >= config.resync_give_up);
-            pending.0 = held;
-            for click in expired {
+            for click in pending
+                .0
+                .extract_if(.., |c| c.at.elapsed() >= config.resync_give_up)
+            {
                 cancelled_clicks.write(cancelled(entity, click, false));
             }
         }

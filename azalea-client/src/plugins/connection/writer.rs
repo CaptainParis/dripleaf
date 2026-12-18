@@ -203,6 +203,7 @@ struct Shared {
     /// channel's order.
     order: Mutex<()>,
     tap: RwLock<Option<Arc<dyn EnqueueTap>>>,
+    tap_present: AtomicBool,
     /// Plain bytes in the channel, not yet taken by the task.
     queued: AtomicUsize,
     queue_cap: usize,
@@ -284,7 +285,9 @@ impl ConnectionWriter {
             }
         }
         let undo = Undo(&s.queued, bytes);
-        if let Some(tap) = &*s.tap.read() {
+        if s.tap_present.load(Ordering::SeqCst)
+            && let Some(tap) = &*s.tap.read()
+        {
             struct Reset;
             impl Drop for Reset {
                 fn drop(&mut self) {
@@ -328,7 +331,9 @@ impl ConnectionWriter {
         // under the order lock, so no send is between its tap and its channel
         // send while the tap changes
         let _order = self.shared.order.lock();
+        let present = tap.is_some();
         *self.shared.tap.write() = tap;
+        self.shared.tap_present.store(present, Ordering::SeqCst);
     }
 
     /// Install (or remove) the writer task's stage. Ordered: messages queued
@@ -403,6 +408,7 @@ pub(crate) fn writer<W: AsyncWrite + Unpin + Send + 'static>(
     let shared = Arc::new(Shared {
         order: Mutex::new(()),
         tap: RwLock::new(None),
+        tap_present: AtomicBool::new(false),
         queued: AtomicUsize::new(0),
         queue_cap: config.queue_cap,
         aborted: AtomicBool::new(false),

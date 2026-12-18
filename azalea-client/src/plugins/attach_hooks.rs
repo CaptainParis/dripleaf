@@ -371,7 +371,7 @@ impl ReplayEntityState {
         self.epoch = epoch;
     }
 
-    pub(crate) fn merge_metadata(&mut self, items: &azalea_entity::EntityMetadataItems) {
+    pub(crate) fn merge_metadata(&mut self, items: &[azalea_entity::EntityDataItem]) {
         for item in items.iter() {
             self.metadata.insert(item.index, item.value.clone());
         }
@@ -772,9 +772,7 @@ pub(crate) fn store_biomes(
         .read()
         .registries
         .extra
-        .get(&azalea_registry::identifier::Identifier::new(
-            "minecraft:worldgen/biome",
-        ))
+        .get(&*crate::plugins::chunks::BIOME_REGISTRY_ID)
         .map(|r| r.map.len());
     let partial = holder.partial.read();
     for data in &p.chunk_biome_data {

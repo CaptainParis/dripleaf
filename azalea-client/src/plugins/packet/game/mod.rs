@@ -1008,8 +1008,9 @@ impl GamePacketHandler<'_> {
 
                 debug!("Got set entity data packet {p:?} for entity of kind {entity_kind:?}");
 
+                let packed_items = p.packed_items.0.clone();
                 if stores || (keep_own && entity == self.player) {
-                    let items = p.packed_items.clone();
+                    let items = packed_items.clone();
                     let epoch = crate::attach_hooks::epoch_for(
                         local_query.get(entity).is_ok(),
                         world_holder.shared.read().replay.storage_epoch,
@@ -1018,7 +1019,6 @@ impl GamePacketHandler<'_> {
                         s.merge_metadata(&items)
                     });
                 }
-                let packed_items = p.packed_items.clone().to_vec();
 
                 // we use RelativeEntityUpdate because it makes sure changes
                 // aren't made multiple times

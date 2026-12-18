@@ -300,17 +300,25 @@ pub fn handle_send_chat_kind_event(
     #[cfg(feature = "online-mode")]
     {
         let now = std::time::Instant::now();
-        let view = |e: Entity| ClientView {
-            exists: chat.get(e).is_ok() && conns.contains(e),
-            gated: gates.contains(e),
-            in_game: chat.get(e).is_ok_and(|(s, _)| s.is_some()),
-            session: match signing.get(e) {
-                Err(_) => SessionView::None,
-                Ok((_, s, _)) if s.announced_at.elapsed() < crate::chat_signing::SESSION_SETTLE => {
-                    SessionView::Unsettled
-                }
-                Ok(_) => SessionView::Settled,
-            },
+        let view = |e: Entity| {
+            let (in_chat, in_game) = match chat.get(e) {
+                Ok((s, _)) => (true, s.is_some()),
+                Err(_) => (false, false),
+            };
+            ClientView {
+                exists: in_chat && conns.contains(e),
+                gated: gates.contains(e),
+                in_game,
+                session: match signing.get(e) {
+                    Err(_) => SessionView::None,
+                    Ok((_, s, _))
+                        if s.announced_at.elapsed() < crate::chat_signing::SESSION_SETTLE =>
+                    {
+                        SessionView::Unsettled
+                    }
+                    Ok(_) => SessionView::Settled,
+                },
+            }
         };
         let (released, dropped) = held.release(now, &view);
         if dropped > 0 {

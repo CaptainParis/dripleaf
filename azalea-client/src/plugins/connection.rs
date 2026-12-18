@@ -145,6 +145,7 @@ pub fn read_packets(ecs: &mut World) {
     }
 
     for entity in entities_handling_packets {
+        let has_tap = ecs.get::<InboundFrameTap>(entity).is_some();
         let mut run = ReadRun::default();
         while run.more() {
             let Ok(mut conn) = conn_query.get_mut(ecs, entity) else {
@@ -192,7 +193,7 @@ pub fn read_packets(ecs: &mut World) {
                 Ok(Some((state, raw_packet))) => {
                     run.took(raw_packet.len());
                     let raw_packet: Arc<[u8]> = Arc::from(raw_packet);
-                    if let Some(mut tap) = ecs.get_mut::<InboundFrameTap>(entity) {
+                    if has_tap && let Some(mut tap) = ecs.get_mut::<InboundFrameTap>(entity) {
                         tap.push(state, raw_packet.clone());
                     }
                     read_one_packet(ecs, raw_packet, entity, state, &mut queued_packet_events);
@@ -544,7 +545,7 @@ impl RawConnection {
         let Some(network) = &self.network else {
             return false;
         };
-        *network.reader.shared.hook.write() = hook;
+        network.reader.shared.set_hook(hook);
         true
     }
 

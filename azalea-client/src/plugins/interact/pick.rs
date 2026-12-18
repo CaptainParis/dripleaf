@@ -69,11 +69,9 @@ const STAMP_SPAN: f64 = 256.;
 
 /// The block version of a section of `world`, or `None` if the section isn't
 /// loaded or is outside the world's height.
-fn section_version(world: &World, chunk: ChunkPos, section: i32) -> Option<u64> {
+fn section_version_in(chunk: Option<&azalea_world::Chunk>, section: i32) -> Option<u64> {
     let index = usize::try_from(section).ok()?;
-    let c = world.chunks.get(&chunk)?;
-    let c = c.read();
-    c.sections.get(index).map(|s| s.block_version())
+    chunk?.sections.get(index).map(|s| s.block_version())
 }
 
 /// Every section a block pick from `eye` along `look` up to `range` can read,
@@ -112,6 +110,9 @@ fn ray_sections(
     for cx in bx0.div_euclid(16)..=bx1.div_euclid(16) {
         for cz in bz0.div_euclid(16)..=bz1.div_euclid(16) {
             let chunk = ChunkPos::new(cx, cz);
+            let chunk_arc = world.chunks.get(&chunk);
+            let chunk_guard = chunk_arc.as_ref().map(|c| c.read());
+            let chunk_ref = chunk_guard.as_deref();
             // In i64, because a server-set position can saturate the block
             // coordinates. A section index past i32 is no section.
             for s in (i64::from(by0) - i64::from(min_y)).div_euclid(16)
@@ -121,7 +122,7 @@ fn ray_sections(
                 out.push(SectionStamp {
                     chunk,
                     section,
-                    version: section_version(world, chunk, section),
+                    version: section_version_in(chunk_ref, section),
                 });
             }
         }
@@ -135,9 +136,16 @@ fn ray_sections(
 /// [`HitResultComponent::sections`].
 fn sections_unchanged(world: &World, stamps: &[SectionStamp]) -> bool {
     !stamps.is_empty()
-        && stamps
-            .iter()
-            .all(|s| section_version(world, s.chunk, s.section) == s.version)
+        && stamps.chunk_by(|a, b| a.chunk == b.chunk).all(|group| {
+            let Some((first, _)) = group.split_first() else {
+                return true;
+            };
+            let chunk_arc = world.chunks.get(&first.chunk);
+            let chunk_guard = chunk_arc.as_ref().map(|c| c.read());
+            group.iter().all(|stamp| {
+                section_version_in(chunk_guard.as_deref(), stamp.section) == stamp.version
+            })
+        })
 }
 
 /// Marked changed by every `GameTick` (see [`mark_pick_tick`]), so the hit
