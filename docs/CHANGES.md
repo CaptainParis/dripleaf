@@ -50,14 +50,21 @@ Checked tick by tick against a vanilla 1.21.4 client.
 
 ## New API
 
-- `azalea_physics::predict::step` runs one player tick as a plain function. Its result is
-  bit-identical to the client's own tick.
-- `GamePacketHooks` sees each game packet before the client handles it.
-- Metrics: `AppResources` (chunk, entity and light memory per client), `FrameTimeHook`
-  (time per frame), `decode_errors()`.
-- Hooks for handing a running session to a vanilla client: frame tap, forwarded writes,
-  switchable automatic replies, frozen player, stored state. Each is off unless you add
-  its component. [`azalea-attach`](../azalea-attach) uses them.
+- `azalea_physics::predict::step`: one player tick as a plain function.
+- `GamePacketHooks`, `AppResources`, `FrameTimeHook`, `decode_errors()`.
+- Session handover hooks used by [`azalea-attach`](../azalea-attach).
+
+## API differences
+
+- 1.21.4 only; newer packets and `HashedStack` removed.
+- Needs nightly Rust and the `simdnbt` patch.
+- `distance_squared_to` returns `f64`; integer vectors wrap; `min`/`max` per axis.
+- `ChunkStorageTrait::block_writes()` required; `Section::new`, no `Clone`/`Default`/`PartialEq`.
+- `ChunkLight` exposes methods, not fields.
+- Movement systems moved to `azalea_physics::player`.
+- `Changed<Physics>` / `Changed<FluidOnEyes>` fire only on change.
+- Clicks during an inventory resync are cancelled (`ClickCancelledByResync`).
+- Signed chat waits 1.5 s after a new session or signed command.
 
 ## Upstream bugs fixed
 
@@ -110,58 +117,3 @@ Checked tick by tick against a vanilla 1.21.4 client.
 44. `EntityIdIndex::insert` left stale entries on id reuse.
 
 </details>
-
-
-## Differences from Azalea
-
-Code written for upstream Azalea may need changes:
-
-- Only Minecraft 1.21.4 works. Packets that exist only in newer versions are gone (for
-  example dialogs, waypoints, `ServerboundAttack`). Item checksums (`HashedStack`) are gone;
-  1.21.4 sends full item stacks in container clicks.
-- You need the simdnbt patch and nightly Rust. See [Using it](../README.md#using).
-- Multi-threading is opt-in. Each app runs its systems on one thread unless the `azalea`
-  crate's `multi_threaded` feature is on. Idle, the multi-threaded executor used 2 to 3
-  times the CPU (38.8 against 19.8 ms/s for 1 bot, 91.8 against 29.2 for 10).
-- Signatures:
-  - `distance_squared_to` and `horizontal_distance_squared_to` return `f64` for every
-    vector type.
-  - Integer vector maths wraps like Java's `int`.
-  - `min` and `max` on vectors work per axis.
-  - `ChunkStorageTrait` has a new required method, `block_writes()`.
-  - `Section` is built with `Section::new` and no longer derives `Clone`, `Default` or
-    `PartialEq`.
-  - Movement code moved from `azalea-client` to `azalea_physics::player`; system names are
-    the same.
-- Behavior:
-  - `Update` runs once per game tick, not 60 times a second (see `FrameWake`).
-  - Bad packets close the connection, or are dropped or repaired (see
-    [Bad packets](#bad-packets)).
-  - Clicks made during an inventory refresh are cancelled (`ClickCancelledByResync`), not
-    replayed.
-  - Signed chat waits 1.5 s after a new chat session or a signed command, because Paper
-    checks chat and commands on different threads. A message is held at most 10 s; at most
-    64 are held (oldest dropped). Held messages are dropped when the connection closes,
-    and in configuration after 10 s.
-  - Chunks outside the chunk ring and entities past 4096 per client are dropped.
-  - Chat NBT is limited to 2 MiB.
-  - A pathfinder search stops after 60 s.
-  - `update_old_position` and `update_fluid_on_eyes` mark `Physics` and `FluidOnEyes`
-    changed only when the value changes. Don't use `Changed<Physics>` or
-    `Changed<FluidOnEyes>` to run code every tick.
-  - One `Update` may leave frames for the next (see [Memory](#memory)).
-
-Changes since Dripleaf `8f5bec0a`:
-
-- `ChunkLight` no longer has the fields `sky` and `block`; use its methods (`kind`,
-  `bytes`, `sections_with_bytes`). `LightSection::Data` no longer holds bytes, and
-  `LightSection::bytes()` is gone.
-- New public fields and variants:
-  - `ClientView::gated`
-  - `AppResources::light_bytes_unique`
-  - `RemoveOnDisconnectBundle::secure_chat` and `command_tree`
-  - `DecodeErrorKind::LightPackFallback` and `LightUnpackFailure`, with matching
-    `DecodeErrorCounts` fields
-- `handle_send_chat_kind_event` takes a query for `GameplayGate`, and with `online-mode`
-  one for `RawConnection`.
-- A disconnect removes `SecureChatState` and `CommandTree` from the client.
