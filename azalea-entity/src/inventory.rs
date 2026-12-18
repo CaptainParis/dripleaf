@@ -234,12 +234,10 @@ impl Inventory {
                                 .checked_div(slot_ids.len() as i32)
                                 .unwrap_or(carried.count),
                             QuickCraftKind::Right => 1,
-                            QuickCraftKind::Middle => carried.kind.max_stack_size(),
+                            QuickCraftKind::Middle => carried.max_stack_size(),
                         };
-                        let limit = cmp::min(
-                            carried.kind.max_stack_size(),
-                            self.menu().max_stack_size(slot),
-                        );
+                        let limit =
+                            cmp::min(carried.max_stack_size(), self.menu().max_stack_size(slot));
                         let new_count =
                             cmp::min(place_count.saturating_add(slot_item_count), limit);
                         carried_count =
@@ -325,7 +323,7 @@ impl Inventory {
                                     <= self
                                         .menu()
                                         .max_stack_size(slot)
-                                        .min(carried.kind.max_stack_size())
+                                        .min(carried.max_stack_size())
                                 {
                                     // swap slot_item and carried
                                     self.carried = slot_item.clone();
@@ -337,7 +335,7 @@ impl Inventory {
                                 && let Some(removed) = self.try_remove(
                                     slot,
                                     slot_item.count(),
-                                    carried.kind.max_stack_size() - carried.count,
+                                    carried.max_stack_size() - carried.count,
                                 )
                             {
                                 // network-safe: carried is present (the
@@ -418,7 +416,7 @@ impl Inventory {
                     let max = self
                         .menu()
                         .max_stack_size(slot_index)
-                        .min(item.kind.max_stack_size());
+                        .min(item.max_stack_size());
                     let mut rest = inventory_item.clone();
                     if item.count > max {
                         let placed = rest.split(max.max(0) as u32);
@@ -438,7 +436,7 @@ impl Inventory {
                     let max = self
                         .menu()
                         .max_stack_size(slot_index)
-                        .min(item.kind.max_stack_size());
+                        .min(item.max_stack_size());
                     if item.count > max {
                         // vanilla puts the slot's item back into the
                         // inventory (or drops it); the server's answer
@@ -474,7 +472,7 @@ impl Inventory {
                     return;
                 };
                 let mut new_carried = source_item.clone();
-                new_carried.count = new_carried.kind.max_stack_size();
+                new_carried.count = new_carried.max_stack_size();
                 self.carried = ItemStack::Present(new_carried);
             }
             ClickOperation::Throw(c) => {
@@ -527,14 +525,14 @@ impl Inventory {
                     let len = self.menu().len();
                     for idx in 0..len {
                         let i = if *reversed { len - 1 - idx } else { idx };
-                        if target_slot_item.count < target_slot_item.kind.max_stack_size() {
+                        if target_slot_item.count < target_slot_item.max_stack_size() {
                             // network-safe: i < menu len
                             let checking_slot = self.menu().slot(i).unwrap();
                             if let ItemStack::Present(checking_item) = checking_slot
                                 && can_item_quick_replace(checking_slot, &target_slot, true)
                                 && self.menu().may_pickup(i)
                                 && (round != 0
-                                    || checking_item.count != checking_item.kind.max_stack_size())
+                                    || checking_item.count != checking_item.max_stack_size())
                             {
                                 // get the checking_slot and checking_item again
                                 // but mutable
@@ -576,16 +574,20 @@ impl Inventory {
     }
 
     fn safe_insert(&mut self, slot: usize, src_item: ItemStack, take_count: i32) -> ItemStack {
-        let Some(slot_item) = self.menu_mut().slot_mut(slot) else {
-            return src_item;
-        };
         let ItemStack::Present(mut src_item) = src_item else {
             return src_item;
+        };
+        if !self.menu().may_place(slot, &src_item) {
+            return src_item.into();
+        }
+        let slot_max_stack_size = self.menu().max_stack_size(slot);
+        let Some(slot_item) = self.menu_mut().slot_mut(slot) else {
+            return src_item.into();
         };
 
         let take_count = cmp::min(
             cmp::min(take_count, src_item.count),
-            src_item.kind.max_stack_size() - slot_item.count(),
+            cmp::min(src_item.max_stack_size(), slot_max_stack_size) - slot_item.count(),
         );
         if take_count <= 0 {
             return src_item.into();
@@ -682,7 +684,7 @@ fn can_item_quick_replace(
     let count = target_slot
         .count
         .saturating_add(if ignore_item_count { 0 } else { item.count });
-    count <= item.kind.max_stack_size()
+    count <= item.max_stack_size()
 }
 
 impl Default for Inventory {
@@ -1102,5 +1104,77 @@ mod tests {
             inventory.inventory_menu.slot(36),
             Some(&ItemStack::new(ItemKind::Elytra, 1))
         );
+    }
+
+    #[test]
+    fn test_pickup_respects_stack_component_max() {
+        use azalea_inventory::components::MaxStackSize;
+
+        let mut inventory = with_shulker(&[], &[]);
+        inventory.carried =
+            ItemStack::new(ItemKind::Stone, 64).with_component(MaxStackSize { count: 16 });
+        inventory.simulate_click(
+            &ClickOperation::Pickup(PickupClick::Left { slot: Some(0) }),
+            &PlayerAbilities::default(),
+        );
+        assert_eq!(
+            inventory.menu().slot(0),
+            Some(&ItemStack::new(ItemKind::Stone, 16).with_component(MaxStackSize { count: 16 }))
+        );
+        assert_eq!(
+            inventory.carried,
+            ItemStack::new(ItemKind::Stone, 48).with_component(MaxStackSize { count: 16 })
+        );
+    }
+
+    #[test]
+    fn test_pickup_into_result_slot_is_rejected() {
+        let mut inventory = Inventory {
+            id: 1,
+            container_menu: Some(Box::new(Menu::from_kind(
+                azalea_registry::builtin::MenuKind::Crafting,
+            ))),
+            ..Inventory::default()
+        };
+        inventory.carried = ItemStack::new(ItemKind::Stone, 4);
+        inventory.simulate_click(
+            &ClickOperation::Pickup(PickupClick::Left { slot: Some(0) }),
+            &PlayerAbilities::default(),
+        );
+        assert_eq!(inventory.menu().slot(0), Some(&ItemStack::Empty));
+        assert_eq!(inventory.carried, ItemStack::new(ItemKind::Stone, 4));
+    }
+
+    #[test]
+    fn test_pickup_into_armor_slots() {
+        let mut inventory = Inventory {
+            carried: ItemStack::new(ItemKind::IronHelmet, 1),
+            ..Inventory::default()
+        };
+        inventory.simulate_click(
+            &ClickOperation::Pickup(PickupClick::Left { slot: Some(5) }),
+            &PlayerAbilities::default(),
+        );
+        assert_eq!(
+            inventory.menu().slot(5),
+            Some(&ItemStack::new(ItemKind::IronHelmet, 1))
+        );
+        assert_eq!(inventory.carried, ItemStack::Empty);
+
+        inventory.carried = ItemStack::new(ItemKind::Stone, 1);
+        inventory.simulate_click(
+            &ClickOperation::Pickup(PickupClick::Left { slot: Some(6) }),
+            &PlayerAbilities::default(),
+        );
+        assert_eq!(inventory.menu().slot(6), Some(&ItemStack::Empty));
+        assert_eq!(inventory.carried, ItemStack::new(ItemKind::Stone, 1));
+
+        inventory.carried = ItemStack::new(ItemKind::IronHelmet, 1);
+        inventory.simulate_click(
+            &ClickOperation::Pickup(PickupClick::Left { slot: Some(8) }),
+            &PlayerAbilities::default(),
+        );
+        assert_eq!(inventory.menu().slot(8), Some(&ItemStack::Empty));
+        assert_eq!(inventory.carried, ItemStack::new(ItemKind::IronHelmet, 1));
     }
 }

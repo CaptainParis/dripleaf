@@ -17,9 +17,6 @@ pub struct FluidState {
 
     /// Whether this fluid is at the max level and there's another fluid of the
     /// same type above it.
-    ///
-    /// TODO: this is currently unused (always false), make this actually get
-    /// set (see FlowingFluid.getFlowing)
     pub falling: bool,
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -88,20 +85,22 @@ impl From<BlockState> for FluidState {
                 let level = state
                     .property::<crate::properties::WaterLevel>()
                     .expect("water block should always have WaterLevel");
+                let (amount, falling) = fluid_amount_and_falling(level as u8);
                 return Self {
                     kind: FluidKind::Water,
-                    amount: to_or_from_legacy_fluid_level(level as u8),
-                    falling: false,
+                    amount,
+                    falling,
                 };
             }
             BlockKind::Lava => {
                 let level = state
                     .property::<crate::properties::LavaLevel>()
                     .expect("lava block should always have LavaLevel");
+                let (amount, falling) = fluid_amount_and_falling(level as u8);
                 return Self {
                     kind: FluidKind::Lava,
-                    amount: to_or_from_legacy_fluid_level(level as u8),
-                    falling: false,
+                    amount,
+                    falling,
                 };
             }
             BlockKind::BubbleColumn
@@ -129,21 +128,29 @@ pub fn to_or_from_legacy_fluid_level(level: u8) -> u8 {
     8_u8.saturating_sub(level)
 }
 
+fn fluid_amount_and_falling(level: u8) -> (u8, bool) {
+    if level >= 8 {
+        (8, true)
+    } else {
+        (to_or_from_legacy_fluid_level(level), false)
+    }
+}
+
 impl From<FluidState> for BlockState {
     fn from(state: FluidState) -> Self {
+        let legacy_level = to_or_from_legacy_fluid_level(state.amount);
+        let level = if state.falling {
+            legacy_level.saturating_add(8).min(15)
+        } else {
+            legacy_level
+        };
         match state.kind {
             FluidKind::Empty => BlockState::AIR,
             FluidKind::Water => BlockState::from(crate::blocks::Water {
-                level: crate::properties::WaterLevel::from(to_or_from_legacy_fluid_level(
-                    state.amount,
-                )
-                    as BlockStateIntegerRepr),
+                level: crate::properties::WaterLevel::from(level as BlockStateIntegerRepr),
             }),
             FluidKind::Lava => BlockState::from(crate::blocks::Lava {
-                level: crate::properties::LavaLevel::from(to_or_from_legacy_fluid_level(
-                    state.amount,
-                )
-                    as BlockStateIntegerRepr),
+                level: crate::properties::LavaLevel::from(level as BlockStateIntegerRepr),
             }),
         }
     }
@@ -156,7 +163,7 @@ mod tests {
     #[test]
     fn fluid_block_state_roundtrip() {
         for kind in [FluidKind::Water, FluidKind::Lava] {
-            for amount in 0..=8u8 {
+            for amount in 1..=8u8 {
                 let fluid = FluidState {
                     kind,
                     amount,
@@ -165,7 +172,29 @@ mod tests {
                 let roundtripped = FluidState::from(BlockState::from(fluid));
                 assert_eq!(roundtripped.kind, kind);
                 assert_eq!(roundtripped.amount, amount);
+                assert!(!roundtripped.falling);
             }
+            let falling = FluidState {
+                kind,
+                amount: 8,
+                falling: true,
+            };
+            let roundtripped = FluidState::from(BlockState::from(falling));
+            assert_eq!(roundtripped.kind, kind);
+            assert_eq!(roundtripped.amount, 8);
+            assert!(roundtripped.falling);
+        }
+    }
+
+    #[test]
+    fn falling_block_levels_map_to_amount_eight() {
+        for level in 8..=15 {
+            let water = FluidState::from(BlockState::from(crate::blocks::Water {
+                level: crate::properties::WaterLevel::from(level),
+            }));
+            assert_eq!(water.kind, FluidKind::Water);
+            assert_eq!(water.amount, 8);
+            assert!(water.falling);
         }
     }
 }

@@ -1,6 +1,7 @@
 use std::ops::RangeInclusive;
 
 use azalea_buf::AzBuf;
+use azalea_registry::builtin::ItemKind;
 
 use crate::{
     AnvilMenuLocation, BeaconMenuLocation, BlastFurnaceMenuLocation, BrewingStandMenuLocation,
@@ -10,7 +11,9 @@ use crate::{
     Generic9x6MenuLocation, GrindstoneMenuLocation, HopperMenuLocation, ItemStack, ItemStackData,
     LecternMenuLocation, LoomMenuLocation, Menu, MenuLocation, MerchantMenuLocation, Player,
     PlayerMenuLocation, ShulkerBoxMenuLocation, SmithingMenuLocation, SmokerMenuLocation,
-    StonecutterMenuLocation, item::MaxStackSizeExt,
+    StonecutterMenuLocation,
+    components::{EquipmentSlot, Equippable, MapId},
+    item::MaxStackSizeExt,
 };
 
 /// A type of click in a Minecraft inventory.
@@ -593,11 +596,66 @@ impl Menu {
         }
     }
 
-    /// Whether the given item could be placed in this menu.
-    ///
-    /// TODO: right now this always returns true
-    pub fn may_place(&self, _target_slot_index: usize, _item: &ItemStackData) -> bool {
-        true
+    pub fn may_place(&self, target_slot_index: usize, item: &ItemStackData) -> bool {
+        match self.location_for_slot(target_slot_index) {
+            Some(MenuLocation::Player(PlayerMenuLocation::Armor)) => {
+                let equipment_slot = match target_slot_index {
+                    5 => EquipmentSlot::Head,
+                    6 => EquipmentSlot::Chest,
+                    7 => EquipmentSlot::Legs,
+                    8 => EquipmentSlot::Feet,
+                    _ => return false,
+                };
+                item.get_component::<Equippable>()
+                    .is_some_and(|equippable| equippable.slot == equipment_slot)
+            }
+            Some(
+                MenuLocation::Player(PlayerMenuLocation::CraftResult)
+                | MenuLocation::Crafting(CraftingMenuLocation::Result)
+                | MenuLocation::Anvil(AnvilMenuLocation::Result)
+                | MenuLocation::BlastFurnace(BlastFurnaceMenuLocation::Result)
+                | MenuLocation::Furnace(FurnaceMenuLocation::Result)
+                | MenuLocation::Smoker(SmokerMenuLocation::Result)
+                | MenuLocation::Grindstone(GrindstoneMenuLocation::Result)
+                | MenuLocation::Loom(LoomMenuLocation::Result)
+                | MenuLocation::Merchant(MerchantMenuLocation::Result)
+                | MenuLocation::Smithing(SmithingMenuLocation::Result)
+                | MenuLocation::CartographyTable(CartographyTableMenuLocation::Result)
+                | MenuLocation::Stonecutter(StonecutterMenuLocation::Result),
+            ) => false,
+            Some(MenuLocation::Beacon(BeaconMenuLocation::Payment)) => matches!(
+                item.kind,
+                ItemKind::IronIngot
+                    | ItemKind::GoldIngot
+                    | ItemKind::Emerald
+                    | ItemKind::Diamond
+                    | ItemKind::NetheriteIngot
+            ),
+            Some(MenuLocation::Enchantment(EnchantmentMenuLocation::Lapis)) => {
+                item.kind == ItemKind::LapisLazuli
+            }
+            Some(MenuLocation::BrewingStand(BrewingStandMenuLocation::Bottles)) => matches!(
+                item.kind,
+                ItemKind::Potion
+                    | ItemKind::SplashPotion
+                    | ItemKind::LingeringPotion
+                    | ItemKind::GlassBottle
+            ),
+            Some(MenuLocation::BrewingStand(BrewingStandMenuLocation::Fuel)) => {
+                item.kind == ItemKind::BlazePowder
+            }
+            Some(MenuLocation::CartographyTable(CartographyTableMenuLocation::Map)) => {
+                item.get_component::<MapId>().is_some()
+            }
+            Some(MenuLocation::CartographyTable(CartographyTableMenuLocation::Additional)) => {
+                matches!(
+                    item.kind,
+                    ItemKind::Paper | ItemKind::Map | ItemKind::GlassPane
+                )
+            }
+            Some(_) => true,
+            None => false,
+        }
     }
 
     pub fn can_drag_to(&self, _target_slot_index: usize) -> bool {
@@ -625,8 +683,16 @@ impl Menu {
     }
 
     /// Get the maximum number of items that can be placed in this slot.
-    pub fn max_stack_size(&self, _target_slot_index: usize) -> i32 {
-        64
+    pub fn max_stack_size(&self, target_slot_index: usize) -> i32 {
+        match self.location_for_slot(target_slot_index) {
+            Some(
+                MenuLocation::Player(PlayerMenuLocation::Armor)
+                | MenuLocation::Beacon(BeaconMenuLocation::Payment)
+                | MenuLocation::Enchantment(EnchantmentMenuLocation::Item)
+                | MenuLocation::BrewingStand(BrewingStandMenuLocation::Bottles),
+            ) => 1,
+            _ => 99,
+        }
     }
 
     /// Try moving an item to a set of slots in this menu, first to last.
@@ -662,7 +728,7 @@ impl Menu {
         let at = |i: usize| if reverse { end - i } else { start + i };
         let mut moved = false;
 
-        if item.kind().stackable() {
+        if item.stackable() {
             for idx in 0..len {
                 let target = at(idx);
                 let ItemStack::Present(src) = &mut item else {
@@ -675,7 +741,7 @@ impl Menu {
                     continue;
                 }
                 // Slot.getMaxStackSize(stack)
-                let limit = self.max_stack_size(target).min(dst.kind.max_stack_size());
+                let limit = self.max_stack_size(target).min(dst.max_stack_size());
                 // counts come from the server (any positive i32)
                 let total = dst.count.saturating_add(src.count);
                 let new_count = if total <= limit {
@@ -699,7 +765,7 @@ impl Menu {
             for idx in 0..len {
                 let target = at(idx);
                 if self.slot(target).is_some_and(|s| s.is_empty()) && self.may_place(target, src) {
-                    let limit = self.max_stack_size(target).min(src.kind.max_stack_size());
+                    let limit = self.max_stack_size(target).min(src.max_stack_size());
                     let placed = src.split(i32::min(src.count, limit) as u32);
                     // network-safe: target was checked to exist in the if
                     *self.slot_mut(target).unwrap() = placed.into();
@@ -713,5 +779,83 @@ impl Menu {
         // network-safe: read from this index at the top
         *self.slot_mut(item_slot_index).unwrap() = item;
         moved
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stack(kind: ItemKind, count: i32) -> ItemStackData {
+        ItemStackData::new(kind, count)
+    }
+
+    #[test]
+    fn result_slots_never_accept_placement() {
+        let stone = stack(ItemKind::Stone, 1);
+        assert!(!Menu::Player(Player::default()).may_place(0, &stone));
+        assert!(
+            !Menu::from_kind(azalea_registry::builtin::MenuKind::Crafting)
+                .may_place(Menu::CRAFTING_RESULT_SLOT, &stone)
+        );
+        assert!(
+            !Menu::from_kind(azalea_registry::builtin::MenuKind::Furnace)
+                .may_place(Menu::FURNACE_RESULT_SLOT, &stone)
+        );
+        assert!(
+            !Menu::from_kind(azalea_registry::builtin::MenuKind::BlastFurnace)
+                .may_place(Menu::BLAST_FURNACE_RESULT_SLOT, &stone)
+        );
+        assert!(
+            !Menu::from_kind(azalea_registry::builtin::MenuKind::Smoker)
+                .may_place(Menu::SMOKER_RESULT_SLOT, &stone)
+        );
+        assert!(Menu::Player(Player::default()).may_place(9, &stone));
+        assert!(
+            Menu::from_kind(azalea_registry::builtin::MenuKind::Furnace)
+                .may_place(Menu::FURNACE_INGREDIENT_SLOT, &stone)
+        );
+    }
+
+    #[test]
+    fn armor_slots_only_accept_their_equipment_and_cap_at_one() {
+        let player = Menu::Player(Player::default());
+        assert!(player.may_place(5, &stack(ItemKind::IronHelmet, 1)));
+        assert!(!player.may_place(5, &stack(ItemKind::IronChestplate, 1)));
+        assert!(player.may_place(6, &stack(ItemKind::IronChestplate, 1)));
+        assert!(player.may_place(7, &stack(ItemKind::IronLeggings, 1)));
+        assert!(player.may_place(8, &stack(ItemKind::IronBoots, 1)));
+        assert!(!player.may_place(8, &stack(ItemKind::Stone, 1)));
+        for slot in 5..=8 {
+            assert_eq!(player.max_stack_size(slot), 1);
+        }
+        assert_eq!(player.max_stack_size(9), 99);
+    }
+
+    #[test]
+    fn restricted_input_slots_follow_vanilla() {
+        let beacon = Menu::from_kind(azalea_registry::builtin::MenuKind::Beacon);
+        assert!(beacon.may_place(Menu::BEACON_PAYMENT_SLOT, &stack(ItemKind::IronIngot, 1)));
+        assert!(!beacon.may_place(Menu::BEACON_PAYMENT_SLOT, &stack(ItemKind::Stone, 1)));
+        assert_eq!(beacon.max_stack_size(Menu::BEACON_PAYMENT_SLOT), 1);
+
+        let enchantment = Menu::from_kind(azalea_registry::builtin::MenuKind::Enchantment);
+        assert!(enchantment.may_place(
+            Menu::ENCHANTMENT_LAPIS_SLOT,
+            &stack(ItemKind::LapisLazuli, 1)
+        ));
+        assert!(!enchantment.may_place(Menu::ENCHANTMENT_LAPIS_SLOT, &stack(ItemKind::Stone, 1)));
+        assert_eq!(enchantment.max_stack_size(Menu::ENCHANTMENT_ITEM_SLOT), 1);
+
+        let brewing = Menu::from_kind(azalea_registry::builtin::MenuKind::BrewingStand);
+        assert!(brewing.may_place(
+            Menu::BREWING_STAND_FUEL_SLOT,
+            &stack(ItemKind::BlazePowder, 1)
+        ));
+        assert!(!brewing.may_place(Menu::BREWING_STAND_FUEL_SLOT, &stack(ItemKind::Stone, 1)));
+        let bottles = *Menu::BREWING_STAND_BOTTLES_SLOTS.start();
+        assert!(brewing.may_place(bottles, &stack(ItemKind::Potion, 1)));
+        assert!(!brewing.may_place(bottles, &stack(ItemKind::Stone, 1)));
+        assert_eq!(brewing.max_stack_size(bottles), 1);
     }
 }
