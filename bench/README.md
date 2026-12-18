@@ -37,8 +37,7 @@ on a new copy of the same world.
 
 Server settings: seed `20241203`, view and simulation distance 7, creative,
 peaceful, no whitelist, no spawn protection, no mobs, no day or weather
-cycle. The chunks
-at all spots are generated before the runs.
+cycle. The chunks at all spots are generated before the runs.
 
 ### ZenithProxy comparison
 
@@ -107,6 +106,23 @@ cd builds/dripleaf && cargo build --release
 target/release/dripleaf-bench --server 127.0.0.1:25565 --rcon 127.0.0.1:25575 \
   --rcon-password bench --n 20 --out result.json
 ```
+
+The server must use offline mode and RCON. Do not use a public server.
+
+## How long it takes
+
+On a 32-thread desktop: a few minutes to build each tree, 5 minutes of world
+generation, 50 minutes of server runs, 2 hours 40 minutes for the `zenith`
+step and 16 minutes of micro benches. A full run takes about 4 hours.
+
+## Reading the numbers
+
+- Dripleaf plays 1.21.4 and azalea main plays 26.4. The server sends
+  different packets, registries and terrain. Some differences come from the
+  game version, not the library.
+- Both builds use the same nightly compiler and default features. With those,
+  Dripleaf runs its systems on one thread and azalea main uses Bevy's
+  multi-threaded executor.
 
 ## Layout
 

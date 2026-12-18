@@ -13,6 +13,7 @@ Script handlers (all optional): `on_spawn()`, `on_tick()`, `on_chat(sender, mess
 Global `bot` table: `chat(msg)`, `position() -> x, y, z`, `look(yaw, pitch)`, `jump()`,
 `walk(dir)` (`"forward"`, `"back"`, `"left"`, `"right"`, `"forward_left"`, `"forward_right"`,
 `"backward_left"`, `"backward_right"`, `"none"`), `stop()`,
-`goto(x, y, z)`, `block(x, y, z) -> name|nil`, `health()`, `food()`, `username()`. Handler errors are logged and do not crash the bot.
+`goto(x, y, z)`, `block(x, y, z) -> name|nil`, `health()`, `food()`, `username()`. Handler
+errors are logged and do not crash the bot.
 
 For a swarm give each account its own state with `add_account_with_state(account, LuaPlugin::new(path)?)`; clones share one Lua state.

@@ -29,27 +29,27 @@ ClientBuilder::new()
   `allow(uuids)`, `allow_public_bind(bool)`, `refresh(RefreshSettings)`,
   `limits(AttachLimits)`, `has_joined_url(url)`. `check()` runs the safety checks without
   building.
-- `AttachHandle` (from `plugin.handle()`; usable from any thread; also a resource when the app has one plugin,
-  and on the bound bot entity as the `BotAttach` component): `detach()`, `attached()` (uuid, name, since, phase), `set_allow(uuids)`,
-  `local_addr()`, `counters()`.
-- `AttachEvent` is a Bevy message in the bot's app: `Attached { account, uuid, name }` when the
-  client has control, `Detached { account, uuid, name, reason }` when it is let go, and `Alert { account, text }`
-  for things an operator should see (a panic inside the proxy, a listener that couldn't
-  bind, a refresh the server ignored).
+- `AttachHandle` (from `plugin.handle()`, usable from any thread; also a resource when the
+  app has one plugin, and on the bound bot entity as the `BotAttach` component):
+  `detach()`, `attached()` (uuid, name, since, phase), `set_allow(uuids)`, `set_motd(text)`,
+  `set_favicon(data_url)`, `local_addr()`, `counters()`.
+- `AttachEvent` is a Bevy message in the bot's app: `Attached { account, uuid, name }` when
+  the client has control, `Detached { account, uuid, name, reason }` when it is let go, and
+  `Alert { account, text }` for things an operator should see (a panic inside the proxy, a
+  listener that couldn't bind, a refresh the server ignored).
 - `Controller` is a component on the bot: `Bot`, `Replay`, `Handover` or `Human`. Anything
   that drives the bot should pause unless it is `Bot`. While a client has control the bot is
   `Frozen` and its own gameplay packets are dropped (`GameplayGate`).
 
 In a swarm, add one `AttachPlugin::for_account(name, bind)` per bot, each on its own port,
-all in the same app. The proxy works with Minecraft 1.21.4 (protocol 769) on
-both sides.
+all in the same app. The proxy works with Minecraft 1.21.4 (protocol 769) on both sides.
 
 ## Safety defaults
 
 - The allow list grants full control of the bot's account. Anyone on it can do anything the
   account can do while attached: chat as it, spend its items, walk it into lava. An empty
-  list (the default) lets nobody in. The list is checked at login and again every few
-  seconds while attached, so `set_allow` takes effect right away.
+  list (the default) lets nobody in. The list is checked at login and again every 5
+  seconds while attached, so `set_allow` also removes a client that is already attached.
 - The listener binds only loopback or private addresses (RFC 1918, 100.64/10, `fd00::/8`)
   unless `allow_public_bind(true)`. Building the plugin with an unsafe setting panics.
 - `ClientAuth::Online` (the default) does the vanilla encryption handshake and asks the
