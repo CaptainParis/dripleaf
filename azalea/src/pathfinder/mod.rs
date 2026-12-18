@@ -364,7 +364,7 @@ pub fn goto_listener(
         let goto_id_atomic = pathfinder.goto_id.clone();
 
         let allow_mining = event.opts.allow_mining;
-        let inventory_menu = if allow_mining {
+        let mut inventory_menu = if allow_mining {
             Some((*inventory.inventory_menu).clone())
         } else {
             None
@@ -400,7 +400,7 @@ pub fn goto_listener(
                 goal: goal.clone(),
                 world_lock: world_lock.clone(),
                 goto_id_atomic: goto_id_atomic.clone(),
-                mining_cache: MiningCache::new(inventory_menu.clone()),
+                mining_cache: MiningCache::new(inventory_menu.take()),
                 custom_state: custom_state.clone(),
                 opts: PathfinderOpts {
                     min_timeout: PathfinderTimeout::Nodes(2_000),
@@ -438,6 +438,9 @@ pub fn goto_listener(
                 }
             } else {
                 debug!("Couldn't find path instantly...");
+            }
+            if allow_mining && inventory_menu.is_none() {
+                inventory_menu = Some((*inventory.inventory_menu).clone());
             }
 
             if !executing_path.path.is_empty() {

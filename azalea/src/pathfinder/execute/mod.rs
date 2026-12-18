@@ -205,7 +205,7 @@ pub fn check_node_reached(
             }
 
             if let Some((i, movement_target)) = reached {
-                executing_path.path = executing_path.path.split_off(i + 1);
+                executing_path.path.drain(..=i).count();
                 executing_path.last_reached_node = movement_target;
                 executing_path.ticks_since_last_node_reached = 0;
                 trace!("reached node {}", movement_target);

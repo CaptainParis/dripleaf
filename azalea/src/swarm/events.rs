@@ -33,10 +33,15 @@ fn check_ready(
         return;
     }
     // if all the players are in the world, we're ready
+    let mut seen_any = false;
     for entity_id in query.iter() {
+        seen_any = true;
         if entity_id.is_none() {
             return;
         }
+    }
+    if !seen_any {
+        return;
     }
 
     // all the players are in the world, so we're ready
@@ -47,5 +52,43 @@ fn check_ready(
 fn send_tick_event(swarm: Option<Res<Swarm>>) {
     if let Some(swarm) = swarm {
         swarm.swarm_tx.send(SwarmEvent::Tick).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use azalea_world::{PartialWorld, World};
+    use bevy_ecs::system::SystemState;
+    use parking_lot::RwLock;
+
+    use super::*;
+
+    #[test]
+    fn ready_does_not_fire_with_zero_bots() {
+        let mut app = App::new();
+        app.add_message::<SwarmReadyEvent>()
+            .init_resource::<IsSwarmReady>()
+            .add_systems(Update, check_ready);
+        app.update();
+        {
+            let mut state =
+                SystemState::<ResMut<Messages<SwarmReadyEvent>>>::new(app.world_mut());
+            let mut messages = state.get_mut(app.world_mut()).unwrap();
+            assert_eq!(messages.drain().count(), 0);
+        }
+
+        app.world_mut().spawn((
+            WorldHolder {
+                partial: Arc::new(RwLock::new(PartialWorld::default())),
+                shared: Arc::new(RwLock::new(World::default())),
+            },
+            MinecraftEntityId(0),
+        ));
+        app.update();
+        let mut state = SystemState::<ResMut<Messages<SwarmReadyEvent>>>::new(app.world_mut());
+        let mut messages = state.get_mut(app.world_mut()).unwrap();
+        assert_eq!(messages.drain().count(), 1);
     }
 }

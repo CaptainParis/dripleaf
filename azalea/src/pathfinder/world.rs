@@ -37,10 +37,10 @@ pub struct CachedWorld {
     world_lock: Arc<RwLock<World>>,
 
     // we use the bounded cache by default and then switch if it gets too big
-    bounded_chunk_cache: RefCell<[(ChunkPos, CachedChunk); MAX_VIEW_DISTANCE * MAX_VIEW_DISTANCE]>,
+    bounded_chunk_cache: RefCell<Option<BoundedChunkCacheArray>>,
     unbounded_chunk_cache: RefCell<FxHashMap<ChunkPos, CachedChunk>>,
 
-    cached_blocks: UnsafeCell<CachedSections>,
+    cached_blocks: UnsafeCell<Option<Box<CachedSections>>>,
 
     #[allow(clippy::type_complexity)]
     cached_mining_costs: UnsafeCell<Option<Box<[(RelBlockPos, f32)]>>>,
@@ -48,11 +48,13 @@ pub struct CachedWorld {
 
 // we store `PalettedContainer`s instead of `Chunk`s or `Section`s because it
 // doesn't contain any unnecessary data like heightmaps or biomes.
-type CachedChunk = Box<[PalettedContainer<BlockState>]>;
+type CachedChunk = Box<[Option<PalettedContainer<BlockState>>]>;
+type BoundedChunkCacheArray =
+    Box<[(ChunkPos, CachedChunk); MAX_VIEW_DISTANCE * MAX_VIEW_DISTANCE]>;
 
 pub struct CachedSections {
     pub fast_sections: Box<[Option<CachedSection>; FAST_SECTIONS_CACHE_SIZE]>,
-    pub fallback_sections: Vec<CachedSection>,
+    pub fallback_sections: FxHashMap<(i32, i32, i32), CachedSection>,
 }
 
 const FAST_SECTIONS_CACHE_SIZE: usize = 16 * 16 * 16;
@@ -70,7 +72,7 @@ impl CachedSections {
             return Some(fast_item);
         }
 
-        if let Some(item) = self.fallback_sections.iter_mut().find(|s| s.pos == pos) {
+        if let Some(item) = self.fallback_sections.get_mut(&(pos.x, pos.y, pos.z)) {
             return Some(item);
         }
 
@@ -86,13 +88,8 @@ impl CachedSections {
             return;
         }
 
-        // this benchmarks better than pushing even when we linear search later.
-        // i guess it has better cache locality?
-        let index = self
-            .fallback_sections
-            .binary_search_by(|s| s.pos.cmp(&section.pos))
-            .unwrap_or_else(|e| e);
-        self.fallback_sections.insert(index, section);
+        self.fallback_sections
+            .insert((section.pos.x, section.pos.y, section.pos.z), section);
     }
 }
 impl Default for CachedSections {
@@ -139,11 +136,9 @@ impl CachedWorld {
             origin,
             min_y,
             world_lock,
-            bounded_chunk_cache: RefCell::new(array::from_fn(|_| {
-                (ChunkPos::new(i32::MAX, i32::MAX), Default::default())
-            })),
+            bounded_chunk_cache: RefCell::new(None),
             unbounded_chunk_cache: Default::default(),
-            cached_blocks: Default::default(),
+            cached_blocks: UnsafeCell::new(None),
             cached_mining_costs: UnsafeCell::new(None),
         }
     }
@@ -171,68 +166,73 @@ impl CachedWorld {
         let section_index =
             azalea_world::chunk::section_index(section_pos.y * 16, self.min_y) as usize;
 
-        let mut cache_idx = 0;
-
         let mut unbounded_chunk_cache = self.unbounded_chunk_cache.borrow_mut();
         let mut bounded_chunk_cache = self.bounded_chunk_cache.borrow_mut();
+        let mut cache_idx = 0;
         if unbounded_chunk_cache.is_empty() {
+            let bounded = bounded_chunk_cache.get_or_insert_with(|| {
+                Box::new(array::from_fn(|_| {
+                    (ChunkPos::new(i32::MAX, i32::MAX), Default::default())
+                }))
+            });
             const D: i32 = MAX_VIEW_DISTANCE as i32;
             let cache_x = i32::rem_euclid(chunk_pos.x, D) * D;
             let cache_z = i32::rem_euclid(chunk_pos.z, D);
             cache_idx = (cache_x + cache_z) as usize;
 
-            // get section from cache
-            if !bounded_chunk_cache[cache_idx].1.is_empty() {
-                if bounded_chunk_cache[cache_idx].0 != chunk_pos {
-                    // switch to the unbounded cache :(
-                    for (moving_chunk_pos, moving_chunk) in bounded_chunk_cache.iter_mut() {
+            if !bounded[cache_idx].1.is_empty() {
+                if bounded[cache_idx].0 != chunk_pos {
+                    for (moving_chunk_pos, moving_chunk) in bounded.iter_mut() {
                         if !moving_chunk.is_empty() {
                             unbounded_chunk_cache
                                 .insert(*moving_chunk_pos, mem::take(moving_chunk));
                         }
                     }
                 } else {
-                    let sections = &bounded_chunk_cache[cache_idx].1;
+                    let sections = &bounded[cache_idx].1;
                     if section_index >= sections.len() {
-                        // y position is out of bounds
                         return None;
-                    };
-                    let section = &sections[section_index];
-                    return Some(f(section));
+                    }
+                    if let Some(section) = &sections[section_index] {
+                        return Some(f(section));
+                    }
                 }
             }
         } else if let Some(sections) = unbounded_chunk_cache.get(&chunk_pos) {
             if section_index >= sections.len() {
-                // y position is out of bounds
                 return None;
-            };
-            let section = &sections[section_index];
-            return Some(f(section));
+            }
+            if let Some(section) = &sections[section_index] {
+                return Some(f(section));
+            }
         }
 
         let world = self.world_lock.read();
         let chunk = world.chunks.get(&chunk_pos)?;
         let chunk = chunk.read();
 
-        let sections = chunk
-            .sections
-            .iter()
-            .map(|section| section.states.clone())
-            .collect::<Box<[PalettedContainer<BlockState>]>>();
-
-        if section_index >= sections.len() {
-            // y position is out of bounds
+        if section_index >= chunk.sections.len() {
             return None;
-        };
+        }
+        let sections_len = chunk.sections.len();
+        let section = chunk.sections[section_index].states.clone();
 
-        let section = &sections[section_index];
-        let r = f(section);
+        let r = f(&section);
 
-        // add the sections to the chunk cache
         if unbounded_chunk_cache.is_empty() {
-            bounded_chunk_cache[cache_idx] = (chunk_pos, sections);
+            let bounded = bounded_chunk_cache.as_mut().unwrap();
+            if bounded[cache_idx].1.is_empty() {
+                bounded[cache_idx].0 = chunk_pos;
+                bounded[cache_idx].1 = (0..sections_len).map(|_| None).collect();
+            }
+            bounded[cache_idx].1[section_index] = Some(section);
         } else {
-            unbounded_chunk_cache.insert(chunk_pos, sections);
+            let sections = unbounded_chunk_cache
+                .entry(chunk_pos)
+                .or_insert_with(|| (0..sections_len).map(|_| None).collect());
+            if section_index < sections.len() {
+                sections[section_index] = Some(section);
+            }
         }
 
         Some(r)
@@ -259,16 +259,23 @@ impl CachedWorld {
             };
 
             if let Some(entries) = section.palette_entries() {
-                let entry_flags: Vec<[bool; 4]> =
-                    entries.iter().map(|entry| block_flags(*entry)).collect();
+                let mut entry_flags = [[false; 4]; 256];
+                for (i, entry) in entries.iter().take(256).enumerate() {
+                    entry_flags[i] = block_flags(*entry);
+                }
                 let default_flags = block_flags(BlockState::default());
                 let storage = section.storage();
                 for i in 0..4096 {
                     let entry_index = storage.map_or(0, |storage| storage.get(i) as usize);
-                    let flags = entry_flags
-                        .get(entry_index)
-                        .copied()
-                        .unwrap_or(default_flags);
+                    let flags = if entry_index < entries.len() {
+                        if entry_index < entry_flags.len() {
+                            entry_flags[entry_index]
+                        } else {
+                            block_flags(entries[entry_index])
+                        }
+                    } else {
+                        default_flags
+                    };
                     if flags[0] {
                         bitsets.passable.set(i);
                     }
@@ -320,16 +327,18 @@ impl CachedWorld {
         let index = u16::from(section_block_pos) as usize;
         // SAFETY: we're only accessing this from one thread
         let cached_blocks = unsafe { &mut *self.cached_blocks.get() };
+        let cached_blocks =
+            cached_blocks.get_or_insert_with(|| Box::new(CachedSections::default()));
         if let Some(cached) = cached_blocks.get_mut(section_pos) {
             return cb(&cached.bitsets, index);
         }
 
-        let cached = self.calculate_bitsets_for_section(section_pos).unwrap_or_else(|| {
-            CachedSection {
+        let cached = self
+            .calculate_bitsets_for_section(section_pos)
+            .unwrap_or_else(|| CachedSection {
                 pos: section_pos,
                 bitsets: Default::default(),
-            }
-        });
+            });
         let passable = cb(&cached.bitsets, index);
         cached_blocks.insert(cached);
         passable

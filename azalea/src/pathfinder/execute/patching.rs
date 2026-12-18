@@ -221,6 +221,8 @@ pub fn patch_path(
     }
 }
 
+const OBSTRUCTION_LOOKAHEAD: usize = 24;
+
 /// Checks whether the path has been obstructed, and returns Some(index) if it
 /// has been.
 ///
@@ -237,7 +239,7 @@ where
 {
     let start_time = Instant::now();
 
-    for (i, edge) in path.iter().enumerate() {
+    for (i, edge) in path.iter().take(OBSTRUCTION_LOOKAHEAD).enumerate() {
         if start_time.elapsed() > timeout {
             break;
         }

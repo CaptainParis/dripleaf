@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, hash_map},
+    collections::hash_map,
     mem,
     sync::{
         Arc,
@@ -15,6 +15,7 @@ use bevy_app::{App, AppExit, Plugins, SubApp};
 use bevy_ecs::{component::Component, resource::Resource};
 use futures::future::join_all;
 use parking_lot::RwLock;
+use rustc_hash::FxHashMap;
 use tokio::{sync::mpsc, task};
 use tracing::{debug, error, warn};
 
@@ -568,11 +569,8 @@ where
                         };
                         let first_bot_entity = first_bot.entity;
                         let first_bot_state = first_bot_state.clone();
-
                         task::spawn_local((handler)(first_bot, first_event, first_bot_state.clone()));
-
-                        // this makes it not have to keep locking the ecs
-                        let mut states = HashMap::new();
+                        let mut states = FxHashMap::default();
                         states.insert(first_bot_entity, first_bot_state);
                         while let Ok((Some(event), bot)) = bots_rx.try_recv() {
                             let state = match states.entry(bot.entity) {

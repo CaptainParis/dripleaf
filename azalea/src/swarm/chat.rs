@@ -119,35 +119,23 @@ fn update_min_index_and_shrink_queue(
 ) {
     for event in events.read() {
         if let Some(swarm) = &swarm {
-            // it should also work if Swarm isn't present (so the tests don't
-            // need it)
             swarm
                 .swarm_tx
                 .send(SwarmEvent::Chat(event.0.clone()))
                 .unwrap();
         }
-        // To make sure the queue doesn't grow too large, we keep a
-        // `chat_min_index` in Swarm that's set to the smallest index of all the
-        // bots, and we remove all messages from the queue that are before that
-        // index.
-
-        let mut new_chat_min_index = global_chat_state.chat_min_index;
-        for client_chat_state in query.iter() {
-            let this_chat_index = client_chat_state.chat_index;
-            if this_chat_index < new_chat_min_index {
-                new_chat_min_index = this_chat_index;
-            }
+    }
+    let mut new_chat_min_index = global_chat_state.chat_min_index;
+    for client_chat_state in query.iter() {
+        let this_chat_index = client_chat_state.chat_index;
+        if this_chat_index < new_chat_min_index {
+            new_chat_min_index = this_chat_index;
         }
-
-        if global_chat_state.chat_min_index > new_chat_min_index {
-            return;
-        }
-        // remove all messages from the queue that are before the min index
+    }
+    if global_chat_state.chat_min_index < new_chat_min_index {
         for _ in 0..(new_chat_min_index - global_chat_state.chat_min_index) {
             global_chat_state.chat_queue.pop_front();
         }
-
-        // update the min index
         global_chat_state.chat_min_index = new_chat_min_index;
     }
 }

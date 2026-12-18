@@ -101,7 +101,10 @@ where
     );
 
     let mut best_paths: [u32; 7] = [0; 7];
-    let mut best_path_scores: [f32; 7] = [heuristic(start); 7];
+    let start_heuristic = heuristic(start);
+    let mut best_path_scores: [f32; 7] = [start_heuristic; 7];
+    let mut node_heuristics: Vec<f32> = vec![start_heuristic];
+    let mut winning_edges: Vec<Option<Edge<P, M>>> = vec![None];
 
     let mut num_nodes = 0_usize;
     let mut num_movements = 0;
@@ -120,7 +123,7 @@ where
             log_perf_info(start_time, num_nodes, num_movements);
 
             return (
-                reconstruct_edges(nodes, best_path, &mut successors, &mut scratch),
+                reconstruct_edges(nodes, best_path, winning_edges),
                 false,
                 g_score,
             );
@@ -139,12 +142,13 @@ where
             match nodes.entry(neighbor.movement.target) {
                 indexmap::map::Entry::Occupied(mut e) => {
                     if e.get().g_score > tentative_g_score {
-                        neighbor_heuristic = heuristic(*e.key());
                         neighbor_index = e.index() as u32;
+                        neighbor_heuristic = node_heuristics[neighbor_index as usize];
                         e.insert(Node {
                             came_from: index,
                             g_score: tentative_g_score,
                         });
+                        winning_edges[neighbor_index as usize] = Some(neighbor);
                     } else {
                         continue;
                     }
@@ -156,6 +160,8 @@ where
                         came_from: index,
                         g_score: tentative_g_score,
                     });
+                    node_heuristics.push(neighbor_heuristic);
+                    winning_edges.push(Some(neighbor));
                 }
             }
 
@@ -219,12 +225,7 @@ where
     let best_path_idx = determine_best_path_idx(best_paths, 0);
     log_perf_info(start_time, num_nodes, num_movements);
     (
-        reconstruct_edges(
-            nodes,
-            best_paths[best_path_idx],
-            &mut successors,
-            &mut scratch,
-        ),
+        reconstruct_edges(nodes, best_paths[best_path_idx], winning_edges),
         true,
         best_path_scores[best_path_idx],
     )
@@ -258,54 +259,32 @@ fn determine_best_path_idx(best_paths: [u32; 7], start: u32) -> usize {
     0
 }
 
-fn reconstruct_edges<P, M, SuccessorsFn>(
+fn reconstruct_edges<P, M>(
     nodes: NodeMap<P>,
     mut current_index: u32,
-    successors: &mut SuccessorsFn,
-    scratch: &mut Vec<Edge<P, M>>,
+    mut winning_edges: Vec<Option<Edge<P, M>>>,
 ) -> Vec<Edge<P, M>>
 where
     P: Eq + Hash + Copy + Debug,
-    SuccessorsFn: FnMut(P, &mut Vec<Edge<P, M>>),
 {
     let mut path = Vec::new();
     while let Some((&node_position, node)) = nodes.get_index(current_index) {
         if node.came_from == u32::MAX {
             break;
         }
-        let came_from_position = *nodes.get_index(node.came_from).unwrap().0;
-
-        scratch.clear();
-        successors(came_from_position, scratch);
-        let mut best_successor = None;
-        let mut best_successor_cost = f32::INFINITY;
-        let mut first_successor_cost = None;
-        for successor in scratch.drain(..) {
-            if successor.movement.target == node_position {
-                if first_successor_cost.is_none() {
-                    first_successor_cost = Some(successor.cost);
-                }
-                if successor.cost < best_successor_cost {
-                    best_successor_cost = successor.cost;
-                    best_successor = Some(successor);
-                }
-            }
-        }
-        let Some(found_successor) = best_successor else {
+        let Some(found_edge) = winning_edges[current_index as usize].take() else {
             warn!(
                 "a successor stopped being possible while reconstructing the path, returning empty path"
             );
             return vec![];
         };
-
         path.push(Edge {
             movement: Movement {
                 target: node_position,
-                data: found_successor.movement.data,
+                data: found_edge.movement.data,
             },
-            cost: first_successor_cost.unwrap(),
+            cost: found_edge.cost,
         });
-
         current_index = node.came_from;
     }
     path.reverse();
