@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::LazyLock,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -121,6 +121,7 @@ pub async fn auth(cache_key: &str, opts: AuthOpts<'_>) -> Result<AuthResult, Aut
             let msa =
                 interactive_get_ms_auth_token(&client, cache_key, Some(fresh_id), Some(scope))
                     .await?;
+            keep_sign_in(opts.cache_file.as_deref(), cache_key, fresh_id, &msa).await;
             (msa, fresh_id.to_owned(), None)
         };
         if msa.is_expired() {
@@ -167,6 +168,7 @@ pub async fn auth(cache_key: &str, opts: AuthOpts<'_>) -> Result<AuthResult, Aut
                         Some(scope),
                     )
                     .await?;
+                    keep_sign_in(opts.cache_file.as_deref(), cache_key, fresh_id, &msa).await;
                     client_id = fresh_id.to_owned();
                 }
                 // anything else (network, server trouble, rate limits) may
@@ -215,6 +217,51 @@ pub async fn auth(cache_key: &str, opts: AuthOpts<'_>) -> Result<AuthResult, Aut
             access_token: res.minecraft_access_token,
             profile,
         })
+    }
+}
+
+/// Cache a new Microsoft sign-in before the Xbox and Minecraft steps, so a
+/// later failure there (like Minecraft's per-address 429) is retried with
+/// this token instead of asking the user to sign in again.
+async fn keep_sign_in(
+    cache_file: Option<&Path>,
+    cache_key: &str,
+    client_id: &str,
+    msa: &ExpiringValue<AccessTokenResponse>,
+) {
+    let Some(cache_file) = cache_file else {
+        return;
+    };
+    let account = CachedAccount {
+        cache_key: cache_key.to_owned(),
+        client_id: Some(client_id.to_owned()),
+        msa: msa.clone(),
+        xbl: ExpiringValue {
+            expires_at: 0,
+            data: XboxLiveAuth {
+                token: String::new(),
+                user_hash: String::new(),
+            },
+        },
+        mca: ExpiringValue {
+            expires_at: 0,
+            data: MinecraftAuthResponse {
+                username: String::new(),
+                roles: Vec::new(),
+                access_token: String::new(),
+                token_type: String::new(),
+                expires_in: 0,
+            },
+        },
+        profile: ProfileResponse {
+            id: Uuid::nil(),
+            name: String::new(),
+            skins: Vec::new(),
+            capes: Vec::new(),
+        },
+    };
+    if let Err(e) = cache::set_account_in_cache(cache_file, cache_key, account).await {
+        error!("{}", e);
     }
 }
 
@@ -929,5 +976,37 @@ mod tests {
             classify_poll_reply(false, token),
             PollReply::Unknown(_)
         ));
+    }
+
+    /// A new sign-in is cached on its own, so the next try skips it and
+    /// only redoes the Minecraft steps.
+    #[tokio::test]
+    async fn a_new_sign_in_is_cached_before_the_minecraft_steps() {
+        let dir =
+            std::env::temp_dir().join(format!("azalea-auth-test-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("cache.json");
+        let msa = ExpiringValue {
+            expires_at: u64::MAX,
+            data: AccessTokenResponse {
+                token_type: "bearer".into(),
+                expires_in: 86400,
+                scope: SCOPE.into(),
+                access_token: "at".into(),
+                refresh_token: "rt".into(),
+                user_id: String::new(),
+            },
+        };
+        keep_sign_in(Some(&file), "alice", crate::sisu::JAVA_CLIENT_ID, &msa).await;
+
+        let cached = cache::get_account_in_cache(&file, "alice").await.unwrap();
+        assert_eq!(
+            cached.client_id.as_deref(),
+            Some(crate::sisu::JAVA_CLIENT_ID)
+        );
+        assert_eq!(cached.msa.data.refresh_token, "rt");
+        assert!(!cached.msa.is_expired());
+        assert!(cached.mca.is_expired());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
