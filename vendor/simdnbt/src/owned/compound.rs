@@ -1,9 +1,9 @@
-use std::mem::{self, MaybeUninit};
+use std::mem;
 
-use super::{NbtTag, list::NbtList};
+use super::{NbtTag, list::NbtList, read};
 use crate::{
     Mutf8Str, ToNbtTag,
-    common::{END_ID, MAX_DEPTH, read_string, write_string_unchecked},
+    common::{END_ID, write_string_unchecked},
     error::NonRootError,
     fastvec::{FastVec, FastVecFromVec},
     mutf8::Mutf8String,
@@ -26,80 +26,7 @@ impl NbtCompound {
     }
 
     pub(crate) fn read(data: &mut Reader<'_>) -> Result<Self, NonRootError> {
-        Self::read_with_depth(data, 0)
-    }
-
-    pub(crate) fn read_with_depth_and_capacity(
-        data: &mut Reader<'_>,
-        depth: usize,
-        capacity: usize,
-    ) -> Result<Self, NonRootError> {
-        if depth > MAX_DEPTH {
-            return Err(NonRootError::max_depth_exceeded());
-        }
-
-        let mut tags_buffer = unsafe {
-            MaybeUninit::<[MaybeUninit<(Mutf8String, NbtTag)>; 8]>::uninit().assume_init()
-        };
-        let mut tags_buffer_len: usize = 0;
-
-        let mut error = None;
-
-        let mut values = Vec::with_capacity(capacity);
-        loop {
-            let Ok(tag_type) = data.read_u8() else {
-                error = Some(NonRootError::unexpected_eof());
-                // don't return immediately, because we still need to drop the things in
-                // tags_buffer
-                break;
-            };
-            if tag_type == END_ID {
-                break;
-            }
-            let tag_name = match read_string(data).map(|s| s.to_owned()) {
-                Ok(s) => s,
-                Err(err) => {
-                    error = Some(err.into());
-                    break;
-                }
-            };
-            let tag = match NbtTag::read_with_type(data, tag_type, depth) {
-                Ok(n) => n,
-                Err(err) => {
-                    error = Some(err);
-                    break;
-                }
-            };
-
-            // network-safe: tags_buffer_len < 8 = tags_buffer.len(): it goes back to 0 when it
-            // reaches 8 just below
-            tags_buffer[tags_buffer_len] = MaybeUninit::new((tag_name, tag));
-            tags_buffer_len += 1;
-            if tags_buffer_len == tags_buffer.len() {
-                // writing the tags in groups like this is slightly faster
-                for i in 0..tags_buffer_len {
-                    values.push(unsafe { tags_buffer.get_unchecked(i).assume_init_read() });
-                }
-                tags_buffer_len = 0;
-            }
-        }
-
-        for i in 0..tags_buffer_len {
-            values.push(unsafe { tags_buffer.get_unchecked(i).assume_init_read() });
-        }
-
-        if let Some(error) = error {
-            return Err(error);
-        }
-
-        Ok(Self { values })
-    }
-
-    pub(crate) fn read_with_depth(
-        data: &mut Reader<'_>,
-        depth: usize,
-    ) -> Result<Self, NonRootError> {
-        Self::read_with_depth_and_capacity(data, depth, 8)
+        read::read_compound(data)
     }
 
     pub fn write(&self, data: &mut Vec<u8>) {

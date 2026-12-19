@@ -146,8 +146,16 @@ impl TranslatableComponent {
                     components.push(arg);
                     matched += 1;
                 }
-                '0'..='9' if let Some(d) = char_after.to_digit(10) => {
-                    chars.next();
+                '0'..='9' => {
+                    // `%N$s`, where N can have several digits (`%10$s`). An
+                    // index too big for a usize names no argument.
+                    let mut index = Some(0usize);
+                    while let Some(d) = chars.clone().next().and_then(|c| c.to_digit(10)) {
+                        chars.next();
+                        index = index
+                            .and_then(|i| i.checked_mul(10))
+                            .and_then(|i| i.checked_add(d as usize));
+                    }
                     // make sure the next two chars are $s
                     let Some('$') = chars.next() else {
                         return Err(fmt::Error);
@@ -155,8 +163,9 @@ impl TranslatableComponent {
                     let Some('s') = chars.next() else {
                         return Err(fmt::Error);
                     };
-                    // `%0$s` names no argument, and `d - 1` would underflow.
-                    let Some(i) = (d as usize).checked_sub(1) else {
+                    // `%0$s` names no argument, and `index - 1` would
+                    // underflow.
+                    let Some(i) = index.and_then(|i| i.checked_sub(1)) else {
                         continue;
                     };
                     let (Some(arg), Some(slot)) = (self.args.get(i), rendered.get_mut(i)) else {
@@ -176,11 +185,10 @@ impl TranslatableComponent {
 
         components.push(TextComponent::new(built_text));
 
+        let mut base = BaseComponent::new();
+        base.siblings = components.into_iter().map(FormattedText::Text).collect();
         Ok(TextComponent {
-            base: BaseComponent {
-                siblings: components.into_iter().map(FormattedText::Text).collect(),
-                style: Default::default(),
-            },
+            base,
             text: "".to_owned(),
         })
     }
@@ -345,6 +353,10 @@ impl Display for TranslatableComponent {
                         }
                     }
                 },
+                FormattedText::Keybind(_)
+                | FormattedText::Score(_)
+                | FormattedText::Selector(_)
+                | FormattedText::Nbt(_) => sibling.fmt(f)?,
             }
         }
         Ok(())
@@ -529,6 +541,30 @@ mod tests {
         );
         let _ = c.read();
         let _ = c.to_string();
+    }
+
+    /// `%10$s` is argument 10. It used to be read as `%1`, which is not
+    /// followed by `$s`, so the whole translation failed to read.
+    #[test]
+    fn a_positional_argument_can_have_several_digits() {
+        let args = "abcdefghijkl"
+            .chars()
+            .map(|c| PrimitiveOrComponent::String(c.to_string()))
+            .collect::<Vec<_>>();
+        let c = TranslatableComponent::new("%10$s|%1$s|%12$s|%13$s|%010$s".to_owned(), args);
+        assert_eq!(c.read().unwrap().to_string(), "j|a|l||j");
+
+        // an index that overflows names no argument
+        let c = TranslatableComponent::new(
+            format!("a%{}$sb", "9".repeat(40)),
+            vec![PrimitiveOrComponent::String("x".to_owned())],
+        );
+        assert_eq!(c.read().unwrap().to_string(), "ab");
+
+        // digits that `$s` does not follow are still not a format
+        let c = TranslatableComponent::new("%10d".to_owned(), vec![]);
+        assert!(c.read().is_err());
+        assert_eq!(c.to_string(), "%10d");
     }
 
     /// A chain of `depth` translations, each `template` with the one below

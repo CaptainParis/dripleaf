@@ -16,7 +16,7 @@ use std::{
     io::{self, Cursor, Write},
 };
 
-use azalea_buf::{AzBuf, AzBufVar, BufReadError};
+use azalea_buf::{AzBuf, AzBufVar, BufReadError, limits};
 #[cfg(feature = "serde")]
 use serde::Serialize;
 use simdnbt::{FromNbtTag, borrow::NbtTag};
@@ -63,6 +63,19 @@ where
     fn to_u32(&self) -> u32;
 }
 
+/// Write `id + 1` as a VarInt, the encoding of a present value wherever `0`
+/// stands for "absent" or "inline".
+fn write_id_plus_one(id: u32, buf: &mut impl Write) -> io::Result<()> {
+    id.checked_add(1)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("registry id {id} can't be written as id + 1"),
+            )
+        })?
+        .azalea_write_var(buf)
+}
+
 /// A registry that might not be present.
 ///
 /// This is transmitted as a single varint in the protocol.
@@ -70,6 +83,8 @@ where
 pub struct OptionalRegistry<T: Registry>(pub Option<T>);
 
 impl<T: Registry> AzBuf for OptionalRegistry<T> {
+    const MIN_ENCODED_SIZE: usize = 1; // a VarInt
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         Ok(OptionalRegistry(match u32::azalea_read_var(buf)? {
             0 => None,
@@ -82,7 +97,7 @@ impl<T: Registry> AzBuf for OptionalRegistry<T> {
     fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
         match &self.0 {
             None => 0u32.azalea_write_var(buf),
-            Some(value) => (value.to_u32() + 1).azalea_write_var(buf),
+            Some(value) => write_id_plus_one(value.to_u32(), buf),
         }
     }
 }
@@ -95,6 +110,8 @@ pub enum CustomRegistry<D: Registry, C: AzBuf> {
 }
 
 impl<D: Registry, C: AzBuf> AzBuf for CustomRegistry<D, C> {
+    const MIN_ENCODED_SIZE: usize = 1; // a VarInt
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let direct_registry = OptionalRegistry::<D>::azalea_read(buf)?;
         if let Some(direct_registry) = direct_registry.0 {
@@ -105,8 +122,7 @@ impl<D: Registry, C: AzBuf> AzBuf for CustomRegistry<D, C> {
     fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
         match self {
             CustomRegistry::Direct(direct_registry) => {
-                // write the id + 1
-                (direct_registry.to_u32() + 1).azalea_write_var(buf)
+                write_id_plus_one(direct_registry.to_u32(), buf)
             }
             CustomRegistry::Custom(custom_registry) => {
                 // write 0, then the custom registry
@@ -128,29 +144,44 @@ pub enum HolderSet<D: Registry, Identifier: AzBuf> {
     },
 }
 impl<D: Registry, Identifier: AzBuf> AzBuf for HolderSet<D, Identifier> {
+    const MIN_ENCODED_SIZE: usize = 1; // a VarInt
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
-        let size = i32::azalea_read_var(buf)?.wrapping_sub(1);
-        if size < -1 {
-            return Err(BufReadError::UnexpectedEnumVariant { id: size });
+        // 1.21.4 ByteBufCodecs.holderSet: 0 is a tag key, otherwise the
+        // number of direct holders plus one. A negative value is invalid
+        // (and i32::MIN - 1 must not wrap around into a huge length).
+        let size_plus_one = i32::azalea_read_var(buf)?;
+        if size_plus_one < 0 {
+            return Err(BufReadError::UnexpectedEnumVariant { id: size_plus_one });
         }
-        if size == -1 {
+        if size_plus_one == 0 {
             let key = Identifier::azalea_read(buf)?;
             Ok(Self::Named {
                 key,
                 contents: Vec::new(),
             })
         } else {
-            let mut contents = Vec::new();
-            for _ in 0..size {
-                contents.push(D::azalea_read(buf)?);
-            }
-            Ok(Self::Direct { contents })
+            // network-safe: size_plus_one is at least 1 here
+            let size = (size_plus_one - 1) as usize;
+            limits::check_collection_len(buf, size, D::MIN_ENCODED_SIZE)?;
+            Ok(Self::Direct {
+                contents: limits::read_elements::<D>(buf, size)?,
+            })
         }
     }
     fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
         match self {
             Self::Direct { contents } => {
-                (contents.len() as i32 + 1).azalea_write_var(buf)?;
+                let size = u32::try_from(contents.len())
+                    .ok()
+                    .filter(|&len| len < i32::MAX as u32)
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("holder set of {} entries is too long", contents.len()),
+                        )
+                    })?;
+                write_id_plus_one(size, buf)?;
                 for item in contents {
                     item.azalea_write(buf)?;
                 }
@@ -225,6 +256,8 @@ pub enum Holder<R: Registry, Direct: AzBuf> {
     Direct(Direct),
 }
 impl<R: Registry, Direct: AzBuf> AzBuf for Holder<R, Direct> {
+    const MIN_ENCODED_SIZE: usize = 1; // a VarInt
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let id = u32::azalea_read_var(buf)?;
         if id == 0 {
@@ -239,7 +272,7 @@ impl<R: Registry, Direct: AzBuf> AzBuf for Holder<R, Direct> {
     }
     fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
         match self {
-            Self::Reference(value) => (value.to_u32() + 1).azalea_write_var(buf),
+            Self::Reference(value) => write_id_plus_one(value.to_u32(), buf),
             Self::Direct(value) => {
                 0u32.azalea_write_var(buf)?;
                 value.azalea_write(buf)
@@ -346,6 +379,79 @@ mod tests {
         let encoded = [0xff, 0xff, 0xff, 0xff, 0x0f];
         let mut buf = Cursor::new(&encoded[..]);
         assert!(HolderSet::<BlockKind, Identifier>::azalea_read(&mut buf).is_err());
+    }
+
+    fn varint(n: i32) -> Vec<u8> {
+        let mut buf = Vec::new();
+        n.azalea_write_var(&mut buf).unwrap();
+        buf
+    }
+
+    /// `i32::MIN - 1` used to wrap around to `i32::MAX` holders.
+    #[test]
+    fn holder_set_rejects_negative_sizes() {
+        for raw in [i32::MIN, -2, -1] {
+            let mut encoded = varint(raw);
+            encoded.extend([1; 16]);
+            let mut buf = Cursor::new(&encoded[..]);
+            assert!(
+                HolderSet::<BlockKind, Identifier>::azalea_read(&mut buf).is_err(),
+                "{raw}"
+            );
+        }
+    }
+
+    /// A length the bytes left can't hold fails before anything is read or
+    /// allocated.
+    #[test]
+    fn holder_set_rejects_a_size_past_the_data() {
+        let mut encoded = varint(1_000_000 + 1);
+        encoded.extend([1; 8]);
+        let mut buf = Cursor::new(&encoded[..]);
+        assert!(matches!(
+            HolderSet::<BlockKind, Identifier>::azalea_read(&mut buf),
+            Err(BufReadError::Limit { .. })
+        ));
+    }
+
+    #[test]
+    fn holder_set_round_trips() {
+        let direct = HolderSet::<BlockKind, Identifier>::Direct {
+            contents: vec![BlockKind::Stone, BlockKind::Dirt],
+        };
+        let mut encoded = Vec::new();
+        direct.azalea_write(&mut encoded).unwrap();
+        assert_eq!(encoded[0], 3);
+        let read = HolderSet::<BlockKind, Identifier>::azalea_read(&mut Cursor::new(&encoded[..]))
+            .unwrap();
+        assert!(read == direct);
+
+        let empty = HolderSet::<BlockKind, Identifier>::default();
+        let mut encoded = Vec::new();
+        empty.azalea_write(&mut encoded).unwrap();
+        assert_eq!(encoded, [1]);
+
+        let named = HolderSet::<BlockKind, Identifier>::Named {
+            key: Identifier::new("minecraft:logs"),
+            contents: Vec::new(),
+        };
+        let mut encoded = Vec::new();
+        named.azalea_write(&mut encoded).unwrap();
+        assert_eq!(encoded[0], 0);
+        let read = HolderSet::<BlockKind, Identifier>::azalea_read(&mut Cursor::new(&encoded[..]))
+            .unwrap();
+        assert!(read == named);
+    }
+
+    #[test]
+    fn id_plus_one_write_fails_instead_of_overflowing() {
+        let mut buf = Vec::new();
+        let err = write_id_plus_one(u32::MAX, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(buf.is_empty());
+
+        write_id_plus_one(0, &mut buf).unwrap();
+        assert_eq!(buf, [1]);
     }
 
     #[test]

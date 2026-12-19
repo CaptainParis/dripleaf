@@ -4,13 +4,14 @@ use azalea_core::{
     position::{BlockPos, Vec3},
 };
 use azalea_entity::{
-    Attributes, HasClientLoaded, Jumping, LocalEntity, LookDirection, OnClimbable, Physics,
-    PlayerAbilities, Pose, Position,
+    ActiveEffects, Attributes, Frozen, HasClientLoaded, Jumping, LocalEntity, LookDirection,
+    OnClimbable, Physics, PlayerAbilities, Pose, Position,
     dimensions::EntityDimensions,
     inventory::Inventory,
-    metadata::{FallFlying, Sprinting},
+    metadata::{FallFlying, Sprinting, Swimming},
     move_relative, view_vector,
 };
+use azalea_registry::builtin::MobEffect;
 use azalea_world::{World, WorldName, Worlds};
 use bevy_ecs::prelude::*;
 
@@ -19,7 +20,7 @@ use crate::{
     collision::{
         MoveCtx, MoverType, collision_context,
         entity_collisions::{
-            AabbQuery, CollidableEntityQuery, EcsColliders, EntityColliders, get_entity_collisions,
+            AabbQuery, CollidableEntityQuery, EcsColliders, EntityColliders, any_entity_collision,
         },
         move_colliding,
         world_collisions::{EntityCollisionContext, any_block_collision},
@@ -47,9 +48,14 @@ pub fn travel(
             &mut Position,
             Option<&FallFlying>,
             &EntityDimensions,
-            Option<&Inventory>,
+            // nested: a query takes at most 15 items
+            (
+                Option<&Inventory>,
+                Option<&Swimming>,
+                Option<&ActiveEffects>,
+            ),
         ),
-        (With<LocalEntity>, With<HasClientLoaded>),
+        (With<LocalEntity>, With<HasClientLoaded>, Without<Frozen>),
     >,
     worlds: Res<Worlds>,
     aabb_query: AabbQuery,
@@ -70,7 +76,7 @@ pub fn travel(
         mut position,
         fall_flying,
         dimensions,
-        inventory,
+        (inventory, swimming, effects),
     ) in &mut query
     {
         let Some(world_lock) = worlds.get(world_name) else {
@@ -98,6 +104,8 @@ pub fn travel(
             abilities,
             dimensions,
             fall_flying: fall_flying.is_some_and(|fall_flying| **fall_flying),
+            swimming: swimming.is_some_and(|swimming| **swimming),
+            effects,
             direction: *direction,
             sprinting,
             on_climbable: *on_climbable,
@@ -106,24 +114,54 @@ pub fn travel(
             leather_boots: inventory.is_some_and(Inventory::has_leather_boots),
         };
 
-        travel_one(
-            &mut ctx,
-            fall_flying.is_some_and(|fall_flying| **fall_flying),
-        );
+        travel_one(&mut ctx);
         if new_position != **position {
             **position = new_position;
         }
     }
 }
 
-/// `LivingEntity.travel` for one player.
-pub(crate) fn travel_one(ctx: &mut MoveCtx, fall_flying: bool) {
-    if ctx.physics.is_in_water() || ctx.physics.is_in_lava() {
-        // minecraft also checks for `this.isAffectedByFluids() &&
-        // !this.canStandOnFluid(fluidAtBlock)` here but it doesn't matter
-        // for players
+/// `Player.travel` for one player: the look steers a swimmer up and down,
+/// creative flight keeps most of its vertical speed, and the rest is
+/// `LivingEntity.travel`.
+pub(crate) fn travel_one(ctx: &mut MoveCtx) {
+    let flying = ctx.flying();
+    // `Player.isSwimming`
+    if ctx.swimming && !flying {
+        let look_y = view_vector(ctx.direction).y;
+        let pull = if look_y < -0.2 { 0.085 } else { 0.06 };
+        // up only with the jump key or while there's fluid above the head
+        // (so not out of the surface)
+        let p = *ctx.position;
+        if look_y <= 0.
+            || *ctx.jumping
+            || !ctx
+                .world
+                .get_fluid_state(BlockPos::from(Vec3::new(p.x, p.y + 1.0 - 0.1, p.z)))
+                .unwrap_or_default()
+                .is_empty()
+        {
+            ctx.physics.velocity.y += (look_y - ctx.physics.velocity.y) * pull;
+        }
+    }
+
+    if flying {
+        let y = ctx.physics.velocity.y;
+        living_travel(ctx);
+        ctx.physics.velocity.y = y * 0.6;
+    } else {
+        living_travel(ctx);
+    }
+}
+
+/// `LivingEntity.travel`.
+fn living_travel(ctx: &mut MoveCtx) {
+    // `Player.isAffectedByFluids`: creative flight moves through a fluid as
+    // through air. (vanilla also asks `canStandOnFluid`, never true for a
+    // player.)
+    if (ctx.physics.is_in_water() || ctx.physics.is_in_lava()) && !ctx.flying() {
         travel_in_fluid(ctx);
-    } else if fall_flying {
+    } else if ctx.fall_flying {
         travel_fall_flying(ctx);
     } else {
         travel_in_air(ctx);
@@ -132,8 +170,6 @@ pub(crate) fn travel_one(ctx: &mut MoveCtx, fall_flying: bool) {
 
 /// The usual movement when we're not in water or using an elytra.
 fn travel_in_air(ctx: &mut MoveCtx) {
-    let gravity = get_effective_gravity();
-
     let block_pos_below =
         crate::block_pos_below_that_affects_movement(ctx.world, *ctx.position, ctx.physics);
 
@@ -153,7 +189,15 @@ fn travel_in_air(ctx: &mut MoveCtx) {
     // this applies the current delta
     let mut movement = handle_relative_friction_and_calculate_movement(ctx, block_friction);
 
-    movement.y -= gravity;
+    if let Some(levitation) = ctx
+        .effects
+        .and_then(|effects| effects.get_level(MobEffect::Levitation))
+    {
+        // Levitation takes the place of gravity
+        movement.y += (0.05 * (levitation + 1) as f64 - movement.y) * 0.2;
+    } else {
+        movement.y -= get_effective_gravity(ctx);
+    }
 
     // if (this.shouldDiscardFriction()) {
     //     this.setDeltaMovement(movement.x, yMovement, movement.z);
@@ -171,7 +215,7 @@ fn travel_in_air(ctx: &mut MoveCtx) {
 fn travel_in_fluid(ctx: &mut MoveCtx) {
     let moving_down = ctx.physics.velocity.y <= 0.;
     let y = ctx.position.y;
-    let gravity = get_effective_gravity();
+    let gravity = get_effective_gravity(ctx);
 
     let acceleration = Vec3::new(
         ctx.physics.x_acceleration as f64,
@@ -194,15 +238,18 @@ fn travel_in_fluid(ctx: &mut MoveCtx) {
                 * water_efficiency_modifier;
         }
 
-        // if (this.hasEffect(MobEffects.DOLPHINS_GRACE)) {
-        //     waterMovementSpeed = 0.96F;
-        // }
+        if ctx
+            .effects
+            .is_some_and(|effects| effects.get_level(MobEffect::DolphinsGrace).is_some())
+        {
+            water_movement_speed = 0.96;
+        }
 
         move_relative(ctx.physics, ctx.direction, speed, acceleration);
         move_colliding(ctx, ctx.physics.velocity);
 
         let mut new_velocity = ctx.physics.velocity;
-        if ctx.physics.horizontal_collision && *ctx.on_climbable {
+        if ctx.physics.horizontal_collision && crate::on_climbable_now(ctx) {
             // underwater ladders
             new_velocity.y = 0.2;
         }
@@ -261,7 +308,7 @@ fn travel_fall_flying(ctx: &mut MoveCtx) {
 
     let look_horizontal_length = (look_angle.x * look_angle.x + look_angle.z * look_angle.z).sqrt();
     let move_horizontal_length = ctx.physics.velocity.horizontal_distance();
-    let gravity = get_effective_gravity();
+    let gravity = get_effective_gravity(ctx);
 
     // vanilla convert to double first, we match vanilla here
     let lift_force = f64::from(lean_angle).cos().powi(2);
@@ -356,7 +403,7 @@ pub fn no_collision(
         return false;
     }
 
-    get_entity_collisions(world, aabb, colliders).is_empty()
+    !any_entity_collision(world, aabb, colliders)
 }
 
 fn contains_any_liquid(world: &World, bounding_box: Aabb) -> bool {
@@ -380,9 +427,20 @@ fn contains_any_liquid(world: &World, bounding_box: Aabb) -> bool {
     false
 }
 
-fn get_effective_gravity() -> f64 {
-    // TODO: slow falling effect
-    0.08
+/// `LivingEntity.getEffectiveGravity`: the `gravity` attribute (0.08 by
+/// default), and at most 0.01 while falling with Slow Falling.
+fn get_effective_gravity(ctx: &MoveCtx) -> f64 {
+    // TODO: the NoGravity entity flag
+    let gravity = ctx.attributes.gravity.calculate();
+    let slow_falling = ctx.physics.velocity.y <= 0.
+        && ctx
+            .effects
+            .is_some_and(|effects| effects.get_level(MobEffect::SlowFalling).is_some());
+    if slow_falling {
+        gravity.min(0.01)
+    } else {
+        gravity
+    }
 }
 
 pub fn fluid_jump_threshold() -> f64 {

@@ -35,9 +35,5 @@ pub fn bool() -> impl ArgumentType {
     Boolean
 }
 pub fn get_bool<S, R>(context: &CommandContext<S, R>, name: &str) -> Option<bool> {
-    context
-        .argument(name)
-        .expect("argument with name not found")
-        .downcast_ref::<bool>()
-        .cloned()
+    context.argument(name)?.downcast_ref::<bool>().cloned()
 }

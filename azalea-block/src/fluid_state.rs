@@ -40,6 +40,16 @@ impl FluidState {
     pub fn height(&self) -> f32 {
         self.amount as f32 / 9.
     }
+    /// The height of this fluid in a block that has `above` in the block over
+    /// it (vanilla's `FluidState.getHeight(level, pos)`): under more of the
+    /// same fluid it fills its block, otherwise it's [`Self::height`].
+    pub fn height_below(&self, above: &FluidState) -> f32 {
+        if !self.is_empty() && self.kind == above.kind && !above.is_empty() {
+            1.
+        } else {
+            self.height()
+        }
+    }
     pub fn is_empty(&self) -> bool {
         self.amount == 0
     }
@@ -136,8 +146,15 @@ fn fluid_amount_and_falling(level: u8) -> (u8, bool) {
     }
 }
 
+/// The block of a fluid, as vanilla's `FluidState.createLegacyBlock`. No
+/// fluid (an `amount` of 0, whatever the kind) is air.
 impl From<FluidState> for BlockState {
     fn from(state: FluidState) -> Self {
+        if state.is_empty() {
+            // the legacy level of amount 0 is 8, which is falling water or
+            // lava, not no fluid
+            return BlockState::AIR;
+        }
         let legacy_level = to_or_from_legacy_fluid_level(state.amount);
         let level = if state.falling {
             legacy_level.saturating_add(8).min(15)
@@ -184,6 +201,26 @@ mod tests {
             assert_eq!(roundtripped.amount, 8);
             assert!(roundtripped.falling);
         }
+    }
+
+    /// An empty fluid state of a kind used to become that kind's falling
+    /// block (legacy level 8, or 15 with `falling`).
+    #[test]
+    fn empty_fluid_state_is_air_whatever_its_kind() {
+        for kind in [FluidKind::Empty, FluidKind::Water, FluidKind::Lava] {
+            for falling in [false, true] {
+                let empty = FluidState {
+                    kind,
+                    amount: 0,
+                    falling,
+                };
+                assert!(empty.is_empty());
+                assert_eq!(BlockState::from(empty), BlockState::AIR, "{kind:?}");
+            }
+        }
+        assert_eq!(BlockState::from(FluidState::default()), BlockState::AIR);
+        // and air has no fluid
+        assert!(FluidState::from(BlockState::AIR).is_empty());
     }
 
     #[test]

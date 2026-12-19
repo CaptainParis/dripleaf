@@ -80,6 +80,13 @@ fn ceil_log2(n: usize) -> u8 {
         (usize::BITS - (n - 1).leading_zeros()) as u8
     }
 }
+/// The fewest sent bits per entry that mean a global palette for `S`.
+fn min_global_bits<S: PalletedContainerKind>() -> u8 {
+    (0..=u8::MAX)
+        .find(|&bits| S::bits_per_entry_to_palette_kind(bits) == PaletteKind::Global)
+        // every kind has a global palette past some number of bits
+        .unwrap_or(u8::MAX)
+}
 impl PalletedContainerKind for BlockState {
     type SectionPos = ChunkSectionBlockPos;
 
@@ -190,19 +197,22 @@ impl<S: PalletedContainerKind> PalettedContainer<S> {
         let palette_type = S::bits_per_entry_to_palette_kind(sent_bits);
         let bits_per_entry = S::storage_bits(sent_bits, registry_size);
         if bits_per_entry > 32 {
-            return Err(BufReadError::Custom(format!(
-                "Paletted container with {bits_per_entry} bits per entry"
-            )));
+            return Err(BufReadError::Custom(
+                format!("Paletted container with {bits_per_entry} bits per entry").into(),
+            ));
         }
         let palette = palette_type.read(buf)?;
         if let Palette::Linear(values) = &palette
             && values.len() > 1 << bits_per_entry
         {
             // LinearPalette.read writes into an array of 2^bits
-            return Err(BufReadError::Custom(format!(
-                "Linear palette with {} entries for {bits_per_entry} bits",
-                values.len()
-            )));
+            return Err(BufReadError::Custom(
+                format!(
+                    "Linear palette with {} entries for {bits_per_entry} bits",
+                    values.len()
+                )
+                .into(),
+            ));
         }
         let size = S::size();
         let expected_len = match 64usize.checked_div(bits_per_entry as usize) {
@@ -236,8 +246,9 @@ impl<S: PalletedContainerKind> PalettedContainer<S> {
                 },
             )
         };
-        let storage = storage_result
-            .map_err(|e| BufReadError::Custom(format!("Failed to create bit storage: {e:?}")))?;
+        let storage = storage_result.map_err(|e| {
+            BufReadError::Custom(format!("Failed to create bit storage: {e:?}").into())
+        })?;
 
         let repr = match palette {
             // a single value palette only comes with 0 sent bits, which every
@@ -351,7 +362,7 @@ impl<S: PalletedContainerKind> PalettedContainer<S> {
             if single.into() == value.into() {
                 return Err(single);
             }
-            self.repr = Repr::Multi(Arc::new(Multi::single(single)));
+            self.repr = Repr::Multi(Arc::new(Multi::upgraded_from_single(single)));
         }
         match &mut self.repr {
             Repr::Multi(m) => Ok(Arc::make_mut(m)),
@@ -405,8 +416,23 @@ impl<S: PalletedContainerKind> PalettedContainer<S> {
 }
 
 impl<S: PalletedContainerKind> Multi<S> {
-    /// A single value in the boxed form, only to be resized right away by
-    /// [`Self::id_for`] with another value.
+    /// The boxed form of a container whose every entry is `single`, with
+    /// room in its palette for the second value that the caller is about to
+    /// set.
+    ///
+    /// It is what [`Self::on_resize`] makes of [`Self::single`], without the
+    /// copy: a new storage reads 0 everywhere, and 0 is the id that `single`
+    /// gets as the first value of the new palette. The first block placed in
+    /// an empty section took two passes over its 4096 entries before.
+    #[cold]
+    fn upgraded_from_single(single: S) -> Self {
+        let mut multi = Self::single(single).create_or_reuse_data(1);
+        let id = multi.id_for(single);
+        debug_assert_eq!(id, 0, "the first value of an empty palette");
+        multi
+    }
+
+    /// A single value in the boxed form, only to be resized right away.
     #[cold]
     fn single(value: S) -> Self {
         Multi {
@@ -451,9 +477,9 @@ impl<S: PalletedContainerKind> Multi<S> {
             S::size(),
             (storage_bits == 0).then(|| Box::new([]) as Box<[u64]>),
         )
-        // network-safe: storage_bits is at most 32 (biomes past 3 bits only
-        // get here through a container read with at most 32) and S::size()
-        // fits BitStorage
+        // network-safe: storage_bits is at most 15 (a resize asks for at
+        // most one bit more than a linear or hashmap palette has, and block
+        // states past 8 bits get 15) and S::size() fits BitStorage
         .expect("valid bit storage");
 
         // sanity check
@@ -546,8 +572,41 @@ impl<S: PalletedContainerKind> Multi<S> {
                     self.on_resize(self.bits_per_entry + 1, value)
                 }
             }
-            Palette::Global => value.into() as usize,
+            Palette::Global => {
+                let id: u32 = value.into();
+                if u64::from(id) > self.storage.max_value() {
+                    self.widen_global_storage(id);
+                }
+                id as usize
+            }
         }
+    }
+
+    /// Give the storage of a global palette the bits `id` needs.
+    ///
+    /// The global palette of block states always has the bits of the last
+    /// state. That of biomes has `ceillog2` of the registry's size, which is
+    /// only known when a container is read with it. A container that grew out
+    /// of its linear palette has 4 bits (ids below 16), and one read without
+    /// the size has the bits that were sent. Storing a larger id there kept
+    /// only its low bits: another biome.
+    ///
+    /// The storage gets at least the fewest bits that are sent for a global
+    /// palette, so what [`Self::write`] writes reads back with the same bits.
+    #[cold]
+    fn widen_global_storage(&mut self, id: u32) {
+        // the bits of `id` itself: 1..=32, since an id of 0 always fits
+        let bits = ((u32::BITS - id.leading_zeros()) as u8).max(min_global_bits::<S>());
+        let mut storage = BitStorage::new(bits as usize, S::size(), None)
+            // network-safe: bits is 1..=32 (the fewest global bits are 4 for
+            // biomes and 9 for block states) and S::size() fits BitStorage
+            .expect("valid bit storage");
+        // a storage without bits reads 0 everywhere, as it did
+        for i in 0..self.storage.size() {
+            storage.set(i, self.storage.get(i));
+        }
+        self.storage = storage;
+        self.bits_per_entry = bits;
     }
 
     fn write(&self, buf: &mut impl Write) -> io::Result<()> {
@@ -559,9 +618,7 @@ impl<S: PalletedContainerKind> Multi<S> {
         let bits = if matches!(self.palette, Palette::Global)
             && S::bits_per_entry_to_palette_kind(self.bits_per_entry) != PaletteKind::Global
         {
-            (0..=u8::MAX)
-                .find(|&b| S::bits_per_entry_to_palette_kind(b) == PaletteKind::Global)
-                .unwrap_or(self.bits_per_entry)
+            min_global_bits::<S>()
         } else {
             self.bits_per_entry
         };
@@ -580,5 +637,36 @@ impl<S: PalletedContainerKind> Multi<S> {
 impl<S: PalletedContainerKind> Default for PalettedContainer<S> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shortcut for the first other value in a single value container
+    /// gives the storage, the palette and the id that the general resize
+    /// gives.
+    #[test]
+    fn upgrading_a_single_value_matches_the_general_resize() {
+        fn check<S: PalletedContainerKind>(single: u32, value: u32) {
+            let value_of = |id: u32| S::try_from(id).unwrap_or_default();
+            let (single, value) = (value_of(single), value_of(value));
+            let mut shortcut = Multi::upgraded_from_single(single);
+            assert_eq!(shortcut.get_at_index(S::size() - 1), single);
+            let mut general = Multi::single(single);
+            assert_eq!(shortcut.id_for(value), general.id_for(value));
+            assert_eq!(shortcut, general);
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            shortcut.write(&mut a).unwrap();
+            general.write(&mut b).unwrap();
+            assert_eq!(a, b);
+        }
+        for (single, value) in [(0, 1), (1, 0), (14, 9000), (9000, 14)] {
+            check::<BlockState>(single, value);
+        }
+        for (single, value) in [(0, 1), (1, 0), (5, 40), (40, 5)] {
+            check::<Biome>(single, value);
+        }
     }
 }

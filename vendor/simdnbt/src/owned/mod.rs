@@ -3,6 +3,7 @@
 
 mod compound;
 mod list;
+mod read;
 #[cfg(feature = "serde")]
 mod serde_impl;
 
@@ -13,8 +14,8 @@ use crate::{
     Error, Mutf8Str,
     common::{
         BYTE_ARRAY_ID, BYTE_ID, COMPOUND_ID, DOUBLE_ID, END_ID, FLOAT_ID, INT_ARRAY_ID, INT_ID,
-        LIST_ID, LONG_ARRAY_ID, LONG_ID, MAX_DEPTH, SHORT_ID, STRING_ID, read_int_array,
-        read_long_array, read_string, read_with_u32_length, slice_into_u8_big_endian, write_string,
+        LIST_ID, LONG_ARRAY_ID, LONG_ID, SHORT_ID, STRING_ID, read_string,
+        slice_into_u8_big_endian, write_string,
     },
     error::NonRootError,
     fastvec::{FastVec, FastVecFromVec},
@@ -274,60 +275,17 @@ impl NbtTag {
         unsafe { *<*const _>::from(self).cast::<u8>() }
     }
 
-    #[inline(always)]
-    fn read_with_type(
-        data: &mut Reader<'_>,
-        tag_type: u8,
-        depth: usize,
-    ) -> Result<Self, NonRootError> {
-        match tag_type {
-            BYTE_ID => Ok(NbtTag::Byte(
-                data.read_i8().map_err(|_| NonRootError::unexpected_eof())?,
-            )),
-            SHORT_ID => Ok(NbtTag::Short(
-                data.read_i16()
-                    .map_err(|_| NonRootError::unexpected_eof())?,
-            )),
-            INT_ID => Ok(NbtTag::Int(
-                data.read_i32()
-                    .map_err(|_| NonRootError::unexpected_eof())?,
-            )),
-            LONG_ID => Ok(NbtTag::Long(
-                data.read_i64()
-                    .map_err(|_| NonRootError::unexpected_eof())?,
-            )),
-            FLOAT_ID => Ok(NbtTag::Float(
-                data.read_f32()
-                    .map_err(|_| NonRootError::unexpected_eof())?,
-            )),
-            DOUBLE_ID => Ok(NbtTag::Double(
-                data.read_f64()
-                    .map_err(|_| NonRootError::unexpected_eof())?,
-            )),
-            BYTE_ARRAY_ID => Ok(NbtTag::ByteArray(read_with_u32_length(data, 1)?.to_owned())),
-            STRING_ID => Ok(NbtTag::String(read_string(data)?.to_owned())),
-            LIST_ID => Ok(NbtTag::List(NbtList::read(data, depth + 1)?)),
-            COMPOUND_ID => Ok(NbtTag::Compound(NbtCompound::read_with_depth(
-                data,
-                depth + 1,
-            )?)),
-            INT_ARRAY_ID => Ok(NbtTag::IntArray(read_int_array(data)?.to_vec())),
-            LONG_ARRAY_ID => Ok(NbtTag::LongArray(read_long_array(data)?.to_vec())),
-            _ => Err(NonRootError::unknown_tag_id(tag_type)),
-        }
-    }
-
     fn read(data: &mut Reader<'_>) -> Result<Self, NonRootError> {
-        let tag_type = data.read_u8().map_err(|_| NonRootError::unexpected_eof())?;
-        Self::read_with_type(data, tag_type, 0)
+        let tag_type = data.read_u8()?;
+        read::read_tag(data, tag_type)
     }
 
     fn read_optional(data: &mut Reader<'_>) -> Result<Option<Self>, NonRootError> {
-        let tag_type = data.read_u8().map_err(|_| NonRootError::unexpected_eof())?;
+        let tag_type = data.read_u8()?;
         if tag_type == END_ID {
             return Ok(None);
         }
-        Ok(Some(Self::read_with_type(data, tag_type, 0)?))
+        Ok(Some(read::read_tag(data, tag_type)?))
     }
 
     /// Write to the data without checking that there's enough space in it.
@@ -717,7 +675,7 @@ mod tests {
     use flate2::read::GzDecoder;
 
     use super::*;
-    use crate::ToNbtTag;
+    use crate::{ToNbtTag, common::MAX_DEPTH};
 
     #[test]
     fn hello_world() {
@@ -889,6 +847,288 @@ mod tests {
             tag: NbtCompound { values: vec![] },
         };
         BaseNbt::write_unnamed(&nbt, &mut Vec::new());
+    }
+
+    /// The stack size of a thread that didn't ask for another one, which is
+    /// what a Tokio worker has.
+    const DEFAULT_THREAD_STACK: usize = 2 * 1024 * 1024;
+
+    /// Run `f` on a thread whose stack has `stack_size` bytes.
+    fn on_thread_with_stack<T: Send + 'static>(
+        stack_size: usize,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        std::thread::Builder::new()
+            .stack_size(stack_size)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    /// The body of a compound that holds a chain of `depth` compounds, each
+    /// the only tag of the one before it.
+    fn nested_compounds(depth: usize) -> Vec<u8> {
+        let mut data = Vec::new();
+        for _ in 0..depth {
+            data.extend_from_slice(&[COMPOUND_ID, 0, 1, b'a']);
+        }
+        // the END of each compound and of the outermost one
+        data.extend(std::iter::repeat_n(END_ID, depth + 1));
+        data
+    }
+
+    /// A list tag that holds a chain of `depth` lists, each the only item of
+    /// the one before it. The innermost one is a list of ints.
+    fn nested_lists(depth: usize) -> Vec<u8> {
+        let mut data = vec![LIST_ID];
+        for _ in 0..depth {
+            data.extend_from_slice(&[LIST_ID, 0, 0, 0, 1]);
+        }
+        data.extend_from_slice(&[INT_ID, 0, 0, 0, 2, 0, 0, 0, 5, 0, 0, 0, 6]);
+        data
+    }
+
+    /// The body of a compound that holds a chain of `pairs` lists of two
+    /// compounds. The first compound of each list is empty and the second one
+    /// holds the next list.
+    fn nested_compound_lists(pairs: usize) -> Vec<u8> {
+        let mut data = Vec::new();
+        for _ in 0..pairs {
+            data.extend_from_slice(&[LIST_ID, 0, 1, b'l', COMPOUND_ID, 0, 0, 0, 2, END_ID]);
+        }
+        data.extend_from_slice(&[BYTE_ID, 0, 1, b'b', 7]);
+        // the END of the second compound of each list and of the outermost one
+        data.extend(std::iter::repeat_n(END_ID, pairs + 1));
+        data
+    }
+
+    fn read_compound_body(data: &[u8]) -> Result<NbtCompound, Error> {
+        let mut cursor = Cursor::new(data);
+        let compound = super::read_compound(&mut cursor)?;
+        assert_eq!(cursor.position(), data.len() as u64);
+        Ok(compound)
+    }
+    fn read_whole_tag(data: &[u8]) -> Result<NbtTag, Error> {
+        let mut cursor = Cursor::new(data);
+        let tag = super::read_tag(&mut cursor)?;
+        assert_eq!(cursor.position(), data.len() as u64);
+        Ok(tag)
+    }
+
+    /// How many compounds deep a chain of compounds in a compound goes.
+    fn compound_chain_len(mut compound: &NbtCompound) -> usize {
+        let mut len = 0;
+        while let Some(inner) = compound.compound("a") {
+            compound = inner;
+            len += 1;
+        }
+        assert!(compound.is_empty());
+        len
+    }
+
+    /// The deepest NBT that is accepted, and the shallowest that isn't, are
+    /// what they were when reading recursed: a compound or a list can be
+    /// inside at most `MAX_DEPTH` others.
+    #[test]
+    fn depth_limit() {
+        // more than enough stack for anything recursive that this does (dropping, for one)
+        on_thread_with_stack(64 * 1024 * 1024, || {
+            // a compound that is read by itself is at depth 0
+            let compound = read_compound_body(&nested_compounds(MAX_DEPTH)).unwrap();
+            assert_eq!(compound_chain_len(&compound), MAX_DEPTH);
+            assert_eq!(
+                read_compound_body(&nested_compounds(MAX_DEPTH + 1)),
+                Err(Error::MaxDepthExceeded)
+            );
+
+            // and the same compound as a tag is at depth 1
+            let as_tag = |depth| [&[COMPOUND_ID][..], &nested_compounds(depth)].concat();
+            let tag = read_whole_tag(&as_tag(MAX_DEPTH - 1)).unwrap();
+            assert_eq!(compound_chain_len(tag.compound().unwrap()), MAX_DEPTH - 1);
+            assert_eq!(
+                read_whole_tag(&as_tag(MAX_DEPTH)),
+                Err(Error::MaxDepthExceeded)
+            );
+
+            // a list tag is at depth 1 too, whatever it's a list of
+            let tag = read_whole_tag(&nested_lists(MAX_DEPTH - 1)).unwrap();
+            let mut list = tag.list().unwrap();
+            let mut len = 0;
+            while let NbtList::List(lists) = list {
+                assert_eq!(lists.len(), 1);
+                list = &lists[0];
+                len += 1;
+            }
+            assert_eq!(len, MAX_DEPTH - 1);
+            assert_eq!(list, &NbtList::Int(vec![5, 6]));
+            assert_eq!(
+                read_whole_tag(&nested_lists(MAX_DEPTH)),
+                Err(Error::MaxDepthExceeded)
+            );
+
+            // each list and each compound in it is one deeper
+            let compound = read_compound_body(&nested_compound_lists(MAX_DEPTH / 2)).unwrap();
+            let mut inner = &compound;
+            let mut pairs = 0;
+            while let Some(list) = inner.list("l") {
+                let compounds = list.compounds().unwrap();
+                assert_eq!(compounds.len(), 2);
+                assert!(compounds[0].is_empty());
+                inner = &compounds[1];
+                pairs += 1;
+            }
+            assert_eq!(pairs, MAX_DEPTH / 2);
+            assert_eq!(inner.byte("b"), Some(7));
+            assert_eq!(
+                read_compound_body(&nested_compound_lists(MAX_DEPTH / 2 + 1)),
+                Err(Error::MaxDepthExceeded)
+            );
+        });
+    }
+
+    /// Reading doesn't use more of the call stack for deeper NBT: the deepest
+    /// NBT of each shape, and the one that is a level too deep (up to its
+    /// error), are read on a stack of 64 KiB. Reading recursively took more
+    /// than 1.5 MiB of stack for the chain of compounds in a debug build.
+    #[test]
+    fn reading_does_not_recurse() {
+        let read = on_thread_with_stack(64 * 1024, || {
+            assert!(read_compound_body(&nested_compounds(MAX_DEPTH + 1)).is_err());
+            assert!(read_whole_tag(&nested_lists(MAX_DEPTH)).is_err());
+            assert!(read_compound_body(&nested_compound_lists(MAX_DEPTH / 2 + 1)).is_err());
+
+            (
+                read_compound_body(&nested_compounds(MAX_DEPTH)).unwrap(),
+                read_whole_tag(&nested_lists(MAX_DEPTH - 1)).unwrap(),
+                read_compound_body(&nested_compound_lists(MAX_DEPTH / 2)).unwrap(),
+            )
+        });
+        // dropping is recursive, so what was read is dropped here and not on the small stack
+        drop(read);
+    }
+
+    /// The deepest NBT of each shape is read, written, cloned, compared and
+    /// dropped on the stack of an ordinary thread.
+    #[test]
+    fn deepest_nbt_on_a_default_stack() {
+        on_thread_with_stack(DEFAULT_THREAD_STACK, || {
+            let compounds = read_compound_body(&nested_compounds(MAX_DEPTH)).unwrap();
+            let lists = read_whole_tag(&nested_lists(MAX_DEPTH - 1)).unwrap();
+            let compound_lists = read_compound_body(&nested_compound_lists(MAX_DEPTH / 2)).unwrap();
+
+            // a root with a name, and one without
+            let named = [&[COMPOUND_ID, 0, 0][..], &nested_compounds(MAX_DEPTH)].concat();
+            let nbt = super::read(&mut Cursor::new(&named)).unwrap();
+            assert_eq!(*nbt.unwrap(), compounds);
+            let unnamed = [&[COMPOUND_ID][..], &nested_compounds(MAX_DEPTH)].concat();
+            let nbt = super::read_unnamed(&mut Cursor::new(&unnamed)).unwrap();
+            assert_eq!(*nbt.unwrap(), compounds);
+
+            // writing, cloning, comparing and dropping do recurse, with frames that are small
+            // enough for this stack
+            let mut written = Vec::new();
+            compounds.write(&mut written);
+            assert_eq!(written, nested_compounds(MAX_DEPTH));
+            let mut written = Vec::new();
+            lists.write(&mut written);
+            assert_eq!(written, nested_lists(MAX_DEPTH - 1));
+            let mut written = Vec::new();
+            compound_lists.write(&mut written);
+            assert_eq!(written, nested_compound_lists(MAX_DEPTH / 2));
+
+            assert_eq!(compounds.clone(), compounds);
+            assert_eq!(lists.clone(), lists);
+            assert_eq!(compound_lists.clone(), compound_lists);
+        });
+    }
+
+    /// An error in the middle of a deep NBT drops what was read so far.
+    #[test]
+    fn truncated_nested_nbt_is_an_error() {
+        on_thread_with_stack(DEFAULT_THREAD_STACK, || {
+            for data in [
+                nested_compounds(MAX_DEPTH),
+                nested_compound_lists(MAX_DEPTH / 2),
+                [
+                    &[LIST_ID, 0, 1, b'l'][..],
+                    &nested_lists(MAX_DEPTH - 1)[1..],
+                    &[END_ID],
+                ]
+                .concat(),
+            ] {
+                assert!(read_compound_body(&data).is_ok());
+                for len in (0..data.len()).step_by(7) {
+                    let mut cursor = Cursor::new(&data[..len]);
+                    assert!(super::read_compound(&mut cursor).is_err(), "{len}");
+                    assert!(cursor.position() <= len as u64);
+                }
+            }
+            // a tag type that doesn't exist, at the bottom
+            let mut data = nested_compounds(MAX_DEPTH - 1);
+            data.truncate((MAX_DEPTH - 1) * 4);
+            data.extend_from_slice(&[13, 0, 0]);
+            assert_eq!(read_compound_body(&data), Err(Error::UnknownTagId(13)));
+        });
+    }
+
+    /// Compounds of every small size are read whole, wherever they are, and
+    /// an empty one holds no allocation.
+    #[test]
+    fn compounds_of_every_small_size() {
+        /// The tags of a compound with `len` ints, and its END.
+        fn compound_body(len: usize) -> Vec<u8> {
+            let mut data = Vec::new();
+            for i in 0..len {
+                data.extend_from_slice(&[INT_ID, 0, 1, b'a' + i as u8]);
+                data.write_i32::<BE>(i as i32).unwrap();
+            }
+            data.push(END_ID);
+            data
+        }
+        fn expected(len: usize) -> NbtCompound {
+            NbtCompound::from_values(
+                (0..len)
+                    .map(|i| {
+                        let name = Mutf8String::from_vec(vec![b'a' + i as u8]);
+                        (name, NbtTag::Int(i as i32))
+                    })
+                    .collect(),
+            )
+        }
+
+        let empty = read_compound_body(&compound_body(0)).unwrap();
+        assert_eq!(empty.values.capacity(), 0);
+
+        for len in 0..=20 {
+            // the root
+            let body = compound_body(len);
+            assert_eq!(read_compound_body(&body).unwrap(), expected(len), "{len}");
+            for cut in 0..body.len() {
+                assert!(super::read_compound(&mut Cursor::new(&body[..cut])).is_err());
+            }
+
+            // in a compound, with a tag after it
+            let mut data = vec![COMPOUND_ID, 0, 1, b'c'];
+            data.extend_from_slice(&body);
+            data.extend_from_slice(&[BYTE_ID, 0, 1, b'b', 7, END_ID]);
+            let outer = read_compound_body(&data).unwrap();
+            assert_eq!(outer.compound("c"), Some(&expected(len)), "{len}");
+            assert_eq!(outer.byte("b"), Some(7));
+
+            // in a list, where the compounds after the first start with the
+            // size of the one before
+            let mut data = vec![LIST_ID, COMPOUND_ID, 0, 0, 0, 3];
+            data.extend_from_slice(&body);
+            data.extend_from_slice(&compound_body(20 - len));
+            data.extend_from_slice(&body);
+            let list = vec![expected(len), expected(20 - len), expected(len)];
+            assert_eq!(
+                read_whole_tag(&data).unwrap(),
+                NbtTag::List(NbtList::Compound(list)),
+                "{len}"
+            );
+        }
     }
 
     #[test]

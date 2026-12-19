@@ -23,6 +23,10 @@ pub struct GotoEvent {
     pub entity: Entity,
     pub goal: Arc<dyn Goal>,
     pub opts: PathfinderOpts,
+    /// The [`PathfinderOpts::min_timeout`] of this one search, if it isn't
+    /// the one of `opts`. The pathfinder sets it when it searches again by
+    /// itself, and keeps `opts` as the goto gave them.
+    pub(crate) min_timeout_of_this_search: Option<PathfinderTimeout>,
 }
 
 impl GotoEvent {
@@ -31,6 +35,23 @@ impl GotoEvent {
             entity,
             goal: Arc::new(goal),
             opts,
+            min_timeout_of_this_search: None,
+        }
+    }
+
+    /// Another search toward the goal that the pathfinder already has, with
+    /// the options of its goto.
+    pub(crate) fn recalculation(
+        entity: Entity,
+        goal: Arc<dyn Goal>,
+        opts: PathfinderOpts,
+        min_timeout: Option<PathfinderTimeout>,
+    ) -> Self {
+        Self {
+            entity,
+            goal,
+            opts,
+            min_timeout_of_this_search: min_timeout,
         }
     }
 }

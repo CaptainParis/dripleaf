@@ -33,7 +33,6 @@ use crate::{
     block_update::QueuedServerBlockUpdates,
     chunks::ChunkBatchInfo,
     connection::RawConnection,
-    cookies::ServerCookies,
     interact::BlockStatePredictionHandler,
     local_player::{Experience, Hunger, PermissionLevel, TabList, TabListResource, WorldHolder},
     mining,
@@ -74,7 +73,6 @@ pub struct JoinedClientBundle {
     pub chunk_batch_info: ChunkBatchInfo,
     pub hunger: Hunger,
     pub experience: Experience,
-    pub cookies: ServerCookies,
 
     pub entity_id_index: EntityIdIndex,
 
@@ -226,14 +224,12 @@ async fn run_schedule_loop(
     outer_schedule_label: InternedScheduleLabel,
 ) -> AppExit {
     let mut pacer = FramePacer::new(UPDATE_DURATION_TARGET);
-    let mut last_tick: Option<Instant> = None;
+    let mut tick_clock = TickClock::default();
 
     // azalea runs the Update schedule at most 60 times per second to simulate
     // framerate. unlike vanilla though, we also only handle packets during
     // Updates due to everything running in ecs systems.
     const UPDATE_DURATION_TARGET: Duration = Duration::from_micros(1_000_000 / 60);
-    // minecraft runs at 20 tps
-    const GAME_TICK_DURATION_TARGET: Duration = Duration::from_micros(1_000_000 / 20);
 
     let wake = {
         let mut ecs = ecs.write();
@@ -242,52 +238,31 @@ async fn run_schedule_loop(
 
     loop {
         // sleep until the next update if necessary
-        let now = Instant::now();
-        let sleep = pacer.begin(now);
+        let sleep = pacer.begin(Instant::now());
         if !sleep.is_zero() {
             time::sleep(sleep).await;
         }
         // then wait for the next tick or a wake, whichever comes first
-        if let Some(last) = last_tick
+        if let Some(due) = tick_clock.due()
             && !wake.is_full_rate()
+            && Instant::now() < due
         {
-            let due = last + GAME_TICK_DURATION_TARGET;
-            if Instant::now() < due {
-                tokio::select! {
-                    _ = time::sleep_until(due.into()) => {}
-                    _ = wake.0.notify.notified() => {}
-                }
-                pacer.restart(Instant::now());
+            tokio::select! {
+                _ = time::sleep_until(due.into()) => {}
+                _ = wake.0.notify.notified() => {}
             }
+            pacer.restart(Instant::now());
         }
 
         let mut ecs = ecs.write();
         let frame_start = Instant::now();
-        let mut ticked = false;
-
-        // if last tick is None or more than 50ms ago, run the GameTick schedule
         ecs.run_schedule(outer_schedule_label);
-        if last_tick
-            .map(|last_tick| last_tick.elapsed() >= GAME_TICK_DURATION_TARGET)
-            .unwrap_or(true)
-        {
-            if let Some(last_tick) = &mut last_tick {
-                *last_tick += GAME_TICK_DURATION_TARGET;
-
-                // if we're more than 10 ticks behind, set last_tick to now.
-                // vanilla doesn't do it in exactly the same way but it
-                // shouldn't really matter
-                if (now - *last_tick) > GAME_TICK_DURATION_TARGET * 10 {
-                    warn!(
-                        "GameTick is more than 10 ticks behind, skipping ticks so we don't have to burst too much"
-                    );
-                    *last_tick = now;
-                }
-            } else {
-                last_tick = Some(now);
-            }
+        // the clock is read here and not at the top of the loop: the sleeps
+        // above, the wait for the lock and the Update schedule all took time,
+        // and a tick grid restarted from before them runs its next tick early
+        let ticked = tick_clock.tick(Instant::now());
+        if ticked {
             ecs.run_schedule(GameTick);
-            ticked = true;
         }
 
         ecs.clear_trackers();
@@ -304,6 +279,55 @@ async fn run_schedule_loop(
 
             return exit;
         }
+    }
+}
+
+/// Decides when the ECS runner runs the `GameTick` schedule.
+///
+/// Ticks are due on a fixed grid, [`Self::TARGET`] apart, so a late frame is
+/// made up for by the ticks after it coming sooner. A runner that fell more
+/// than [`Self::MAX_BEHIND`] ticks behind starts the grid again instead.
+#[derive(Default)]
+struct TickClock {
+    /// The grid point of the last tick that ran.
+    last: Option<Instant>,
+}
+
+impl TickClock {
+    /// Minecraft runs at 20 ticks per second.
+    const TARGET: Duration = Duration::from_micros(1_000_000 / 20);
+    /// Vanilla doesn't do it in exactly the same way (it runs at most 10
+    /// ticks in a frame) but it shouldn't really matter.
+    const MAX_BEHIND: u32 = 10;
+
+    /// When the next tick is due. `None` before the first tick, which is due
+    /// at once.
+    fn due(&self) -> Option<Instant> {
+        self.last.map(|last| last + Self::TARGET)
+    }
+
+    /// Whether a tick runs in the frame at `now`, which counts it.
+    ///
+    /// `now` has to be the time the tick is about to run at: the grid
+    /// restarts from it, and one restarted from an older time has its next
+    /// tick due less than [`Self::TARGET`] after this one.
+    fn tick(&mut self, now: Instant) -> bool {
+        let Some(due) = self.due() else {
+            self.last = Some(now);
+            return true;
+        };
+        if now < due {
+            return false;
+        }
+        if now.duration_since(due) > Self::TARGET * Self::MAX_BEHIND {
+            warn!(
+                "GameTick is more than 10 ticks behind, skipping ticks so we don't have to burst too much"
+            );
+            self.last = Some(now);
+        } else {
+            self.last = Some(due);
+        }
+        true
     }
 }
 
@@ -408,6 +432,50 @@ mod tests {
     fn pacer_rate() {
         let rate = simulated_rate(10);
         assert!((59.0..=61.0).contains(&rate), "{rate} frames per second");
+    }
+
+    // 20 ticks a second on the grid, however late each frame is
+    #[test]
+    fn ticks_stay_on_the_grid() {
+        let t0 = Instant::now();
+        let mut clock = TickClock::default();
+        assert_eq!(clock.due(), None);
+        assert!(clock.tick(t0), "the first tick is due at once");
+        assert_eq!(clock.due(), Some(t0 + TickClock::TARGET));
+
+        assert!(!clock.tick(t0 + Duration::from_millis(49)));
+        // a frame 20 ms late ticks, and the tick after it is still due 100
+        // ms after the first one
+        assert!(clock.tick(t0 + Duration::from_millis(70)));
+        assert_eq!(clock.due(), Some(t0 + TickClock::TARGET * 2));
+        assert!(!clock.tick(t0 + Duration::from_millis(99)));
+        assert!(clock.tick(t0 + Duration::from_millis(100)));
+    }
+
+    // a few ticks behind are caught up one per frame; more than 10 behind,
+    // the grid starts again at the time the tick runs. The runner used to
+    // restart it from a time read before its sleeps and its Update, so the
+    // tick after a stall came that much less than 50 ms later.
+    #[test]
+    fn a_stalled_clock_restarts_from_the_tick_that_ran() {
+        let t0 = Instant::now();
+        let mut clock = TickClock::default();
+        assert!(clock.tick(t0));
+
+        // 4 ticks behind: each frame ticks until the grid is caught up
+        let late = t0 + TickClock::TARGET * 4;
+        for _ in 0..4 {
+            assert!(clock.tick(late));
+        }
+        assert!(!clock.tick(late));
+        assert_eq!(clock.due(), Some(late + TickClock::TARGET));
+
+        // 2 seconds of stall: one tick, and the next one a whole tick later
+        let stalled = late + Duration::from_secs(2);
+        assert!(clock.tick(stalled));
+        assert_eq!(clock.due(), Some(stalled + TickClock::TARGET));
+        assert!(!clock.tick(stalled + Duration::from_millis(49)));
+        assert!(clock.tick(stalled + TickClock::TARGET));
     }
 
     // an overrun frame is followed at once, then the grid restarts from it

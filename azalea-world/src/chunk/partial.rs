@@ -13,7 +13,10 @@ use azalea_core::{
 use parking_lot::RwLock;
 use tracing::{debug, trace, warn};
 
-use crate::{Chunk, chunk::storage::ChunkStorage};
+use crate::{
+    Chunk,
+    chunk::{storage::ChunkStorage, y_in_world},
+};
 
 /// An efficient storage of chunks for a client that has a limited render
 /// distance.
@@ -77,6 +80,39 @@ impl PartialChunkStorage {
         self.view_center = view_center;
     }
 
+    /// Change the radius of the ring (1.21.4
+    /// `ClientChunkCache.updateViewRadius`). The chunks in range of the new
+    /// ring are kept. The others are dropped, and pruned from `chunk_storage`
+    /// once nothing else holds them.
+    ///
+    /// `chunk_radius` is the ring's radius, see
+    /// [`calculate_chunk_storage_range`](super::calculate_chunk_storage_range).
+    /// The ring takes `(2 * chunk_radius + 1)²` slots, so a radius that the
+    /// server sent has to be bounded by the caller.
+    pub fn update_view_radius(&mut self, chunk_radius: u32, chunk_storage: &mut ChunkStorage) {
+        if chunk_radius == self.chunk_radius {
+            return;
+        }
+        let mut resized = Self::new(chunk_radius);
+        resized.view_center = self.view_center;
+        let chunks = std::mem::take(&mut self.chunks).into_vec();
+        let positions = std::mem::take(&mut self.positions).into_vec();
+        for (chunk, pos) in chunks.into_iter().zip(positions) {
+            let (Some(chunk), Some(pos)) = (chunk, pos) else {
+                continue;
+            };
+            if resized.in_range(&pos) {
+                // two positions in range of one ring never share a slot
+                resized.limited_set(&pos, Some(chunk));
+            } else {
+                // drop the chunk before the prune, so its entry can be pruned
+                drop(chunk);
+                chunk_storage.prune(&pos);
+            }
+        }
+        *self = resized;
+    }
+
     /// Get the center of the view. This is usually the chunk that the player is
     /// in.
     pub fn view_center(&self) -> ChunkPos {
@@ -105,9 +141,7 @@ impl PartialChunkStorage {
         state: BlockState,
         chunk_storage: &ChunkStorage,
     ) -> Option<BlockState> {
-        if pos.y < chunk_storage.min_y()
-            || pos.y >= (chunk_storage.min_y() + chunk_storage.height() as i32)
-        {
+        if !y_in_world(pos.y, chunk_storage.min_y(), chunk_storage.height()) {
             return None;
         }
         let chunk_pos = ChunkPos::from(pos);
@@ -349,6 +383,38 @@ mod tests {
             ChunkPos::new(i32::MAX, 0),
             10,
         ));
+    }
+
+    /// 1.21.4 ClientChunkCache.updateViewRadius: a new ring around the same
+    /// centre, with the chunks that are in its range.
+    #[test]
+    fn a_new_radius_keeps_the_chunks_in_range_and_prunes_the_rest() {
+        let mut shared = ChunkStorage::default();
+        let mut ring = PartialChunkStorage::new(calculate_chunk_storage_range(8));
+        ring.update_view_center(ChunkPos::new(100, -40));
+        let near = ChunkPos::new(102, -41);
+        let far = ChunkPos::new(110, -40);
+        for pos in [near, far] {
+            ring.set(&pos, Some(Chunk::default()), &mut shared);
+        }
+        assert_eq!(ring.loaded_count(), 2);
+
+        // view distance 2: radius 5
+        ring.update_view_radius(calculate_chunk_storage_range(2), &mut shared);
+        assert_eq!(ring.chunk_radius(), 5);
+        assert_eq!(ring.capacity(), 121);
+        assert_eq!(ring.view_center(), ChunkPos::new(100, -40));
+        assert!(ring.has(&near));
+        assert_eq!(ring.loaded_positions().collect::<Vec<_>>(), [near]);
+        // nothing else held the far chunk, so the shared storage let go of it
+        assert!(shared.get(&near).is_some());
+        assert!(shared.get(&far).is_none());
+
+        // growing again keeps what's there and has room for the far chunk
+        ring.update_view_radius(calculate_chunk_storage_range(8), &mut shared);
+        assert!(ring.has(&near));
+        ring.set(&far, Some(Chunk::default()), &mut shared);
+        assert_eq!(ring.loaded_count(), 2);
     }
 
     /// The ring for client view distance 7 is radius 10, 441 chunks.

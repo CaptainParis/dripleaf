@@ -440,7 +440,7 @@ fn paper(sent: &[Sent], t0: Instant, lag: Duration, enforce: bool) -> Vec<Outcom
                 });
                 (
                     format!("Chat {:?} ({how})", c.message),
-                    dec.unpack(c.signature.as_ref(), &c.message, c.timestamp, c.salt)
+                    dec.unpack(c.signature.as_deref(), &c.message, c.timestamp, c.salt)
                         .map(|i| format!("accepted at index {i}"))
                         .map_err(str::to_owned),
                 )

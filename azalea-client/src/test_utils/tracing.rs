@@ -31,8 +31,12 @@ static RELOAD_HANDLES: LazyLock<LayerReloadHandles> = LazyLock::new(|| {
                 .from_env_lossy(),
         ),
     );
+    // No panics until `init_inner` asks for them. The subscriber is
+    // process-wide from the `init()` below, so a level set here would also
+    // panic the tests of other threads that log before `init_inner` sets its
+    // own (even the one of `init_expecting_errors`).
     let (test_layer, test_reload_handle) = reload::Layer::new(TestTracingLayer {
-        panic_on_level: Some(Level::WARN),
+        panic_on_level: None,
     });
 
     tracing_subscriber::registry()

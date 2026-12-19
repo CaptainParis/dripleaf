@@ -10,9 +10,5 @@ pub fn float() -> impl ArgumentType {
     )
 }
 pub fn get_float<S, R>(context: &CommandContext<S, R>, name: &str) -> Option<f32> {
-    context
-        .argument(name)
-        .unwrap()
-        .downcast_ref::<f32>()
-        .copied()
+    context.argument(name)?.downcast_ref::<f32>().copied()
 }

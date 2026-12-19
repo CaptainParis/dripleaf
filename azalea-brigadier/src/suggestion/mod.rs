@@ -12,7 +12,7 @@ pub use suggestion_provider::SuggestionProvider;
 pub use suggestions::Suggestions;
 pub use suggestions_builder::SuggestionsBuilder;
 
-use crate::context::StringRange;
+use crate::context::{StringRange, lenient_slice};
 
 /// A suggestion given to the user for what they might want to type next.
 ///
@@ -53,14 +53,12 @@ impl Suggestion {
         if self.range.start() == 0 && self.range.end() == input.len() {
             return text;
         }
+        // The range of a suggestion from a server is not checked against the
+        // input, so the slices are lenient.
         let mut result = String::with_capacity(text.len());
-        if self.range.start() > 0 {
-            result.push_str(&input[0..self.range.start()]);
-        }
+        result.push_str(lenient_slice(input, 0, self.range.start()));
         result.push_str(&text);
-        if self.range.end() < input.len() {
-            result.push_str(&input[self.range.end()..]);
-        }
+        result.push_str(lenient_slice(input, self.range.end(), input.len()));
 
         result
     }
@@ -70,13 +68,9 @@ impl Suggestion {
             return self.clone();
         }
         let mut result = String::new();
-        if range.start() < self.range.start() {
-            result.push_str(&command[range.start()..self.range.start()]);
-        }
+        result.push_str(lenient_slice(command, range.start(), self.range.start()));
         result.push_str(&self.value.to_string());
-        if range.end() > self.range.end() {
-            result.push_str(&command[self.range.end()..range.end()]);
-        }
+        result.push_str(lenient_slice(command, self.range.end(), range.end()));
         Suggestion {
             range,
             value: SuggestionValue::Text(result),

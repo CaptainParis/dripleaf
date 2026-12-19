@@ -276,7 +276,7 @@ impl Proxy {
                     // play: the hold)
                     self.plugin.port.count(ctr::LOGIN_INCOMPLETE, 1);
                     if let Some(a) = &mut self.attach {
-                        a.end = Some(LOGIN_INCOMPLETE_TEXT.into());
+                        a.end = Some(DetachReason::from(LOGIN_INCOMPLETE_TEXT));
                     }
                     return;
                 }

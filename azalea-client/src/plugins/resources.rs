@@ -132,7 +132,18 @@ pub(crate) fn forget_entity_updates(
 /// entities from the client's model (out of its id index and `LoadedBy`, as
 /// `remove_entities` does; `remove_despawned_entities_from_indexes` then
 /// despawns what no client loads), counted once per entity.
-pub fn enforce_entity_cap(ecs: &mut World) {
+pub fn enforce_entity_cap(
+    bounds: Option<Res<ResourceBounds>>,
+    players: Query<&EntityIdIndex, With<LocalEntity>>,
+    mut commands: Commands,
+) {
+    let cap = bounds.map_or(usize::MAX, |b| b.entity_cap);
+    if players.iter().any(|index| index.len() > cap) {
+        commands.queue(enforce_entity_cap_world);
+    }
+}
+
+fn enforce_entity_cap_world(ecs: &mut World) {
     let cap = ecs
         .get_resource::<ResourceBounds>()
         .map_or(usize::MAX, |b| b.entity_cap);
@@ -180,7 +191,7 @@ pub fn enforce_entity_cap(ecs: &mut World) {
                 index.mark_capped(id);
             }
             if let Some(mut loaded_by) = ecs.get_mut::<LoadedBy>(entity) {
-                loaded_by.remove(&player);
+                LoadedBy::remove_from(&mut loaded_by, player);
             }
             crate::bad_packet::entity_removed(ecs, entity);
             forget_entity_updates(ecs, player, [id]);

@@ -57,6 +57,8 @@ fn a_nan_movement_speed_does_not_make_the_body_hover_in_water() {
         pose: Pose::Standing,
         dimensions,
         fall_flying: false,
+        swimming: false,
+        fluid_on_eyes: Default::default(),
         on_climbable: false,
         attributes,
         movement: ClientMovementState::default(),

@@ -58,15 +58,22 @@ macro_rules! data_registry {
                 ),*
             ];
         }
+        impl<O> $enum_name<O> {
+            /// The known key whose identifier is `path` in the `minecraft`
+            /// namespace.
+            fn from_path(path: &str) -> Option<Self> {
+                match path {
+                    $(
+                        $variant_name => Some(Self::$variant)
+                    ),*,
+                    _ => None
+                }
+            }
+        }
         impl<'a> From<&'a Identifier> for $enum_name<&'a Identifier> {
             fn from(ident: &'a Identifier) -> Self {
                 if ident.namespace() != "minecraft" { return Self::Other(ident) }
-                match ident.path() {
-                    $(
-                        $variant_name => Self::$variant
-                    ),*,
-                    _ => Self::Other(ident)
-                }
+                Self::from_path(ident.path()).unwrap_or(Self::Other(ident))
             }
         }
         impl crate::DataRegistryKey for $enum_name {
@@ -80,7 +87,7 @@ macro_rules! data_registry {
                     $(
                         Self::$variant => Identifier::new($variant_name)
                     ),*,
-                    Self::Other(ident) => ident.clone()
+                    Self::Other(ident) => ident
                 }
             }
         }
@@ -107,7 +114,11 @@ macro_rules! data_registry {
         }
         impl From<Identifier> for $enum_name {
             fn from(ident: Identifier) -> Self {
-                crate::DataRegistryKeyRef::to_owned(<$enum_name<&Identifier>>::from(&ident))
+                match <$enum_name<&Identifier>>::from(&ident) {
+                    // the identifier itself, not a clone of it
+                    $enum_name::Other(_) => Self::Other(ident),
+                    known => crate::DataRegistryKeyRef::to_owned(known),
+                }
             }
         }
         impl From<$enum_name> for Identifier {
@@ -122,7 +133,11 @@ macro_rules! data_registry {
         }
         impl simdnbt::FromNbtTag for $enum_name {
             fn from_nbt_tag(tag: simdnbt::borrow::NbtTag) -> Option<Self> {
-                simdnbt::FromNbtTag::from_nbt_tag(tag).map(Identifier::into)
+                let name = tag.string()?.to_str();
+                // only a key that isn't known needs an `Identifier`
+                let known = crate::identifier::path_in_default_namespace(&name)
+                    .and_then(Self::from_path);
+                Some(known.unwrap_or_else(|| Self::Other(Identifier::new(name))))
             }
         }
     };

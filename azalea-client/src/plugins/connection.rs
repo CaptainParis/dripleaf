@@ -95,12 +95,16 @@ impl ReadRun {
     }
 }
 
-pub fn read_packets(ecs: &mut World) {
-    let mut entity_and_conn_query = ecs.query::<(Entity, &mut RawConnection)>();
-    let mut conn_query = ecs.query::<&mut RawConnection>();
-
-    let mut entities_handling_packets = Vec::new();
-    let mut entities_with_injected_packets = Vec::new();
+#[allow(clippy::type_complexity)]
+pub fn read_packets(
+    ecs: &mut World,
+    entity_and_conn_query: &mut QueryState<(Entity, &mut RawConnection)>,
+    conn_query: &mut QueryState<&mut RawConnection>,
+    mut entities_handling_packets: Local<Vec<Entity>>,
+    mut entities_with_injected_packets: Local<Vec<(Entity, Vec<Box<[u8]>>)>>,
+) {
+    entities_handling_packets.clear();
+    entities_with_injected_packets.clear();
     for (entity, mut raw_conn) in entity_and_conn_query.iter_mut(ecs) {
         if !raw_conn.injected_clientbound_packets.is_empty() {
             entities_with_injected_packets.push((
@@ -122,7 +126,7 @@ pub fn read_packets(ecs: &mut World) {
 
     // handle injected packets, see the comment on
     // RawConnection::injected_clientbound_packets for more info
-    for (entity, raw_packets) in entities_with_injected_packets {
+    for (entity, raw_packets) in entities_with_injected_packets.drain(..) {
         for raw_packet in raw_packets {
             let Ok(conn) = conn_query.get(ecs, entity) else {
                 break;
@@ -134,17 +138,11 @@ pub fn read_packets(ecs: &mut World) {
             let state = conn.state;
 
             trace!("Received injected packet with bytes: {raw_packet:?}");
-            read_one_packet(
-                ecs,
-                Arc::from(raw_packet),
-                entity,
-                state,
-                &mut queued_packet_events,
-            );
+            read_one_packet(ecs, raw_packet, entity, state, &mut queued_packet_events);
         }
     }
 
-    for entity in entities_handling_packets {
+    for &entity in entities_handling_packets.iter() {
         let has_tap = ecs.get::<InboundFrameTap>(entity).is_some();
         let mut run = ReadRun::default();
         while run.more() {
@@ -192,11 +190,14 @@ pub fn read_packets(ecs: &mut World) {
             match read_res {
                 Ok(Some((state, raw_packet))) => {
                     run.took(raw_packet.len());
-                    let raw_packet: Arc<[u8]> = Arc::from(raw_packet);
                     if has_tap && let Some(mut tap) = ecs.get_mut::<InboundFrameTap>(entity) {
+                        // a tapped frame is shared with the tap's reader
+                        let raw_packet: Arc<[u8]> = Arc::from(raw_packet);
                         tap.push(state, raw_packet.clone());
+                        read_one_packet(ecs, raw_packet, entity, state, &mut queued_packet_events);
+                    } else {
+                        read_one_packet(ecs, raw_packet, entity, state, &mut queued_packet_events);
                     }
-                    read_one_packet(ecs, raw_packet, entity, state, &mut queued_packet_events);
                 }
                 Ok(None) => {
                     // no packets available
@@ -280,15 +281,27 @@ fn close_for_fault(ecs: &mut World, entity: Entity, reason: String) {
 /// the networkless simulation (`Simulation::receive_raw_packet`) or on the
 /// wire, in a proxy between the client and the server. That way nothing in a
 /// real connection's path can be told to alter packets.
+/// Decode one frame and run its handlers.
+///
+/// The frame is decoded where it is. It becomes an `Arc`, which for a boxed
+/// frame is a copy of its bytes, only if it can't be decoded and the bad
+/// packet policy has to keep it.
 fn read_one_packet(
     ecs: &mut World,
-    raw_packet: Arc<[u8]>,
+    raw_packet: impl AsRef<[u8]> + Into<Arc<[u8]>>,
     entity: Entity,
     state: ConnectionProtocol,
     queued_packet_events: &mut QueuedPacketEvents,
 ) {
-    if let Err(e) = handle_raw_packet(ecs, &raw_packet, entity, state, queued_packet_events) {
-        bad_packet::handle_bad_packet(ecs, entity, state, raw_packet, &e);
+    let read = handle_raw_packet(
+        ecs,
+        raw_packet.as_ref(),
+        entity,
+        state,
+        queued_packet_events,
+    );
+    if let Err(e) = read {
+        bad_packet::handle_bad_packet(ecs, entity, state, raw_packet.into(), &e);
     }
 }
 
@@ -736,6 +749,66 @@ mod tests {
         assert!(run.more(), "a run always takes one frame");
         run.took(READ_RUN_BYTES * 3);
         assert!(!run.more());
+    }
+
+    /// A frame that counts how often it is made into an `Arc`.
+    struct CountedFrame<'a>(Box<[u8]>, &'a std::cell::Cell<usize>);
+
+    impl AsRef<[u8]> for CountedFrame<'_> {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    impl From<CountedFrame<'_>> for Arc<[u8]> {
+        fn from(frame: CountedFrame<'_>) -> Self {
+            frame.1.set(frame.1.get() + 1);
+            Arc::from(frame.0)
+        }
+    }
+
+    /// A frame is decoded from the bytes the reader handed over. Only one
+    /// that can't be decoded is made into an `Arc`, for the bad packet
+    /// policy.
+    #[test]
+    fn a_frame_is_copied_only_when_it_cannot_be_decoded() {
+        use azalea_protocol::{
+            packets::game::{ClientboundGamePacket, ClientboundSetHealth},
+            write::serialize_packet,
+        };
+
+        use crate::test_utils::prelude::*;
+
+        let _lock = crate::test_utils::tracing::init_expecting_errors();
+        let mut simulation = Simulation::new(ConnectionProtocol::Game);
+        simulation.receive_packet(default_login_packet());
+        simulation.tick();
+        let entity = simulation.entity;
+        let frame = serialize_packet(&ClientboundGamePacket::SetHealth(ClientboundSetHealth {
+            health: 7.,
+            food: 20,
+            saturation: 5.,
+        }))
+        .unwrap();
+        let made_into_an_arc = std::cell::Cell::new(0);
+        let mut queued = QueuedPacketEvents::default();
+        let ecs = simulation.app.world_mut();
+
+        let whole = CountedFrame(frame.clone(), &made_into_an_arc);
+        read_one_packet(ecs, whole, entity, ConnectionProtocol::Game, &mut queued);
+        assert_eq!(made_into_an_arc.get(), 0);
+        assert_eq!(queued.game.len(), 1, "decoded and handled");
+
+        let cut_short = CountedFrame(frame[..frame.len() - 1].into(), &made_into_an_arc);
+        read_one_packet(
+            ecs,
+            cut_short,
+            entity,
+            ConnectionProtocol::Game,
+            &mut queued,
+        );
+        assert_eq!(made_into_an_arc.get(), 1);
+        assert_eq!(queued.game.len(), 1);
     }
 
     #[test]

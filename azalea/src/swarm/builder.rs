@@ -1,5 +1,4 @@
 use std::{
-    collections::hash_map,
     mem,
     sync::{
         Arc,
@@ -10,21 +9,20 @@ use std::{
 
 use azalea_client::{DefaultPlugins, account::Account, start_ecs_runner};
 use azalea_protocol::address::{ResolvableAddr, ResolvedAddr};
-use azalea_world::Worlds;
 use bevy_app::{App, AppExit, Plugins, SubApp};
-use bevy_ecs::{component::Component, resource::Resource};
+use bevy_ecs::{component::Component, resource::Resource, world::World};
 use futures::future::join_all;
 use parking_lot::RwLock;
-use rustc_hash::FxHashMap;
 use tokio::{sync::mpsc, task};
 use tracing::{debug, error, warn};
 
 use crate::{
-    BoxHandleFn, HandleFn, JoinOpts, NoState, TokioRuntimeHandle,
+    BoxHandleFn, Client, Event, HandleFn, JoinOpts, NoState, TokioRuntimeHandle,
     auto_reconnect::{AutoReconnectDelay, DEFAULT_RECONNECT_DELAY},
     bot::DefaultBotPlugins,
     swarm::{
         BoxSwarmHandleFn, DefaultSwarmPlugins, NoSwarmState, Swarm, SwarmEvent, SwarmHandleFn,
+        events::SwarmJoining,
     },
 };
 
@@ -442,8 +440,6 @@ where
             addr
         };
 
-        let worlds = Arc::new(RwLock::new(Worlds::default()));
-
         // we can't modify the swarm plugins after this
         let (bots_tx, mut bots_rx) = mpsc::unbounded_channel();
         let (swarm_tx, mut swarm_rx) = mpsc::unbounded_channel();
@@ -462,7 +458,6 @@ where
                 ecs: ecs_lock.clone(),
 
                 address: Arc::new(RwLock::new(address)),
-                worlds,
 
                 bots_tx,
 
@@ -475,6 +470,9 @@ where
                 ecs.insert_resource(TokioRuntimeHandle(tokio::runtime::Handle::current()));
                 ecs.insert_resource(swarm.clone());
                 ecs.insert_resource(self.swarm_state.clone());
+                // `SwarmEvent::Login` is sent once every bot added below is in
+                // the world, not before they're all added
+                ecs.insert_resource(SwarmJoining(true));
                 if let Some(reconnect_after) = self.reconnect_after {
                     ecs.insert_resource(AutoReconnectDelay {
                         delay: reconnect_after,
@@ -522,7 +520,9 @@ where
                     .await;
                 }
 
-                swarm_tx.send(SwarmEvent::Login).unwrap();
+                // the swarm is ready (and sends `SwarmEvent::Login`) when
+                // all of them are in the world
+                swarm_clone.ecs.write().insert_resource(SwarmJoining(false));
             });
 
             let swarm_state = self.swarm_state;
@@ -546,6 +546,7 @@ where
             });
 
             // bot events
+            let handler_ecs = ecs_lock.clone();
             let client_handler_task = task::spawn_local(async move {
                 while let Some((Some(first_event), first_bot)) = bots_rx.recv().await {
                     if bots_rx.len() > 1_000 {
@@ -556,39 +557,14 @@ where
                     }
 
                     if let Some(handler) = &self.handler {
-                        let ecs_mutex = first_bot.ecs.clone();
-                        let mut ecs = ecs_mutex.write();
-                        let mut query = ecs.query::<Option<&S>>();
-                        let Ok(Some(first_bot_state)) = query.get(&ecs, first_bot.entity) else {
-                            error!(
-                                "the first bot ({} / {}) is missing the required state component! none of the client handler functions will be called.",
-                                first_bot.username(),
-                                first_bot.entity
-                            );
-                            continue;
-                        };
-                        let first_bot_entity = first_bot.entity;
-                        let first_bot_state = first_bot_state.clone();
-                        task::spawn_local((handler)(first_bot, first_event, first_bot_state.clone()));
-                        let mut states = FxHashMap::default();
-                        states.insert(first_bot_entity, first_bot_state);
+                        // everything that's queued already goes in one batch,
+                        // so the states are read under one lock
+                        let mut batch = vec![(first_event, first_bot)];
                         while let Ok((Some(event), bot)) = bots_rx.try_recv() {
-                            let state = match states.entry(bot.entity) {
-                                hash_map::Entry::Occupied(e) => e.into_mut(),
-                                hash_map::Entry::Vacant(e) => {
-                                    let Ok(Some(state)) = query.get(&ecs, bot.entity) else {
-                                        error!(
-                                            "one of our bots ({} / {}) is missing the required state component! its client handler function will not be called.",
-                                            bot.username(),
-                                            bot.entity
-                                        );
-                                        continue;
-                                    };
-                                    let state = state.clone();
-                                    e.insert(state)
-                                }
-                            };
-                            task::spawn_local((handler)(bot, event, state.clone()));
+                            batch.push((event, bot));
+                        }
+                        for (bot, event, state) in with_states::<S>(&handler_ecs, batch) {
+                            task::spawn_local((handler)(bot, event, state));
                         }
                     }
                 }
@@ -612,8 +588,89 @@ where
     }
 }
 
+/// Pair each bot event with the state its handler is called with.
+///
+/// The states are read under one ECS read lock (the handlers only need a
+/// copy, and a write lock would make every other reader wait), and nothing in
+/// here calls a [`Client`] method while it's held. Those take the lock again,
+/// and a second lock on a thread that already holds one deadlocks: a read
+/// after a write at once, a read after a read as soon as a writer waits.
+///
+/// An event for a bot without the state is dropped with an error. That
+/// happens when the bot's entity is gone (the app exited and cleared its
+/// world while events were still queued).
+fn with_states<S: Component + Clone>(
+    ecs: &RwLock<World>,
+    batch: Vec<(Event, Client)>,
+) -> Vec<(Client, Event, S)> {
+    let ecs = ecs.read();
+    let mut calls = Vec::with_capacity(batch.len());
+    for (event, bot) in batch {
+        if let Some(state) = ecs.get::<S>(bot.entity) {
+            calls.push((bot, event, state.clone()));
+        } else {
+            // the name comes from the guard we hold: `Client::username`
+            // locks again, and panics for an entity that's gone
+            let username = ecs.get::<Account>(bot.entity).map(|a| a.username());
+            error!(
+                "one of our bots ({username:?} / {}) is missing the required state component! its client handler function will not be called.",
+                bot.entity
+            );
+        }
+    }
+    calls
+}
+
 impl Default for SwarmBuilder<NoState, NoSwarmState, (), ()> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::mpsc as std_mpsc, thread};
+
+    use super::*;
+
+    #[derive(Clone, Component, Debug, PartialEq)]
+    struct St(u32);
+
+    /// A bot without the state (its entity was despawned, or the world was
+    /// cleared at exit) used to hang the swarm for good: the handler task
+    /// held the ECS write lock and then asked the bot for its username for
+    /// the error, which takes the lock again on the same thread.
+    #[test]
+    fn a_bot_without_state_is_skipped_without_locking_twice() {
+        let (done_tx, done_rx) = std_mpsc::channel();
+        // on its own thread, so a deadlock fails the test instead of hanging it
+        thread::spawn(move || {
+            let mut world = World::new();
+            let with_state = world.spawn((St(7), Account::offline("with_state"))).id();
+            let without_state = world.spawn(Account::offline("without_state")).id();
+            let gone = world.spawn_empty().id();
+            world.despawn(gone);
+            let ecs = Arc::new(RwLock::new(world));
+
+            let batch = [without_state, with_state, gone, with_state]
+                .into_iter()
+                .map(|entity| (Event::Tick, Client::new(entity, ecs.clone())))
+                .collect();
+            let calls = with_states::<St>(&ecs, batch);
+            let calls: Vec<_> = calls
+                .into_iter()
+                .map(|(bot, event, state)| (bot.entity, matches!(event, Event::Tick), state))
+                .collect();
+            // the lock is free again
+            assert!(ecs.try_write().is_some());
+            let _ = done_tx.send((calls, with_state));
+        });
+        let (calls, with_state) = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("deadlock (or panic) while reading the bots' states");
+        assert_eq!(
+            calls,
+            vec![(with_state, true, St(7)), (with_state, true, St(7))]
+        );
     }
 }

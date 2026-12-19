@@ -28,7 +28,7 @@ const DOUBLE: u8 = 6;
 const BYTE_ARRAY: u8 = 7;
 const STRING: u8 = 8;
 const LIST: u8 = 9;
-const COMPOUND: u8 = 10;
+pub(crate) const COMPOUND: u8 = 10;
 const INT_ARRAY: u8 = 11;
 const LONG_ARRAY: u8 = 12;
 
@@ -79,11 +79,11 @@ struct Checker<'a> {
 
 impl<'a> Checker<'a> {
     fn eof(&self, wanted: usize) -> BufReadError {
-        BufReadError::UnexpectedEof {
+        BufReadError::UnexpectedEof(Box::new(crate::UnexpectedEofError {
             attempted_read: wanted,
             actual_read: self.data.len() - self.pos,
             backtrace: Backtrace::capture(),
-        }
+        }))
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], BufReadError> {
@@ -150,9 +150,9 @@ impl<'a> Checker<'a> {
         self.account(24)?;
         let n = self.i32()?;
         if n < 0 {
-            return Err(BufReadError::Custom(format!(
-                "negative NBT array length {n}"
-            )));
+            return Err(BufReadError::Custom(
+                format!("negative NBT array length {n}").into(),
+            ));
         }
         self.account(element_size * n as u64)?;
         self.take(n as usize * element_size as usize)?;
@@ -204,18 +204,18 @@ impl<'a> Checker<'a> {
                 let element_type = self.u8()?;
                 let n = self.i32()?;
                 if element_type == END && n > 0 {
-                    return Err(BufReadError::Custom("Missing type on ListTag".to_owned()));
+                    return Err(BufReadError::Custom("Missing type on ListTag".into()));
                 }
                 if n < 0 {
-                    return Err(BufReadError::Custom(format!(
-                        "negative NBT list length {n}"
-                    )));
+                    return Err(BufReadError::Custom(
+                        format!("negative NBT list length {n}").into(),
+                    ));
                 }
                 self.account(4 * n as u64)?;
                 if n > 0 && !(BYTE..=LONG_ARRAY).contains(&element_type) {
-                    return Err(BufReadError::Custom(format!(
-                        "invalid NBT list element type {element_type}"
-                    )));
+                    return Err(BufReadError::Custom(
+                        format!("invalid NBT list element type {element_type}").into(),
+                    ));
                 }
                 if let Some(Frame::List {
                     element_type: t,
@@ -233,9 +233,9 @@ impl<'a> Checker<'a> {
                 self.account(48)?;
             }
             _ => {
-                return Err(BufReadError::Custom(format!(
-                    "invalid NBT tag type {tag_type}"
-                )));
+                return Err(BufReadError::Custom(
+                    format!("invalid NBT tag type {tag_type}").into(),
+                ));
             }
         }
         Ok(())

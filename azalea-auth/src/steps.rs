@@ -13,7 +13,7 @@ use base64::Engine;
 use chrono::{DateTime, Utc};
 use reqwest::{RequestBuilder, Response, StatusCode, header::RETRY_AFTER};
 use rsa::{RsaPrivateKey, pkcs8::DecodePrivateKey};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use serde_json::json;
 use thiserror::Error;
 use uuid::Uuid;
@@ -24,6 +24,7 @@ use crate::{
     certs::{Certificates, CertificatesResponse},
     endpoints::AuthEndpoints,
     game_profile::{GameProfile, SerializableGameProfile},
+    http::redact_tokens,
 };
 
 /// Nintendo Switch client id (works for accounts under 18), as [`crate::auth`].
@@ -60,7 +61,8 @@ pub enum StepError {
         xerr: Option<u64>,
         /// `Retry-After` in seconds, when the service sent one.
         retry_after: Option<Duration>,
-        /// The body, cut to 512 bytes.
+        /// The body, with tokens hidden (the string value of any JSON key
+        /// ending in `oken`), cut to 512 bytes.
         body: String,
     },
     /// Connection error or timeout: nothing was answered.
@@ -128,7 +130,8 @@ async fn send(step: Step, req: RequestBuilder, timeout: Duration) -> Result<Resp
         .as_ref()
         .and_then(|v| v.get("XErr"))
         .and_then(|e| e.as_u64());
-    let mut body = text;
+    // the error is logged and shown by hosts: it must not carry tokens
+    let mut body = redact_tokens(&text);
     if body.len() > 512 {
         let mut cut = 512;
         while !body.is_char_boundary(cut) {
@@ -336,11 +339,6 @@ pub fn decode_certificates(r: CertificatesResponse) -> Result<Certificates, Stri
     })
 }
 
-#[derive(Deserialize)]
-struct Forbidden {
-    error: Option<String>,
-}
-
 /// Sessionserver join at `ep.session_join`. 204 is success; anything else is
 /// a [`StepError::Status`] whose `oauth_error` holds Mojang's `error`. For
 /// example, `ForbiddenOperationException` means the access token is not valid.
@@ -371,26 +369,7 @@ pub async fn session_join(
             retry_after: None,
             body: String::new(),
         }),
-        Err(StepError::Status {
-            step,
-            status,
-            oauth_error,
-            xerr,
-            retry_after,
-            body,
-        }) => {
-            let mojang = serde_json::from_str::<Forbidden>(&body)
-                .ok()
-                .and_then(|f| f.error);
-            Err(StepError::Status {
-                step,
-                status,
-                oauth_error: mojang.or(oauth_error),
-                xerr,
-                retry_after,
-                body,
-            })
-        }
+        // `send` has put Mojang's `error` in `oauth_error` already
         Err(e) => Err(e),
     }
 }
@@ -447,15 +426,28 @@ pub async fn device_code(
     json(Step::DeviceCode, res).await
 }
 
-/// One poll of the device-code grant: `Ok(None)` while the user has not
-/// finished (`authorization_pending`, `slow_down`).
-pub async fn device_token_poll(
+/// What one poll of the device-code grant answered.
+#[derive(Clone, Debug)]
+pub enum DeviceTokenPoll {
+    /// The user finished the sign-in.
+    Token(AccessTokenResponse),
+    /// The user has not finished yet (`authorization_pending`): poll again
+    /// after the same interval.
+    Pending,
+    /// The polls come too fast (`slow_down`): add 5 seconds to the interval
+    /// for every poll from now on (RFC 8628, section 3.5). Polling on at the
+    /// old interval gets the device code refused.
+    SlowDown,
+}
+
+/// One poll of the device-code grant.
+pub async fn device_token_poll_reply(
     client: &reqwest::Client,
     ep: &AuthEndpoints,
     device_code: &str,
     client_id: Option<&str>,
     t: StepTimeout,
-) -> Result<Option<AccessTokenResponse>, StepError> {
+) -> Result<DeviceTokenPoll, StepError> {
     let client_id = client_id.unwrap_or(DEFAULT_CLIENT_ID);
     let req = client.post(&ep.ms_token).form(&[
         ("client_id", client_id),
@@ -463,11 +455,186 @@ pub async fn device_token_poll(
         ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
     ]);
     match send(Step::DeviceToken, req, t.0).await {
-        Ok(res) => json(Step::DeviceToken, res).await.map(Some),
+        Ok(res) => json(Step::DeviceToken, res)
+            .await
+            .map(DeviceTokenPoll::Token),
         Err(StepError::Status {
             oauth_error: Some(e),
             ..
-        }) if e == "authorization_pending" || e == "slow_down" => Ok(None),
+        }) if e == "authorization_pending" => Ok(DeviceTokenPoll::Pending),
+        Err(StepError::Status {
+            oauth_error: Some(e),
+            ..
+        }) if e == "slow_down" => Ok(DeviceTokenPoll::SlowDown),
         Err(e) => Err(e),
+    }
+}
+
+/// One poll of the device-code grant: `Ok(None)` while the user has not
+/// finished (`authorization_pending`, `slow_down`).
+///
+/// This can't tell `slow_down` from `authorization_pending`, so its caller
+/// can't lengthen its interval when Microsoft asks for that. Use
+/// [`device_token_poll_reply`] instead.
+pub async fn device_token_poll(
+    client: &reqwest::Client,
+    ep: &AuthEndpoints,
+    device_code: &str,
+    client_id: Option<&str>,
+    t: StepTimeout,
+) -> Result<Option<AccessTokenResponse>, StepError> {
+    match device_token_poll_reply(client, ep, device_code, client_id, t).await? {
+        DeviceTokenPoll::Token(token) => Ok(Some(token)),
+        DeviceTokenPoll::Pending | DeviceTokenPoll::SlowDown => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::test_server;
+
+    const TOKEN: &str = r#"{"token_type":"bearer","expires_in":3600,"scope":"s",
+        "access_token":"a","refresh_token":"r","user_id":"u"}"#;
+
+    async fn poll(status: u16, body: &'static str) -> Result<DeviceTokenPoll, StepError> {
+        let ep = AuthEndpoints::with_base(&test_server::serve(status, "", body).await);
+        device_token_poll_reply(
+            &test_server::client(),
+            &ep,
+            "code",
+            None,
+            StepTimeout::default(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn device_poll_tells_slow_down_from_pending() {
+        assert!(matches!(
+            poll(200, TOKEN).await,
+            Ok(DeviceTokenPoll::Token(t)) if t.refresh_token == "r"
+        ));
+        assert!(matches!(
+            poll(400, r#"{"error":"authorization_pending"}"#).await,
+            Ok(DeviceTokenPoll::Pending)
+        ));
+        assert!(matches!(
+            poll(400, r#"{"error":"slow_down"}"#).await,
+            Ok(DeviceTokenPoll::SlowDown)
+        ));
+        let e = poll(400, r#"{"error":"expired_token"}"#).await.unwrap_err();
+        assert_eq!(e.status(), Some(400));
+    }
+
+    #[tokio::test]
+    async fn old_device_poll_still_answers_none_for_both() {
+        for body in [
+            r#"{"error":"authorization_pending"}"#,
+            r#"{"error":"slow_down"}"#,
+        ] {
+            let ep = AuthEndpoints::with_base(&test_server::serve(400, "", body).await);
+            let t = StepTimeout::default();
+            let reply = device_token_poll(&test_server::client(), &ep, "code", None, t).await;
+            assert!(matches!(reply, Ok(None)), "{reply:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn error_bodies_keep_their_fields_but_not_their_tokens() {
+        let body = r#"{"error":"invalid_grant","XErr":2148916233,
+            "access_token":"SECRET-A","refresh_token" : "SECRET-R","Token":"SECRET-T"}"#;
+        let ep =
+            AuthEndpoints::with_base(&test_server::serve(400, "Retry-After: 7\r\n", body).await);
+        let e = refresh_ms(
+            &test_server::client(),
+            &ep,
+            "old",
+            None,
+            None,
+            StepTimeout::default(),
+        )
+        .await
+        .unwrap_err();
+        let StepError::Status {
+            step,
+            status,
+            oauth_error,
+            xerr,
+            retry_after,
+            body,
+        } = &e
+        else {
+            panic!("{e:?}");
+        };
+        assert_eq!((*step, *status), (Step::MsRefresh, 400));
+        assert_eq!(oauth_error.as_deref(), Some("invalid_grant"));
+        assert_eq!(*xerr, Some(2148916233));
+        assert_eq!(*retry_after, Some(Duration::from_secs(7)));
+        assert!(body.contains("invalid_grant"), "{body}");
+        for shown in [body.clone(), e.to_string(), format!("{e:?}")] {
+            assert!(!shown.contains("SECRET"), "{shown}");
+        }
+    }
+
+    #[tokio::test]
+    async fn long_error_bodies_are_cut_on_a_char_boundary() {
+        let body: &'static str = Box::leak("é".repeat(600).into_boxed_str());
+        let ep = AuthEndpoints::with_base(&test_server::serve(500, "", body).await);
+        let e = profile(&test_server::client(), &ep, "t", StepTimeout::default())
+            .await
+            .unwrap_err();
+        let StepError::Status { body, .. } = e else {
+            panic!("{e:?}");
+        };
+        assert_eq!(body.len(), 512);
+    }
+
+    #[tokio::test]
+    async fn session_join_reports_mojangs_error() {
+        let ep = AuthEndpoints::with_base(
+            &test_server::serve(403, "", r#"{"error":"ForbiddenOperationException"}"#).await,
+        );
+        let t = StepTimeout::default();
+        let e = session_join(
+            &test_server::client(),
+            &ep,
+            "token",
+            &Uuid::nil(),
+            "hash",
+            t,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            e,
+            StepError::Status { status: 403, oauth_error: Some(ref n), .. }
+                if n == "ForbiddenOperationException"
+        ));
+
+        let ep = AuthEndpoints::with_base(&test_server::serve(204, "", "").await);
+        session_join(
+            &test_server::client(),
+            &ep,
+            "token",
+            &Uuid::nil(),
+            "hash",
+            t,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_silent_service_is_a_timeout() {
+        let ep = AuthEndpoints::with_base(&test_server::serve_silence().await);
+        let t = StepTimeout(Duration::from_millis(200));
+        let e = profile(&test_server::client(), &ep, "t", t)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(e, StepError::Transport { timeout: true, .. }),
+            "{e}"
+        );
     }
 }

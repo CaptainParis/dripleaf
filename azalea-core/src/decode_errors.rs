@@ -142,7 +142,8 @@ pub enum DecodeErrorKind {
     /// server had removed them (one count per entity).
     EntityCap,
     /// A light update for a chunk the client doesn't have was dropped (light
-    /// is kept per loaded chunk, never in a side map).
+    /// is kept per loaded chunk, never in a side map). Counted only in a
+    /// world that keeps light; elsewhere light updates are dropped unread.
     LightUnloaded,
     /// A packet about an entity the client's entity cap dropped (the server
     /// still tracks it): skipped quietly, counted apart from

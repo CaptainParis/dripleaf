@@ -4,7 +4,9 @@ use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 
 use super::packet::config::SendConfigPacketEvent;
-use crate::{client_information::send_client_information, packet::login::InLoginState};
+use crate::{
+    InConfigState, client_information::send_client_information, packet::login::InLoginState,
+};
 
 /// Send a [`ServerboundCustomPayload`] with "vanilla" as the brand on join.
 ///
@@ -17,8 +19,20 @@ impl Plugin for BrandPlugin {
     }
 }
 
-pub fn send_brand(mut commands: Commands, mut removed: RemovedComponents<InLoginState>) {
+/// 1.21.4 `ClientHandshakePacketListenerImpl.handleLoginFinished` sends the
+/// brand once, right after the login is acknowledged. It isn't sent again
+/// when the server sends the client back to configuration.
+pub fn send_brand(
+    mut commands: Commands,
+    mut removed: RemovedComponents<InLoginState>,
+    in_config: Query<(), With<InConfigState>>,
+) {
     for entity in removed.read() {
+        // the login state also ends with a disconnect, and then there's no
+        // configuration state to send to
+        if !in_config.contains(entity) {
+            continue;
+        }
         let mut brand_data = Vec::new();
         // pretend to be vanilla
         // network-safe: writing to a Vec can't fail

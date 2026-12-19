@@ -6,6 +6,7 @@ use azalea_core::{
     direction::CardinalDirection,
     position::{BlockPos, Vec3},
 };
+use azalea_registry::builtin::BlockKind;
 
 use super::{Edge, ExecuteCtx, IsReachedCtx, MoveData, MovesCtx, default_is_reached};
 use crate::pathfinder::{
@@ -18,6 +19,7 @@ pub fn basic_move(ctx: &mut MovesCtx, node: RelBlockPos) {
     descend_move(ctx, node);
     diagonal_move(ctx, node);
     downward_move(ctx, node);
+    swim_vertical_move(ctx, node);
 }
 
 fn forward_move(ctx: &mut MovesCtx, pos: RelBlockPos) {
@@ -38,15 +40,13 @@ fn forward_move(ctx: &mut MovesCtx, pos: RelBlockPos) {
 
         let new_pos = pos + offset;
 
-        let break_cost = if currently_in_water {
-            let dest_in_water = ctx.world.is_block_water(new_pos);
-            if !dest_in_water {
-                continue;
-            }
-
-            ctx.world
-                .cost_for_breaking_block(new_pos.up(1), ctx.mining_cache)
+        let break_cost = if currently_in_water && ctx.world.is_block_water(new_pos) {
+            // swimming on: the head is in the air, in water, or in a block
+            // to break
+            cost_for_head_in_water(ctx, new_pos.up(1))
         } else {
+            // walking, or wading out of water that is one block deep onto
+            // land at the same height
             ctx.world.cost_for_standing(new_pos, ctx.mining_cache)
         };
         if break_cost == f32::INFINITY {
@@ -66,6 +66,22 @@ fn forward_move(ctx: &mut MovesCtx, pos: RelBlockPos) {
             cost,
         })
     }
+}
+
+/// The cost of having the head at `pos` while swimming: a penalty in water
+/// (the bot holds its breath there, so the surface is preferred), or else
+/// the cost of breaking the block.
+fn cost_for_head_in_water(ctx: &MovesCtx, pos: RelBlockPos) -> f32 {
+    if ctx.world.is_block_water(pos) {
+        SUBMERGED_PENALTY
+    } else {
+        ctx.world.cost_for_breaking_block(pos, ctx.mining_cache)
+    }
+}
+
+/// Whether a swimmer's head fits at `pos`: in the air or in water.
+fn is_head_room_in_water(ctx: &MovesCtx, pos: RelBlockPos) -> bool {
+    ctx.world.is_block_passable(pos) || ctx.world.is_block_water(pos)
 }
 
 fn execute_forward_move(mut ctx: ExecuteCtx) {
@@ -95,13 +111,15 @@ fn ascend_move(ctx: &mut MovesCtx, pos: RelBlockPos) {
         // matter much
         let block_below = ctx.world.get_block_state(pos.down(1));
 
-        let Some(found_stair_facing) = validate_stair_and_get_facing(block_below) else {
-            // return if it's not a stair or it's not facing the right way
-            // (like, if it's upside down or something)
-            return;
-        };
+        if !is_low_block_to_jump_from(block_below) {
+            let Some(found_stair_facing) = validate_stair_and_get_facing(block_below) else {
+                // return if it's not a stair or it's not facing the right way
+                // (like, if it's upside down or something)
+                return;
+            };
 
-        stair_facing = Some(found_stair_facing);
+            stair_facing = Some(found_stair_facing);
+        }
     }
 
     let break_cost_1 = ctx
@@ -115,11 +133,10 @@ fn ascend_move(ctx: &mut MovesCtx, pos: RelBlockPos) {
         f32::max(WALK_ONE_BLOCK_COST, *JUMP_ONE_BLOCK_COST) + JUMP_PENALTY + break_cost_1;
 
     for dir in CardinalDirection::iter() {
-        if let Some(stair_facing) = stair_facing {
-            let expected_stair_facing = cardinal_direction_to_facing_property(dir);
-            if stair_facing != expected_stair_facing {
-                continue;
-            }
+        if let Some(stair_facing) = stair_facing
+            && Some(stair_facing) != facing_toward(dir.x().into(), dir.z().into())
+        {
+            continue;
         }
 
         let offset = RelBlockPos::new(dir.x(), 1, dir.z());
@@ -178,10 +195,7 @@ fn execute_ascend_move(mut ctx: ExecuteCtx) {
     let x_axis_abs = x_axis.abs(); // either 0 or 1
     let z_axis_abs = z_axis.abs(); // either 0 or 1
 
-    let flat_distance_to_next = x_axis_abs as f64 * (target_center.x - position.x)
-        + z_axis_abs as f64 * (target_center.z - position.z);
-    let side_distance = z_axis_abs as f64 * (target_center.x - position.x).abs()
-        + x_axis_abs as f64 * (target_center.z - position.z).abs();
+    let (flat_distance_to_next, side_distance) = distances_to_target(start, target, position);
 
     let lateral_motion =
         x_axis_abs as f64 * physics.velocity.z + z_axis_abs as f64 * physics.velocity.x;
@@ -196,19 +210,10 @@ fn execute_ascend_move(mut ctx: ExecuteCtx) {
     // if the target block is a stair that's facing in the direction we're
     // going, we shouldn't jump
     let block_below_target = ctx.get_block_state(target.down(1));
-    if let Some(stair_facing) = validate_stair_and_get_facing(block_below_target) {
-        let expected_stair_facing = match (x_axis, z_axis) {
-            (0, 1) => Some(properties::FacingCardinal::North),
-            (1, 0) => Some(properties::FacingCardinal::East),
-            (0, -1) => Some(properties::FacingCardinal::South),
-            (-1, 0) => Some(properties::FacingCardinal::West),
-            _ => None,
-        };
-        if let Some(expected_stair_facing) = expected_stair_facing
-            && stair_facing == expected_stair_facing
-        {
-            return;
-        }
+    if let Some(stair_facing) = validate_stair_and_get_facing(block_below_target)
+        && Some(stair_facing) == facing_toward(x_axis, z_axis)
+    {
+        return;
     }
 
     if player_pos_to_block_pos(position) == start {
@@ -218,30 +223,83 @@ fn execute_ascend_move(mut ctx: ExecuteCtx) {
         }
     }
 }
+/// How far `position` is from the middle of `target`, for a move of one
+/// block along x or z from `start`: along the move (positive before the
+/// target, whichever way the move goes), and to its side.
+fn distances_to_target(start: BlockPos, target: BlockPos, position: Vec3) -> (f64, f64) {
+    let x_axis = (target.x - start.x) as f64;
+    let z_axis = (target.z - start.z) as f64;
+    let to_center = target.center() - position;
+
+    // (The distance along was multiplied by the absolute axes, which made it
+    // negative going west or north: the check that holds a jump back until
+    // the bot is near never held there.)
+    let along = x_axis * to_center.x + z_axis * to_center.z;
+    let to_side = z_axis.abs() * to_center.x.abs() + x_axis.abs() * to_center.z.abs();
+    (along, to_side)
+}
+
 #[must_use]
 pub fn ascend_is_reached(
     IsReachedCtx {
         position, target, ..
     }: IsReachedCtx,
 ) -> bool {
-    BlockPos::from(position) == target || BlockPos::from(position) == target.down(1)
+    let block_pos = BlockPos::from(position);
+    if block_pos == target {
+        return true;
+    }
+    // On the step of a stair or on a slab under the target: at least half a
+    // block up in the block below it. A bot whose feet are on the floor of
+    // that block is a whole block under the target (walking beneath a
+    // staircase that the path climbs later), which used to count as reached
+    // and skipped the path ahead.
+    block_pos == target.down(1) && position.y - block_pos.y as f64 >= 0.5
 }
 
+/// The side that a stair rises toward, if `block_state` is a stair on the
+/// floor that a bot can walk up from the opposite side.
+///
+/// A trapdoor has a half and a facing too, so the shape is what tells a
+/// stair. An outer corner rises over a quarter of the block only, which
+/// isn't walked up like a stair.
 fn validate_stair_and_get_facing(block_state: BlockState) -> Option<properties::FacingCardinal> {
     let top_bottom = block_state.property::<properties::TopBottom>();
     if top_bottom != Some(properties::TopBottom::Bottom) {
         return None;
     }
+    if !matches!(
+        block_state.property::<properties::StairShape>()?,
+        properties::StairShape::Straight
+            | properties::StairShape::InnerLeft
+            | properties::StairShape::InnerRight
+    ) {
+        return None;
+    }
 
     block_state.property::<properties::FacingCardinal>()
 }
-fn cardinal_direction_to_facing_property(dir: CardinalDirection) -> properties::FacingCardinal {
-    match dir {
-        CardinalDirection::North => properties::FacingCardinal::North,
-        CardinalDirection::East => properties::FacingCardinal::East,
-        CardinalDirection::South => properties::FacingCardinal::South,
-        CardinalDirection::West => properties::FacingCardinal::West,
+
+/// The facing of a stair that rises toward a move of one block along x or z
+/// (north is -z).
+fn facing_toward(x: i32, z: i32) -> Option<properties::FacingCardinal> {
+    match (x, z) {
+        (0, -1) => Some(properties::FacingCardinal::North),
+        (1, 0) => Some(properties::FacingCardinal::East),
+        (0, 1) => Some(properties::FacingCardinal::South),
+        (-1, 0) => Some(properties::FacingCardinal::West),
+        _ => None,
     }
+}
+
+/// Whether a jump from this block reaches a block up, though the block isn't
+/// a full block high (which is what the pathfinder calls solid). Honey is as
+/// low but halves the jump.
+fn is_low_block_to_jump_from(block_state: BlockState) -> bool {
+    matches!(
+        BlockKind::from(block_state),
+        BlockKind::SoulSand | BlockKind::Mud
+    )
 }
 
 fn descend_move(ctx: &mut MovesCtx, pos: RelBlockPos) {
@@ -257,18 +315,22 @@ fn descend_move(ctx: &mut MovesCtx, pos: RelBlockPos) {
         }
 
         let mut fall_distance = ctx.world.fall_distance(new_horizontal_position);
-        if fall_distance > 3 {
+        if fall_distance as usize >= FALL_N_BLOCKS_COST.len() - 2 {
+            // into the void (`u32::MAX`), or further than there are costs
+            // for (the fall can get two blocks longer below)
             continue;
         }
 
-        let mut into_water = false;
-        if fall_distance == 0 {
-            if ctx.world.is_block_water(new_horizontal_position.down(1)) {
-                fall_distance = 1;
-                into_water = true;
-            } else {
-                continue;
-            }
+        // Water under the fall: the bot ends in it, a block further down
+        // than the air it falls through, from any height (water takes the
+        // whole fall). It was only looked for right under the edge.
+        let into_water = ctx
+            .world
+            .is_block_water(new_horizontal_position.down(fall_distance as i32 + 1));
+        if into_water {
+            fall_distance += 1;
+        } else if fall_distance == 0 || fall_distance > 3 {
+            continue;
         }
 
         let new_position = new_horizontal_position.down(fall_distance as i32);
@@ -336,6 +398,10 @@ pub fn execute_descend_move(mut ctx: ExecuteCtx) {
         }
     }
 
+    // after a fall into water, come back up to the block that the fall
+    // ends in
+    ctx.jump_if_in_water();
+
     let start_center = start.center();
     let center = target.center();
 
@@ -376,10 +442,13 @@ pub fn descend_is_reached(
         ..
     }: IsReachedCtx,
 ) -> bool {
+    // one block past the target, for a bot that overshoots it. (This was
+    // twice the way from the start, which is the same for a descent of one
+    // block across and two blocks too far for one of two.)
     let dest_ahead = BlockPos::new(
-        start.x + (target.x - start.x) * 2,
+        target.x + (target.x - start.x).signum(),
         target.y,
-        start.z + (target.z - start.z) * 2,
+        target.z + (target.z - start.z).signum(),
     );
 
     if player_pos_to_block_pos(position) == target
@@ -422,13 +491,13 @@ fn diagonal_move(ctx: &mut MovesCtx, pos: RelBlockPos) {
 
         if currently_in_water {
             left_passable =
-                ctx.world.is_block_water(left_pos) && ctx.world.is_block_passable(left_pos.up(1));
+                ctx.world.is_block_water(left_pos) && is_head_room_in_water(ctx, left_pos.up(1));
             if !left_passable {
                 // don't bother hugging corners while in water
                 continue;
             }
             right_passable =
-                ctx.world.is_block_water(right_pos) && ctx.world.is_block_passable(right_pos.up(1));
+                ctx.world.is_block_water(right_pos) && is_head_room_in_water(ctx, right_pos.up(1));
             if !right_passable {
                 continue;
             }
@@ -438,14 +507,27 @@ fn diagonal_move(ctx: &mut MovesCtx, pos: RelBlockPos) {
             if !left_passable && !right_passable {
                 continue;
             }
+            // The bot cuts the corner of both sides. A side that it can't
+            // pass through has to be a wall to slide along: not lava, fire,
+            // a cactus, a berry bush or powder snow (which it would touch or
+            // sink into), and not a fence, a wall or another block that
+            // isn't a full one (which it catches on).
+            if (!left_passable && !is_wall_or_open(ctx, left_pos))
+                || (!right_passable && !is_wall_or_open(ctx, right_pos))
+            {
+                continue;
+            }
         }
 
         let new_position = pos + offset;
         if currently_in_water {
             if !ctx.world.is_block_water(new_position)
-                || !ctx.world.is_block_passable(new_position.up(1))
+                || !is_head_room_in_water(ctx, new_position.up(1))
             {
                 continue;
+            }
+            if ctx.world.is_block_water(new_position.up(1)) {
+                cost += SUBMERGED_PENALTY;
             }
         } else if !ctx.world.is_standable(new_position) {
             continue;
@@ -473,6 +555,14 @@ fn diagonal_move(ctx: &mut MovesCtx, pos: RelBlockPos) {
         })
     }
 }
+/// Whether each of the two blocks of the column at `pos` (feet and head) is
+/// either open or a full block: a side that a diagonal move can go along.
+fn is_wall_or_open(ctx: &MovesCtx, pos: RelBlockPos) -> bool {
+    [pos, pos.up(1)]
+        .into_iter()
+        .all(|block| ctx.world.is_block_passable(block) || ctx.world.is_block_solid(block))
+}
+
 fn execute_diagonal_move(mut ctx: ExecuteCtx) {
     let target_center = ctx.target.center();
 
@@ -524,11 +614,215 @@ fn execute_downward_move(mut ctx: ExecuteCtx) {
         ctx.look_at(target_center);
         ctx.walk(WalkDirection::Forward);
     } else if ctx.mine_while_at_start(target) {
-        ctx.walk(WalkDirection::None);
+        // it stands still to mine, or walks back to the middle of the start
+        // first. (A stop here used to cancel that walk, and a bot that
+        // wasn't in the middle stood there forever.)
     } else if BlockPos::from(position) != target {
         ctx.look_at(target_center);
         ctx.walk(WalkDirection::Forward);
     } else {
         ctx.walk(WalkDirection::None);
+    }
+}
+
+/// Swim straight up or down, from water to water.
+fn swim_vertical_move(ctx: &mut MovesCtx, pos: RelBlockPos) {
+    if !ctx.world.is_block_water(pos) {
+        return;
+    }
+
+    // up: the feet go where the head was, and the head needs room above it
+    let above = pos.up(1);
+    if ctx.world.is_block_water(above) && is_head_room_in_water(ctx, above.up(1)) {
+        let mut cost = WALK_ONE_IN_WATER_COST;
+        if ctx.world.is_block_water(above.up(1)) {
+            cost += SUBMERGED_PENALTY;
+        }
+        ctx.edges.push(Edge {
+            movement: astar::Movement {
+                target: above,
+                data: MoveData {
+                    execute: &execute_swim_vertical_move,
+                    is_reached: &default_is_reached,
+                },
+            },
+            cost,
+        });
+    }
+
+    // down: the head ends where the feet were, in water
+    let below = pos.down(1);
+    if ctx.world.is_block_water(below) {
+        ctx.edges.push(Edge {
+            movement: astar::Movement {
+                target: below,
+                data: MoveData {
+                    execute: &execute_swim_vertical_move,
+                    is_reached: &default_is_reached,
+                },
+            },
+            cost: WALK_ONE_IN_WATER_COST + SUBMERGED_PENALTY,
+        });
+    }
+}
+fn execute_swim_vertical_move(mut ctx: ExecuteCtx) {
+    let target_center = ctx.target.center();
+
+    // rise by holding jump, sink by letting go
+    ctx.jump_if_in_water();
+
+    let horizontal_distance_from_target = (target_center - ctx.position)
+        .horizontal_distance_squared()
+        .sqrt();
+    if horizontal_distance_from_target > 0.25 {
+        // stay in the column
+        ctx.look_at(target_center);
+        ctx.walk(WalkDirection::Forward);
+    } else {
+        ctx.walk(WalkDirection::None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use azalea_block::blocks;
+    use azalea_entity::{Physics, dimensions::EntityDimensions};
+    use azalea_registry::builtin::EntityKind;
+
+    use super::*;
+
+    fn physics_at(position: Vec3, on_ground: bool) -> Physics {
+        let mut physics = Physics::new(&EntityDimensions::from(EntityKind::Player), position);
+        physics.set_on_ground(on_ground);
+        physics
+    }
+
+    /// A path that passes under a staircase and climbs it later has a node
+    /// right over the bot's head. The ascent to it counted as reached from
+    /// the floor of the block under it, and the nodes between were skipped.
+    #[test]
+    fn an_ascent_is_not_reached_from_the_floor_under_its_target() {
+        let target = BlockPos::new(0, 71, 0);
+        let reached = |position: Vec3| {
+            ascend_is_reached(IsReachedCtx {
+                target,
+                start: BlockPos::new(0, 70, 1),
+                position,
+                physics: &physics_at(position, true),
+            })
+        };
+        // in the target
+        assert!(reached(Vec3::new(0.5, 71., 0.5)));
+        // on the step of a stair or on a slab under it
+        assert!(reached(Vec3::new(0.5, 70.5, 0.5)));
+        // on the floor a block under it, or below a low step
+        assert!(!reached(Vec3::new(0.5, 70., 0.5)));
+        assert!(!reached(Vec3::new(0.5, 70.4375, 0.5)));
+        // somewhere else
+        assert!(!reached(Vec3::new(0.5, 71., 1.5)));
+    }
+
+    /// The block past the target, for a bot that overshoots, was taken from
+    /// twice the way from the start: for the descent across two blocks that
+    /// is two blocks past the target, and the block next to it was missed.
+    #[test]
+    fn a_descent_is_reached_one_block_past_its_target() {
+        let reached = |start: BlockPos, target: BlockPos, x: f64| {
+            let position = Vec3::new(x, target.y as f64, 0.5);
+            descend_is_reached(IsReachedCtx {
+                target,
+                start,
+                position,
+                physics: &physics_at(position, true),
+            })
+        };
+        // one across: at the target and a block past it
+        let (start, target) = (BlockPos::new(0, 71, 0), BlockPos::new(1, 70, 0));
+        assert!(reached(start, target, 1.5));
+        assert!(reached(start, target, 2.5));
+        assert!(!reached(start, target, 3.5));
+        // two across (the descent over a gap): the same
+        let target = BlockPos::new(2, 70, 0);
+        assert!(reached(start, target, 2.5));
+        assert!(reached(start, target, 3.5));
+        assert!(!reached(start, target, 4.5));
+        assert!(!reached(start, target, 1.5));
+        // and going west
+        let target = BlockPos::new(-2, 70, 0);
+        assert!(reached(start, target, -1.5));
+        assert!(reached(start, target, -2.5));
+        assert!(!reached(start, target, -3.5));
+    }
+
+    /// The distance along the move was negative going west or north, so the
+    /// check that holds the jump back until the bot is near never held.
+    #[test]
+    fn the_distance_to_an_ascent_is_positive_before_it_in_every_direction() {
+        let start = BlockPos::new(5, 70, 5);
+        for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let target = BlockPos::new(5 + x, 71, 5 + z);
+            // at the middle of the start, a block before the target
+            let (along, to_side) = distances_to_target(start, target, start.center());
+            assert_eq!((along, to_side), (1., 0.), "({x}, {z})");
+            // a block further back and 0.3 to the side
+            let back = start.center() - Vec3::new(x as f64, 0., z as f64)
+                + Vec3::new(z as f64 * 0.3, 0., x as f64 * 0.3);
+            let (along, to_side) = distances_to_target(start, target, back);
+            assert!((along - 2.).abs() < 1e-9, "({x}, {z}): {along}");
+            assert!((to_side - 0.3).abs() < 1e-9, "({x}, {z}): {to_side}");
+            // past the middle of the target
+            let (along, _) = distances_to_target(start, target, target.center() * 2. - back);
+            assert!(along < 0., "({x}, {z}): {along}");
+        }
+    }
+
+    #[test]
+    fn a_stair_faces_the_way_it_rises() {
+        use properties::{FacingCardinal, StairShape, TopBottom};
+
+        // north is -z, south is +z
+        assert_eq!(facing_toward(0, -1), Some(FacingCardinal::North));
+        assert_eq!(facing_toward(0, 1), Some(FacingCardinal::South));
+        assert_eq!(facing_toward(1, 0), Some(FacingCardinal::East));
+        assert_eq!(facing_toward(-1, 0), Some(FacingCardinal::West));
+        assert_eq!(facing_toward(1, 1), None);
+        assert_eq!(facing_toward(0, 0), None);
+
+        let stair = |half, shape| -> BlockState {
+            blocks::OakStairs {
+                facing: FacingCardinal::East,
+                half,
+                shape,
+                waterlogged: false,
+            }
+            .into()
+        };
+        assert_eq!(
+            validate_stair_and_get_facing(stair(TopBottom::Bottom, StairShape::Straight)),
+            Some(FacingCardinal::East)
+        );
+        assert_eq!(
+            validate_stair_and_get_facing(stair(TopBottom::Bottom, StairShape::InnerLeft)),
+            Some(FacingCardinal::East)
+        );
+        // upside down, or the outer corner of a staircase
+        assert_eq!(
+            validate_stair_and_get_facing(stair(TopBottom::Top, StairShape::Straight)),
+            None
+        );
+        assert_eq!(
+            validate_stair_and_get_facing(stair(TopBottom::Bottom, StairShape::OuterRight)),
+            None
+        );
+        // not a stair, though it has a half and a facing
+        let trapdoor = blocks::OakTrapdoor {
+            facing: FacingCardinal::East,
+            half: TopBottom::Bottom,
+            open: false,
+            powered: false,
+            waterlogged: false,
+        };
+        assert_eq!(validate_stair_and_get_facing(trapdoor.into()), None);
+        assert_eq!(validate_stair_and_get_facing(BlockKind::Stone.into()), None);
     }
 }

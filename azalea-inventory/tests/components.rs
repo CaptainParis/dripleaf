@@ -20,6 +20,8 @@ use azalea_registry::{
     data::{Enchantment, JukeboxSong},
 };
 
+mod common;
+
 fn encode<T: AzBuf>(value: &T) -> Vec<u8> {
     let mut buf = Vec::new();
     value.azalea_write(&mut buf).unwrap();
@@ -213,4 +215,190 @@ fn test_default_components() {
             .get_component::<Food>()
             .is_none()
     );
+}
+
+// 1.21.4 EquipmentSlotGroup: ANY is every slot, HAND is the two hands, ARMOR
+// is EquipmentSlot.isArmor (humanoid armor and the animal armor slot), and the
+// rest are one slot each
+#[test]
+fn equipment_slot_group_matches_like_vanilla() {
+    use EquipmentSlot as S;
+    use EquipmentSlotGroup as G;
+
+    let expected: [(G, &[S]); 10] = [
+        (
+            G::Any,
+            &[
+                S::Mainhand,
+                S::Offhand,
+                S::Feet,
+                S::Legs,
+                S::Chest,
+                S::Head,
+                S::Body,
+            ],
+        ),
+        (G::Mainhand, &[S::Mainhand]),
+        (G::Offhand, &[S::Offhand]),
+        (G::Hand, &[S::Mainhand, S::Offhand]),
+        (G::Feet, &[S::Feet]),
+        (G::Legs, &[S::Legs]),
+        (G::Chest, &[S::Chest]),
+        (G::Head, &[S::Head]),
+        (G::Armor, &[S::Feet, S::Legs, S::Chest, S::Head, S::Body]),
+        (G::Body, &[S::Body]),
+    ];
+    for (group, slots) in expected {
+        for slot in EquipmentSlot::values() {
+            assert_eq!(
+                group.matches(slot),
+                slots.contains(&slot),
+                "{group:?} and {slot:?}"
+            );
+        }
+    }
+}
+
+// the names are the ones in vanilla's enchantment definitions
+#[test]
+fn equipment_slot_groups_have_vanillas_names() {
+    use EquipmentSlotGroup as G;
+    let names = [
+        ("any", G::Any),
+        ("mainhand", G::Mainhand),
+        ("offhand", G::Offhand),
+        ("hand", G::Hand),
+        ("feet", G::Feet),
+        ("legs", G::Legs),
+        ("chest", G::Chest),
+        ("head", G::Head),
+        ("armor", G::Armor),
+        ("body", G::Body),
+    ];
+    for (name, group) in names {
+        assert_eq!(G::from_name(name), Some(group), "{name}");
+    }
+    assert_eq!(G::from_name("minecraft:mainhand"), None);
+    assert_eq!(G::from_name(""), None);
+}
+
+/// The union is as large as its largest field and a patch has one for every
+/// entry, so the large components are boxed (`in Box` in
+/// `define_data_components`). Before that the union was 368 bytes, the size
+/// of `Trim`.
+#[test]
+fn union_and_patch_entry_are_small() {
+    use azalea_inventory::{DataComponentPatch, components::DataComponentUnion};
+
+    // three words: a `Vec`, a `String`, or less
+    assert!(
+        size_of::<DataComponentUnion>() <= 24,
+        "the union is {} bytes: a component over 24 bytes isn't `in Box`",
+        size_of::<DataComponentUnion>()
+    );
+    // the value of an entry of a patch: a component, or none for a removed one
+    assert!(size_of::<Option<DataComponentUnion>>() <= 32);
+    // a patch is a pointer to its entries, or nothing
+    assert!(size_of::<DataComponentPatch>() <= size_of::<usize>());
+    assert!(size_of::<ItemStack>() <= 16);
+}
+
+/// What `stack` is on the wire, with every component written into a buffer
+/// of its own first (`EncodableDataComponent::encode`), which is how the
+/// patch was written before it wrote them straight into the packet.
+fn encode_components_one_by_one(stack: &ItemStack) -> Vec<u8> {
+    let data = stack.as_present().unwrap();
+    let patch = &data.component_patch;
+    let mut buf = Vec::new();
+    data.count.azalea_write_var(&mut buf).unwrap();
+    data.kind.azalea_write(&mut buf).unwrap();
+
+    let set = patch.iter().filter(|(_, c)| c.is_some()).count();
+    let removed = patch.iter().count() - set;
+    (set as u32).azalea_write_var(&mut buf).unwrap();
+    (removed as u32).azalea_write_var(&mut buf).unwrap();
+    for (kind, component) in patch.iter() {
+        if let Some(component) = component {
+            kind.azalea_write(&mut buf).unwrap();
+            let mut component_buf = Vec::new();
+            component.encode(&mut component_buf).unwrap();
+            buf.extend(component_buf);
+        }
+    }
+    for (kind, component) in patch.iter() {
+        if component.is_none() {
+            kind.azalea_write(&mut buf).unwrap();
+        }
+    }
+    buf
+}
+
+/// A stack with every component, some of them removed, is written with the
+/// same bytes as before and read back as the same stack.
+#[test]
+fn test_every_component_keeps_its_wire_bytes() {
+    use azalea_inventory::components::{Food, Lore, Trim};
+
+    let every = common::every_component();
+    assert_eq!(
+        every.component_patch().iter().count(),
+        common::component_kind_count()
+    );
+    let some_removed = every
+        .clone()
+        .with_component::<Food>(None)
+        .with_component::<Trim>(None)
+        .with_component::<Lore>(None);
+    let changed = common::with_other_values(every.clone());
+
+    for stack in [&every, &some_removed, &changed, &common::nested_item()] {
+        let bytes = encode(stack);
+        assert_eq!(bytes, encode_components_one_by_one(stack));
+        roundtrip(stack);
+
+        // the same bytes again from what was read, and from a clone of it
+        let mut cursor = Cursor::new(bytes.as_slice());
+        let decoded = ItemStack::azalea_read(&mut cursor).unwrap();
+        assert_eq!(encode(&decoded), bytes);
+        assert_eq!(encode(&decoded.clone()), bytes);
+        // the kinds are in the order that they're in on the wire: the ones
+        // that are set, in the order that they were set in, then the
+        // removed ones
+        let patch = stack.component_patch();
+        let set = patch.iter().filter(|(_, c)| c.is_some());
+        let removed = patch.iter().filter(|(_, c)| c.is_none());
+        let wire_order = set.chain(removed).map(|(kind, _)| kind);
+        let decoded_order = decoded.component_patch().iter().map(|(kind, _)| kind);
+        assert!(decoded_order.eq(wire_order));
+    }
+    assert_ne!(encode(&every), encode(&some_removed));
+    assert_ne!(every, some_removed);
+    assert_ne!(every, changed);
+}
+
+/// The bytes that the code from before the patch was shared between clones
+/// and written without a buffer per component wrote for this stack.
+#[test]
+fn test_item_stack_wire_bytes_are_pinned() {
+    use azalea_inventory::components::{MaxDamage, RepairCost};
+
+    let mut enchantments = Enchantments::new();
+    for (id, level) in [(3, 5), (9, 2), (20, 1)] {
+        enchantments.levels.insert(Enchantment::new_raw(id), level);
+    }
+    let sword = ItemStack::new(ItemKind::DiamondSword, 1)
+        .with_component(azalea_inventory::components::Damage { amount: 12 })
+        .with_component(enchantments)
+        .with_component(RepairCost { cost: 3 })
+        .with_component(Unbreakable::new())
+        .with_component(MaxDamage { amount: 2000 })
+        .with_component(AttributeModifiers::new());
+    assert_eq!(
+        encode(&sword),
+        [
+            1, 229, 6, 6, 0, 3, 12, 10, 3, 3, 5, 9, 2, 20, 1, 1, 17, 3, 4, 1, 2, 208, 15, 13, 0, 1
+        ]
+    );
+    assert_eq!(encode(&sword.clone()), encode(&sword));
+    roundtrip(&sword);
 }

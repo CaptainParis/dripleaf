@@ -2,7 +2,10 @@ mod components;
 pub mod effect_events;
 pub mod indexing;
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+};
 
 use azalea_block::{
     BlockState,
@@ -12,7 +15,7 @@ use azalea_block::{
 use azalea_core::{
     entity_id::MinecraftEntityId,
     game_type::GameMode,
-    position::{BlockPos, ChunkBlockPos, ChunkPos},
+    position::{BlockPos, ChunkBlockPos, ChunkPos, Vec3},
     tick::GameTick,
 };
 use azalea_registry::{builtin::BlockKind, tags};
@@ -20,15 +23,15 @@ use azalea_world::{Chunk, ChunkStorage, World, WorldName, Worlds};
 use bevy_app::{App, Plugin, PostUpdate, Update};
 use bevy_ecs::prelude::*;
 pub use components::*;
-use derive_more::{Deref, DerefMut};
 use indexing::EntityUuidIndex;
 use parking_lot::{ArcRwLockReadGuard, RawRwLock, RwLock};
+use smallvec::SmallVec;
 use tracing::debug;
 
 use crate::{
     FluidOnEyes, LookDirection, Physics, Pose, Position,
     dimensions::{EntityDimensions, calculate_dimensions},
-    metadata::{self, Health, Player},
+    metadata::{Health, Player},
     plugin::effect_events::{handle_add_effect, handle_remove_effects},
 };
 
@@ -132,11 +135,13 @@ pub fn add_dead(
 /// again on the same thread, because a waiting writer would cause a
 /// deadlock. Read the world through this type instead. No `GameTick` system
 /// takes a write lock on a world.
+type WorldGuard = (Weak<RwLock<World>>, ArcRwLockReadGuard<RawRwLock, World>);
+
 #[derive(Default)]
 struct WorldReads {
-    /// The last world asked for: its name and its read guard, or `None` if
-    /// there is no such world.
-    world: Option<(WorldName, Option<ArcRwLockReadGuard<RawRwLock, World>>)>,
+    /// The last world asked for: its name, a weak handle (so identity outlives
+    /// drops), and its read guard, or `None` if there is no such world.
+    world: Option<(WorldName, Option<WorldGuard>)>,
     /// The last chunk asked for in that world, or `None` if it isn't loaded.
     chunk: Option<(ChunkPos, Option<Arc<RwLock<Chunk>>>)>,
 }
@@ -148,14 +153,22 @@ impl WorldReads {
             // drop the old guard and chunk before taking the next guard
             self.chunk = None;
             self.world = None;
-            self.world = Some((name.clone(), worlds.get(name).map(|w| w.read_arc())));
+            self.world = Some((
+                name.clone(),
+                worlds.get(name).map(|w| (Arc::downgrade(&w), w.read_arc())),
+            ));
         }
         self.world.as_ref().is_some_and(|(_, w)| w.is_some())
     }
 
+    fn world_key(&self) -> Option<(&Weak<RwLock<World>>, u64)> {
+        let (weak, world) = self.world.as_ref()?.1.as_ref()?;
+        Some((weak, world.chunks.block_writes()))
+    }
+
     /// The chunk at `pos` in the selected world, if it's loaded.
     fn chunk(&mut self, pos: ChunkPos) -> Option<&Arc<RwLock<Chunk>>> {
-        let world = self.world.as_ref()?.1.as_ref()?;
+        let (_, world) = self.world.as_ref()?.1.as_ref()?;
         if self.chunk.as_ref().is_none_or(|(p, _)| *p != pos) {
             self.chunk = Some((pos, world.chunks.get(&pos)));
         }
@@ -165,7 +178,7 @@ impl WorldReads {
     /// The block at `pos` in the selected world, as
     /// `ChunkStorage::get_block_state` gives it.
     fn block_state(&mut self, pos: BlockPos) -> Option<BlockState> {
-        let min_y = self.world.as_ref()?.1.as_ref()?.chunks.min_y();
+        let min_y = self.world.as_ref()?.1.as_ref()?.1.chunks.min_y();
         let chunk = self.chunk(ChunkPos::from(pos))?;
         chunk
             .read()
@@ -173,63 +186,167 @@ impl WorldReads {
     }
 }
 
-/// Update the fluid at each living entity's eyes.
+#[doc(hidden)]
+pub struct FluidOnEyesCacheEntry {
+    pos: [u64; 3],
+    eye_height: u32,
+    world: Weak<RwLock<World>>,
+    block_writes: u64,
+}
+
+/// Update the fluid at each local entity's eyes.
 ///
 /// Only a value that changes is written, so `FluidOnEyes` isn't marked
-/// changed on every living entity every tick.
+/// changed on every local entity every tick.
 pub fn update_fluid_on_eyes(
     mut query: Query<
-        (&mut FluidOnEyes, &Position, &EntityDimensions, &WorldName),
-        With<metadata::AbstractLiving>,
+        (
+            Entity,
+            &mut FluidOnEyes,
+            &Position,
+            &EntityDimensions,
+            &WorldName,
+        ),
+        With<LocalEntity>,
     >,
     worlds: Res<Worlds>,
+    mut cache: Local<HashMap<Entity, FluidOnEyesCacheEntry>>,
 ) {
-    query.par_iter_mut().for_each_init(
-        WorldReads::default,
-        |reads, (mut fluid_on_eyes, position, dimensions, world_name)| {
-            if !reads.select(&worlds, world_name) {
-                return;
-            }
+    let mut reads = WorldReads::default();
+    let mut seen = 0usize;
+    for (entity, mut fluid_on_eyes, position, dimensions, world_name) in &mut query {
+        seen += 1;
+        if !reads.select(&worlds, world_name) {
+            cache.remove(&entity);
+            continue;
+        }
+        let Some((world_weak, block_writes)) = reads.world_key() else {
+            cache.remove(&entity);
+            continue;
+        };
+        let pos_bits = [
+            position.x.to_bits(),
+            position.y.to_bits(),
+            position.z.to_bits(),
+        ];
+        let eye_bits = dimensions.eye_height.to_bits();
+        if let Some(prev) = cache.get(&entity)
+            && prev.pos == pos_bits
+            && prev.eye_height == eye_bits
+            && prev.block_writes == block_writes
+            && prev.world.ptr_eq(world_weak)
+        {
+            continue;
+        }
+        let world_weak = world_weak.clone();
 
-            let adjusted_eye_y = position.y + (dimensions.eye_height as f64) - 0.1111111119389534;
-            let eye_block_pos = BlockPos::from(position.with_y(adjusted_eye_y));
-            let fluid_at_eye = reads
-                .block_state(eye_block_pos)
-                .map(FluidState::from)
-                .unwrap_or_default();
-            let fluid_cutoff_y = (eye_block_pos.y as f32 + fluid_at_eye.height()) as f64;
-            let fluid = if fluid_cutoff_y > adjusted_eye_y {
-                fluid_at_eye.kind
-            } else {
-                FluidKind::Empty
-            };
-            if **fluid_on_eyes != fluid {
-                **fluid_on_eyes = fluid;
-            }
-        },
-    );
+        let fluid = fluid_at_eyes(
+            |pos| reads.block_state(pos),
+            **position,
+            dimensions.eye_height,
+        );
+        if **fluid_on_eyes != fluid {
+            **fluid_on_eyes = fluid;
+        }
+        cache.insert(
+            entity,
+            FluidOnEyesCacheEntry {
+                pos: pos_bits,
+                eye_height: eye_bits,
+                world: world_weak,
+                block_writes,
+            },
+        );
+    }
+    if cache.len() > seen.saturating_mul(2).max(64) {
+        cache.retain(|&e, _| query.contains(e));
+    }
+}
+
+/// The fluid that the eyes of an entity at `position` are in (1.21.4
+/// `Entity.updateFluidOnEyes`): the fluid of the block at eye height, if its
+/// surface is above the eyes. A fluid under more of the same fluid fills its
+/// block.
+pub fn fluid_at_eyes(
+    mut block_at: impl FnMut(BlockPos) -> Option<BlockState>,
+    position: Vec3,
+    eye_height: f32,
+) -> FluidKind {
+    let eye_y = position.y + eye_height as f64;
+    let eye_block_pos = BlockPos::from(position.with_y(eye_y));
+    let fluid_at_eye = block_at(eye_block_pos)
+        .map(FluidState::from)
+        .unwrap_or_default();
+    if fluid_at_eye.is_empty() {
+        return FluidKind::Empty;
+    }
+    let above = block_at(eye_block_pos.up(1))
+        .map(FluidState::from)
+        .unwrap_or_default();
+    let fluid_surface_y = (eye_block_pos.y as f32 + fluid_at_eye.height_below(&above)) as f64;
+    if fluid_surface_y > eye_y {
+        fluid_at_eye.kind
+    } else {
+        FluidKind::Empty
+    }
+}
+
+#[doc(hidden)]
+pub struct ClimbableCacheEntry {
+    block_pos: BlockPos,
+    world: Weak<RwLock<World>>,
+    block_writes: u64,
 }
 
 #[allow(clippy::type_complexity)]
 pub fn update_on_climbable(
-    mut query: Query<(&mut OnClimbable, &Position, &WorldName, &GameMode), With<LocalEntity>>,
+    mut query: Query<
+        (Entity, &mut OnClimbable, &Position, &WorldName, &GameMode),
+        With<LocalEntity>,
+    >,
     worlds: Res<Worlds>,
+    mut cache: Local<HashMap<Entity, ClimbableCacheEntry>>,
 ) {
-    for (mut on_climbable, position, world_name, &game_mode) in query.iter_mut() {
+    let mut seen = 0usize;
+    for (entity, mut on_climbable, position, world_name, &game_mode) in query.iter_mut() {
+        seen += 1;
         if game_mode == GameMode::Spectator {
+            cache.remove(&entity);
             continue;
         }
 
-        let Some(world) = worlds.get(world_name) else {
+        let Some(world_arc) = worlds.get(world_name) else {
+            cache.remove(&entity);
             continue;
         };
 
-        let world = world.read();
+        let world_weak = Arc::downgrade(&world_arc);
+        let world = world_arc.read();
+        let block_pos = BlockPos::from(position);
+        let block_writes = world.chunks.block_writes();
+        if let Some(prev) = cache.get(&entity)
+            && prev.block_pos == block_pos
+            && prev.block_writes == block_writes
+            && prev.world.ptr_eq(&world_weak)
+        {
+            continue;
+        }
 
-        let new_on_climbable = on_climbable_at(&world, BlockPos::from(position));
+        let new_on_climbable = on_climbable_at(&world, block_pos);
         if **on_climbable != new_on_climbable {
             **on_climbable = new_on_climbable;
         }
+        cache.insert(
+            entity,
+            ClimbableCacheEntry {
+                block_pos,
+                world: world_weak,
+                block_writes,
+            },
+        );
+    }
+    if cache.len() > seen.saturating_mul(2).max(64) {
+        cache.retain(|&e, _| query.contains(e));
     }
 }
 
@@ -283,8 +400,71 @@ fn is_trapdoor_usable_as_ladder(
 /// loaded.
 ///
 /// If this is empty, the entity will be removed from the ECS.
-#[derive(Clone, Component, Deref, DerefMut)]
-pub struct LoadedBy(pub HashSet<Entity>);
+///
+/// It is a set. Nearly every entity is loaded by one client, or by the few
+/// of a swarm that stand near it, so two fit without a heap allocation.
+#[derive(Clone, Component, Debug, Default, Eq, PartialEq)]
+pub struct LoadedBy(SmallVec<[Entity; 2]>);
+
+impl LoadedBy {
+    /// An entity that only `player` has loaded.
+    pub fn new(player: Entity) -> Self {
+        Self(smallvec::smallvec![player])
+    }
+
+    /// Add `player`. Returns whether it was new.
+    pub fn insert(&mut self, player: Entity) -> bool {
+        if self.0.contains(&player) {
+            return false;
+        }
+        self.0.push(player);
+        true
+    }
+
+    /// Take `player` out. Returns whether it was there.
+    ///
+    /// On a `Mut<LoadedBy>` this marks the component as changed even when
+    /// the player wasn't there; use [`Self::remove_from`] for that.
+    pub fn remove(&mut self, player: &Entity) -> bool {
+        let Some(index) = self.0.iter().position(|e| e == player) else {
+            return false;
+        };
+        // network-safe: `index` is a position `iter()` just returned
+        self.0.swap_remove(index);
+        true
+    }
+
+    /// Take `player` out of a component borrowed from the ECS. Returns
+    /// whether it was there.
+    ///
+    /// The component is marked as changed only if it was: every changed
+    /// `LoadedBy` is looked at by
+    /// [`remove_despawned_entities_from_indexes`](indexing::remove_despawned_entities_from_indexes),
+    /// which takes a world lock for it, and a client that leaves a world
+    /// goes through every entity of the app.
+    pub fn remove_from(loaded_by: &mut Mut<Self>, player: Entity) -> bool {
+        // read first: `contains` goes through `Deref`, which doesn't mark
+        loaded_by.contains(&player) && loaded_by.remove(&player)
+    }
+}
+
+impl std::ops::Deref for LoadedBy {
+    type Target = [Entity];
+
+    fn deref(&self) -> &[Entity] {
+        &self.0
+    }
+}
+
+impl FromIterator<Entity> for LoadedBy {
+    fn from_iter<T: IntoIterator<Item = Entity>>(iter: T) -> Self {
+        let mut loaded_by = Self::default();
+        for player in iter {
+            loaded_by.insert(player);
+        }
+        loaded_by
+    }
+}
 
 /// Clamp every entity's pitch to -90..=90. Writes only a direction that
 /// changes (a NaN compares unequal, so it's written as before), so
@@ -333,9 +513,21 @@ pub fn update_dimensions(
     }
 }
 
+/// Set [`Crouching`] of the other players from their [`Pose`].
+///
+/// Only the players whose pose changed are looked at (and those whose
+/// `Crouching` was written, which puts a value that is out of step right
+/// again): a still crowd costs nothing.
 #[allow(clippy::type_complexity)]
 pub fn update_crouching(
-    query: Query<(&mut Crouching, &Pose), (Without<LocalEntity>, With<Player>)>,
+    query: Query<
+        (&mut Crouching, &Pose),
+        (
+            Without<LocalEntity>,
+            With<Player>,
+            Or<(Changed<Pose>, Changed<Crouching>)>,
+        ),
+    >,
 ) {
     for (mut crouching, pose) in query {
         let new_crouching = *pose == Pose::Crouching;
@@ -427,7 +619,109 @@ mod tests {
     use azalea_registry::builtin::BlockKind;
     use azalea_world::{Chunk, ChunkStorage, PartialWorld, World};
 
-    use super::is_trapdoor_usable_as_ladder;
+    use super::{LoadedBy, is_trapdoor_usable_as_ladder};
+
+    /// The crouching flag of another player follows its pose, and a player
+    /// whose pose didn't change isn't written to.
+    #[test]
+    fn crouching_follows_a_changed_pose_only() {
+        use bevy_ecs::prelude::*;
+
+        use super::update_crouching;
+        use crate::{Crouching, Pose, metadata::Player};
+
+        let mut ecs = bevy_ecs::world::World::new();
+        let player = ecs
+            .spawn((Player, Pose::Standing, Crouching::default()))
+            .id();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(update_crouching);
+        let crouching = |ecs: &bevy_ecs::world::World| **ecs.get::<Crouching>(player).unwrap();
+        let written = |ecs: &bevy_ecs::world::World| {
+            let ticks = ecs.entity(player).get_change_ticks::<Crouching>().unwrap();
+            ticks.changed
+        };
+
+        schedule.run(&mut ecs);
+        assert!(!crouching(&ecs));
+        let spawned = written(&ecs);
+
+        *ecs.get_mut::<Pose>(player).unwrap() = Pose::Crouching;
+        schedule.run(&mut ecs);
+        assert!(crouching(&ecs));
+        let crouched = written(&ecs);
+        assert_ne!(crouched, spawned);
+
+        // nothing changes: nothing is written
+        for _ in 0..3 {
+            schedule.run(&mut ecs);
+        }
+        assert_eq!(written(&ecs), crouched);
+        assert!(crouching(&ecs));
+
+        // a flag that something else set out of step is put right
+        ecs.entity_mut(player).insert(Crouching::default());
+        schedule.run(&mut ecs);
+        assert!(crouching(&ecs));
+
+        *ecs.get_mut::<Pose>(player).unwrap() = Pose::Standing;
+        schedule.run(&mut ecs);
+        assert!(!crouching(&ecs));
+    }
+
+    #[test]
+    fn loaded_by_is_a_set_that_fits_two_clients_inline() {
+        use bevy_ecs::entity::Entity;
+
+        let [a, b, c] = [1, 2, 3].map(|i| Entity::from_raw_u32(i).unwrap());
+        let mut loaded_by = LoadedBy::new(a);
+        assert!(!loaded_by.insert(a), "added twice");
+        assert!(loaded_by.insert(b));
+        assert!(!loaded_by.0.spilled());
+        assert!(loaded_by.insert(c));
+        assert_eq!(loaded_by.len(), 3);
+        assert!(loaded_by.remove(&a));
+        assert!(!loaded_by.remove(&a), "removed twice");
+        assert!(loaded_by.contains(&b) && loaded_by.contains(&c));
+        assert_eq!([a, b, a].into_iter().collect::<LoadedBy>().len(), 2);
+    }
+
+    /// Every changed `LoadedBy` is looked at by the despawn system. A client
+    /// that leaves goes through every entity of the app, and must mark only
+    /// those it had loaded.
+    #[test]
+    fn remove_from_marks_only_what_it_changes() {
+        use bevy_ecs::prelude::*;
+
+        let mut ecs = bevy_ecs::world::World::new();
+        let [player, other] = [ecs.spawn_empty().id(), ecs.spawn_empty().id()];
+        let loaded = ecs.spawn(LoadedBy::new(player)).id();
+        let not_loaded = ecs.spawn(LoadedBy::new(other)).id();
+
+        // a system that only sees what changed since it last ran
+        let changed =
+            ecs.register_system(|query: Query<Entity, Changed<LoadedBy>>| -> Vec<Entity> {
+                query.iter().collect()
+            });
+        let changed = move |ecs: &mut bevy_ecs::world::World| {
+            let mut entities = ecs.run_system(changed).unwrap();
+            entities.sort();
+            entities
+        };
+        let mut both = [loaded, not_loaded];
+        both.sort();
+        assert_eq!(changed(&mut ecs), both, "both are new");
+
+        let mut query = ecs.query::<&mut LoadedBy>();
+        let mut removed = 0;
+        for mut loaded_by in query.iter_mut(&mut ecs) {
+            removed += usize::from(LoadedBy::remove_from(&mut loaded_by, player));
+        }
+        assert_eq!(removed, 1);
+        assert_eq!(changed(&mut ecs), [loaded]);
+        assert!(ecs.get::<LoadedBy>(loaded).unwrap().is_empty());
+        assert_eq!(&**ecs.get::<LoadedBy>(not_loaded).unwrap(), [other]);
+    }
 
     #[test]
     fn test_is_trapdoor_useable_as_ladder() {

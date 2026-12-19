@@ -84,6 +84,8 @@ fn state_at(pos: Vec3, velocity: Vec3) -> PhysState {
         pose: Pose::Standing,
         dimensions,
         fall_flying: false,
+        swimming: false,
+        fluid_on_eyes: Default::default(),
         on_climbable: false,
         attributes: Attributes::new(EntityKind::Player),
         movement: ClientMovementState::default(),
@@ -328,8 +330,10 @@ fn probes_past_the_move_are_caught() {
         assert_eq!(run_sized(what, &world, &c, &sneak), EQUAL, "{what}");
     }
     // B: in two lava blocks at (8.5, 95.5, 8.5), falling at 29 into a wall
-    // at x 10; the jump-out check's box (the stored start box raised) reaches
-    // a block at y 112, sixteen above the feet. Equal on a 1-column copy.
+    // at x 10; the jump-out check's box (the box after the move, put back at
+    // the start height and moved by the new velocity plus 0.6, as vanilla's
+    // `isFree`) reaches the blocks at y 81..=83, fifteen above the feet
+    // after the fall. Equal on a 1-column copy.
     {
         let (world, _keep) = empty_world();
         let lava: BlockState = BlockKind::Lava.into();
@@ -341,11 +345,12 @@ fn probes_past_the_move_are_caught() {
                 world.chunks.set_block_state(BlockPos::new(10, y, z), stone);
             }
         }
-        for x in 6..=10 {
-            world
-                .chunks
-                .set_block_state(BlockPos::new(x, 112, 8), stone);
-        }
+        let above = |block: BlockState| {
+            for y in 81..=83 {
+                world.chunks.set_block_state(BlockPos::new(9, y, 8), block);
+            }
+        };
+        above(stone);
         let b = state_at(Vec3::new(8.5, 95.5, 8.5), Vec3::new(2., -29., 0.));
         let none = Inputs::default();
         let what = "B, lava jump-out under a block";
@@ -354,17 +359,14 @@ fn probes_past_the_move_are_caught() {
         // the block above decides the jump-out
         let mut under = b.clone();
         step(&mut under, &none, &env().env(), &world, &NoEntityColliders);
-        for x in 6..=10 {
-            world
-                .chunks
-                .set_block_state(BlockPos::new(x, 112, 8), BlockState::AIR);
-        }
+        above(BlockState::AIR);
         let mut open = b.clone();
         step(&mut open, &none, &env().env(), &world, &NoEntityColliders);
+        assert_eq!(open.physics.velocity.y, 0.3, "{what}: free, so out");
         assert_ne!(
             state_bits(&under),
             state_bits(&open),
-            "{what}: the block at y 112 decides"
+            "{what}: the blocks above the feet decide"
         );
     }
 }

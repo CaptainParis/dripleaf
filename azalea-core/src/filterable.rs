@@ -14,6 +14,8 @@ pub struct Filterable<T> {
 }
 
 impl<T: AzBuf> AzBuf for Filterable<T> {
+    const MIN_ENCODED_SIZE: usize = T::MIN_ENCODED_SIZE + 1; // `raw`, and a presence byte
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, azalea_buf::BufReadError> {
         let raw = AzBuf::azalea_read(buf)?;
         let filtered = AzBuf::azalea_read(buf)?;

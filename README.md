@@ -50,7 +50,6 @@ Full data: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 - Handover can miss nearby block entity contents, item frames, paintings and equipment.
 - Memory grows slowly across dimension changes until reconnect.
-- Direct writes to `Section::states` skip the section version; use the setters.
 
 ## License
 

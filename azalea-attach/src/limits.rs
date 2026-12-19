@@ -3,7 +3,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    net::IpAddr,
+    net::{IpAddr, Ipv6Addr},
     time::{Duration, Instant},
 };
 
@@ -11,8 +11,16 @@ use std::{
 pub const PRE_AUTH_PER_LISTENER: usize = 8;
 /// Pre-auth connections per source IP.
 pub const PRE_AUTH_PER_IP: usize = 4;
-/// Handshake to `LoginFinished`.
+/// Handshake to `LoginFinished`: the backstop over every stage below.
 pub const LOGIN_DEADLINE: Duration = Duration::from_secs(15);
+/// Per-stage read timeouts before the client is authenticated. A real client
+/// answers within a round trip; a slow one only holds a pre-auth slot.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+/// The login `Hello` after the handshake (and each status frame).
+pub const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
+/// The encryption response after our request (the client may have to join
+/// the session server first).
+pub const KEY_TIMEOUT: Duration = Duration::from_secs(3);
 /// Refused logins per IP within [`REFUSAL_WINDOW`] that start a ban.
 pub const REFUSALS_FOR_BAN: usize = 5;
 pub const REFUSAL_WINDOW: Duration = Duration::from_secs(600);
@@ -24,6 +32,23 @@ pub const PROBE_WINDOW: Duration = Duration::from_secs(3600);
 /// At most this many source IPs are remembered per listener; eviction
 /// scans a bounded front segment, preferring non-banned idle entries.
 pub const IPS_REMEMBERED: usize = 4096;
+
+/// The key an IP is limited under: IPv4-mapped IPv6 as the IPv4 address, any
+/// other IPv6 address as its `/64` (one subscriber holds a whole `/64`, so
+/// per-address limits would be free to dodge). Loopback is left as is: it is
+/// never banned.
+pub fn rate_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None if v6.is_loopback() => ip,
+            None => IpAddr::V6(Ipv6Addr::from(
+                u128::from(v6) & 0xffff_ffff_ffff_ffff_0000_0000_0000_0000,
+            )),
+        },
+        IpAddr::V4(_) => ip,
+    }
+}
 
 /// A token bucket: `burst` tokens, one more every `every`.
 #[derive(Clone, Debug)]
@@ -143,6 +168,7 @@ impl ListenerLimits {
 
     /// A new TCP connection: counted as pre-auth until [`Self::leave`].
     pub fn accept(&mut self, ip: IpAddr, now: Instant) -> Verdict {
+        let ip = rate_key(ip);
         if self.pre_auth >= PRE_AUTH_PER_LISTENER {
             return Verdict::Close;
         }
@@ -161,6 +187,7 @@ impl ListenerLimits {
     /// The connection accepted by [`Self::accept`] left pre-auth (closed or
     /// handed over).
     pub fn leave(&mut self, ip: IpAddr) {
+        let ip = rate_key(ip);
         self.pre_auth = self.pre_auth.saturating_sub(1);
         if let Some(p) = self.ips.get_mut(&ip) {
             p.pre_auth = p.pre_auth.saturating_sub(1);
@@ -168,6 +195,7 @@ impl ListenerLimits {
     }
 
     pub fn status(&mut self, ip: IpAddr, now: Instant) -> Verdict {
+        let ip = rate_key(ip);
         let p = self.ip(ip, now);
         if p.status.take(now) {
             Verdict::Go
@@ -177,6 +205,7 @@ impl ListenerLimits {
     }
 
     pub fn login(&mut self, ip: IpAddr, now: Instant) -> Verdict {
+        let ip = rate_key(ip);
         let p = self.ip(ip, now);
         if Self::banned(p, ip, now) {
             return Verdict::Banned;
@@ -188,10 +217,12 @@ impl ListenerLimits {
         }
     }
 
-    /// A refused login (any reason). Returns `true` if the IP is banned by
+    /// A refused login or pre-auth fault (a timeout, a malformed frame, a
+    /// failed decryption). Returns `true` if the IP is banned by
     /// it. Loopback is never banned (an SSH tunnel makes every attempt come
     /// from 127.0.0.1).
     pub fn refused(&mut self, ip: IpAddr, now: Instant) -> bool {
+        let ip = rate_key(ip);
         let p = self.ip(ip, now);
         while p
             .refusals
@@ -381,6 +412,41 @@ mod tests {
         assert!(!h.start(t + Duration::from_secs(4)), "2 in flight");
         h.done();
         assert!(h.start(t + Duration::from_secs(4)));
+    }
+
+    #[test]
+    fn ipv6_is_limited_per_64() {
+        let a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:dead:beef:0:9".parse().unwrap();
+        let other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(rate_key(a), rate_key(b));
+        assert_ne!(rate_key(a), rate_key(other));
+        let t = Instant::now();
+        let mut l = ListenerLimits::default();
+        // four connections from four addresses of one /64 fill its per-IP cap
+        for i in 0..PRE_AUTH_PER_IP as u16 {
+            let ip = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, i, 0, 0, 1));
+            assert_eq!(l.accept(ip, t), Verdict::Go);
+        }
+        assert_eq!(l.accept(b, t), Verdict::Close);
+        assert_eq!(l.accept(other, t), Verdict::Go);
+        // refusals add up across the /64 and ban all of it
+        let mut l = ListenerLimits::default();
+        for i in 0..REFUSALS_FOR_BAN as u16 {
+            let ip = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, i, 0, 0, 1));
+            l.refused(ip, t);
+        }
+        assert_eq!(l.accept(a, t), Verdict::Banned);
+        // loopback (and its mapped form) stays loopback
+        assert_eq!(
+            rate_key(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        );
+        assert_eq!(
+            rate_key("::ffff:127.0.0.1".parse().unwrap()),
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        );
+        assert!(!l.refused(IpAddr::V6(Ipv6Addr::LOCALHOST), t));
     }
 
     #[test]

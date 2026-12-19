@@ -156,6 +156,28 @@ pub struct Connection<R: ProtocolPacket, W: ProtocolPacket> {
 }
 
 impl RawReadConnection {
+    /// Start decrypting what's read with `cipher`.
+    ///
+    /// Bytes that were already read from the socket but not yet split into a
+    /// packet are decrypted too: the other side sent them after it switched
+    /// encryption on, they only reached us before the cipher did (in the
+    /// same TCP segment as the packet before them, for example). Left as
+    /// they are, they'd be parsed as plaintext.
+    ///
+    /// If a cipher was already set, the buffered bytes were decrypted with it
+    /// and are left alone.
+    pub fn set_cipher(&mut self, mut cipher: Aes128CfbDec) {
+        if self.dec_cipher.is_none() {
+            let start = (self.buffer.position() as usize).min(self.buffer.get_ref().len());
+            // network-safe: start is at most the length (min above)
+            let unread = &mut self.buffer.get_mut()[start..];
+            if !unread.is_empty() {
+                azalea_crypto::decrypt_packet(&mut cipher, unread);
+            }
+        }
+        self.dec_cipher = Some(cipher);
+    }
+
     pub async fn read(&mut self) -> Result<Box<[u8]>, Box<ReadPacketError>> {
         read_raw_packet::<_>(
             &mut self.read_stream,
@@ -299,10 +321,12 @@ where
 
     /// Set the encryption key that is used to encrypt and decrypt packets.
     ///
-    /// It's the same for both reading and writing.
+    /// It's the same for both reading and writing. Bytes that were read
+    /// from the socket before this call but not yet returned as a packet are
+    /// decrypted as well (see [`RawReadConnection::set_cipher`]).
     pub fn set_encryption_key(&mut self, key: [u8; 16]) {
         let (enc_cipher, dec_cipher) = azalea_crypto::create_cipher(&key);
-        self.reader.raw.dec_cipher = Some(dec_cipher);
+        self.reader.raw.set_cipher(dec_cipher);
         self.writer.raw.enc_cipher = Some(enc_cipher);
     }
 
@@ -368,9 +392,16 @@ impl Display for Proxy {
 #[cfg(feature = "online-mode")]
 impl From<Proxy> for reqwest::Proxy {
     fn from(proxy: Proxy) -> Self {
-        reqwest::Proxy::all(proxy.to_string())
-            // network-safe: the proxy comes from our own configuration
-            .expect("azalea proxies should not fail to parse as reqwest proxies")
+        // network-safe: the URL is made of the socket address alone, which
+        // always parses. The credentials are set through `basic_auth` (which
+        // encodes them) and never formatted into the URL, so no username or
+        // password can make this fail or change which host the URL points at.
+        let reqwest_proxy = reqwest::Proxy::all(format!("socks5://{}", proxy.addr))
+            .expect("a socks5 URL made of a socket address is always valid");
+        match proxy.auth {
+            Some(auth) => reqwest_proxy.basic_auth(&auth.username, &auth.password),
+            None => reqwest_proxy,
+        }
     }
 }
 
@@ -393,11 +424,19 @@ impl Connection<ClientboundHandshakePacket, ServerboundHandshakePacket> {
         proxy: Proxy,
     ) -> Result<Self, ConnectionError> {
         let proxy_stream = TcpStream::connect(proxy.addr).await?;
+
+        // enable tcp_nodelay, as `Self::new` does: without it every packet
+        // written through the proxy can wait on Nagle's algorithm
+        proxy_stream.set_nodelay(true)?;
+
         let mut stream = BufStream::new(proxy_stream);
 
         let _ = socks5_impl::client::connect(&mut stream, address, proxy.auth)
             .await
             .map_err(io::Error::other)?;
+
+        // `into_inner` drops whatever is still in the write buffer
+        stream.flush().await?;
 
         Self::new_from_stream(stream.into_inner()).await
     }
@@ -675,5 +714,148 @@ where
             .raw
             .read_stream
             .reunite(self.writer.raw.write_stream)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    use super::*;
+    use crate::{
+        packets::login::ClientboundLoginCompression,
+        write::{encode_to_network_packet, serialize_packet},
+    };
+
+    fn login_compression(compression_threshold: i32) -> ClientboundLoginPacket {
+        ClientboundLoginPacket::LoginCompression(ClientboundLoginCompression {
+            compression_threshold,
+        })
+    }
+
+    /// The server's first encrypted packets can already be in our buffer
+    /// when the key is set (read along with the plaintext packet before
+    /// them). They must be decrypted too, not parsed as plaintext.
+    #[tokio::test]
+    async fn set_encryption_key_decrypts_bytes_already_buffered() {
+        let key = [3; 16];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = encode_to_network_packet(
+                &serialize_packet(&login_compression(1)).unwrap(),
+                None,
+                &mut None,
+            )
+            .unwrap();
+            // everything after the first packet is encrypted
+            let mut cipher = Some(azalea_crypto::create_cipher(&key).0);
+            for threshold in [2, 3] {
+                bytes.extend(
+                    encode_to_network_packet(
+                        &serialize_packet(&login_compression(threshold)).unwrap(),
+                        None,
+                        &mut cipher,
+                    )
+                    .unwrap(),
+                );
+            }
+            // one write, so the client reads all of it at once
+            stream.write_all(&bytes).await.unwrap();
+            stream.flush().await.unwrap();
+            // keep the socket open until the client is done
+            let _ = stream.read(&mut [0; 1]).await;
+        });
+
+        let mut conn = Connection::new(&address).await.unwrap().login();
+        // let the whole write arrive before the first read
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        assert_eq!(conn.read().await.unwrap(), login_compression(1));
+        assert!(
+            conn.reader.raw.buffer.get_ref().len() as u64 > conn.reader.raw.buffer.position(),
+            "the encrypted packets should already be buffered"
+        );
+        conn.set_encryption_key(key);
+        assert_eq!(conn.read().await.unwrap(), login_compression(2));
+        assert_eq!(conn.read().await.unwrap(), login_compression(3));
+
+        drop(conn);
+        server.await.unwrap();
+    }
+
+    /// A SOCKS5 proxy that accepts one unauthenticated CONNECT and then
+    /// sends `greeting` as the proxied server.
+    async fn one_shot_socks5_proxy(greeting: Vec<u8>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            // method selection: version, method count, methods
+            let mut head = [0; 2];
+            stream.read_exact(&mut head).await.unwrap();
+            let mut methods = vec![0; head[1] as usize];
+            stream.read_exact(&mut methods).await.unwrap();
+            stream.write_all(&[5, 0]).await.unwrap();
+            // CONNECT to an IPv4 address: ver, cmd, rsv, atyp, addr, port
+            let mut request = [0; 10];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request[..4], &[5, 1, 0, 1]);
+            stream
+                .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            stream.write_all(&greeting).await.unwrap();
+            let _ = stream.read(&mut [0; 1]).await;
+        });
+        (address, task)
+    }
+
+    #[tokio::test]
+    async fn proxied_connection_has_nodelay_and_reads_through_the_proxy() {
+        let greeting = encode_to_network_packet(
+            &serialize_packet(&login_compression(7)).unwrap(),
+            None,
+            &mut None,
+        )
+        .unwrap();
+        let (proxy_address, proxy) = one_shot_socks5_proxy(greeting).await;
+
+        let target: SocketAddr = "192.0.2.1:25565".parse().unwrap();
+        let conn = Connection::new_with_proxy(&target, Proxy::new(proxy_address, None))
+            .await
+            .unwrap();
+        let socket = conn.reader.raw.socket.clone().unwrap();
+        assert!(socket.tcp_nodelay().unwrap());
+
+        let mut conn = conn.login();
+        assert_eq!(conn.read().await.unwrap(), login_compression(7));
+
+        drop(conn);
+        proxy.await.unwrap();
+    }
+
+    /// Credentials with URL syntax in them used to end up in the proxy URL.
+    #[cfg(feature = "online-mode")]
+    #[test]
+    fn reqwest_proxy_accepts_any_credentials() {
+        let address: SocketAddr = "127.0.0.1:1080".parse().unwrap();
+        for (username, password) in [
+            ("user", "pass"),
+            ("", ""),
+            ("us:er@evil.example/", "p@ss:w/rd?#%zz"),
+            ("ユーザー", " "),
+        ] {
+            let auth = UserKey::new(username, password);
+            let _: reqwest::Proxy = Proxy::new(address, Some(auth)).into();
+        }
+        let _: reqwest::Proxy = Proxy::new("[::1]:1080".parse().unwrap(), None).into();
     }
 }

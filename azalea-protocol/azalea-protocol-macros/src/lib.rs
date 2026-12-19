@@ -42,7 +42,9 @@ fn as_packet_derive(input: TokenStream, state: proc_macro2::TokenStream) -> Toke
 
         impl crate::packets::Packet<#state> for #ident {
             fn into_variant(self) -> #state {
-                #state::#variant_name(self)
+                // the variant holds the packet itself or, for one that is
+                // declared with `box`, a `Box` of it
+                #state::#variant_name(self.into())
             }
         }
     };
@@ -116,9 +118,30 @@ pub fn derive_c_config_packet(input: TokenStream) -> TokenStream {
     )
 }
 
+/// One packet of a [`PacketList`].
+#[derive(Debug)]
+struct ListedPacket {
+    name: Ident,
+    /// Declared with `box`: its enum variant holds a `Box` of the packet.
+    boxed: bool,
+}
+
+impl ListedPacket {
+    /// The type the packet's enum variant holds.
+    fn variant_type(&self, direction: &str) -> proc_macro2::TokenStream {
+        let struct_name = packet_name_to_struct_name(&self.name, direction);
+        let module_name = packet_name_to_module_name(&self.name, direction);
+        if self.boxed {
+            quote! { Box<#module_name::#struct_name> }
+        } else {
+            quote! { #module_name::#struct_name }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct PacketList {
-    packets: Vec<Ident>,
+    packets: Vec<ListedPacket>,
 }
 
 impl Parse for PacketList {
@@ -128,8 +151,13 @@ impl Parse for PacketList {
         // example:
         // change_difficulty,
         // keep_alive,
-        while let Ok(packet_name) = input.parse::<Ident>() {
-            packets.push(packet_name);
+        // box login,
+        loop {
+            let boxed = input.parse::<Token![box]>().is_ok();
+            let Ok(name) = input.parse::<Ident>() else {
+                break;
+            };
+            packets.push(ListedPacket { name, boxed });
             if input.parse::<Token![,]>().is_err() {
                 break;
             }
@@ -209,10 +237,13 @@ pub fn declare_state_packets(input: TokenStream) -> TokenStream {
     let mut serverbound_write_match_contents = quote! {};
     let mut clientbound_read_match_contents = quote! {};
     let mut serverbound_read_match_contents = quote! {};
+    let mut boxed_packet_impls = quote! {};
 
-    for (id, packet_name) in input.clientbound.packets.iter().enumerate() {
+    for (id, packet) in input.clientbound.packets.iter().enumerate() {
         let id = id as u32;
 
+        let packet_name = &packet.name;
+        let variant_type = packet.variant_type("clientbound");
         let struct_name = packet_name_to_struct_name(packet_name, "clientbound");
         let module_name = packet_name_to_module_name(packet_name, "clientbound");
         let variant_name = packet_name_to_variant_name(packet_name);
@@ -224,8 +255,15 @@ pub fn declare_state_packets(input: TokenStream) -> TokenStream {
         });
 
         clientbound_enum_contents.extend(quote! {
-            #variant_name(#module_name::#struct_name),
+            #variant_name(#variant_type),
         });
+        if packet.boxed {
+            boxed_packet_impls.extend(boxed_packet_impl(
+                &clientbound_state_name,
+                &variant_name,
+                &variant_type,
+            ));
+        }
         clientbound_id_match_contents.extend(quote! {
             #clientbound_state_name::#variant_name(..) => #id,
         });
@@ -236,35 +274,19 @@ pub fn declare_state_packets(input: TokenStream) -> TokenStream {
             #clientbound_state_name::#variant_name(packet) => packet.write(buf),
         });
         clientbound_read_match_contents.extend(quote! {
-            #id => {
-                let data = #module_name::#struct_name::read(buf).map_err(|e| crate::read::ReadPacketError::Parse {
-                    source: e,
-                    packet_id: #id,
-                    backtrace: Box::new(std::backtrace::Backtrace::capture()),
-                    packet_name: #packet_name_litstr.to_string(),
-                })?;
-                #[cfg(debug_assertions)]
-                {
-                    let mut leftover = Vec::new();
-                    let _ = std::io::Read::read_to_end(buf, &mut leftover);
-                    if !leftover.is_empty() {
-                        return Err(
-                            Box::new(
-                                crate::read::ReadPacketError::LeftoverData {
-                                    packet_name: #packet_name_litstr.to_string(),
-                                    data: leftover
-                                }
-                            )
-                        );
-                    }
-                }
-                data
-            },
+            #id => crate::read::read_packet_body(
+                buf,
+                #id,
+                #packet_name_litstr,
+                #module_name::#struct_name::read,
+            ),
         });
     }
-    for (id, packet_name) in input.serverbound.packets.iter().enumerate() {
+    for (id, packet) in input.serverbound.packets.iter().enumerate() {
         let id = id as u32;
 
+        let packet_name = &packet.name;
+        let variant_type = packet.variant_type("serverbound");
         let struct_name = packet_name_to_struct_name(packet_name, "serverbound");
         let module_name = packet_name_to_module_name(packet_name, "serverbound");
         let variant_name = packet_name_to_variant_name(packet_name);
@@ -276,8 +298,15 @@ pub fn declare_state_packets(input: TokenStream) -> TokenStream {
         });
 
         serverbound_enum_contents.extend(quote! {
-            #variant_name(#module_name::#struct_name),
+            #variant_name(#variant_type),
         });
+        if packet.boxed {
+            boxed_packet_impls.extend(boxed_packet_impl(
+                &serverbound_state_name,
+                &variant_name,
+                &variant_type,
+            ));
+        }
         serverbound_id_match_contents.extend(quote! {
             #serverbound_state_name::#variant_name(..) => #id,
         });
@@ -288,23 +317,12 @@ pub fn declare_state_packets(input: TokenStream) -> TokenStream {
             #serverbound_state_name::#variant_name(packet) => packet.write(buf),
         });
         serverbound_read_match_contents.extend(quote! {
-            #id => {
-                let data = #module_name::#struct_name::read(buf).map_err(|e| crate::read::ReadPacketError::Parse {
-                    source: e,
-                    packet_id: #id,
-                    backtrace: Box::new(std::backtrace::Backtrace::capture()),
-                    packet_name: #packet_name_litstr.to_string(),
-                })?;
-                #[cfg(debug_assertions)]
-                {
-                    let mut leftover = Vec::new();
-                    let _ = std::io::Read::read_to_end(buf, &mut leftover);
-                    if !leftover.is_empty() {
-                        return Err(Box::new(crate::read::ReadPacketError::LeftoverData { packet_name: #packet_name_litstr.to_string(), data: leftover }));
-                    }
-                }
-                data
-            },
+            #id => crate::read::read_packet_body(
+                buf,
+                #id,
+                #packet_name_litstr,
+                #module_name::#struct_name::read,
+            ),
         });
     }
 
@@ -379,10 +397,13 @@ pub fn declare_state_packets(input: TokenStream) -> TokenStream {
             where
                 Self: Sized,
             {
-                Ok(match id {
+                // every arm is one call that returns the result (see
+                // `read_packet_body`), so this function's stack frame
+                // doesn't grow with the number of packets
+                match id {
                     #serverbound_read_match_contents
-                    _ => return Err(Box::new(crate::read::ReadPacketError::UnknownPacketId { state_name: #state_name_litstr.to_string(), id })),
-                })
+                    _ => Err(Box::new(crate::read::ReadPacketError::UnknownPacketId { state_name: #state_name_litstr.to_string(), id })),
+                }
             }
         }
 
@@ -423,10 +444,13 @@ pub fn declare_state_packets(input: TokenStream) -> TokenStream {
             where
                 Self: Sized,
             {
-                Ok(match id {
+                // every arm is one call that returns the result (see
+                // `read_packet_body`), so this function's stack frame
+                // doesn't grow with the number of packets
+                match id {
                     #clientbound_read_match_contents
-                    _ => return Err(Box::new(crate::read::ReadPacketError::UnknownPacketId { state_name: #state_name_litstr.to_string(), id })),
-                })
+                    _ => Err(Box::new(crate::read::ReadPacketError::UnknownPacketId { state_name: #state_name_litstr.to_string(), id })),
+                }
             }
         }
 
@@ -438,7 +462,25 @@ pub fn declare_state_packets(input: TokenStream) -> TokenStream {
         }
     });
 
+    contents.extend(boxed_packet_impls);
+
     contents.into()
+}
+
+/// A packet that its enum holds in a `Box` goes into the enum as it is when
+/// it is already boxed, for example after it was taken out of the enum.
+fn boxed_packet_impl(
+    state_name: &Ident,
+    variant_name: &Ident,
+    boxed_type: &proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    quote! {
+        impl crate::packets::Packet<#state_name> for #boxed_type {
+            fn into_variant(self) -> #state_name {
+                #state_name::#variant_name(self)
+            }
+        }
+    }
 }
 
 fn variant_name_from(name: &syn::Ident) -> syn::Ident {

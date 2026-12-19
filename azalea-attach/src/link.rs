@@ -33,6 +33,8 @@ pub struct Link {
     /// The frame being written, encoded, and how much of it went.
     wire: Vec<u8>,
     wire_pos: usize,
+    /// Reusable buffer for non-blocking socket reads.
+    read_buf: Box<[u8]>,
     /// The last time a write made progress (or nothing was pending).
     pub last_progress: Instant,
 }
@@ -47,6 +49,10 @@ pub const INFLATED_PER_POLL: usize = 4 << 20;
 /// the attach, and many tiny frames can't pile up either.
 pub const FRAMES_PER_POLL: usize = crate::plugin::CLIENT_PACKETS_PER_S as usize + 1;
 
+/// Encoded bytes gathered for one write of small frames
+/// ([`Link::poll_write`]).
+const COALESCED_WRITE: usize = 16 * 1024;
+
 impl Link {
     pub fn new(inner: ClientLink) -> Self {
         Self {
@@ -55,6 +61,7 @@ impl Link {
             out_bytes: 0,
             wire: Vec::new(),
             wire_pos: 0,
+            read_buf: vec![0u8; 16 * 1024].into_boxed_slice(),
             last_progress: Instant::now(),
         }
     }
@@ -74,7 +81,8 @@ impl Link {
         self.out.len()
     }
 
-    /// Drop every frame not yet started (the one in flight finishes).
+    /// Drop every frame not yet started (what is encoded for the write in
+    /// flight finishes: the cipher has moved past it).
     pub fn drop_unsent(&mut self) {
         self.out.clear();
         self.out_bytes = 0;
@@ -88,18 +96,17 @@ impl Link {
     /// client's sends back up into TCP.
     pub fn poll_read(&mut self) -> Result<Polled, CodecError> {
         let mut p = Polled::default();
-        let mut buf = [0u8; 16 * 1024];
         // enough buffered for the largest frame: read nothing more
         let full = self.inner.codec.max_frame + 3;
         while p.bytes < READ_PER_POLL && self.inner.codec.buffered() < full {
-            match self.inner.stream.read(&mut buf) {
+            match self.inner.stream.read(&mut self.read_buf) {
                 Ok(0) => {
                     p.closed = Some("the client closed the connection".into());
                     break;
                 }
                 Ok(n) => {
                     p.bytes += n;
-                    self.inner.codec.feed(&buf[..n]);
+                    self.inner.codec.feed(&self.read_buf[..n]);
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
@@ -119,18 +126,54 @@ impl Link {
         Ok(p)
     }
 
+    /// Encode the next frames into `wire`, one after the other, until
+    /// [`COALESCED_WRITE`] bytes are gathered or a large frame is next.
+    /// `false` if no frame waits.
+    ///
+    /// Most frames are small (a tick's entity moves): gathered, they are one
+    /// `write` to the socket and not one each.
+    fn fill_wire(&mut self) -> bool {
+        self.wire.clear();
+        self.wire_pos = 0;
+        let mut gathered = false;
+        while self.wire.len() < COALESCED_WRITE {
+            // a large frame isn't gathered behind others: it would be moved
+            // to close the gap its prefix leaves
+            if gathered
+                && self
+                    .out
+                    .front()
+                    .is_none_or(|raw| raw.len() > COALESCED_WRITE)
+            {
+                break;
+            }
+            let Some(raw) = self.out.pop_front() else {
+                break;
+            };
+            self.out_bytes -= raw.len();
+            let base = self.wire.len();
+            let range = self.inner.codec.encode_into(&raw, &mut self.wire);
+            if !gathered {
+                self.wire_pos = range.start;
+                gathered = true;
+            } else if range.start > base {
+                // the frame starts after the room left for its length:
+                // moved down, it follows the frame before it
+                let len = range.len();
+                // `range` is within `wire`, as `encode_into` returned it
+                self.wire.copy_within(range, base);
+                self.wire.truncate(base + len);
+            }
+        }
+        gathered
+    }
+
     /// Write as much as the socket takes. `Err` on a socket error.
     pub fn poll_write(&mut self) -> Result<(), String> {
         loop {
-            if self.wire_pos >= self.wire.len() {
-                let Some(raw) = self.out.pop_front() else {
-                    self.last_progress = Instant::now();
-                    return Ok(());
-                };
-                self.out_bytes -= raw.len();
-                self.wire.clear();
-                let range = self.inner.codec.encode_into(&raw, &mut self.wire);
-                self.wire_pos = range.start;
+            if self.wire_pos >= self.wire.len() && !self.fill_wire() {
+                self.last_progress = Instant::now();
+                return Ok(());
             }
             match self.inner.stream.write(&self.wire[self.wire_pos..]) {
                 Ok(0) => return Err("client socket wrote 0 bytes".into()),
@@ -369,6 +412,59 @@ mod tests {
             "closed within the cap: {:?}",
             t.elapsed()
         );
+    }
+
+    /// Small frames are gathered into one buffer for the socket, each right
+    /// after the one before it, and a large frame goes by itself. The client
+    /// reads every frame, in order, with or without encryption.
+    #[test]
+    fn small_frames_are_gathered_for_one_write() {
+        for encrypted in [false, true] {
+            let (mut link, mut client, _tx) = pair();
+            let mut rx = FrameCodec::new(FRAME_CAP);
+            rx.threshold = Some(256);
+            if encrypted {
+                let key = [7u8; 16];
+                link.inner.codec.enable_encryption(&key);
+                rx.enable_encryption(&key);
+            }
+            // small frames below and above the compression threshold, then
+            // a large one, then small ones again
+            let mut frames: Vec<Arc<[u8]>> = (0..40u8)
+                .map(|i| Arc::from(vec![i; 3 + usize::from(i) * 9]))
+                .collect();
+            frames.push(Arc::from(vec![0x55; 3 * COALESCED_WRITE]));
+            frames.extend((0..5u8).map(|i| Arc::from(vec![0x70 + i; 4])));
+            for frame in &frames {
+                link.send_raw(frame.clone());
+            }
+
+            assert!(link.fill_wire());
+            assert_eq!(
+                link.queued_frames(),
+                6,
+                "the 40 small frames are one buffer"
+            );
+            link.poll_write().unwrap();
+            assert_eq!(link.unsent(), 0);
+
+            client
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut got: Vec<Box<[u8]>> = Vec::new();
+            let mut buf = vec![0u8; 1 << 16];
+            while got.len() < frames.len() {
+                let n = client.read(&mut buf).unwrap();
+                assert!(n > 0, "closed after {} frames", got.len());
+                rx.feed(&buf[..n]);
+                while let Some(frame) = rx.next_frame().unwrap() {
+                    got.push(frame);
+                }
+            }
+            for (got, sent) in got.iter().zip(&frames) {
+                assert_eq!(**got, **sent);
+            }
+        }
     }
 
     /// Many tiny frames: at most `FRAMES_PER_POLL` per poll.

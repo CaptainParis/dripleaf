@@ -148,24 +148,31 @@ pub fn make_block_states(input: TokenStream) -> TokenStream {
 
     let property_struct_names_to_names = make_property_struct_names_to_names(&input.properties);
 
-    let mut block_state_enum_variants = quote! {};
     let mut block_structs = quote! {};
     let mut block_statics = quote! {};
 
     let mut from_state_to_block_match = quote! {};
     let mut from_kind_to_block_match = quote! {};
     let mut from_kind_to_state_match = quote! {};
-    let mut from_kind_to_states_match = quote! {};
+
+    // these three have one entry per block, in the order of the blocks
+    let mut block_kinds = quote! {};
+    let mut block_behaviors = quote! {};
+    let mut block_kind_state_ranges = quote! {};
 
     let mut from_state_to_kind_table = quote! {};
 
     // keys are enum names like Waterlogged
     let mut properties_to_state_ids = HashMap::<String, Vec<PropertyVariantData>>::new();
 
-    let last_block_kind_id = u32::try_from(input.blocks.blocks.len() - 1).unwrap();
+    let block_count = input.blocks.blocks.len();
 
     let mut state_id: BlockStateIntegerRepr = 0;
     for (block_kind_id, block) in input.blocks.blocks.iter().enumerate() {
+        // the table from block states to block kinds stores these as u16
+        let block_kind_id = u16::try_from(block_kind_id)
+            .expect("there are too many blocks for the ids of their kinds to be stored as u16");
+
         let block_property_names = &block
             .properties_and_defaults
             .iter()
@@ -262,9 +269,6 @@ pub fn make_block_states(input: TokenStream) -> TokenStream {
 
         // if there's no properties, then the block is just a single state
         if block_properties_vec.is_empty() {
-            block_state_enum_variants.extend(quote! {
-                #block_name_pascal_case,
-            });
             default_state_id = Some(state_id);
 
             let static_name = Ident::new(
@@ -377,44 +381,6 @@ pub fn make_block_states(input: TokenStream) -> TokenStream {
             )
         };
 
-        // 7035..=7058 => {
-        //     let b = b - 7035;
-        //     &AcaciaButtonBlock {
-        //         powered: properties::Powered::from((b / 1) % 2),
-        //         facing: properties::Facing::from((b / 2) % 4),
-        //         face: properties::Face::from((b / 8) % 3),
-        //     }
-        // }
-        let mut from_state_to_block_inner = quote! {};
-
-        let mut division: BlockStateIntegerRepr = 1;
-        for i in (0..properties_with_name.len()).rev() {
-            let PropertyWithNameAndDefault {
-                property_type: property_struct_name_ident,
-                name_ident: property_name_ident,
-                property_value_type,
-                ..
-            } = &properties_with_name[i];
-
-            let property_variants = &block_properties_vec[i];
-            let property_variants_count = property_variants.len() as crate::BlockStateIntegerRepr;
-            let conversion_code = {
-                if &property_value_type.to_string() == "bool" {
-                    assert_eq!(property_variants_count, 2);
-                    // this is not a mistake, it starts with true for some
-                    // reason
-                    quote! {(b / #division) % #property_variants_count == 0}
-                } else {
-                    quote! {properties::#property_struct_name_ident::from((b / #division) % #property_variants_count)}
-                }
-            };
-            from_state_to_block_inner.extend(quote! {
-                #property_name_ident: #conversion_code,
-            });
-
-            division *= property_variants_count;
-        }
-
         let mut as_block_state_inner = quote! { #first_state_id };
         let mut factor: BlockStateIntegerRepr = 1;
         for i in (0..properties_with_name.len()).rev() {
@@ -449,11 +415,9 @@ pub fn make_block_states(input: TokenStream) -> TokenStream {
         from_kind_to_state_match.extend(quote! {
             BlockKind::#block_name_pascal_case => BlockState::new_const(#default_state_id),
         });
-        from_kind_to_states_match.extend(quote! {
-            BlockKind::#block_name_pascal_case => BlockStates::from(#first_state_id..=#last_state_id),
-        });
+        block_kinds.extend(quote! { BlockKind::#block_name_pascal_case, });
+        block_kind_state_ranges.extend(quote! { (#first_state_id, #last_state_id), });
         for _ in first_state_id..=last_state_id {
-            let block_kind_id = block_kind_id as u32;
             from_state_to_kind_table.extend(quote! { #block_kind_id, });
         }
 
@@ -511,6 +475,7 @@ pub fn make_block_states(input: TokenStream) -> TokenStream {
         }
 
         let block_behavior = &block.behavior;
+        block_behaviors.extend(quote! { #block_behavior, });
         let block_id = block.name.to_string();
 
         let as_block_state = quote! { BlockState::new_const(#as_block_state_inner) };
@@ -597,16 +562,38 @@ pub fn make_block_states(input: TokenStream) -> TokenStream {
             }
 
             pub fn as_block_kind(self) -> BlockKind {
-                static TABLE: &[u32] = &[
+                static TABLE: [u16; BlockState::MAX_STATE as usize + 1] = [
                     #from_state_to_kind_table
                 ];
-                const _: () = assert!(BlockKind::is_valid_id(#last_block_kind_id));
 
-                // SAFETY: the table was constructed from trusted values, and
-                // we just checked that the highest one must be valid
-                unsafe { BlockKind::from_u32(TABLE[self.id() as usize]).unwrap_unchecked() }
+                // SAFETY: every entry of the table is the position of a
+                // block in `BLOCK_KINDS`, which is asserted below to be the
+                // id of the kind of that block
+                unsafe { BlockKind::from_u32_unchecked(u32::from(TABLE[self.id() as usize])) }
             }
         }
+
+        /// The kind of every block, in the order that the blocks are defined
+        /// in. Every table that's indexed by [`BlockKind`] is in this order.
+        const BLOCK_KINDS: [BlockKind; #block_count] = [#block_kinds];
+        // so that has to be the order of the registry, without a block
+        // missing, or the tables would have the data of other blocks
+        const _: () = {
+            let mut id = 0;
+            while id < BLOCK_KINDS.len() {
+                assert!(BLOCK_KINDS[id] as usize == id);
+                id += 1;
+            }
+            assert!(!BlockKind::is_valid_id(BLOCK_KINDS.len() as u32));
+        };
+
+        /// The behavior of every block, indexed by [`BlockKind`].
+        pub(crate) static BLOCK_BEHAVIORS: [BlockBehavior; #block_count] = [#block_behaviors];
+
+        /// The first and the last state of every block, indexed by
+        /// [`BlockKind`]. A block has every state in between too.
+        pub(crate) static BLOCK_KIND_STATE_RANGES: [(BlockStateIntegerRepr, BlockStateIntegerRepr);
+            #block_count] = [#block_kind_state_ranges];
     };
 
     let properties_code =
@@ -658,14 +645,6 @@ pub fn make_block_states(input: TokenStream) -> TokenStream {
                 fn from(block: BlockKind) -> Self {
                     match block {
                         #from_kind_to_state_match
-                        _ => unreachable!("There should always be a block state for every BlockKind variant")
-                    }
-                }
-            }
-            impl From<BlockKind> for BlockStates {
-                fn from(block: BlockKind) -> Self {
-                    match block {
-                        #from_kind_to_states_match
                         _ => unreachable!("There should always be a block state for every BlockKind variant")
                     }
                 }

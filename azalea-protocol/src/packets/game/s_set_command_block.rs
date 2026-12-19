@@ -23,6 +23,9 @@ pub enum Mode {
 }
 
 impl AzBuf for ServerboundSetCommandBlock {
+    // the position, the command's length, the mode and the byte of flags
+    const MIN_ENCODED_SIZE: usize = 8 + 1 + 1 + 1;
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let pos = BlockPos::azalea_read(buf)?;
         let command = String::azalea_read(buf)?;

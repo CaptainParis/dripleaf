@@ -8,7 +8,7 @@ use std::{
 use azalea_buf::{AzBuf, AzBufVar, BufReadError};
 use azalea_registry::builtin::BlockKind;
 
-use crate::BlockTrait;
+use crate::{BlockBehavior, BlockTrait, generated::BLOCK_KIND_STATE_RANGES};
 
 /// The type that's used internally to represent a block state ID.
 ///
@@ -38,6 +38,20 @@ impl BlockState {
     ///
     /// This does not include the other types of air like cave air.
     pub const AIR: BlockState = BlockState { id: 0 };
+    const CAVE_AIR: BlockState = Self::only_state_of(BlockKind::CaveAir);
+    const VOID_AIR: BlockState = Self::only_state_of(BlockKind::VoidAir);
+
+    /// The state of a block that has a single state.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the block has more than one state. This is only called for
+    /// constants, so that's an error at compile time.
+    const fn only_state_of(kind: BlockKind) -> Self {
+        let (first, last) = BLOCK_KIND_STATE_RANGES[kind as usize];
+        assert!(first == last);
+        Self::new_const(first)
+    }
 
     /// Create a new [`BlockState`]
     ///
@@ -82,11 +96,19 @@ impl BlockState {
     /// [`Self::is_air`] is only true for plain air.
     #[inline]
     pub fn counts_as_air(&self) -> bool {
-        self.is_air()
-            || matches!(
-                self.as_block_kind(),
-                BlockKind::CaveAir | BlockKind::VoidAir
-            )
+        // each of the three blocks has a single state, so this doesn't have
+        // to look up what the block is
+        *self == Self::AIR || *self == Self::CAVE_AIR || *self == Self::VOID_AIR
+    }
+
+    /// Get the [`BlockBehavior`] of the block.
+    ///
+    /// This is the same as [`BlockTrait::behavior`], but it's a lookup in a
+    /// table of behaviors instead of a call on a trait object.
+    #[inline]
+    #[must_use]
+    pub fn behavior(self) -> BlockBehavior {
+        BlockBehavior::for_kind(self.as_block_kind())
     }
 
     /// Returns the protocol ID for the block state.
@@ -104,6 +126,9 @@ impl BlockState {
         self.id
     }
 }
+
+// `BlockState::AIR` is written as a number, so check that it's the right one
+const _: () = assert!(BlockState::only_state_of(BlockKind::Air).id == BlockState::AIR.id);
 
 impl Deref for BlockState {
     type Target = dyn BlockTrait;
@@ -155,6 +180,8 @@ impl From<BlockState> for u32 {
 }
 
 impl AzBuf for BlockState {
+    const MIN_ENCODED_SIZE: usize = 1; // a VarInt
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let state_id = u32::azalea_read_var(buf)?;
         Self::try_from(state_id).map_err(|_| BufReadError::UnexpectedEnumVariant {

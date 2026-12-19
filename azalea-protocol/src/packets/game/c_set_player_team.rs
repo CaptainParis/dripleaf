@@ -49,6 +49,8 @@ macro_rules! team_option_enum {
             }
         }
         impl AzBuf for $name {
+            const MIN_ENCODED_SIZE: usize = 1; // a string's VarInt length
+
             fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
                 let name = String::azalea_read_limited(buf, 40)?;
                 Ok(match name.as_str() {

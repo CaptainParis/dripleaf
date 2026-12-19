@@ -85,12 +85,12 @@ pub fn poll_auth_task(
     for (entity, mut auth_task, mut raw_conn, socket) in query.iter_mut() {
         if let Some(poll_res) = future::block_on(future::poll_once(&mut auth_task.0)) {
             debug!("Finished auth");
-            commands
-                .entity(entity)
-                .remove::<AuthTask>()
-                .insert(IsAuthenticated);
+            commands.entity(entity).remove::<AuthTask>();
             match poll_res {
                 Ok((packet, private_key)) => {
+                    // only a join that the session server took: a failed one
+                    // closes the connection below
+                    commands.entity(entity).insert(IsAuthenticated);
                     // we use this instead of SendLoginPacketEvent to ensure
                     // that it's sent right before encryption is enabled. i
                     // guess another option would be to make a Trigger+observer
@@ -239,5 +239,53 @@ pub fn reply_to_custom_queries(
                 data: None,
             },
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use azalea_protocol::packets::ConnectionProtocol;
+    use bevy_tasks::IoTaskPool;
+
+    use super::*;
+
+    /// Run `poll_auth_task` until the task is done, and say whether the
+    /// client was marked as authenticated.
+    fn authenticated_after(
+        result: Result<(ServerboundKey, PrivateKey), AuthWithAccountError>,
+    ) -> bool {
+        let mut app = App::new();
+        app.add_message::<AuthFailedEvent>()
+            .add_systems(Update, poll_auth_task);
+        let task = IoTaskPool::get_or_init(Default::default).spawn(async move { result });
+        let entity = app
+            .world_mut()
+            .spawn((
+                AuthTask(task),
+                RawConnection::new_networkless(ConnectionProtocol::Login),
+            ))
+            .id();
+        for _ in 0..1000 {
+            app.update();
+            if app.world().get::<AuthTask>(entity).is_none() {
+                return app.world().get::<IsAuthenticated>(entity).is_some();
+            }
+            std::thread::yield_now();
+        }
+        panic!("the auth task never finished");
+    }
+
+    // a join that the session server refused used to leave the client marked
+    // as authenticated
+    #[test]
+    fn only_a_join_that_worked_is_authenticated() {
+        let key = ServerboundKey {
+            key_bytes: vec![1],
+            encrypted_challenge: vec![2],
+        };
+        assert!(authenticated_after(Ok((key, [0; 16]))));
+        assert!(!authenticated_after(Err(AuthWithAccountError::TimedOut(
+            std::time::Duration::ZERO
+        ))));
     }
 }

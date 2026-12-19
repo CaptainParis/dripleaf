@@ -272,10 +272,12 @@ fn t0_encode_of_1000_tab_entries_and_500_entities() {
     for _ in 0..9 {
         let t0 = Instant::now();
         let mut out: Vec<Arc<[u8]>> = Vec::new();
-        let tab = ClientboundGamePacket::PlayerInfoUpdate(encode::tab_list(entries.clone()));
-        let mut buf = Vec::with_capacity(frame_len(&tab));
-        tab.write(&mut buf).unwrap();
-        out.push(buf.into());
+        for part in encode::tab_list(entries.clone(), azalea_attach::plugin::TAB_LIST_PART) {
+            let tab = ClientboundGamePacket::PlayerInfoUpdate(part);
+            let mut buf = Vec::with_capacity(frame_len(&tab));
+            tab.write(&mut buf).unwrap();
+            out.push(buf.into());
+        }
         for s in &states {
             for p in encode::entity_packets(&encode::EntityNow {
                 state: s,

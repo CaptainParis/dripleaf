@@ -28,12 +28,14 @@ pub enum JointType {
 }
 
 impl AzBuf for JointType {
+    const MIN_ENCODED_SIZE: usize = 1; // a string's VarInt length
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let name = String::azalea_read(buf)?;
         match name.as_str() {
             "rollable" => Ok(JointType::Rollable),
             "aligned" => Ok(JointType::Aligned),
-            _ => Err(BufReadError::UnexpectedStringEnumVariant { id: name }),
+            _ => Err(BufReadError::UnexpectedStringEnumVariant { id: name.into() }),
         }
     }
     fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {

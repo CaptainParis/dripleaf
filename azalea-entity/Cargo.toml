@@ -21,7 +21,9 @@ enum-as-inner.workspace = true
 nohash-hasher.workspace = true
 # arc_lock: a world's read guard is kept for one run of a system
 parking_lot = { workspace = true, features = ["arc_lock"] }
+rustc-hash.workspace = true
 simdnbt.workspace = true
+smallvec.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 uuid.workspace = true

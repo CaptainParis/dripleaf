@@ -1,7 +1,4 @@
-use std::{
-    collections::HashMap,
-    io::{self, Cursor, Write},
-};
+use std::io::{self, Cursor, Write};
 
 use azalea_buf::{AzBuf, BufReadError};
 use azalea_core::{attribute_modifier_operation::AttributeModifierOperation, bitset::FixedBitSet};
@@ -33,6 +30,8 @@ pub struct MobEffectFlags {
 }
 
 impl AzBuf for MobEffectFlags {
+    const MIN_ENCODED_SIZE: usize = 1; // a byte of flags
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let bitset = FixedBitSet::<8>::azalea_read(buf)?;
         let ambient = bitset.index(0);
@@ -80,27 +79,76 @@ impl MobEffectData {
 
 /// The active mob effects on an entity.
 ///
-/// [`ActiveEffects::insert`] clamps the amplifier ([`MobEffectData::clamped`]);
-/// a write to the map itself does not.
+/// [`ActiveEffects::insert`] clamps the amplifier ([`MobEffectData::clamped`]).
+///
+/// Nearly every entity has none, and then this is a null pointer: every
+/// entity has the component. The few effects of one that has some are a
+/// list, in the order they were added.
 #[cfg_attr(feature = "bevy_ecs", derive(bevy_ecs::component::Component))]
 #[derive(Clone, Debug, Default)]
-pub struct ActiveEffects(pub HashMap<MobEffect, MobEffectData>);
+#[allow(clippy::box_collection)]
+pub struct ActiveEffects(Option<Box<Vec<(MobEffect, MobEffectData)>>>);
 impl ActiveEffects {
     pub fn insert(&mut self, effect: MobEffect, data: MobEffectData) -> Option<MobEffectData> {
-        self.0.insert(effect, data.clamped())
+        let data = data.clamped();
+        let effects = self.0.get_or_insert_default();
+        match effects.iter_mut().find(|(e, _)| *e == effect) {
+            Some((_, old)) => Some(std::mem::replace(old, data)),
+            None => {
+                effects.push((effect, data));
+                None
+            }
+        }
     }
 
     pub fn remove(&mut self, effect: MobEffect) -> Option<MobEffectData> {
-        self.0.remove(&effect)
+        let effects = self.0.as_deref_mut()?;
+        let index = effects.iter().position(|(e, _)| *e == effect)?;
+        // network-safe: `index` is a position `iter()` just returned
+        let (_, data) = effects.remove(index);
+        if effects.is_empty() {
+            self.0 = None;
+        }
+        Some(data)
     }
 
     /// Get the amplifier level for the effect, starting at 0.
     pub fn get_level(&self, effect: MobEffect) -> Option<i32> {
-        self.0.get(&effect).map(|data| data.amplifier)
+        self.get(effect).map(|data| data.amplifier)
     }
 
     pub fn get(&self, effect: MobEffect) -> Option<&MobEffectData> {
-        self.0.get(&effect)
+        self.iter()
+            .find(|(e, _)| *e == effect)
+            .map(|(_, data)| data)
+    }
+
+    /// Whether the entity has the effect.
+    pub fn contains(&self, effect: MobEffect) -> bool {
+        self.get(effect).is_some()
+    }
+
+    /// The effects and their data, in the order they were added.
+    pub fn iter(&self) -> impl Iterator<Item = (MobEffect, &MobEffectData)> {
+        self.0
+            .iter()
+            .flat_map(|effects| effects.iter())
+            .map(|(e, data)| (*e, data))
+    }
+
+    /// The number of effects.
+    pub fn len(&self) -> usize {
+        self.0.as_ref().map_or(0, |effects| effects.len())
+    }
+
+    /// Whether the entity has no effect.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// Take every effect away.
+    pub fn clear(&mut self) {
+        self.0 = None;
     }
 
     /// Returns the amplifier for dig speed (haste / conduit power), if present.
@@ -220,5 +268,52 @@ impl AttributeTemplate {
             amount: self.0.amount * (amplifier + 1) as f64,
             operation: self.0.operation,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn data(amplifier: i32) -> MobEffectData {
+        MobEffectData {
+            amplifier,
+            duration: 200,
+            flags: Default::default(),
+        }
+    }
+
+    /// The effects are a map by effect, in the order they were added, and an
+    /// entity without any holds no allocation: the component is a pointer.
+    #[test]
+    fn active_effects_are_a_small_map() {
+        assert_eq!(size_of::<ActiveEffects>(), size_of::<usize>());
+        let mut effects = ActiveEffects::default();
+        assert!(effects.is_empty() && effects.0.is_none());
+        assert_eq!(effects.remove(MobEffect::Speed), None);
+
+        assert_eq!(effects.insert(MobEffect::Speed, data(1)), None);
+        assert_eq!(effects.insert(MobEffect::Haste, data(300)), None);
+        assert_eq!(effects.get_level(MobEffect::Haste), Some(255), "clamped");
+        // the same effect again replaces its data and keeps its place
+        assert_eq!(effects.insert(MobEffect::Speed, data(4)), Some(data(1)));
+        assert_eq!(effects.len(), 2);
+        let order: Vec<_> = effects.iter().map(|(e, d)| (e, d.amplifier)).collect();
+        assert_eq!(order, [(MobEffect::Speed, 4), (MobEffect::Haste, 255)]);
+        assert!(effects.contains(MobEffect::Speed));
+        assert!(!effects.contains(MobEffect::Levitation));
+        assert_eq!(effects.get_dig_speed_amplifier(), Some(255));
+
+        assert_eq!(effects.remove(MobEffect::Speed), Some(data(4)));
+        assert_eq!(effects.remove(MobEffect::Speed), None);
+        assert_eq!(effects.remove(MobEffect::Haste), Some(data(255)));
+        assert!(
+            effects.is_empty() && effects.0.is_none(),
+            "the list is freed"
+        );
+
+        effects.insert(MobEffect::Speed, data(0));
+        effects.clear();
+        assert!(effects.is_empty());
     }
 }

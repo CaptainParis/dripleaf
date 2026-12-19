@@ -135,8 +135,11 @@ impl BitStorage {
     /// Create a new BitStorage with the given number of bits per entry. `size`
     /// is the number of entries in the BitStorage.
     ///
-    /// Empty `data` makes a storage that reads 0 everywhere, whatever `bits`
-    /// is.
+    /// Zero `bits` with empty `data` makes a storage without bits, which
+    /// reads 0 everywhere and ignores writes. Empty `data` is also what a
+    /// storage without entries has. For any other `bits` and `size` it is an
+    /// [`BitStorageError::InvalidLength`], like every other wrong length
+    /// (pass `None` for a storage of zeros).
     pub fn new(
         bits: usize,
         size: usize,
@@ -146,15 +149,15 @@ impl BitStorage {
             return Err(BitStorageError::TooManyEntries { size });
         };
 
-        if let Some(data) = &data {
-            // 0 bit storage
-            if data.is_empty() {
-                return Ok(BitStorage {
-                    data: Box::new([]),
-                    size: size_u32,
-                    ..Default::default()
-                });
-            }
+        // 0 bit storage. Empty data with bits and entries is not one: it
+        // falls through to the length check below. (It used to be taken as
+        // a storage without bits, which silently dropped every write.)
+        if (bits == 0 || size == 0) && data.as_ref().is_some_and(|data| data.is_empty()) {
+            return Ok(BitStorage {
+                data: Box::new([]),
+                size: size_u32,
+                ..Default::default()
+            });
         }
 
         // return an error here, since bits outside this range would divide 64
@@ -198,6 +201,21 @@ impl BitStorage {
         })
     }
 
+    /// Panic for an index past the entries. In a release build too: the last
+    /// long has spare bits, so a write just past the end would not panic on
+    /// the slice, it would land in them (or in another entry's bits, for an
+    /// index the division constants aren't exact for).
+    #[inline]
+    fn assert_in_bounds(&self, index: usize) {
+        // network-safe: callers index with positions inside a section or
+        // heightmap (below size), not with network values
+        assert!(
+            index < self.size(),
+            "Index {index} out of bounds (must be less than {})",
+            self.size
+        );
+    }
+
     /// The long that entry `index` is in, and the entry's bit offset there.
     #[inline]
     fn locate(&self, index: usize) -> (usize, u32) {
@@ -215,13 +233,7 @@ impl BitStorage {
     /// the size of this storage.
     #[inline]
     pub fn get(&self, index: usize) -> u64 {
-        // network-safe: callers index with positions inside a section or
-        // heightmap (below size), not with network values
-        assert!(
-            index < self.size(),
-            "Index {index} out of bounds (must be less than {})",
-            self.size
-        );
+        self.assert_in_bounds(index);
 
         // 0 bit storage
         if self.data.is_empty() {
@@ -233,13 +245,20 @@ impl BitStorage {
         (self.data[cell_index] >> bit_index) & self.mask
     }
 
+    /// Set the data at the given index and return what was there.
+    ///
+    /// # Panics
+    ///
+    /// This function will panic if the given index is greater than or equal to
+    /// the size of this storage. A storage without bits ignores every write,
+    /// wherever it is.
     pub fn get_and_set(&mut self, index: usize, value: u64) -> u64 {
         // 0 bit storage
         if self.data.is_empty() {
             return 0;
         }
 
-        debug_assert!(index < self.size());
+        self.assert_in_bounds(index);
         debug_assert!(value <= self.mask);
         let mask = self.mask;
         let (cell_index, bit_index) = self.locate(index);
@@ -250,13 +269,20 @@ impl BitStorage {
         old_value
     }
 
+    /// Set the data at the given index.
+    ///
+    /// # Panics
+    ///
+    /// This function will panic if the given index is greater than or equal to
+    /// the size of this storage. A storage without bits ignores every write,
+    /// wherever it is.
     pub fn set(&mut self, index: usize, value: u64) {
         // 0 bit storage
         if self.data.is_empty() {
             return;
         }
 
-        debug_assert!(index < self.size());
+        self.assert_in_bounds(index);
         debug_assert!(
             value <= self.mask,
             "value {value} at {index} was outside of the mask for {self:?}"
@@ -272,6 +298,13 @@ impl BitStorage {
     #[inline]
     pub fn size(&self) -> usize {
         self.size as usize
+    }
+
+    /// The largest value an entry can hold: `2^bits - 1`, or 0 for a storage
+    /// without bits.
+    #[inline]
+    pub fn max_value(&self) -> u64 {
+        self.mask
     }
 
     pub fn iter(&self) -> BitStorageIter<'_> {
@@ -388,6 +421,53 @@ mod tests {
             BitStorage::new(0, too_many, Some(Box::new([]))),
             Err(BitStorageError::TooManyEntries { size }) if size == too_many
         ));
+    }
+
+    /// Empty data was taken as a storage without bits whatever `bits` was:
+    /// a container that should have had 4 bits read 0 everywhere and dropped
+    /// every write without a word.
+    #[test]
+    fn rejects_empty_data_for_a_storage_with_bits_and_entries() {
+        for bits in [1, 4, 15, 32] {
+            assert!(matches!(
+                BitStorage::new(bits, 4096, Some(Box::new([]))),
+                Err(BitStorageError::InvalidLength { got: 0, expected }) if expected > 0
+            ));
+        }
+        // bits outside 1..=32 with empty data are invalid bits, not no bits
+        assert!(matches!(
+            BitStorage::new(33, 4096, Some(Box::new([]))),
+            Err(BitStorageError::InvalidBits { bits: 33 })
+        ));
+        // no bits, or no entries: empty data is all there is
+        assert_eq!(
+            BitStorage::new(0, 4096, Some(Box::new([]))).unwrap().size(),
+            4096
+        );
+        let none = BitStorage::new(4, 0, Some(Box::new([]))).unwrap();
+        assert_eq!((none.size(), none.iter().count()), (0, 0));
+        // `None` is a storage of zeros that takes writes
+        let mut zeros = BitStorage::new(4, 4096, None).unwrap();
+        zeros.set(9, 7);
+        assert_eq!(zeros.get(9), 7);
+        assert_eq!(zeros.max_value(), 15);
+    }
+
+    #[test]
+    #[should_panic(expected = "Index 20 out of bounds")]
+    fn set_past_the_end_panics() {
+        // 5 bits: 12 entries per long, so the 20 entries take 2 longs and
+        // index 20 would land in the spare bits of the second one, with no
+        // panic from the slice
+        let mut s = BitStorage::new(5, 20, None).unwrap();
+        s.set(20, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "Index 20 out of bounds")]
+    fn get_and_set_past_the_end_panics() {
+        let mut s = BitStorage::new(5, 20, None).unwrap();
+        let _ = s.get_and_set(20, 1);
     }
 
     #[test]

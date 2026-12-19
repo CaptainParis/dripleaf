@@ -22,11 +22,11 @@ impl Proxy {
                 // what it waited for
                 if now.duration_since(a.since) >= self.times.hold_cap {
                     let secs = self.times.hold_cap.as_secs();
-                    a.end = Some(if bot_in_play {
+                    a.end = Some(DetachReason::from(if bot_in_play {
                         format!("the world refresh didn't end within {secs} s")
                     } else {
                         format!("bot still not in play after {secs} s")
-                    });
+                    }));
                 } else if now >= a.hold_ka {
                     a.hold_ka = now + HOLD_KEEPALIVE;
                     a.link.send_raw(raw_of(&ClientboundConfigPacket::KeepAlive(
@@ -40,7 +40,7 @@ impl Proxy {
                 // (a new phase in progress keeps the bot out of play: that
                 // is the hold below)
                 self.plugin.port.count(ctr::LOGIN_INCOMPLETE, 1);
-                a.end = Some(LOGIN_INCOMPLETE_TEXT.into());
+                a.end = Some(DetachReason::from(LOGIN_INCOMPLETE_TEXT));
             }
             Stage::Hold => {
                 if bot_in_play && !self.shadow.config_replay().is_empty() {
@@ -57,10 +57,10 @@ impl Proxy {
                     a.replay.stage = Stage::Config;
                     a.replay.last_progress = now;
                 } else if now.duration_since(a.since) >= self.times.hold_cap {
-                    a.end = Some(format!(
+                    a.end = Some(DetachReason::from(format!(
                         "bot still not in play after {} s",
                         self.times.hold_cap.as_secs()
-                    ));
+                    )));
                 } else if now >= a.hold_ka {
                     a.hold_ka = now + HOLD_KEEPALIVE;
                     a.link.send_raw(raw_of(&ClientboundConfigPacket::KeepAlive(
@@ -70,13 +70,15 @@ impl Proxy {
             }
             Stage::Config | Stage::RestartAck => {
                 if now.duration_since(a.replay.last_progress) >= STALL_CAP {
-                    a.end = Some("no replay progress for 10 s".into());
+                    a.end = Some(DetachReason::from("no replay progress for 10 s"));
                 }
                 if a.replay.stage == Stage::RestartAck
                     && a.link_state == LinkState::Play
                     && a.replay.restarts > RESTARTS_CAP
                 {
-                    a.end = Some("bot changed world 3 times during the attach".into());
+                    a.end = Some(DetachReason::from(
+                        "bot changed world 3 times during the attach",
+                    ));
                 } else if a.replay.stage == Stage::RestartAck
                     && a.link_state == LinkState::Play
                     && !a.replay.config_sent
@@ -135,6 +137,7 @@ impl Proxy {
                                         min_y,
                                         counts.storage_epoch,
                                         counts.sign_epoch,
+                                        &self.shadow,
                                     );
                                     if d.degraded {
                                         degraded_chunks += 1;
@@ -179,7 +182,7 @@ impl Proxy {
                         .port
                         .set_phase_for(self.generation, AttachPhase::Rest);
                 } else if now.duration_since(a.replay.last_progress) >= STALL_CAP {
-                    a.end = Some("no replay progress for 10 s".into());
+                    a.end = Some(DetachReason::from("no replay progress for 10 s"));
                 }
             }
             Stage::Rest => {
@@ -210,7 +213,7 @@ impl Proxy {
             && a.handover_at
                 .is_some_and(|h| now.duration_since(h) >= CONFIRM_CAP)
         {
-            a.end = Some("no handover confirm within 2 s".into());
+            a.end = Some(DetachReason::from("no handover confirm within 2 s"));
         }
         // the handover wait: bounded however the client reads
         if let Some(a) = &mut self.attach
@@ -247,15 +250,15 @@ impl Proxy {
                     || live >= HANDOVER_QUEUE;
                 let stage = a.replay.stage;
                 if now.duration_since(since) >= self.times.handover_total {
-                    a.end = Some(format!(
+                    a.end = Some(DetachReason::from(format!(
                         "no handover within {} s ({stage:?}; {} KiB still to send to the client); attach again",
                         self.times.handover_total.as_secs(),
                         queued >> 10
-                    ));
+                    )));
                 } else if let Some(then) = then
                     && queued + HANDOVER_PROGRESS > then
                 {
-                    a.end = Some(if queue_blocks {
+                    a.end = Some(DetachReason::from(if queue_blocks {
                         format!(
                             "the handover is not converging: {} KiB to send to the client now, {} KiB {} s ago ({stage:?}); attach again",
                             queued >> 10,
@@ -267,7 +270,7 @@ impl Proxy {
                             "no handover progress for {} s ({stage:?}; the bot's world or the client not yet in play)",
                             window.as_secs()
                         )
-                    });
+                    }));
                 }
             } else {
                 a.replay.handover_samples.clear();
@@ -296,6 +299,9 @@ impl Proxy {
         early.push(game(ClientboundSetHeldSlot {
             slot: u32::from(held),
         }));
+        // a reload's tags before its recipes, as the server sent them
+        // (1.21.4 `PlayerList.reloadResources`)
+        early.extend(self.shadow.login().tags.as_ref().map(|e| e.raw.clone()));
         early.extend(self.shadow.login().recipes.as_ref().map(|e| e.raw.clone()));
         for p in spawn.own_events() {
             early.push(raw_of(&p));
@@ -332,7 +338,9 @@ impl Proxy {
                 .as_ref()
                 .map(|e| e.raw.clone()),
         );
-        early.push(game(encode::tab_list(tab_entries(world, bot))));
+        for part in encode::tab_list(tab_entries(world, bot), TAB_LIST_PART) {
+            early.push(game(part));
+        }
         // the radius recorded at R0, before L, when this attach lowered it in
         // this world (a restoring frame after T0 goes live)
         let radius = a.refresh.replay_radius(self.marks.epoch);
@@ -421,7 +429,12 @@ impl Proxy {
             .get::<WorldHolder>(bot)
             .map_or(0, |h| h.shared.read().replay.storage_epoch);
         let mut degraded_entities = 0u64;
+        // the bot's vehicle: whether the replay spawns it, and whether its
+        // own state mounts the bot on it
+        let riding = self.riding.as_ref();
+        let (mut vehicle_spawned, mut mounted) = (false, false);
         {
+            use azalea::entity::metadata as m;
             let mut q = world.query_filtered::<(
                 &azalea::entity::EntityKindComponent,
                 &azalea::entity::EntityUuid,
@@ -431,11 +444,27 @@ impl Proxy {
                 &Physics,
                 Option<&ReplayEntityState>,
                 &LoadedBy,
+                // the base metadata, for an entity without replay state
+                (
+                    Option<&m::OnFire>,
+                    Option<&m::AbstractEntityShiftKeyDown>,
+                    Option<&m::Sprinting>,
+                    Option<&m::Swimming>,
+                    Option<&m::Invisible>,
+                    Option<&m::CurrentlyGlowing>,
+                    Option<&m::FallFlying>,
+                    Option<&m::CustomName>,
+                    Option<&m::CustomNameVisible>,
+                    Option<&m::Silent>,
+                    Option<&m::NoGravity>,
+                    Option<&azalea::entity::Pose>,
+                ),
             ), Without<LocalEntity>>();
-            for (kind, uuid, id, p, l, ph, s, by) in q.iter(world) {
+            for (kind, uuid, id, p, l, ph, s, by, base) in q.iter(world) {
                 if !by.contains(&bot) {
                     continue;
                 }
+                let is_vehicle = riding.is_some_and(|r| r.vehicle == *id);
                 // current state from storage (re-tracked since R0, the
                 // storage epoch), else the model
                 match s
@@ -453,18 +482,53 @@ impl Proxy {
                             tail.push(raw_of(&pk));
                         }
                         links.extend(encode::entity_links(spawn.id, s));
+                        vehicle_spawned |= is_vehicle;
+                        mounted |= is_vehicle && s.passengers.contains(&own_id);
                     }
                     None => {
                         degraded_entities += 1;
-                        for pk in crate::degraded::entity_packets(&crate::degraded::ModelEntity {
-                            id: *id,
-                            uuid: **uuid,
-                            kind: kind.0,
-                            position: **p,
-                            y_rot: l.y_rot(),
-                            x_rot: l.x_rot(),
-                            velocity: ph.velocity,
-                        }) {
+                        let (
+                            on_fire,
+                            shift,
+                            sprinting,
+                            swimming,
+                            invisible,
+                            glowing,
+                            fall_flying,
+                            name,
+                            name_visible,
+                            silent,
+                            no_gravity,
+                            pose,
+                        ) = base;
+                        let packets =
+                            crate::degraded::entity_packets(&crate::degraded::ModelEntity {
+                                id: *id,
+                                uuid: **uuid,
+                                kind: kind.0,
+                                position: **p,
+                                y_rot: l.y_rot(),
+                                x_rot: l.x_rot(),
+                                velocity: ph.velocity,
+                                base: crate::degraded::BaseState {
+                                    on_fire: on_fire.is_some_and(|c| c.0),
+                                    shift_key_down: shift.is_some_and(|c| c.0),
+                                    sprinting: sprinting.is_some_and(|c| c.0),
+                                    swimming: swimming.is_some_and(|c| c.0),
+                                    invisible: invisible.is_some_and(|c| c.0),
+                                    glowing: glowing.is_some_and(|c| c.0),
+                                    fall_flying: fall_flying.is_some_and(|c| c.0),
+                                    custom_name: name.and_then(|c| c.0.as_deref()),
+                                    custom_name_visible: name_visible.is_some_and(|c| c.0),
+                                    silent: silent.is_some_and(|c| c.0),
+                                    no_gravity: no_gravity.is_some_and(|c| c.0),
+                                    pose: pose.copied().unwrap_or_default(),
+                                },
+                                equipment: self.shadow.equipment(*id),
+                                hanging: self.shadow.hanging(*id),
+                            });
+                        vehicle_spawned |= is_vehicle && !packets.is_empty();
+                        for pk in packets {
                             tail.push(raw_of(&pk));
                         }
                     }
@@ -477,6 +541,20 @@ impl Proxy {
         if let Some(s) = world.get::<ReplayEntityState>(bot) {
             links.extend(encode::entity_links(own_id, s));
         }
+        // the bot rides a vehicle whose own state didn't say so (it wasn't
+        // re-tracked): the client is mounted from what the proxy saw, or it
+        // would stand inside its vehicle and send its own moves
+        if let Some(r) = riding
+            && vehicle_spawned
+            && !mounted
+        {
+            links.push(ClientboundGamePacket::SetPassengers(
+                ClientboundSetPassengers {
+                    vehicle: r.vehicle,
+                    passengers: r.passengers.clone(),
+                },
+            ));
+        }
         tail.extend(links.iter().map(raw_of));
         tail.extend(self.shadow.maps().iter().map(raw_of));
         tail.extend(self.shadow.own_player(now).iter().map(raw_of));
@@ -487,6 +565,9 @@ impl Proxy {
         a.refresh.s0 = Vec::new();
         a.replay.tail = tail;
         a.replay.epoch = self.marks.epoch;
+        // the client loads the replay's level and says so; the bot said it
+        // for this one long ago
+        a.expect_player_loaded_swallow = true;
         a.replay.stage = Stage::Chunks;
         a.replay.last_progress = now;
         a.replay.handover_wait = None;

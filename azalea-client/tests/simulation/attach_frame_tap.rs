@@ -51,7 +51,7 @@ fn sound() -> ClientboundSound {
 fn send(simulation: &mut Simulation, server: &mut tokio::net::TcpStream, frames: &[Box<[u8]>]) {
     simulation.rt.block_on(async {
         for f in frames {
-            let wire = encode_to_network_packet(f, None, &mut None);
+            let wire = encode_to_network_packet(f, None, &mut None).unwrap();
             server.write_all(&wire).await.unwrap();
         }
         server.flush().await.unwrap();
@@ -258,7 +258,7 @@ fn a_read_run_takes_a_bounded_slice_of_the_frames_waiting() {
     let frames: Vec<Box<[u8]>> = (0..n as u64).map(|t| raw(time(t))).collect();
     let mut wire = Vec::new();
     for f in &frames {
-        wire.extend(encode_to_network_packet(f, None, &mut None));
+        wire.extend(encode_to_network_packet(f, None, &mut None).unwrap());
     }
     // Tick the reader between writes: it runs on this thread's pools here.
     for chunk in wire.chunks(4096) {

@@ -63,6 +63,8 @@ impl Difficulty {
 }
 
 impl AzBuf for Difficulty {
+    const MIN_ENCODED_SIZE: usize = 1; // a byte
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         Ok(Difficulty::by_id(u8::azalea_read(buf)?))
     }

@@ -191,7 +191,7 @@ fn bench_section_get(c: &mut Criterion) {
             Section::azalea_read(&mut Cursor::new(&section_bytes(bits, palette_len)[..])).unwrap();
         c.bench_function(&format!("PalettedContainer::get_at_index ({name})"), |b| {
             b.iter(|| {
-                let states = &black_box(&section).states;
+                let states = black_box(&section).states();
                 for i in 0..4096 {
                     black_box(states.get_at_index(i));
                 }

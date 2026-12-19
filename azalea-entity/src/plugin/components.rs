@@ -85,18 +85,24 @@ pub struct LocalEntity;
 
 /// A local player with this marker is frozen, for example while a human
 /// controls it. Its physics and travel, position, input, sprint and sneak
-/// sending, mining, attacks and item use don't run, because those systems take
-/// [`not_frozen`] as a run condition. Its model is still updated from the
+/// sending, mining, attacks and item use don't run: the queries of those
+/// systems are filtered with `Without<Frozen>`, and the systems that take an
+/// event for an entity skip a frozen one. Its model is still updated from the
 /// server's packets.
 ///
-/// The run condition applies to the whole app. If any local player is frozen,
-/// none of these systems run for any local player in that app. In a swarm
-/// (several local players in one app), freezing one player freezes them all,
-/// so don't freeze a swarm's players one by one.
+/// The marker is per player. In a swarm (several local players in one app),
+/// the other players keep ticking and moving while one is frozen.
+///
+/// A system that moves a local player or sends its movement, mining, attack
+/// or item use packets must skip frozen players the same way.
 #[derive(Clone, Component, Copy, Debug, Default)]
 pub struct Frozen;
 
 /// Run condition: no local player of the app is [`Frozen`].
+///
+/// A run condition is for the whole app, so one frozen player stops the
+/// system for every player of a swarm. Nothing in Azalea uses it anymore.
+#[deprecated = "freezes every player of the app when one is frozen; filter the system's queries with `Without<Frozen>` instead."]
 pub fn not_frozen(frozen: Query<(), (With<LocalEntity>, With<Frozen>)>) -> bool {
     frozen.is_empty()
 }

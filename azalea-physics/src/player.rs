@@ -2,7 +2,11 @@
 //! glide start), as plain functions. `azalea-client`'s movement systems call
 //! them, and so does the forward model ([`crate::predict`]).
 
-use azalea_core::{game_type::GameMode, position::Vec3};
+use azalea_block::fluid_state::FluidKind;
+use azalea_core::{
+    game_type::GameMode,
+    position::{BlockPos, Vec3},
+};
 use azalea_entity::{
     ActiveEffects, Attributes, Physics, PlayerAbilities, Pose, dimensions::calculate_dimensions,
 };
@@ -61,6 +65,39 @@ pub fn can_player_fit(
     )
 }
 
+/// What [`update_swimming`] reads.
+pub struct SwimmingEnv<'a> {
+    pub world: &'a World,
+    pub position: Vec3,
+    /// The swimming flag so far.
+    pub swimming: bool,
+    pub sprinting: bool,
+    pub in_water: bool,
+    /// The eyes were in water when the tick started
+    /// ([`ClientMovementState::was_underwater`]).
+    pub underwater: bool,
+    pub flying: bool,
+}
+
+/// `Player.updateSwimming`: the new swimming flag. A sprint with the eyes
+/// under water and the feet in a water block starts the swim, and it lasts
+/// while the player sprints in water. A flying player doesn't swim.
+pub fn update_swimming(env: &SwimmingEnv) -> bool {
+    // TODO: passengers
+    if env.flying {
+        false
+    } else if env.swimming {
+        env.sprinting && env.in_water
+    } else {
+        env.sprinting
+            && env.underwater
+            && env
+                .world
+                .get_fluid_state(BlockPos::from(env.position))
+                .is_some_and(|fluid| fluid.kind == FluidKind::Water)
+    }
+}
+
 /// What [`local_player_ai_step`] reads besides the player's own state.
 pub struct AiStepEnv<'a> {
     pub world: &'a World,
@@ -73,10 +110,18 @@ pub struct AiStepEnv<'a> {
     pub last_sent: Option<SentInput>,
     pub fall_flying: bool,
     pub pose: Pose,
+    /// The player is using an item (eating, drawing a bow, blocking).
+    pub using_item: bool,
+    /// The player has the Blindness effect.
+    pub has_blindness: bool,
+    pub leather_boots: bool,
 }
 
 /// `LocalPlayer.aiStep` up to `serverAiStep`: the crouch state, the sprint
 /// rules and the acceleration from the impulses.
+///
+/// Returns whether `attributes` changed (the sprint speed modifier was added
+/// or removed), for callers that track changes to it.
 pub fn local_player_ai_step(
     env: &AiStepEnv,
     state: &mut ClientMovementState,
@@ -84,18 +129,20 @@ pub fn local_player_ai_step(
     sprinting: &mut bool,
     crouching: &mut bool,
     attributes: &mut Attributes,
-) {
+) -> bool {
+    let mut modifier_changed = false;
     // server ai step
 
-    let is_swimming = env.swimming;
+    // `Player.isSwimming`
+    let is_swimming = env.swimming && !env.abilities.flying;
     // TODO: implement passengers
     let is_passenger = false;
     let is_sleeping = env.sleeping;
 
     let context = entity_collision_context(
-        physics.bounding_box.min.y,
+        env.position.y,
         state.trying_to_crouch,
-        false,
+        env.leather_boots,
         physics.fall_distance,
     );
     let fits = |pose| {
@@ -117,24 +164,22 @@ pub fn local_player_ai_step(
         *crouching = new_crouching;
     }
 
-    // TODO: food data and abilities
-    let has_enough_food_to_sprint = env.enough_food_to_sprint;
+    // LocalPlayer.hasEnoughFoodToStartSprinting: a player that may fly
+    // (creative) sprints at any food level
+    // TODO: passengers
+    let has_enough_food_to_sprint = env.enough_food_to_sprint || env.abilities.can_fly;
 
     // TODO: double tapping w to sprint i think
 
     let trying_to_sprint = state.trying_to_sprint;
 
-    // TODO: swimming
-    let is_underwater = false;
+    // `LocalPlayer.isUnderWater`
+    let is_underwater = state.was_underwater;
     let is_in_water = physics.is_in_water();
 
     let is_fall_flying = env.fall_flying;
-    // TODO: passenger
-    let is_passenger = false;
-    // TODO: using items
-    let using_item = false;
-    // TODO: status effects
-    let has_blindness = false;
+    let using_item = env.using_item;
+    let has_blindness = env.has_blindness;
 
     let moving_slowly = is_moving_slowly(*crouching, env.fall_flying, env.pose, is_in_water);
 
@@ -146,8 +191,10 @@ pub fn local_player_ai_step(
         || moving_slowly
         || (is_passenger && !is_riding_camel)
         || (using_item && !is_passenger && !is_underwater);
-    if should_stop_sprinting && *sprinting {
-        set_sprinting(false, sprinting, attributes);
+    // not only while sprinting: like `LivingEntity.setSprinting(false)`, this
+    // also takes off a sprint modifier that was left on without the flag
+    if should_stop_sprinting {
+        modifier_changed |= set_sprinting(false, sprinting, attributes);
     }
 
     // 1.21.4 LocalPlayer.aiStep scales the impulses in place, before
@@ -160,7 +207,15 @@ pub fn local_player_ai_step(
         state.move_vector *= sneaking_speed;
     }
 
-    let has_enough_impulse = has_enough_impulse_to_start_sprinting(state);
+    // LocalPlayer.hasEnoughImpulseToStartSprinting. this uses the raw (but
+    // scaled) forward impulse, so diagonal input can start sprinting. under
+    // water any forward impulse is enough.
+    let has_forward_impulse = state.move_vector.y > 1.0e-5;
+    let has_enough_impulse = if is_underwater {
+        has_forward_impulse
+    } else {
+        state.move_vector.y >= 0.8
+    };
 
     // TODO: passengers
     let vehicle_can_sprint = false;
@@ -176,11 +231,10 @@ pub fn local_player_ai_step(
     // the sprint key is down. vanilla's double-tap-forward sprint isn't
     // implemented.
     if trying_to_sprint && (!is_in_water || is_underwater) && can_start_sprinting {
-        set_sprinting(true, sprinting, attributes);
+        modifier_changed |= set_sprinting(true, sprinting, attributes);
     }
 
     if *sprinting {
-        let has_forward_impulse = state.move_vector.y > 1.0e-5;
         let stop_from_input = !has_forward_impulse || !has_enough_food_to_sprint;
         let should_stop_sprinting = stop_from_input
             || (physics.horizontal_collision && !physics.minor_horizontal_collision)
@@ -188,10 +242,10 @@ pub fn local_player_ai_step(
         if is_swimming {
             if (!physics.on_ground() && !state.trying_to_crouch && stop_from_input) || !is_in_water
             {
-                set_sprinting(false, sprinting, attributes);
+                modifier_changed |= set_sprinting(false, sprinting, attributes);
             }
         } else if should_stop_sprinting {
-            set_sprinting(false, sprinting, attributes);
+            modifier_changed |= set_sprinting(false, sprinting, attributes);
         }
     }
 
@@ -199,10 +253,13 @@ pub fn local_player_ai_step(
     // LivingEntity.aiStep (`azalea_physics::ai_step`) for every entity.
     physics.x_acceleration = state.move_vector.x;
     physics.z_acceleration = state.move_vector.y;
+
+    modifier_changed
 }
 
-/// Sets the sprinting flag and the sprint speed modifier; returns whether
-/// the modifier changed.
+/// Sets the sprinting flag and the sprint speed modifier
+/// (`LivingEntity.setSprinting`); returns whether the modifier changed (it
+/// was added, or it was there and got removed).
 pub fn set_sprinting(
     sprinting: bool,
     currently_sprinting: &mut bool,
@@ -215,21 +272,12 @@ pub fn set_sprinting(
             .try_insert(azalea_entity::attributes::sprinting_modifier())
             .is_ok()
     } else {
+        // network-safe: removes a map entry by its key, not an index
         attributes
             .movement_speed
-            .remove(&azalea_entity::attributes::sprinting_modifier().id)
-            .is_none()
+            .remove(azalea_entity::attributes::sprinting_modifier_id())
+            .is_some()
     }
-}
-
-// LocalPlayer.hasEnoughImpulseToStartSprinting. this uses the raw (but
-// scaled) forward impulse, so diagonal input can start sprinting.
-fn has_enough_impulse_to_start_sprinting(state: &ClientMovementState) -> bool {
-    // if self.underwater() {
-    //     self.has_forward_impulse()
-    // } else {
-    state.move_vector.y >= 0.8
-    // }
 }
 
 // LocalPlayer.isMovingSlowly
@@ -268,7 +316,7 @@ pub fn can_start_fall_flying(
         // LivingEntity.canGlide()
         && !physics.on_ground()
         // TODO: && !isPassenger()
-        && !active_effects.0.contains_key(&MobEffect::Levitation)
+        && !active_effects.contains(MobEffect::Levitation)
         && has_glider
         && !physics.is_in_water()
 }
@@ -293,7 +341,8 @@ pub fn process_fall_flying_activation(
 
     if jumping
         && !creative_flight_toggled
-        && last_sent.is_some_and(|input| !input.jump)
+        // no input sent yet means every key was up
+        && last_sent.is_none_or(|input| !input.jump)
         && !on_climbable
         && can_start_fall_flying(*fall_flying, abilities, has_glider, physics, active_effects)
     {
@@ -316,15 +365,17 @@ pub struct PoseEnv<'a> {
     pub trying_to_crouch: bool,
     pub flying: bool,
     pub game_mode: GameMode,
+    pub leather_boots: bool,
 }
 
 /// 1.21.4 `Player.updatePlayerPose`: the new pose, or `None` to keep the
 /// current one (no room even to swim).
 pub fn update_pose(env: &PoseEnv) -> Option<Pose> {
+    // the feet now, after this tick's move
     let context = entity_collision_context(
-        env.physics.bounding_box.min.y,
+        env.position.y,
         env.trying_to_crouch,
-        false,
+        env.leather_boots,
         env.physics.fall_distance,
     );
     let fits = |pose| {
@@ -348,7 +399,7 @@ pub fn update_pose(env: &PoseEnv) -> Option<Pose> {
         Pose::FallFlying
     } else if env.sleeping {
         Pose::Sleeping
-    } else if env.swimming {
+    } else if env.swimming && !env.flying {
         Pose::Swimming
     } else if env.trying_to_crouch && !env.flying {
         Pose::Crouching

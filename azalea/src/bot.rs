@@ -1,6 +1,6 @@
 use std::f64::consts::PI;
 
-use azalea_client::mining::Mining;
+use azalea_client::mining::{Mining, MiningQueued};
 use azalea_core::{
     position::{BlockPos, Vec3},
     tick::GameTick,
@@ -23,6 +23,7 @@ use crate::{
         query::{With, Without},
         system::{Commands, Query},
     },
+    tick_broadcast::recv_missed,
 };
 
 #[derive(Clone, Default)]
@@ -37,7 +38,11 @@ impl Plugin for BotPlugin {
                     insert_bot,
                     look_at_listener
                         .before(clamp_look_direction)
-                        .after(update_dimensions),
+                        .after(update_dimensions)
+                        // the crosshair of an update is the one of the look
+                        // set in it: a move that turns to a block reads the
+                        // hit result to know that it faces it
+                        .before(azalea_client::interact::pick::update_hit_result_component),
                     jump_listener,
                 ),
             )
@@ -107,8 +112,13 @@ impl Client {
     /// ticks and having to wait longer.
     pub async fn wait_ticks(&self, n: usize) {
         let mut receiver = self.get_tick_broadcaster();
-        for _ in 0..n {
-            let _ = receiver.recv().await;
+        let mut remaining = n;
+        // a lagged receiver missed ticks that did pass, so they count
+        while remaining > 0 {
+            let Some(passed) = recv_missed(&mut receiver).await else {
+                return;
+            };
+            remaining = remaining.saturating_sub(passed);
         }
     }
     /// Waits for the specified number of ECS `Update`s using
@@ -122,8 +132,12 @@ impl Client {
     /// ticks and having to wait longer.
     pub async fn wait_updates(&self, n: usize) {
         let mut receiver = self.get_update_broadcaster();
-        for _ in 0..n {
-            let _ = receiver.recv().await;
+        let mut remaining = n;
+        while remaining > 0 {
+            let Some(passed) = recv_missed(&mut receiver).await else {
+                return;
+            };
+            remaining = remaining.saturating_sub(passed);
         }
     }
 
@@ -133,11 +147,19 @@ impl Client {
     /// you'll have to do that yourself with [`look_at`](Client::look_at).
     pub async fn mine(&self, position: BlockPos) {
         self.start_mining(position);
+        // `start_mining` only queues an event. Until the next update handles
+        // it the bot has neither `Mining` nor `MiningQueued`, which would read
+        // as a mine that's already finished.
+        self.wait_updates(1).await;
 
         let mut receiver = self.get_tick_broadcaster();
-        while receiver.recv().await.is_ok() {
+        while recv_missed(&mut receiver).await.is_some() {
             let ecs = self.ecs.read();
-            if ecs.get::<Mining>(self.entity).is_none() {
+            // a start that waits for the delay after the last block isn't
+            // done either
+            if ecs.get::<Mining>(self.entity).is_none()
+                && ecs.get::<MiningQueued>(self.entity).is_none()
+            {
                 break;
             }
         }
@@ -192,6 +214,8 @@ pub fn direction_looking_at(current: Vec3, target: Vec3) -> LookDirection {
     let y_rot = (PI - f64::atan2(-delta.x, -delta.z)) * (180.0 / PI);
     let ground_distance = f64::sqrt(delta.x * delta.x + delta.z * delta.z);
     let x_rot = f64::atan2(delta.y, ground_distance) * -(180.0 / PI);
+    // a level look is 0, not the -0 that the sign flip above makes of it
+    let x_rot = if x_rot == 0. { 0. } else { x_rot };
 
     LookDirection::new(y_rot as f32, x_rot as f32)
 }

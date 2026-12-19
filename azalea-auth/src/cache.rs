@@ -20,6 +20,17 @@ use tracing::{debug, warn};
 /// token isn't used just as it runs out.
 pub const EXPIRY_MARGIN_SECS: u64 = 60;
 
+/// The longest validity taken from a service's `expires_in`: a year, far
+/// more than any of the tokens here last.
+pub const MAX_EXPIRES_IN_SECS: u64 = 365 * 24 * 60 * 60;
+
+/// Seconds since the UNIX epoch now, or 0 if the clock is set before it.
+pub(crate) fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 /// Held while changing a cache file, so bots in one process don't undo each
 /// other's changes.
 static WRITE_LOCK: Mutex<()> = Mutex::const_new(());
@@ -80,13 +91,20 @@ pub struct ExpiringValue<T> {
 }
 
 impl<T> ExpiringValue<T> {
+    /// `data` that expires `expires_in` seconds from now.
+    ///
+    /// `expires_in` is what the service answered, so it is capped at
+    /// [`MAX_EXPIRES_IN_SECS`]: a huge number can't overflow the clock or
+    /// make a token that never expires.
+    pub fn expiring_in(data: T, expires_in: u64) -> Self {
+        Self {
+            expires_at: unix_now().saturating_add(expires_in.min(MAX_EXPIRES_IN_SECS)),
+            data,
+        }
+    }
+
     pub fn is_expired(&self) -> bool {
-        self.expires_at
-            < SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs()
-                + EXPIRY_MARGIN_SECS
+        self.expires_at < unix_now().saturating_add(EXPIRY_MARGIN_SECS)
     }
 
     /// Return the data if it's not expired, otherwise return `None`
@@ -156,18 +174,30 @@ async fn get_cache_for_write(cache_file: &Path) -> Result<Vec<CachedAccount>, Ca
     }
 }
 
+/// The directory `file` is in, when its path names one: `None` for a bare
+/// file name (it is in the current directory) and for the root.
+fn named_parent_dir(file: &Path) -> Option<&Path> {
+    file.parent().filter(|p| !p.as_os_str().is_empty())
+}
+
+/// The directory to make before `file` can be written, if its path names one.
+fn missing_parent_dir(file: &Path) -> Option<&Path> {
+    named_parent_dir(file).filter(|p| !p.exists())
+}
+
 /// Writes the cache to a new file next to it (only the owner may read it)
 /// and renames that over it, so a crash never leaves it half written.
 async fn set_entire_cache(cache_file: &Path, cache: Vec<CachedAccount>) -> Result<(), CacheError> {
-    if !cache_file.exists() {
-        let cache_file_parent = cache_file
-            .parent()
-            .expect("Cache file is root directory and also doesn't exist.");
+    // a bare file name has an empty parent (the current directory), and the
+    // root has none: there is nothing to make for either
+    if !cache_file.exists()
+        && let Some(parent) = missing_parent_dir(cache_file)
+    {
         debug!(
             "Making cache file parent directory at {}",
-            cache_file_parent.to_string_lossy()
+            parent.to_string_lossy()
         );
-        fs::create_dir_all(cache_file_parent)
+        fs::create_dir_all(parent)
             .await
             .map_err(CacheError::MkDir)?;
     }
@@ -188,14 +218,7 @@ async fn set_entire_cache(cache_file: &Path, cache: Vec<CachedAccount>) -> Resul
         fs::rename(tmp, cache_file).await?;
         // make the rename itself last
         #[cfg(unix)]
-        if let Some(parent) = cache_file.parent()
-            && let Ok(dir) = File::open(if parent.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                parent
-            })
-            .await
-        {
+        if let Ok(dir) = File::open(named_parent_dir(cache_file).unwrap_or(Path::new("."))).await {
             let _ = dir.sync_all().await;
         }
         Ok(())
@@ -277,10 +300,51 @@ mod tests {
     }
 
     fn now() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
+        unix_now()
+    }
+
+    #[test]
+    fn expiring_in_caps_what_the_service_says() {
+        let v = ExpiringValue::expiring_in((), 3600);
+        assert!((now() + 3590..=now() + 3600).contains(&v.expires_at));
+        assert!(!v.is_expired());
+        // no overflow, and no token that never expires
+        for huge in [u64::MAX, u64::MAX - 1, MAX_EXPIRES_IN_SECS + 1] {
+            let v = ExpiringValue::expiring_in((), huge);
+            assert!(v.expires_at <= now() + MAX_EXPIRES_IN_SECS);
+        }
+        assert!(ExpiringValue::expiring_in((), 0).is_expired());
+        // an expiry at the end of time doesn't overflow the margin either
+        let never = ExpiringValue {
+            expires_at: u64::MAX,
+            data: (),
+        };
+        assert!(!never.is_expired());
+    }
+
+    #[test]
+    fn parent_dir_of_a_bare_file_name_is_not_made() {
+        assert_eq!(named_parent_dir(Path::new("cache.json")), None);
+        assert_eq!(named_parent_dir(Path::new("/")), None);
+        assert_eq!(
+            named_parent_dir(Path::new("a/cache.json")),
+            Some(Path::new("a"))
+        );
+        assert_eq!(missing_parent_dir(Path::new("cache.json")), None);
+        let missing = temp_dir("parent").join("cache.json");
+        assert_eq!(missing_parent_dir(&missing), missing.parent());
+    }
+
+    /// A cache file given as a bare name is written to the current directory:
+    /// its empty parent isn't a directory to make.
+    #[tokio::test]
+    async fn bare_file_name_is_written_to_the_current_dir() {
+        let name = format!("azalea-auth-test-bare-{}.json", std::process::id());
+        let file = Path::new(&name);
+        let _ = std::fs::remove_file(file);
+        set_account_in_cache(file, "a", account("a")).await.unwrap();
+        assert!(get_account_in_cache(file, "a").await.is_some());
+        std::fs::remove_file(file).unwrap();
     }
 
     #[test]

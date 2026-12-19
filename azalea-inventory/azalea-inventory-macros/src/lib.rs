@@ -14,16 +14,10 @@ use syn::{Ident, parse_macro_input};
 pub fn declare_menus(input: TokenStream) -> TokenStream {
     let mut input = parse_macro_input!(input as DeclareMenus);
 
-    // implicitly add a `player` field at the end unless an `inventory` field
-    // is present
+    // implicitly add a `player` field at the end unless an `inventory` or
+    // `player` field is present, or the menu has no player inventory
     for menu in &mut input.menus {
-        let mut inventory_field_missing = true;
-        for field in &menu.fields {
-            if matches!(field.name.to_string().as_str(), "inventory" | "player") {
-                inventory_field_missing = false;
-            }
-        }
-        if inventory_field_missing {
+        if !menu.no_player_inventory && menu.player_field().is_none() {
             menu.fields.push(Field {
                 name: Ident::new("player", Span::call_site()),
                 length: 36,

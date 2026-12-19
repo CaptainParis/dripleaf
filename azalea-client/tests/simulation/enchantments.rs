@@ -9,10 +9,9 @@ use azalea_protocol::packets::{
 use azalea_registry::{Registry, builtin::ItemKind, data::Enchantment, identifier::Identifier};
 use simdnbt::owned::{NbtCompound, NbtTag};
 
-#[test]
-fn test_enchantments() {
-    let _lock = init();
-
+/// A client in the game whose server knows one enchantment, Efficiency (id
+/// 0), for the main hand.
+fn client_with_efficiency() -> Simulation {
     let mut s = Simulation::new(ConnectionProtocol::Configuration);
     s.receive_packet(ClientboundRegistryData {
         registry_id: Identifier::new("minecraft:dimension_type"),
@@ -81,10 +80,24 @@ fn test_enchantments() {
     s.tick();
     s.receive_packet(default_login_packet());
     s.tick();
+    s
+}
 
-    fn efficiency(simulation: &mut Simulation) -> f64 {
-        simulation.query_self::<&Attributes, _>(|c| c.mining_efficiency.calculate())
-    }
+fn efficiency(simulation: &mut Simulation) -> f64 {
+    simulation.query_self::<&Attributes, _>(|c| c.mining_efficiency.calculate())
+}
+
+fn efficiency_pickaxe() -> ItemStack {
+    ItemStack::from(ItemKind::DiamondPickaxe).with_component(Enchantments {
+        levels: [(Enchantment::from_u32(0).unwrap(), 1)].into(),
+        show_in_tooltip: true,
+    })
+}
+
+#[test]
+fn test_enchantments() {
+    let _lock = init();
+    let mut s = client_with_efficiency();
 
     assert_eq!(efficiency(&mut s), 0.);
 
@@ -103,10 +116,7 @@ fn test_enchantments() {
         container_id: 0,
         state_id: 2,
         slot: *azalea_inventory::Player::HOTBAR_SLOTS.start() as u16,
-        item_stack: ItemStack::from(ItemKind::DiamondPickaxe).with_component(Enchantments {
-            levels: [(Enchantment::from_u32(0).unwrap(), 1)].into(),
-            show_in_tooltip: true,
-        }),
+        item_stack: efficiency_pickaxe(),
     });
     s.tick();
 
@@ -123,4 +133,41 @@ fn test_enchantments() {
 
     // enchantment is cleared, so back to 0
     assert_eq!(efficiency(&mut s), 0.);
+}
+
+/// An enchantment and an item's attribute modifiers count only in the slots
+/// they are made for (`Enchantment.matchingSlot` and the modifier's slot
+/// group): a pickaxe in the off hand gives neither its Efficiency nor its
+/// attack damage.
+#[test]
+fn equipment_effects_need_their_slot() {
+    let _lock = init();
+    let mut s = client_with_efficiency();
+
+    fn attack_damage(simulation: &mut Simulation) -> f64 {
+        simulation.query_self::<&Attributes, _>(|c| c.attack_damage.calculate())
+    }
+    let bare_handed = attack_damage(&mut s);
+    assert_eq!(bare_handed, 1.);
+
+    s.receive_packet(ClientboundContainerSetSlot {
+        container_id: 0,
+        state_id: 1,
+        slot: azalea_inventory::Player::OFFHAND_SLOT as u16,
+        item_stack: efficiency_pickaxe(),
+    });
+    s.tick();
+    assert_eq!(efficiency(&mut s), 0.);
+    assert_eq!(attack_damage(&mut s), bare_handed);
+
+    s.receive_packet(ClientboundContainerSetSlot {
+        container_id: 0,
+        state_id: 2,
+        slot: *azalea_inventory::Player::HOTBAR_SLOTS.start() as u16,
+        item_stack: efficiency_pickaxe(),
+    });
+    s.tick();
+    assert_eq!(efficiency(&mut s), 2.);
+    // a diamond pickaxe adds 4 to the attack damage
+    assert_eq!(attack_damage(&mut s), bare_handed + 4.);
 }

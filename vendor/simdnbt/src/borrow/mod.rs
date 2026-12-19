@@ -51,7 +51,7 @@ pub fn read<'a>(data: &mut Cursor<&'a [u8]>) -> Result<Nbt<'a>, Error> {
     let mut data = ReaderFromCursor::new(data);
     let name = read_string(&mut data)?;
 
-    let mut tapes = Tapes::new();
+    let mut tapes = Tapes::for_input_len(data.remaining());
     tapes.main.push(TapeElement::new_with_approx_len_and_offset(
         TapeTagKind::Compound,
         // these get overwritten later
@@ -85,10 +85,10 @@ pub fn read_unnamed<'a>(data: &mut Cursor<&'a [u8]>) -> Result<Nbt<'a>, Error> {
 }
 /// Read a compound tag. This may have any number of items.
 pub fn read_compound<'a>(data: &mut Cursor<&'a [u8]>) -> Result<BaseNbtCompound<'a>, Error> {
-    let mut tapes = Tapes::new();
-    let mut stack = ParsingStack::new();
-
     let mut data = ReaderFromCursor::new(data);
+
+    let mut tapes = Tapes::for_input_len(data.remaining());
+    let mut stack = ParsingStack::new();
 
     stack.push(ParsingStackElement::compound(0))?;
 
@@ -107,10 +107,10 @@ pub fn read_compound<'a>(data: &mut Cursor<&'a [u8]>) -> Result<BaseNbtCompound<
 /// except for an end tag. If you need to be able to handle end tags, use
 /// [`read_optional_tag`].
 pub fn read_tag<'a>(data: &mut Cursor<&'a [u8]>) -> Result<BaseNbtTag<'a>, Error> {
-    let mut tapes = Tapes::new();
-    let mut stack = ParsingStack::new();
-
     let mut data = ReaderFromCursor::new(data);
+
+    let mut tapes = Tapes::for_input_len(data.remaining());
+    let mut stack = ParsingStack::new();
 
     let tag_type = data.read_u8().map_err(|_| Error::UnexpectedEof)?;
     if tag_type == END_ID {
@@ -126,10 +126,10 @@ pub fn read_tag<'a>(data: &mut Cursor<&'a [u8]>) -> Result<BaseNbtTag<'a>, Error
 ///
 /// Returns `Ok(None)` if there is no data.
 pub fn read_optional_tag<'a>(data: &mut Cursor<&'a [u8]>) -> Result<Option<BaseNbtTag<'a>>, Error> {
-    let mut tapes = Tapes::new();
-    let mut stack = ParsingStack::new();
-
     let mut data = ReaderFromCursor::new(data);
+
+    let mut tapes = Tapes::for_input_len(data.remaining());
+    let mut stack = ParsingStack::new();
 
     let tag_type = data.read_u8().map_err(|_| Error::UnexpectedEof)?;
     if tag_type == END_ID {
@@ -163,11 +163,40 @@ pub(crate) struct Tapes<'a> {
     extra: ExtraTapes<'a>,
 }
 impl Tapes<'_> {
-    fn new() -> Self {
+    /// The most elements that the main tape makes room for before anything is
+    /// read. It grows past this like a `Vec`.
+    const MAX_INITIAL_CAPACITY: usize = 1024;
+
+    /// How many bytes of input the main tape makes room for one element for.
+    ///
+    /// A tag in a compound is two elements (its name and its value) and at
+    /// least 4 bytes. With names and values of a usual length it's more: the
+    /// NBT files in `tests/` are 6 to 34 bytes per element, apart from the
+    /// one that is a single list of ints. So this is more room than most NBT
+    /// needs, and the tape grows for the rest (a list of empty compounds is
+    /// an element per byte).
+    const INPUT_BYTES_PER_ELEMENT: usize = 4;
+
+    /// Make empty tapes for NBT that is at most `input_len` bytes long.
+    ///
+    /// Most NBT is small (a chat component, the components of an item), so
+    /// the main tape starts with room in proportion to the input instead of
+    /// with [`Self::MAX_INITIAL_CAPACITY`] elements every time. `input_len`
+    /// is usually everything that's left in a packet and not only the NBT,
+    /// which is why there's a maximum.
+    fn for_input_len(input_len: usize) -> Self {
         Self {
-            main: MainTape::with_capacity(1024),
+            main: MainTape::with_capacity(Self::initial_capacity(input_len)),
             extra: ExtraTapes::default(),
         }
+    }
+
+    /// The capacity that the main tape starts with for `input_len` bytes of
+    /// input.
+    fn initial_capacity(input_len: usize) -> usize {
+        // network-safe: the divisor is a constant that isn't 0
+        let elements = input_len / Self::INPUT_BYTES_PER_ELEMENT;
+        elements.clamp(1, Self::MAX_INITIAL_CAPACITY)
     }
 }
 impl Debug for Tapes<'_> {
@@ -352,8 +381,8 @@ impl BaseNbt<'_> {
     fn write_fastvec(&self, data: &mut FastVec<u8>) {
         data.push(COMPOUND_ID);
         write_string(data, self.name);
+        // this also writes the END that closes the root compound
         self.as_compound().write_fastvec(data);
-        data.push(END_ID);
     }
 }
 
@@ -789,6 +818,221 @@ mod tests {
         let data = [10, 0, 0, 9, 0, 0, 9, 0, 0, 0, 1, 7, 0, 0, 0, 0, 0];
         let nbt = super::read(&mut Cursor::new(&data)).unwrap().unwrap();
         nbt.as_compound().to_owned();
+    }
+
+    /// An NBT with a list of every kind, including lists that hold lists of
+    /// every kind and lists with no items.
+    fn nbt_with_every_list_kind() -> crate::owned::BaseNbt {
+        use crate::owned::{NbtCompound, NbtList, NbtTag};
+
+        fn every_list_kind() -> Vec<NbtList> {
+            let compound = NbtCompound::from_values(vec![("k".into(), NbtTag::String("v".into()))]);
+            vec![
+                NbtList::Empty,
+                NbtList::Byte(vec![1, -2]),
+                NbtList::Short(vec![3, -4]),
+                NbtList::Int(vec![5, -6]),
+                NbtList::Long(vec![7, -8]),
+                NbtList::Float(vec![9.5, -10.5]),
+                NbtList::Double(vec![11.5, -12.5]),
+                NbtList::ByteArray(vec![vec![1, 2, 3], vec![], vec![4]]),
+                NbtList::ByteArray(vec![]),
+                NbtList::String(vec!["a".into(), "".into(), "bcd".into()]),
+                NbtList::String(vec![]),
+                NbtList::List(vec![NbtList::Empty, NbtList::Int(vec![1])]),
+                NbtList::List(vec![]),
+                NbtList::Compound(vec![compound.clone(), NbtCompound::new(), compound]),
+                NbtList::Compound(vec![]),
+                NbtList::IntArray(vec![vec![1, -2, 3], vec![], vec![4]]),
+                NbtList::IntArray(vec![]),
+                NbtList::LongArray(vec![vec![1, -2, 3], vec![], vec![4]]),
+                NbtList::LongArray(vec![]),
+            ]
+        }
+
+        let mut root = NbtCompound::new();
+        for (i, list) in every_list_kind().into_iter().enumerate() {
+            root.insert(format!("list{i}"), NbtTag::List(list));
+        }
+        root.insert("nested", NbtTag::List(NbtList::List(every_list_kind())));
+        root.insert(
+            "nested twice",
+            NbtTag::List(NbtList::List(vec![NbtList::List(every_list_kind())])),
+        );
+        root.insert("after", NbtTag::Int(7));
+        crate::owned::BaseNbt::new("root", root)
+    }
+
+    #[test]
+    fn writes_every_list_kind_like_owned() {
+        let owned = nbt_with_every_list_kind();
+        let mut expected = Vec::new();
+        owned.write(&mut expected);
+
+        let borrowed = super::read(&mut Cursor::new(&expected)).unwrap().unwrap();
+        assert_eq!(borrowed.to_owned(), owned);
+
+        // the whole document, which ends with exactly one END tag
+        let mut written = Vec::new();
+        borrowed.write(&mut written);
+        assert_eq!(written, expected);
+
+        // the bytes that were written are read back as the same NBT
+        let reread = super::read(&mut Cursor::new(&written)).unwrap().unwrap();
+        assert_eq!(reread.to_owned(), owned);
+
+        // each list by itself
+        for (name, tag) in owned.iter() {
+            let Some(owned_list) = tag.list() else {
+                continue;
+            };
+            let mut expected = Vec::new();
+            owned_list.write(&mut expected);
+            let mut written = Vec::new();
+            borrowed.list(&name.to_str()).unwrap().write(&mut written);
+            assert_eq!(written, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn write_ends_the_root_compound_once() {
+        // an unnamed root compound with one byte in it
+        let data = [COMPOUND_ID, 0, 0, BYTE_ID, 0, 1, b'a', 5, END_ID];
+        let nbt = super::read(&mut Cursor::new(&data)).unwrap().unwrap();
+        let mut written = Vec::new();
+        nbt.write(&mut written);
+        assert_eq!(written, data);
+    }
+
+    #[test]
+    fn lists_in_the_extra_tapes() {
+        let owned = nbt_with_every_list_kind();
+        let mut data = Vec::new();
+        owned.write(&mut data);
+        let nbt = super::read(&mut Cursor::new(&data)).unwrap().unwrap();
+
+        let byte_arrays = nbt.list("list7").unwrap().byte_arrays().unwrap();
+        assert_eq!(byte_arrays, [&[1u8, 2, 3][..], &[], &[4]]);
+        assert!(nbt.list("list8").unwrap().byte_arrays().unwrap().is_empty());
+
+        let strings = nbt.list("list9").unwrap().strings().unwrap();
+        let strings = strings.iter().map(|s| s.to_str()).collect::<Vec<_>>();
+        assert_eq!(strings, ["a", "", "bcd"]);
+
+        let int_arrays = nbt.list("list15").unwrap().int_arrays().unwrap();
+        let int_arrays = int_arrays.iter().map(|a| a.to_vec()).collect::<Vec<_>>();
+        assert_eq!(int_arrays, [vec![1, -2, 3], vec![], vec![4]]);
+
+        let long_arrays = nbt.list("list17").unwrap().long_arrays().unwrap();
+        let long_arrays = long_arrays.iter().map(|a| a.to_vec()).collect::<Vec<_>>();
+        assert_eq!(long_arrays, [vec![1i64, -2, 3], vec![], vec![4]]);
+
+        // a list of another kind isn't any of these
+        let ints = nbt.list("list3").unwrap();
+        assert!(ints.byte_arrays().is_none());
+        assert!(ints.strings().is_none());
+        assert!(ints.int_arrays().is_none());
+        assert!(ints.long_arrays().is_none());
+    }
+
+    #[test]
+    fn tape_capacity_follows_the_input_length() {
+        assert_eq!(Tapes::initial_capacity(0), 1);
+        assert_eq!(Tapes::initial_capacity(7), 1);
+        assert_eq!(Tapes::initial_capacity(8), 2);
+        assert_eq!(Tapes::initial_capacity(400), 100);
+        assert_eq!(Tapes::initial_capacity(4095), 1023);
+        assert_eq!(Tapes::initial_capacity(4096), 1024);
+        assert_eq!(Tapes::initial_capacity(1 << 23), 1024);
+        assert_eq!(Tapes::initial_capacity(usize::MAX), 1024);
+    }
+
+    /// NBT that needs more tape than the tape starts with for its length is
+    /// read the same as by the owned parser, and so is NBT that's followed by
+    /// other data.
+    #[test]
+    fn tape_grows_past_its_initial_capacity() {
+        // a list of compounds that are empty or hold one byte: an element
+        // per byte for the empty ones
+        let mut data = vec![COMPOUND_ID, 0, 0, LIST_ID, 0, 1, b'l', COMPOUND_ID];
+        data.write_u32::<BE>(1000).unwrap();
+        for i in 0..1000u32 {
+            if i % 4 == 0 {
+                data.extend_from_slice(&[BYTE_ID, 0, 1, b'b', i as u8]);
+            }
+            data.push(END_ID);
+        }
+        data.push(END_ID);
+        let nbt_len = data.len();
+        // what follows the NBT in a packet
+        data.extend_from_slice(&[0xff; 37]);
+
+        for input in [&data[..nbt_len], &data[..]] {
+            let mut cursor = Cursor::new(input);
+            let nbt = super::read(&mut cursor).unwrap().unwrap();
+            assert_eq!(cursor.position(), nbt_len as u64);
+            assert!(nbt.tapes.main.len() > Tapes::initial_capacity(input.len()));
+
+            let owned = crate::owned::read(&mut Cursor::new(input))
+                .unwrap()
+                .unwrap();
+            assert_eq!(nbt.as_compound().to_owned(), owned.as_compound());
+            let compounds = nbt.list("l").unwrap().compounds().unwrap();
+            assert_eq!(compounds.clone().into_iter().count(), 1000);
+            for (i, compound) in compounds.into_iter().enumerate() {
+                let expected = (i % 4 == 0).then_some(i as u8 as i8);
+                assert_eq!(compound.byte("b"), expected, "{i}");
+            }
+
+            let mut written = Vec::new();
+            nbt.write(&mut written);
+            assert_eq!(written, data[..nbt_len]);
+        }
+
+        // cut off anywhere, it's an error
+        for len in 0..nbt_len {
+            assert!(
+                super::read(&mut Cursor::new(&data[..len])).is_err(),
+                "{len}"
+            );
+        }
+    }
+
+    /// The smallest inputs, which get a tape of one element.
+    #[test]
+    fn tape_for_tiny_input() {
+        // no data at all, an END, and an unnamed empty compound
+        assert!(super::read(&mut Cursor::new(&[][..])).is_err());
+        assert!(super::read_tag(&mut Cursor::new(&[][..])).is_err());
+        assert!(super::read_optional_tag(&mut Cursor::new(&[][..])).is_err());
+        assert!(
+            super::read_optional_tag(&mut Cursor::new(&[END_ID][..]))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            super::read(&mut Cursor::new(&[END_ID][..]))
+                .unwrap()
+                .is_none()
+        );
+
+        let empty = [COMPOUND_ID, END_ID];
+        let nbt = super::read_unnamed(&mut Cursor::new(&empty[..]))
+            .unwrap()
+            .unwrap();
+        assert!(nbt.as_compound().is_empty());
+        let tag = super::read_tag(&mut Cursor::new(&empty[..])).unwrap();
+        assert!(tag.as_tag().compound().unwrap().is_empty());
+
+        // a bare string tag, as a chat component that is only text
+        let string = [STRING_ID, 0, 2, b'h', b'i'];
+        let tag = super::read_tag(&mut Cursor::new(&string[..])).unwrap();
+        assert_eq!(tag.as_tag().string().unwrap().to_str(), "hi");
+
+        // a Cursor that's past its data reads as no data
+        let mut cursor = Cursor::new(&empty[..]);
+        cursor.set_position(10);
+        assert!(super::read_tag(&mut cursor).is_err());
     }
 
     #[test]

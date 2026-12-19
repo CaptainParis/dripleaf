@@ -46,6 +46,8 @@ impl<T: PartialEq> PartialEq for BrigadierNumber<T> {
 }
 
 impl<T: AzBuf> AzBuf for BrigadierNumber<T> {
+    const MIN_ENCODED_SIZE: usize = 1; // a byte of flags
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let flags = FixedBitSet::<2>::azalea_read(buf)?;
         let min = if flags.index(0) {
@@ -155,6 +157,8 @@ pub struct EntityParser {
     pub players_only: bool,
 }
 impl AzBuf for EntityParser {
+    const MIN_ENCODED_SIZE: usize = 1; // a byte of flags
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let flags = FixedBitSet::<2>::azalea_read(buf)?;
         Ok(EntityParser {
@@ -177,6 +181,8 @@ impl AzBuf for EntityParser {
 
 // TODO: BrigadierNodeStub should have more stuff
 impl AzBuf for BrigadierNodeStub {
+    const MIN_ENCODED_SIZE: usize = 2; // a byte of flags, and the VarInt length of the children
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let flags = FixedBitSet::<8>::azalea_read(buf)?;
         if flags.index(5) || flags.index(6) || flags.index(7) {

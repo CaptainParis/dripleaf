@@ -18,12 +18,12 @@ use azalea::{
     account::Account,
     app::{App, Plugin, PostUpdate},
     attach_hooks::{
-        AutoReplies, GameplayGate, InboundFrameTap, KeepOwnState, KeepSignBlockEntities,
+        AutoReplies, GameplayGate, InboundFrameTap, KeepLight, KeepOwnState, KeepSignBlockEntities,
         KeepTabSessions, ReplayEntityState, ReplayStorage, ReplayTabExtras, TappedFrame,
         WrittenGamePackets,
     },
     connection::RawConnection,
-    core::position::ChunkPos,
+    core::{entity_id::MinecraftEntityId, position::ChunkPos},
     disconnect::{DisconnectEvent, remove_components_from_disconnected_players},
     ecs::{change_detection::Tick, prelude::*, system::SystemState},
     entity::{
@@ -46,12 +46,13 @@ use azalea::{
             game::{
                 ClientboundContainerSetContent, ClientboundDeleteChat, ClientboundGameEvent,
                 ClientboundGamePacket, ClientboundPlayerPosition, ClientboundSetChunkCacheCenter,
-                ClientboundSetHeldSlot, ClientboundStartConfiguration, ClientboundSystemChat,
-                ServerboundAcceptTeleportation, ServerboundChunkBatchReceived,
-                ServerboundClientInformation, ServerboundContainerClick, ServerboundContainerClose,
-                ServerboundGamePacket, ServerboundMovePlayerPosRot, ServerboundPlayerCommand,
-                ServerboundPlayerInput, ServerboundPong, c_game_event::EventType,
-                c_player_chat::PackedMessageSignature, s_player_command,
+                ClientboundSetHeldSlot, ClientboundSetPassengers, ClientboundStartConfiguration,
+                ClientboundSystemChat, ServerboundAcceptTeleportation,
+                ServerboundChunkBatchReceived, ServerboundClientInformation,
+                ServerboundContainerClose, ServerboundGamePacket, ServerboundMovePlayerPosRot,
+                ServerboundPlayerAction, ServerboundPlayerCommand, ServerboundPlayerInput,
+                ServerboundPong, c_game_event::EventType, c_player_chat::PackedMessageSignature,
+                s_player_action, s_player_command,
             },
         },
         write::serialize_packet,
@@ -67,7 +68,7 @@ use crate::{
     ids::{config_cb, frame_id, game_cb},
     ledger::{ClientReply, Kind, Ledger, Owner},
     link::Link,
-    port::{AttachPhase, AttachPort, Intervention, InterventionKind, now_ms},
+    port::{AttachPhase, AttachPort, DetachReason, Intervention, InterventionKind, now_ms},
     refresh,
     shadow::{ByteQueue, One, Shadow},
     spawn::SpawnInfo,
@@ -78,7 +79,6 @@ mod handover;
 mod refreshing;
 mod replay;
 
-use handover::resync_inventory;
 use refreshing::RefreshRun;
 pub use refreshing::ViewRefresh;
 
@@ -305,6 +305,9 @@ struct Live {
     start_configuration: bool,
     /// A play `Login`: the replay replaced by the server's full join.
     login: bool,
+    /// A `Login` or a `Respawn`: the client makes a new level and player,
+    /// and says `PlayerLoaded` once it has loaded them.
+    new_level: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -399,13 +402,35 @@ struct Attach {
     window_bytes: usize,
     chat_tokens: u32,
     chat_refill: Instant,
-    /// The client touched containers (resync at detach).
-    inventory_touched: bool,
+    /// The client's accept of a teleport the server didn't ask it for (the
+    /// proxy's own, or one the bot answered) was swallowed. A vanilla client
+    /// sends a `MovePlayerPosRot` with `onGround=false` right behind every
+    /// accept; the server expects none for this one, so the next frame is
+    /// swallowed too if it is that move.
+    swallow_teleport_move: bool,
+    /// A `Login` or `Respawn` reached the client that the bot answers (the
+    /// replay's own, or the server's while the bot was in control): the
+    /// client's `PlayerLoaded` for it is swallowed, whoever is in control
+    /// when it comes (a vanilla client sends it once its level has loaded,
+    /// which is often after the handover).
+    expect_player_loaded_swallow: bool,
+    /// The block the client is breaking (a `StartDestroyBlock` with no stop
+    /// or abort after it) and its state then: aborted at the detach.
+    mining: Option<(azalea::BlockPos, azalea::block::BlockState)>,
+    /// The tick end count at the client's latest `UseItem` with no release
+    /// after it: the server's own flag for it comes a tick later.
+    use_item_at: Option<u64>,
+    /// The tick end count when the server last set the body's velocity
+    /// (knockback): the detach keeps it if the client hasn't moved since.
+    knockback_at: Option<u64>,
     /// The last two mirrored moves (position, tick end count).
     moves: VecDeque<(azalea::Vec3, u64)>,
     tick_ends: u64,
+    /// The client sent its position since its last tick end (vanilla's
+    /// `positionReminder` starts again then).
+    position_this_tick: bool,
     /// Set by a trigger; applied by the proxy system.
-    end: Option<String>,
+    end: Option<DetachReason>,
     /// The refresh on attach.
     refresh: RefreshRun,
     /// The replay synthesized near-zone data: chunks without their
@@ -502,6 +527,40 @@ pub struct ProxyState {
     proxy_of_bot: azalea::ecs::entity::EntityHashMap<usize>,
 }
 
+/// The vehicle the bot rides.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Riding {
+    vehicle: MinecraftEntityId,
+    /// As the server's latest `SetPassengers` for it listed them, the bot
+    /// among them (at most [`azalea::attach_hooks::PASSENGERS_CAP`]).
+    passengers: Vec<MinecraftEntityId>,
+}
+
+/// What a `SetPassengers` means for the bot's own ride: the vehicle it now
+/// rides, or `None` if it was this vehicle it got off.
+fn riding_after(
+    riding: Option<Riding>,
+    me: Option<MinecraftEntityId>,
+    p: &ClientboundSetPassengers,
+) -> Option<Riding> {
+    let cap = azalea::attach_hooks::PASSENGERS_CAP;
+    match me {
+        Some(me) if p.passengers.contains(&me) => {
+            // the bot stays in a list cut at the cap
+            let mut passengers: Vec<_> = p.passengers.iter().copied().take(cap).collect();
+            if !passengers.contains(&me) {
+                passengers.pop();
+                passengers.push(me);
+            }
+            Some(Riding {
+                vehicle: p.vehicle,
+                passengers,
+            })
+        }
+        _ => riding.filter(|r| r.vehicle != p.vehicle),
+    }
+}
+
 /// See `Proxy::warm`.
 struct Warm {
     until: Instant,
@@ -540,9 +599,10 @@ pub struct Proxy {
     world_changes: u64,
     /// The refresh's caps (the constants; tests shorten them).
     times: refresh::Times,
-    /// The vehicle the bot rides, from `SetPassengers` (the client notice:
-    /// the kept own state is the bot's entity, not its vehicle's).
-    riding: Option<i32>,
+    /// The vehicle the bot rides and everyone on it, from `SetPassengers`
+    /// (the replay mounts the client again; the client notice: the kept own
+    /// state is the bot's entity, not its vehicle's).
+    riding: Option<Riding>,
     attach: Option<Attach>,
     /// Hook counters already exported (they go with the components on a
     /// disconnect).
@@ -550,8 +610,6 @@ pub struct Proxy {
     exported_muted: u64,
     exported_overflow: u64,
     exported_unshared: u64,
-    /// Detach steps that wait for the bot to be back in play.
-    deferred_resync: bool,
     /// The bot's session ended (its app is going).
     ended: bool,
     /// Replay storage is kept on after a detach whose refresh was
@@ -591,7 +649,6 @@ impl Proxy {
             exported_muted: 0,
             exported_overflow: 0,
             exported_unshared: 0,
-            deferred_resync: false,
             ended: false,
             warm: None,
             waker_set: false,
@@ -816,7 +873,7 @@ fn run_one(world: &mut World, proxy: &mut Proxy, inbox: &mut Inbox, bot: Entity)
         let had_attach = proxy.port().attached().map(|a| (a.uuid, a.since));
         let generation = proxy.generation;
         let r = catch_unwind(AssertUnwindSafe(|| {
-            proxy.detach(world, "proxy panic".into());
+            proxy.detach(world, DetachReason::ProxyPanic);
         }));
         let detach_panicked = r.is_err();
         if detach_panicked {
@@ -868,7 +925,12 @@ impl Drop for Proxy {
                 self.plugin.port.status_name()
             );
             disconnect_client(&mut a, &text);
-            self.intervention(&a, InterventionKind::Detach, "session ended".into());
+            self.intervention(
+                &a,
+                InterventionKind::Detach,
+                DetachReason::SessionEnded.to_string(),
+                Some(DetachReason::SessionEnded),
+            );
             self.plugin.port.release_for(self.generation);
         }
         self.lazy_off();
@@ -951,9 +1013,9 @@ fn disconnect_client(a: &mut Attach, text: &str) {
             reason: text.into(),
         }))
     } else {
-        raw_of(&ClientboundGamePacket::Disconnect(GD {
+        raw_of(&ClientboundGamePacket::Disconnect(Box::new(GD {
             reason: text.into(),
-        }))
+        })))
     };
     if settled(a) {
         a.link.drop_unsent();
@@ -979,7 +1041,7 @@ impl Proxy {
                 // a new entity is a new session; the old one, if it is still
                 // there, gets its hooks back
                 if world.get_entity(old).is_ok() {
-                    self.detach(world, "the bot's entity changed".into());
+                    self.detach(world, DetachReason::EntityChanged);
                     self.storage_off_now(world, old);
                 }
                 if !self.ended {
@@ -990,13 +1052,15 @@ impl Proxy {
             }
             self.bot = Some(bot);
             // what the server sends once and no refresh brings back is kept
-            // from connect (own state, sign-type block entities, tab sessions);
+            // from connect (own state, sign-type block entities, the light of
+            // the chunks near the bot, tab sessions);
             // replay storage, the tap and the reply hooks are lazy: from R0
             // to storage off
             world.entity_mut(bot).insert((
                 Controller::Bot,
                 KeepOwnState,
                 KeepSignBlockEntities,
+                KeepLight,
                 KeepTabSessions,
             ));
             // counted in the bot's world before the next decode
@@ -1021,6 +1085,8 @@ impl Proxy {
         let mut events = false;
         // a world change or a transfer the refresh's guard must answer
         let mut world_change = false;
+        // the server set the body's velocity (knockback)
+        let mut knockback = false;
         let mut refresh = self.attach.as_mut().and_then(|a| a.refresh.running());
         while let Some(e) = inbox.games.pop_front() {
             events = true;
@@ -1041,16 +1107,13 @@ impl Proxy {
                 }
                 ClientboundGamePacket::SetPassengers(p) => {
                     let me = self.spawn.as_ref().map(SpawnInfo::entity_id);
-                    if me.is_some_and(|me| p.passengers.contains(&me)) {
-                        self.riding = Some(p.vehicle.0);
-                    } else if self.riding == Some(p.vehicle.0) {
-                        self.riding = None;
-                    }
+                    self.riding = riding_after(self.riding.take(), me, p);
                 }
                 ClientboundGamePacket::RemoveEntities(p) => {
                     if self
                         .riding
-                        .is_some_and(|v| p.entity_ids.iter().any(|e| e.0 == v))
+                        .as_ref()
+                        .is_some_and(|r| p.entity_ids.contains(&r.vehicle))
                     {
                         self.riding = None;
                     }
@@ -1060,6 +1123,22 @@ impl Proxy {
                 ClientboundGamePacket::StartConfiguration(_) => {
                     self.world_changes += 1;
                     world_change = true;
+                    self.riding = None;
+                    // a vanilla client's tab list goes with its play
+                    // listener; the extras kept for the replay go with it
+                    // (the next play phase lists its players again)
+                    if let Some(mut extras) = world.get_mut::<ReplayTabExtras>(bot) {
+                        extras.0.clear();
+                    }
+                }
+                // knockback: the server set the body's velocity
+                ClientboundGamePacket::SetEntityMotion(m)
+                    if self.spawn.as_ref().map(SpawnInfo::entity_id) == Some(m.id) =>
+                {
+                    knockback = true;
+                }
+                ClientboundGamePacket::Explode(x) if x.player_knockback.is_some() => {
+                    knockback = true;
                 }
                 ClientboundGamePacket::Commands(_) => self.commands_since_login = true,
                 ClientboundGamePacket::SetTime(t) => self.tps.set_time(now, t.game_time),
@@ -1091,6 +1170,9 @@ impl Proxy {
             let own = self.spawn.as_ref().map(|s| s.entity_id().0).or(own);
             self.shadow.game_packet(&e.packet, own, now);
         }
+        if knockback && let Some(a) = &mut self.attach {
+            a.knockback_at = Some(a.tick_ends);
+        }
         while let Some(e) = inbox.configs.pop_front() {
             events = true;
             self.shadow.config_packet(&e.packet);
@@ -1114,7 +1196,6 @@ impl Proxy {
         // login frames kept unshared, or a moved profile or tab list do
         if self.attach.is_none()
             && ended.is_none()
-            && !self.deferred_resync
             && !self.guard.armed()
             && !self.guard.l_outstanding()
             && !self.plugin.port.link_waiting()
@@ -1192,15 +1273,6 @@ impl Proxy {
             self.refresh_world_change(world, bot, now);
         }
         self.guard_step(world, bot, now);
-
-        // deferred detach steps (back in play)
-        if self.deferred_resync
-            && self.bot_state == ConnectionProtocol::Game
-            && self.spawn.is_some()
-        {
-            self.deferred_resync = false;
-            resync_inventory(world, bot);
-        }
 
         // 5. a new client
         if self.attach.is_none()
@@ -1370,7 +1442,7 @@ impl Proxy {
                 Ok(ClientboundGamePacket::PlayerChat(mut p)) => {
                     match mirror.unpack_all(&p.body.last_seen) {
                         Some(full) => {
-                            mirror.push(&full, p.signature.as_ref());
+                            mirror.push(&full, p.signature.as_deref());
                             p.body.last_seen.entries = full
                                 .into_iter()
                                 .map(|s| PackedMessageSignature::Signature(Box::new(s)))
@@ -1431,6 +1503,7 @@ impl Proxy {
             request: None,
             start_configuration: false,
             login: false,
+            new_level: false,
         };
         match f.state {
             ConnectionProtocol::Game => match id {
@@ -1477,13 +1550,14 @@ impl Proxy {
                     }
                     if a.link_state == LinkState::Config {
                         if a.replay.config_sent && a.replay.stage == Stage::Config {
-                            a.end = Some("server reconfigured during the attach".into());
+                            a.end =
+                                Some(DetachReason::from("server reconfigured during the attach"));
                         }
                         // the hold: nothing changes (no epoch raise)
                         return;
                     }
                     if a.controller == Controller::Handover {
-                        a.end = Some("bot changed world during the handover".into());
+                        a.end = Some(DetachReason::from("bot changed world during the handover"));
                         return;
                     }
                     if a.controller == Controller::Replay {
@@ -1497,10 +1571,16 @@ impl Proxy {
                     }
                     live.start_configuration = true;
                 }
-                game_cb::LOGIN => live.login = true,
+                game_cb::LOGIN => {
+                    live.login = true;
+                    live.new_level = true;
+                    a.new_level_in_stream();
+                }
                 game_cb::RESPAWN => {
+                    live.new_level = true;
+                    a.new_level_in_stream();
                     if a.controller == Controller::Handover {
-                        a.end = Some("bot changed world during the handover".into());
+                        a.end = Some(DetachReason::from("bot changed world during the handover"));
                         return;
                     }
                     if a.controller == Controller::Replay
@@ -1638,9 +1718,14 @@ impl Proxy {
             window_bytes: 0,
             chat_tokens: CHAT_BURST,
             chat_refill: now,
-            inventory_touched: false,
+            swallow_teleport_move: false,
+            expect_player_loaded_swallow: false,
+            mining: None,
+            use_item_at: None,
+            knockback_at: None,
             moves: VecDeque::new(),
             tick_ends: 0,
+            position_this_tick: false,
             end: None,
         };
         self.attach = Some(a);
@@ -1669,7 +1754,10 @@ impl Proxy {
 
     /// The armed detach for the current phase, if any.
     fn armed_now(&self, phase: AttachPhase) -> bool {
-        matches!(self.plugin.port.armed_for(self.generation), Some(p) if p == phase || p == crate::port::ANY_PHASE)
+        self.plugin
+            .port
+            .armed_for(self.generation)
+            .is_some_and(|p| p.due_in(phase))
     }
 
     fn detach_if_ended(&mut self, world: &mut World) -> bool {
@@ -1703,7 +1791,7 @@ impl Proxy {
         // timers
         if a.end.is_none() {
             if now.duration_since(a.last_client) >= CLIENT_SILENCE {
-                a.end = Some("client keep-alive silent 30 s".into());
+                a.end = Some(DetachReason::from("client keep-alive silent 30 s"));
             } else if now >= a.ka_next && settled(a) {
                 // in play, and in a configuration phase the client follows
                 // live (the server's keep-alives there are the
@@ -1736,7 +1824,7 @@ impl Proxy {
             if now.duration_since(a.allow_checked) >= ALLOW_RECHECK {
                 a.allow_checked = now;
                 if !crate::allow::allowed(&self.plugin.cfg.allow, a.uuid) {
-                    a.end = Some("removed from the allow list".into());
+                    a.end = Some(DetachReason::AllowListRemoved);
                 }
             }
         }
@@ -1750,7 +1838,7 @@ impl Proxy {
             .map_or(AttachPhase::Config, |a| a.phase);
         if phase != AttachPhase::PreHandover && self.armed_now(phase) {
             self.plugin.port.disarm_for(self.generation);
-            self.detach(world, format!("detach requested at {phase:?}"));
+            self.detach(world, DetachReason::Requested(phase));
             return;
         }
 
@@ -1777,24 +1865,31 @@ impl Proxy {
     fn write_out(&mut self, now: Instant) {
         let Some(a) = &mut self.attach else { return };
         if let Err(e) = a.link.poll_write() {
-            a.end = Some(e);
+            a.end = Some(DetachReason::from(e));
         } else if a.link.unsent() + a.live.bytes() > QUEUE_CAP {
-            a.end = Some(format!(
+            a.end = Some(DetachReason::from(format!(
                 "more than {} MiB unsent toward the client",
                 QUEUE_CAP >> 20
-            ));
+            )));
         } else if a.link.unsent() > 0 && now.duration_since(a.link.last_progress) >= STALL_CAP {
-            a.end = Some("client not reading for 10 s".into());
+            a.end = Some(DetachReason::from("client not reading for 10 s"));
         }
     }
 
-    fn intervention(&self, a: &Attach, kind: InterventionKind, reason: String) {
+    fn intervention(
+        &self,
+        a: &Attach,
+        kind: InterventionKind,
+        reason: String,
+        detach: Option<DetachReason>,
+    ) {
         let i = Intervention {
             account: self.plugin.port.account.clone(),
             kind,
             uuid: a.uuid,
             name: a.name.clone(),
             reason,
+            detach,
             phase: a.phase,
             at: now_ms(),
         };
@@ -1834,6 +1929,13 @@ impl Proxy {
                 a.replay.login_delivered = true;
                 a.moves.clear();
             }
+            if l.new_level {
+                // the client says `PlayerLoaded` once for its newest level:
+                // the server's answer to this one is the bot's own unless
+                // the client is in control
+                a.expect_player_loaded_swallow =
+                    !matches!(a.controller, Controller::Handover | Controller::Human);
+            }
             if l.state == ConnectionProtocol::Configuration
                 && frame_id(&l.raw).is_some_and(|(id, _)| id == config_cb::FINISH_CONFIGURATION)
             {
@@ -1850,6 +1952,21 @@ impl Proxy {
     }
 
     // --- client to server ---
+}
+
+impl Attach {
+    /// The server's stream reached a `Login` or a `Respawn`: a vanilla
+    /// client makes a new level there, and its block sequence starts again
+    /// at 0 (1.21.4 `ClientLevel` owns the `BlockStatePredictionHandler`),
+    /// as the bot's own does. The offset of the old level's numbers is void,
+    /// and so is what the client was doing in it.
+    fn new_level_in_stream(&mut self) {
+        self.seq_k = 0;
+        self.seq_max = 0;
+        self.mining = None;
+        self.use_item_at = None;
+        self.knockback_at = None;
+    }
 }
 
 /// No terminal frame toward the client waits for its ack:
@@ -1869,6 +1986,12 @@ fn request_value(raw: &[u8]) -> i64 {
         _ => 0,
     }
 }
+
+/// The most entries in one replayed `PlayerInfoUpdate`. A whole tab list in
+/// one packet grows with the server (each entry carries a skin's signed
+/// properties and a chat session key, about 2 KiB); in parts, no frame of the
+/// replay comes near the client's limits whatever the list's size.
+pub const TAB_LIST_PART: usize = 128;
 
 /// The tab list as the bot has it, own entry first, with the replay's extras.
 fn tab_entries(
@@ -1961,6 +2084,50 @@ mod tests {
             "no chunk of the new world sent"
         );
         assert_eq!(chunks.len(), 2, "the old replay's list is left alone");
+    }
+
+    /// The bot's ride from `SetPassengers`: mounted with everyone on the
+    /// vehicle, kept through other vehicles' packets, off when its own
+    /// vehicle's list no longer has it. The list is cut at the cap with the
+    /// bot still on it.
+    #[test]
+    fn the_ride_follows_set_passengers() {
+        let id = MinecraftEntityId;
+        let passengers = |vehicle: i32, on: &[i32]| ClientboundSetPassengers {
+            vehicle: id(vehicle),
+            passengers: on.iter().copied().map(id).collect(),
+        };
+        let me = Some(id(1));
+        let boat = riding_after(None, me, &passengers(50, &[9, 1])).expect("mounted");
+        assert_eq!(
+            (boat.vehicle, &boat.passengers[..]),
+            (id(50), &[id(9), id(1)][..])
+        );
+        // another vehicle's passengers change nothing
+        let same = riding_after(Some(boat.clone()), me, &passengers(60, &[9]));
+        assert_eq!(same, Some(boat.clone()));
+        // the other passenger gets off: still riding, with the new list
+        let alone = riding_after(Some(boat.clone()), me, &passengers(50, &[1])).expect("riding");
+        assert_eq!(alone.passengers, [id(1)]);
+        // the bot gets off
+        assert_eq!(
+            riding_after(Some(boat.clone()), me, &passengers(50, &[9])),
+            None
+        );
+        assert_eq!(
+            riding_after(Some(boat.clone()), me, &passengers(50, &[])),
+            None
+        );
+        // from one vehicle straight onto another
+        let cart = riding_after(Some(boat), me, &passengers(70, &[1])).expect("riding");
+        assert_eq!(cart.vehicle, id(70));
+        // before the bot's own id is known, nothing mounts it
+        assert_eq!(riding_after(None, None, &passengers(50, &[1])), None);
+        // a list over the cap keeps the bot
+        let many: Vec<i32> = (100..300).chain([1]).collect();
+        let crowd = riding_after(None, me, &passengers(50, &many)).expect("mounted");
+        assert_eq!(crowd.passengers.len(), azalea::attach_hooks::PASSENGERS_CAP);
+        assert!(crowd.passengers.contains(&id(1)));
     }
 
     /// A chunk forgotten since T0 is skipped, the rest go.

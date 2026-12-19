@@ -109,3 +109,50 @@ fn modifiers_apply_by_operation_whatever_their_order() {
         }
     }
 }
+
+/// The modifiers are a map by id that keeps the order they were first added
+/// in, so the same modifiers always give the same bits. Without any, an
+/// attribute holds no allocation.
+#[test]
+fn modifiers_are_kept_by_id_in_the_order_they_were_added() {
+    use AttributeModifierOperation::*;
+    let mut inst = AttributeInstance::new(1.);
+    let id = |name: &str| Identifier::new(name);
+
+    assert!(inst.insert(modifier("a", 0.1, AddValue)).is_none());
+    assert!(inst.insert(modifier("b", 0.2, AddValue)).is_none());
+    assert!(inst.insert(modifier("c", 0.7, AddValue)).is_none());
+    // in the order of the inserts, as vanilla's loop adds them
+    assert_eq!(
+        inst.calculate().to_bits(),
+        (1. + 0.1 + 0.2 + 0.7f64).to_bits()
+    );
+
+    // the same id again replaces the modifier, where it was
+    let old = inst.insert(modifier("a", 0.3, AddValue)).unwrap();
+    assert_eq!(old.amount, 0.1);
+    assert_eq!(
+        inst.calculate().to_bits(),
+        (1. + 0.3 + 0.2 + 0.7f64).to_bits()
+    );
+    assert!(inst.try_insert(modifier("b", 9., AddValue)).is_err());
+    assert_eq!(
+        inst.calculate().to_bits(),
+        (1. + 0.3 + 0.2 + 0.7f64).to_bits()
+    );
+    assert!(inst.has_modifier(&id("b")) && !inst.has_modifier(&id("d")));
+
+    assert_eq!(inst.remove(&id("b")).unwrap().amount, 0.2);
+    assert!(inst.remove(&id("b")).is_none());
+    assert_eq!(inst.calculate().to_bits(), (1. + 0.3 + 0.7f64).to_bits());
+    assert!(inst.try_insert(modifier("b", 0.5, AddValue)).is_ok());
+    assert_eq!(
+        inst.calculate().to_bits(),
+        (1. + 0.3 + 0.7 + 0.5f64).to_bits()
+    );
+
+    inst.clear_modifiers();
+    assert_eq!(inst.calculate(), 1.);
+    assert!(inst.remove(&id("a")).is_none());
+    assert!(size_of::<AttributeInstance>() <= 32);
+}

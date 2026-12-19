@@ -561,24 +561,18 @@ async fn write_task<W: AsyncWrite + Unpin>(
         }
 
         for o in out.drain(..) {
-            let bytes = match &o.packets {
-                Packets::One(p) => {
-                    azalea_protocol::write::encode_to_network_packet(p, threshold, &mut cipher)
+            // A packet whose frame is too long for the server to accept is
+            // dropped (the cipher isn't advanced for it, so the stream stays
+            // in sync); the other packets of its batch are still sent.
+            batch_buf.clear();
+            for p in o.packets.as_slice() {
+                if let Err(e) =
+                    azalea_protocol::write::encode_into(&mut batch_buf, p, threshold, &mut cipher)
+                {
+                    error!("Dropping a packet that can't be sent: {e}");
                 }
-                Packets::Batch(ps) => {
-                    batch_buf.clear();
-                    for p in ps {
-                        batch_buf.extend_from_slice(
-                            &azalea_protocol::write::encode_to_network_packet(
-                                p,
-                                threshold,
-                                &mut cipher,
-                            ),
-                        );
-                    }
-                    std::mem::take(&mut batch_buf)
-                }
-            };
+            }
+            let mut bytes = std::mem::take(&mut batch_buf);
             let res = future::or(
                 async { Some(tokio::time::timeout(cap, write_half.write_all(&bytes)).await) },
                 async {
@@ -599,10 +593,11 @@ async fn write_task<W: AsyncWrite + Unpin>(
                 }
                 None => break 'run,
             }
-            if matches!(o.packets, Packets::Batch(_)) {
-                // keep the buffer's allocation for the next batch
-                batch_buf = bytes;
+            if bytes.capacity() > 64 * 1024 {
+                bytes.shrink_to(64 * 1024);
             }
+            // keep the buffer's allocation for the next send
+            batch_buf = bytes;
         }
     }
 

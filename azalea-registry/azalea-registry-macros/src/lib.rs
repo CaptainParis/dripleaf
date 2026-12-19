@@ -149,7 +149,7 @@ pub fn registry(input: TokenStream) -> TokenStream {
             Self::#name => concat!("minecraft:", #id),
         });
         from_str_items.extend(quote! {
-            #id => Ok(Self::#name),
+            #id => Some(Self::#name),
         });
     }
     generated.extend(quote! {
@@ -159,6 +159,15 @@ pub fn registry(input: TokenStream) -> TokenStream {
             pub fn to_str(&self) -> &'static str {
                 match self {
                     #to_str_items
+                }
+            }
+
+            /// The value whose identifier is `path` in the `minecraft`
+            /// namespace.
+            fn from_path(path: &str) -> Option<Self> {
+                match path {
+                    #from_str_items
+                    _ => None,
                 }
             }
         }
@@ -173,10 +182,7 @@ pub fn registry(input: TokenStream) -> TokenStream {
             type Error = ();
             fn try_from(ident: &'a crate::Identifier) -> Result<Self, Self::Error> {
                 if ident.namespace() != "minecraft" { return Err(()) }
-                match ident.path() {
-                    #from_str_items
-                    _ => return Err(()),
-                }
+                Self::from_path(ident.path()).ok_or(())
             }
         }
         impl<'a> From<#name> for crate::Identifier {
@@ -190,7 +196,11 @@ pub fn registry(input: TokenStream) -> TokenStream {
             type Err = ();
 
             fn from_str(s: &str) -> Result<Self, Self::Err> {
-                Self::try_from(&crate::Identifier::new(s))
+                // what `try_from(&Identifier::new(s))` gives, without
+                // allocating the identifier
+                crate::identifier::path_in_default_namespace(s)
+                    .and_then(Self::from_path)
+                    .ok_or(())
             }
         }
 
@@ -200,7 +210,7 @@ pub fn registry(input: TokenStream) -> TokenStream {
             where
                 S: serde::Serializer,
             {
-                serializer.serialize_str(&self.to_string())
+                serializer.serialize_str(self.to_str())
             }
         }
         #[cfg(feature = "serde")]
@@ -224,7 +234,11 @@ pub fn registry(input: TokenStream) -> TokenStream {
         }
         impl simdnbt::ToNbtTag for #name {
             fn to_nbt_tag(self) -> simdnbt::owned::NbtTag {
-                simdnbt::owned::NbtTag::String(self.to_string().into())
+                // encoded from the static name: the tag's string is the
+                // only copy of it
+                simdnbt::owned::NbtTag::String(
+                    simdnbt::Mutf8Str::from_str(self.to_str()).into_owned(),
+                )
             }
         }
     });

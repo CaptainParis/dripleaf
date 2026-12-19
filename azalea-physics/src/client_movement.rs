@@ -36,6 +36,12 @@ pub struct ClientMovementState {
 
     pub move_direction: WalkDirection,
     pub move_vector: Vec2,
+
+    /// Whether the eyes were in water when this tick started (vanilla's
+    /// `Player.wasUnderwater`, what `isUnderWater` returns). The sprint and
+    /// swimming rules of a tick read this, and not the fluid at the eyes that
+    /// the same tick finds.
+    pub was_underwater: bool,
 }
 
 /// A direction that a player can walk in, including none.

@@ -29,6 +29,7 @@ mod tests;
 pub mod world;
 
 use std::{
+    cell::RefCell,
     collections::VecDeque,
     sync::{
         Arc,
@@ -52,9 +53,8 @@ use bevy_tasks::Task;
 use custom_state::{CustomPathfinderState, CustomPathfinderStateRef};
 use futures_lite::future;
 pub use goto_event::{GotoEvent, PathfinderOpts};
-use parking_lot::RwLock;
+use parking_lot::{RwLock, RwLockReadGuard};
 use positions::RelBlockPos;
-use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, error, info, warn};
 
 use self::{
@@ -75,6 +75,7 @@ use crate::{
         moves::MovesCtx,
         world::CachedWorld,
     },
+    tick_broadcast::recv_missed,
 };
 
 #[derive(Clone, Default)]
@@ -118,11 +119,41 @@ pub struct Pathfinder {
     pub opts: Option<PathfinderOpts>,
     pub is_calculating: bool,
     pub goto_id: Arc<AtomicUsize>,
+    /// Blocks that the bot gave up breaking on the way to `goal` (the server
+    /// put them back, or they couldn't be seen). Searches count them as
+    /// unbreakable until the goal changes.
+    pub(crate) unbreakable: Vec<BlockPos>,
+}
+
+impl Pathfinder {
+    /// How many blocks are remembered as given up. Past this the oldest is
+    /// forgotten (and may be tried again).
+    const MAX_UNBREAKABLE: usize = 64;
+
+    /// Count `block` as unbreakable in the searches toward the current goal.
+    pub(crate) fn give_up_block(&mut self, block: BlockPos) {
+        if self.unbreakable.contains(&block) {
+            return;
+        }
+        if self.unbreakable.len() >= Self::MAX_UNBREAKABLE {
+            self.unbreakable.remove(0);
+        }
+        self.unbreakable.push(block);
+    }
+
+    /// The mining costs for a search of this pathfinder: those of the tools
+    /// of `inventory` if `allow_mining`, without the blocks that were given
+    /// up.
+    pub(crate) fn mining_cache(&self, allow_mining: bool, inventory: &Inventory) -> MiningCache {
+        MiningCache::new(allow_mining.then(|| (*inventory.inventory_menu).clone()))
+            .with_unbreakable(&self.unbreakable)
+    }
 }
 
 /// A component that's present on clients that are actively following a
 /// pathfinder path.
 #[derive(Clone, Component)]
+#[require(execute::patching::ObstructionCheckMemo, execute::ExecutionProgress)]
 pub struct ExecutingPath {
     pub path: VecDeque<astar::Edge<BlockPos, moves::MoveData>>,
     pub queued_path: Option<VecDeque<astar::Edge<BlockPos, moves::MoveData>>>,
@@ -272,12 +303,10 @@ impl PathfinderClientExt for Client {
 
         let mut tick_broadcaster = self.get_tick_broadcaster();
         while !self.is_goto_target_reached() {
-            // check every tick
-            match tick_broadcaster.recv().await {
-                Ok(_) => (),
-                Err(RecvError::Closed) => return,
-                Err(err) => warn!("{err}"),
-            };
+            // check every tick (a receiver that lagged checks again at once)
+            if recv_missed(&mut tick_broadcaster).await.is_none() {
+                return;
+            }
         }
     }
     fn is_goto_target_reached(&self) -> bool {
@@ -311,6 +340,8 @@ pub fn goto_listener(
         &Inventory,
         Option<&CustomPathfinderState>,
     )>,
+    mut walk_events: MessageWriter<StartWalkEvent>,
+    mut movement: Query<&mut ClientMovementState>,
     worlds: Res<Worlds>,
 ) {
     for event in events.read() {
@@ -341,12 +372,28 @@ pub fn goto_listener(
         let cur_pos = player_pos_to_block_pos(**position);
 
         if event.goal.success(cur_pos) {
-            // we're already at the goal, nothing to do
-            pathfinder.goal = None;
-            pathfinder.opts = None;
-            pathfinder.is_calculating = false;
+            // We're already at the goal, so whatever the bot was doing for
+            // an older goto ends here: its path, the path being computed for
+            // it (and the one a task has already finished: the new id makes
+            // it outdated), and the keys the path held. (The old path used
+            // to go on, with no goal, to wherever it led.)
+            clear_goal(&mut pathfinder);
+            commands
+                .entity(event.entity)
+                .remove::<(ExecutingPath, ComputePath)>();
+            release_walk(event.entity, &mut movement, &mut walk_events);
             debug!("already at goal, not pathfinding");
             continue;
+        }
+
+        // the blocks that were given up are for the goal they were on the way
+        // to
+        if !pathfinder
+            .goal
+            .as_ref()
+            .is_some_and(|goal| Arc::ptr_eq(goal, &event.goal))
+        {
+            pathfinder.unbreakable.clear();
         }
 
         // we store the goal so it can be recalculated later if necessary
@@ -364,14 +411,16 @@ pub fn goto_listener(
         let goto_id_atomic = pathfinder.goto_id.clone();
 
         let allow_mining = event.opts.allow_mining;
-        let mut inventory_menu = if allow_mining {
-            Some((*inventory.inventory_menu).clone())
-        } else {
-            None
-        };
 
         let custom_state = custom_state.cloned().unwrap_or_default();
-        let opts = event.opts.clone();
+        // `pathfinder.opts` keeps the options of the goto. A search that the
+        // pathfinder starts by itself can have a timeout of its own.
+        let opts = PathfinderOpts {
+            min_timeout: event
+                .min_timeout_of_this_search
+                .unwrap_or(event.opts.min_timeout),
+            ..event.opts.clone()
+        };
 
         // if we're executing a path, this might get replaced with something
         // else
@@ -400,7 +449,7 @@ pub fn goto_listener(
                 goal: goal.clone(),
                 world_lock: world_lock.clone(),
                 goto_id_atomic: goto_id_atomic.clone(),
-                mining_cache: MiningCache::new(inventory_menu.take()),
+                mining_cache: pathfinder.mining_cache(allow_mining, inventory),
                 custom_state: custom_state.clone(),
                 opts: PathfinderOpts {
                     min_timeout: PathfinderTimeout::Nodes(2_000),
@@ -439,10 +488,6 @@ pub fn goto_listener(
             } else {
                 debug!("Couldn't find path instantly...");
             }
-            if allow_mining && inventory_menu.is_none() {
-                inventory_menu = Some((*inventory.inventory_menu).clone());
-            }
-
             if !executing_path.path.is_empty() {
                 // if we're currently pathfinding and got a goto event, start a
                 // little ahead
@@ -475,7 +520,7 @@ pub fn goto_listener(
             );
         }
 
-        let mining_cache = MiningCache::new(inventory_menu);
+        let mining_cache = pathfinder.mining_cache(allow_mining, inventory);
         let task = azalea_client::task_pool::owner::spawn_async_compute(async move {
             calculate_path(CalculatePathCtx {
                 entity,
@@ -532,17 +577,21 @@ pub fn calculate_path(ctx: CalculatePathCtx) -> Option<PathFoundEvent> {
     let origin = ctx.start;
     let cached_world = CachedWorld::new(ctx.world_lock, origin);
 
+    // One read lock for the search instead of one for every node. It's in a
+    // `RefCell` so that the search can let a waiting writer in between two
+    // nodes (see below); nothing holds a borrow across that.
+    let custom_state = RefCell::new(ctx.custom_state.0.read());
+
     let start_time = Instant::now();
 
     let (edges, is_partial, cost) = a_star_edges(
         RelBlockPos::get_origin(origin),
         |n| ctx.goal.heuristic(n.apply(origin)),
         |pos, out| {
-            let custom_state = ctx.custom_state.0.read();
             call_successors_fn_into(
                 &cached_world,
                 &ctx.mining_cache,
-                &custom_state,
+                &custom_state.borrow(),
                 ctx.opts.successors_fn,
                 pos,
                 out,
@@ -551,7 +600,18 @@ pub fn calculate_path(ctx: CalculatePathCtx) -> Option<PathFoundEvent> {
         |n| ctx.goal.success(n.apply(origin)),
         ctx.opts.min_timeout,
         ctx.opts.max_timeout,
+        || {
+            // A thread that waits to write the custom state gets the lock
+            // here, so it waits for `NODES_PER_CHECK` nodes at most and not
+            // for the whole search.
+            RwLockReadGuard::bump(&mut custom_state.borrow_mut());
+
+            // A newer goto (or a stop) took the id: this path would be
+            // thrown away below, so there's no use in finishing it.
+            ctx.goto_id_atomic.load(atomic::Ordering::SeqCst) != goto_id
+        },
     );
+    drop(custom_state);
     let end_time = Instant::now();
     debug!("partial: {is_partial:?}, cost: {cost}");
     let duration = end_time - start_time;
@@ -656,12 +716,9 @@ pub fn path_found_listener(
                         .expect("Entity tried to pathfind but the entity isn't in a valid world");
                     let origin = event.start;
                     let successors_fn: moves::SuccessorsFn = event.successors_fn;
-                    let cached_world = CachedWorld::new(world_lock, origin);
-                    let mining_cache = MiningCache::new(if event.allow_mining {
-                        Some((*inventory.inventory_menu).clone())
-                    } else {
-                        None
-                    });
+                    // only the moves from one node are looked at
+                    let cached_world = CachedWorld::for_short_check(world_lock, origin);
+                    let mining_cache = pathfinder.mining_cache(event.allow_mining, inventory);
                     let custom_state = custom_state.cloned().unwrap_or_default();
                     let custom_state_ref = custom_state.0.read();
                     let successors = |pos: RelBlockPos| {
@@ -724,13 +781,16 @@ pub fn path_found_listener(
                     pathfinder.goal = None;
                 }
             } else {
-                commands.entity(event.entity).insert(ExecutingPath {
-                    path: found_path.to_owned(),
-                    queued_path: None,
-                    last_reached_node: event.start,
-                    ticks_since_last_node_reached: 0,
-                    is_path_partial: event.is_partial,
-                });
+                commands.entity(event.entity).insert((
+                    ExecutingPath {
+                        path: found_path.to_owned(),
+                        queued_path: None,
+                        last_reached_node: event.start,
+                        ticks_since_last_node_reached: 0,
+                        is_path_partial: event.is_partial,
+                    },
+                    execute::ExecutionProgress::default(),
+                ));
                 debug!(
                     "set path to {:?}",
                     found_path.iter().take(10).collect::<Vec<_>>()
@@ -784,7 +844,11 @@ pub fn handle_stop_pathfinding_event(
             release_walk(event.entity, &mut movement, &mut walk_events);
             continue;
         };
-        if event.force {
+        // A path that was found in this same update has moved nothing yet,
+        // so there is no move to finish. (A stop sent with the goto raced
+        // the search: if the path came in first, the bot walked its first
+        // node before it stopped.)
+        if event.force || executing_path.is_added() {
             executing_path.path.clear();
             executing_path.queued_path = None;
         } else {
@@ -824,6 +888,7 @@ pub(crate) fn release_walk(
 fn clear_goal(pathfinder: &mut Pathfinder) {
     pathfinder.goal = None;
     pathfinder.opts = None;
+    pathfinder.unbreakable.clear();
     pathfinder.is_calculating = false;
     pathfinder.goto_id.fetch_add(1, atomic::Ordering::SeqCst);
 }

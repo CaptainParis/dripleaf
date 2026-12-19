@@ -1,16 +1,12 @@
-use super::{MAX_DEPTH, NbtTag, compound::NbtCompound};
+use super::{NbtTag, compound::NbtCompound};
 use crate::{
     common::{
         BYTE_ARRAY_ID, BYTE_ID, COMPOUND_ID, DOUBLE_ID, END_ID, FLOAT_ID, INT_ARRAY_ID, INT_ID,
-        LIST_ID, LONG_ARRAY_ID, LONG_ID, SHORT_ID, STRING_ID, read_i8_array, read_int_array,
-        read_long_array, read_string, read_u8_array, read_with_u32_length, slice_i8_into_u8,
+        LIST_ID, LONG_ARRAY_ID, LONG_ID, SHORT_ID, STRING_ID, slice_i8_into_u8,
         slice_into_u8_big_endian, write_string, write_u32, write_with_u32_length,
     },
-    error::NonRootError,
     fastvec::{FastVec, FastVecFromVec},
     mutf8::Mutf8String,
-    reader::Reader,
-    swap_endianness::swap_endianness,
 };
 
 /// A list of NBT tags of a single type.
@@ -33,83 +29,6 @@ pub enum NbtList {
     LongArray(Vec<Vec<i64>>) = LONG_ARRAY_ID,
 }
 impl NbtList {
-    pub(crate) fn read(data: &mut Reader<'_>, depth: usize) -> Result<Self, NonRootError> {
-        if depth > MAX_DEPTH {
-            return Err(NonRootError::max_depth_exceeded());
-        }
-        let tag_type = data.read_u8().map_err(|_| NonRootError::unexpected_eof())?;
-        Ok(match tag_type {
-            END_ID => {
-                data.skip(4)?;
-                NbtList::Empty
-            }
-            BYTE_ID => NbtList::Byte(read_i8_array(data)?.to_owned()),
-            SHORT_ID => NbtList::Short(swap_endianness(read_with_u32_length(data, 2)?)),
-            INT_ID => NbtList::Int(swap_endianness(read_with_u32_length(data, 4)?)),
-            LONG_ID => NbtList::Long(swap_endianness(read_with_u32_length(data, 8)?)),
-            FLOAT_ID => NbtList::Float(swap_endianness(read_with_u32_length(data, 4)?)),
-            DOUBLE_ID => NbtList::Double(swap_endianness(read_with_u32_length(data, 8)?)),
-            BYTE_ARRAY_ID => NbtList::ByteArray({
-                let length = data.read_u32()?;
-                // arbitrary number to prevent big allocations
-                let mut arrays = Vec::with_capacity(length.min(128) as usize);
-                for _ in 0..length {
-                    arrays.push(read_u8_array(data)?.to_vec())
-                }
-                arrays
-            }),
-            STRING_ID => NbtList::String({
-                let length = data.read_u32()?;
-                // arbitrary number to prevent big allocations
-                let mut strings = Vec::with_capacity(length.min(128) as usize);
-                for _ in 0..length {
-                    strings.push(read_string(data)?.to_owned())
-                }
-                strings
-            }),
-            LIST_ID => NbtList::List({
-                let length = data.read_u32()?;
-                // arbitrary number to prevent big allocations
-                let mut lists = Vec::with_capacity(length.min(128) as usize);
-                for _ in 0..length {
-                    lists.push(NbtList::read(data, depth + 1)?)
-                }
-                lists
-            }),
-            COMPOUND_ID => NbtList::Compound({
-                let length = data.read_u32()?;
-                // arbitrary number to prevent big allocations
-                let mut compounds = Vec::with_capacity(length.min(128) as usize);
-                let mut capacity: usize = 8;
-                for _ in 0..length {
-                    let tag = NbtCompound::read_with_depth_and_capacity(data, depth + 1, capacity)?;
-                    capacity = tag.len();
-                    compounds.push(tag);
-                }
-                compounds
-            }),
-            INT_ARRAY_ID => NbtList::IntArray({
-                let length = data.read_u32()?;
-                // arbitrary number to prevent big allocations
-                let mut arrays = Vec::with_capacity(length.min(128) as usize);
-                for _ in 0..length {
-                    arrays.push(read_int_array(data)?.to_vec())
-                }
-                arrays
-            }),
-            LONG_ARRAY_ID => NbtList::LongArray({
-                let length = data.read_u32()?;
-                // arbitrary number to prevent big allocations
-                let mut arrays = Vec::with_capacity(length.min(128) as usize);
-                for _ in 0..length {
-                    arrays.push(read_long_array(data)?.to_vec())
-                }
-                arrays
-            }),
-            _ => return Err(NonRootError::unknown_tag_id(tag_type)),
-        })
-    }
-
     pub fn write(&self, data: &mut Vec<u8>) {
         self.write_fastvec(&mut FastVecFromVec::new(data));
     }
@@ -465,39 +384,47 @@ impl From<Vec<NbtTag>> for NbtList {
     ///
     /// Items of heterogeneous lists are wrapped in NBT compounds.
     fn from(tags: Vec<NbtTag>) -> Self {
-        macro_rules! match_homogeneous_list {
+        /// Make the list of the variant that the first tag is, out of tags
+        /// that are all of that variant.
+        macro_rules! homogeneous_list {
             ($tags:expr, $( $variant:ident => $into_fn:ident),+ $(,)?) => {
                 match $tags.first() {
                     $(
-                    Some(NbtTag::$variant(_)) => $tags
-                        .into_iter()
-                        .map(|tag| tag.$into_fn())
-                        .collect::<Option<Vec<_>>>()
-                        .map(NbtList::from),
+                    // every tag is this variant, so filter_map keeps them all
+                    Some(NbtTag::$variant(_)) => NbtList::from(
+                        $tags
+                            .into_iter()
+                            .filter_map(NbtTag::$into_fn)
+                            .collect::<Vec<_>>(),
+                    ),
                     )+
-                    None => None
+                    // no tags make an empty list of compounds, as wrapping them would
+                    None => NbtList::from(Vec::<NbtCompound>::new()),
                 }
             }
         }
 
-        let homogeneous_list = match_homogeneous_list!(
-            tags.clone(),
-            Byte => into_byte,
-            Short => into_short,
-            Int => into_int,
-            Long => into_long,
-            Float => into_float,
-            Double => into_double,
-            ByteArray => into_byte_array,
-            String => into_string,
-            List => into_list,
-            Compound => into_compound,
-            IntArray => into_int_array,
-            LongArray => into_long_array
-        );
+        // The types are compared through a reference, so that the tags don't have to be cloned
+        // to find out whether they can be moved into a list of their type.
+        let first_id = tags.first().map(NbtTag::id);
+        let is_homogeneous = tags.iter().all(|tag| Some(tag.id()) == first_id);
 
-        if let Some(homogeneous) = homogeneous_list {
-            homogeneous
+        if is_homogeneous {
+            homogeneous_list!(
+                tags,
+                Byte => into_byte,
+                Short => into_short,
+                Int => into_int,
+                Long => into_long,
+                Float => into_float,
+                Double => into_double,
+                ByteArray => into_byte_array,
+                String => into_string,
+                List => into_list,
+                Compound => into_compound,
+                IntArray => into_int_array,
+                LongArray => into_long_array
+            )
         } else {
             NbtList::from(
                 tags.into_iter()
@@ -537,5 +464,159 @@ mod tests {
             list,
             NbtList::Compound(vec![1i8.to_nbt_tag().into(), 1i16.to_nbt_tag().into()])
         );
+    }
+
+    #[test]
+    fn list_from_tags_of_each_type() {
+        let compound = NbtCompound::from_values(vec![("k".into(), NbtTag::Int(1))]);
+        // a compound that `NbtCompound::from(NbtTag)` would wrap in another one
+        let wrappable = NbtCompound::from_values(vec![("".into(), NbtTag::Int(2))]);
+
+        let cases: Vec<(Vec<NbtTag>, NbtList)> = vec![
+            (
+                vec![NbtTag::Byte(1), NbtTag::Byte(-2)],
+                NbtList::Byte(vec![1, -2]),
+            ),
+            (
+                vec![NbtTag::Short(1), NbtTag::Short(-2)],
+                NbtList::Short(vec![1, -2]),
+            ),
+            (vec![NbtTag::Int(7)], NbtList::Int(vec![7])),
+            (
+                vec![NbtTag::Long(1), NbtTag::Long(i64::MIN)],
+                NbtList::Long(vec![1, i64::MIN]),
+            ),
+            (
+                vec![NbtTag::Float(1.5), NbtTag::Float(-0.0)],
+                NbtList::Float(vec![1.5, -0.0]),
+            ),
+            (
+                vec![NbtTag::Double(1.5), NbtTag::Double(2.5)],
+                NbtList::Double(vec![1.5, 2.5]),
+            ),
+            (
+                vec![NbtTag::ByteArray(vec![1, 2]), NbtTag::ByteArray(vec![])],
+                NbtList::ByteArray(vec![vec![1, 2], vec![]]),
+            ),
+            (
+                vec![NbtTag::String("a".into()), NbtTag::String("".into())],
+                NbtList::String(vec!["a".into(), "".into()]),
+            ),
+            (
+                vec![
+                    NbtTag::List(NbtList::Int(vec![1])),
+                    NbtTag::List(NbtList::Empty),
+                    NbtTag::List(NbtList::String(vec!["s".into()])),
+                ],
+                NbtList::List(vec![
+                    NbtList::Int(vec![1]),
+                    NbtList::Empty,
+                    NbtList::String(vec!["s".into()]),
+                ]),
+            ),
+            // compounds are moved as they are, also the one that would be wrapped
+            (
+                vec![
+                    NbtTag::Compound(compound.clone()),
+                    NbtTag::Compound(wrappable.clone()),
+                    NbtTag::Compound(NbtCompound::new()),
+                ],
+                NbtList::Compound(vec![
+                    compound.clone(),
+                    wrappable.clone(),
+                    NbtCompound::new(),
+                ]),
+            ),
+            (
+                vec![NbtTag::IntArray(vec![1, 2]), NbtTag::IntArray(vec![])],
+                NbtList::IntArray(vec![vec![1, 2], vec![]]),
+            ),
+            (
+                vec![NbtTag::LongArray(vec![1, 2]), NbtTag::LongArray(vec![])],
+                NbtList::LongArray(vec![vec![1, 2], vec![]]),
+            ),
+            // no tags
+            (vec![], NbtList::Compound(vec![])),
+        ];
+        for (tags, expected) in cases {
+            assert_eq!(NbtList::from(tags.clone()), expected, "{tags:?}");
+        }
+    }
+
+    #[test]
+    fn list_from_tags_of_mixed_types() {
+        let wrapped = |tag: NbtTag| NbtCompound::from_values(vec![("".into(), tag)]);
+        let compound = NbtCompound::from_values(vec![("k".into(), NbtTag::Int(1))]);
+        let wrappable = NbtCompound::from_values(vec![("".into(), NbtTag::Int(2))]);
+
+        // the tag of another type is the last one, the first one, and in the middle
+        let ints_then_string = vec![NbtTag::Int(1), NbtTag::Int(2), NbtTag::String("s".into())];
+        assert_eq!(
+            NbtList::from(ints_then_string),
+            NbtList::Compound(vec![
+                wrapped(NbtTag::Int(1)),
+                wrapped(NbtTag::Int(2)),
+                wrapped(NbtTag::String("s".into())),
+            ])
+        );
+        let string_then_ints = vec![NbtTag::String("s".into()), NbtTag::Int(1), NbtTag::Int(2)];
+        assert_eq!(
+            NbtList::from(string_then_ints),
+            NbtList::Compound(vec![
+                wrapped(NbtTag::String("s".into())),
+                wrapped(NbtTag::Int(1)),
+                wrapped(NbtTag::Int(2)),
+            ])
+        );
+        // types of the same size that aren't the same type
+        assert_eq!(
+            NbtList::from(vec![NbtTag::Int(1), NbtTag::Float(1.0), NbtTag::Int(3)]),
+            NbtList::Compound(vec![
+                wrapped(NbtTag::Int(1)),
+                wrapped(NbtTag::Float(1.0)),
+                wrapped(NbtTag::Int(3)),
+            ])
+        );
+
+        // among other types, a compound stays as it is unless its only key is ""
+        let mixed = vec![
+            NbtTag::Compound(compound.clone()),
+            NbtTag::Compound(wrappable.clone()),
+            NbtTag::Byte(3),
+        ];
+        assert_eq!(
+            NbtList::from(mixed),
+            NbtList::Compound(vec![
+                compound,
+                wrapped(NbtTag::Compound(wrappable)),
+                wrapped(NbtTag::Byte(3)),
+            ])
+        );
+    }
+
+    /// The tags are moved into the list: what they own isn't copied.
+    #[test]
+    fn list_from_tags_moves_the_tags() {
+        let strings = vec![
+            NbtTag::String("first string".into()),
+            NbtTag::String("second string".into()),
+        ];
+        let addresses = |strings: &[&crate::Mutf8Str]| {
+            strings
+                .iter()
+                .map(|s| s.as_bytes().as_ptr())
+                .collect::<Vec<_>>()
+        };
+        let before = addresses(
+            &strings
+                .iter()
+                .filter_map(NbtTag::string)
+                .collect::<Vec<_>>(),
+        );
+        let NbtList::String(list) = NbtList::from(strings) else {
+            panic!("expected a list of strings");
+        };
+        let after = addresses(&list.iter().map(|s| s.as_str()).collect::<Vec<_>>());
+        assert_eq!(before, after);
     }
 }

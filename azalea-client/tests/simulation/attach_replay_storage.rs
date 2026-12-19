@@ -74,7 +74,7 @@ fn chunk_with_sign(text: &str) -> azalea_protocol::packets::game::ClientboundLev
     let mut c = make_basic_empty_chunk(CHUNK, SECTIONS);
     c.chunk_data.block_entities = vec![BlockEntity {
         packed_xz: ((SIGN.x as u8) << 4) | SIGN.z as u8,
-        y: SIGN.y as u16,
+        y: SIGN.y as i16,
         kind: BlockEntityKind::Sign,
         data: sign_nbt(text),
     }];
@@ -290,6 +290,33 @@ fn with_the_marker_replay_data_is_kept_and_merged() {
     simulation.tick();
     let x = simulation.component::<ReplayTabExtras>().0[&OTHER].clone();
     assert!(!x.listed && x.show_hat && x.list_order == 4 && x.chat_session.is_some());
+    // an update of the latency alone (most of them, for every player at
+    // once) sets none of the extras, and doesn't touch them
+    let extras_changed = |simulation: &Simulation| {
+        let ticks = simulation.app.world().entity(entity);
+        ticks.get_change_ticks::<ReplayTabExtras>().unwrap().changed
+    };
+    let before = extras_changed(&simulation);
+    simulation.receive_packet(ClientboundPlayerInfoUpdate {
+        actions: ActionEnumSet {
+            add_player: false,
+            initialize_chat: false,
+            update_game_mode: false,
+            update_listed: false,
+            update_latency: true,
+            update_display_name: false,
+            update_list_order: false,
+            update_hat: false,
+        },
+        entries: vec![PlayerInfoEntry {
+            profile: GameProfile::new(OTHER, "other".into()),
+            latency: 42,
+            ..Default::default()
+        }],
+    });
+    simulation.tick();
+    assert_eq!(extras_changed(&simulation), before);
+    assert_eq!(simulation.component::<ReplayTabExtras>().0[&OTHER], x);
     // removed with the player
     simulation.receive_packet(
         azalea_protocol::packets::game::ClientboundPlayerInfoRemove {

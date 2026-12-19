@@ -77,17 +77,25 @@ impl StoredBlockEntity {
 /// [`BLOCK_ENTITY_NBT_CAP`]. They are dropped with the chunk. Sign-type
 /// entries also count in the process-wide [`sign_store_bytes`] from when
 /// they are stored until they are removed, replaced or the set is dropped.
+///
+/// A set that nothing was ever stored or marked in is one null pointer in
+/// its chunk. That is every chunk of a world without storage clients and
+/// sign keepers.
+#[derive(Clone, Debug, Default)]
+pub struct ChunkBlockEntities(Option<Box<Entries>>);
+
+/// What a [`ChunkBlockEntities`] holds once it is used.
 #[derive(Debug, Default, Eq, PartialEq)]
-pub struct ChunkBlockEntities {
+struct Entries {
     map: HashMap<ChunkBlockPos, StoredBlockEntity>,
     /// Whether a chunk packet's whole set was stored. Set by
-    /// [`Self::set_known`] when a storage client stores the set, and cleared
-    /// by [`Self::clear`]. A chunk whose set isn't known replays with
-    /// synthesized block entities.
+    /// [`ChunkBlockEntities::set_known`] when a storage client stores the
+    /// set, and cleared by [`ChunkBlockEntities::clear`]. A chunk whose set
+    /// isn't known replays with synthesized block entities.
     known: bool,
     /// The world's storage epoch the entries were stored under. A set counts
     /// as known only under its epoch. An update into a set of an older epoch
-    /// resets it first ([`Self::reset_to`]).
+    /// resets it first ([`ChunkBlockEntities::reset_to`]).
     epoch: u64,
     /// Whether a chunk packet's sign-type entries were stored, under
     /// `sign_epoch`.
@@ -98,7 +106,7 @@ pub struct ChunkBlockEntities {
     sign_bytes: usize,
 }
 
-impl Clone for ChunkBlockEntities {
+impl Clone for Entries {
     /// The clone's sign-type bytes count too, so each copy's drop subtracts
     /// only its own.
     fn clone(&self) -> Self {
@@ -116,7 +124,7 @@ impl Clone for ChunkBlockEntities {
     }
 }
 
-impl Drop for ChunkBlockEntities {
+impl Drop for Entries {
     fn drop(&mut self) {
         // most sets hold no sign-type entry: no shared counter write then
         if self.sign_bytes > 0 {
@@ -125,7 +133,58 @@ impl Drop for ChunkBlockEntities {
     }
 }
 
+impl Entries {
+    fn remove(&mut self, pos: &ChunkBlockPos) -> Option<StoredBlockEntity> {
+        // network-safe: a map remove by key, not an index
+        let old = self.map.remove(pos)?;
+        self.forget_sign_bytes(old.sign_bytes());
+        Some(old)
+    }
+
+    fn forget_sign_bytes(&mut self, n: usize) {
+        if n > 0 {
+            self.sign_bytes -= n;
+            SIGN_BYTES.fetch_sub(n, Ordering::Relaxed);
+        }
+    }
+
+    /// Remove every entry that is not a sign kind, since those go only with
+    /// their chunk. The set is no longer known.
+    fn clear_lazy(&mut self) {
+        if self.sign_bytes == 0 && self.map.values().all(|e| !is_sign_kind(e.kind)) {
+            self.map = HashMap::new();
+        } else {
+            self.map.retain(|_, e| is_sign_kind(e.kind));
+            self.map.shrink_to_fit();
+        }
+        self.known = false;
+    }
+
+    /// Nothing stored and nothing marked: the same as no entries at all.
+    fn is_unused(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl PartialEq for ChunkBlockEntities {
+    /// A set that was used and holds nothing equals one that never was.
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => a == b,
+            (Some(used), None) | (None, Some(used)) => used.is_unused(),
+            (None, None) => true,
+        }
+    }
+}
+
+impl Eq for ChunkBlockEntities {}
+
 impl ChunkBlockEntities {
+    /// The entries, allocated on first use.
+    fn entries_mut(&mut self) -> &mut Entries {
+        self.0.get_or_insert_default()
+    }
+
     /// Set the entry at `pos`; `false` (nothing stored, the old entry gone)
     /// if the NBT is over [`BLOCK_ENTITY_NBT_CAP`], or if it is a sign kind
     /// and the process's sign store is full (counted in
@@ -149,92 +208,80 @@ impl ChunkBlockEntities {
                 SIGN_OVERFLOWED.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
-            self.sign_bytes += add;
         }
-        self.map.insert(pos, entry);
+        let entries = self.entries_mut();
+        entries.sign_bytes += add;
+        entries.map.insert(pos, entry);
         true
     }
 
     pub fn get(&self, pos: &ChunkBlockPos) -> Option<&StoredBlockEntity> {
-        self.map.get(pos)
+        self.0.as_ref()?.map.get(pos)
     }
 
     pub fn remove(&mut self, pos: &ChunkBlockPos) -> Option<StoredBlockEntity> {
         // network-safe: a map remove by key, not an index
-        let old = self.map.remove(pos)?;
-        self.forget_sign_bytes(old.sign_bytes());
-        Some(old)
-    }
-
-    fn forget_sign_bytes(&mut self, n: usize) {
-        if n > 0 {
-            self.sign_bytes -= n;
-            SIGN_BYTES.fetch_sub(n, Ordering::Relaxed);
-        }
+        self.0.as_mut()?.remove(pos)
     }
 
     /// Remove every entry (their memory too); neither the set nor its signs
     /// are known any more.
     pub fn clear(&mut self) {
-        self.map = HashMap::new();
-        self.forget_sign_bytes(self.sign_bytes);
-        self.known = false;
-        self.signs_known = false;
-    }
-
-    /// Remove every entry that is not a sign kind, since those go only with
-    /// their chunk. The set is no longer known.
-    fn clear_lazy(&mut self) {
-        if self.sign_bytes == 0 && self.map.values().all(|e| !is_sign_kind(e.kind)) {
-            self.map = HashMap::new();
-        } else {
-            self.map.retain(|_, e| is_sign_kind(e.kind));
-            self.map.shrink_to_fit();
-        }
-        self.known = false;
+        let Some(entries) = &mut self.0 else {
+            return;
+        };
+        entries.map = HashMap::new();
+        entries.forget_sign_bytes(entries.sign_bytes);
+        entries.known = false;
+        entries.signs_known = false;
     }
 
     /// Whether a chunk packet's whole set is stored, under any epoch.
     pub fn known(&self) -> bool {
-        self.known
+        self.0.as_ref().is_some_and(|e| e.known)
     }
 
     /// Whether a chunk packet's whole set is stored under `epoch`, the
     /// world's current storage epoch. Only then is it used.
     pub fn known_at(&self, epoch: u64) -> bool {
-        self.known && self.epoch == epoch
+        self.0.as_ref().is_some_and(|e| e.known && e.epoch == epoch)
     }
 
-    /// The storage epoch the entries were stored under.
+    /// The storage epoch the entries were stored under (0 for a set that was
+    /// never used).
     pub fn epoch(&self) -> u64 {
-        self.epoch
+        self.0.as_ref().map_or(0, |e| e.epoch)
     }
 
     /// Mark the entries as a chunk packet's whole set, stored under `epoch`.
     /// To mark its sign-type entries as known too, use
     /// [`Self::set_signs_known`].
     pub fn set_known(&mut self, epoch: u64) {
-        self.known = true;
-        self.epoch = epoch;
+        let entries = self.entries_mut();
+        entries.known = true;
+        entries.epoch = epoch;
     }
 
     /// Whether a chunk packet's sign-type entries are stored, under any sign
     /// epoch.
     pub fn signs_known(&self) -> bool {
-        self.signs_known
+        self.0.as_ref().is_some_and(|e| e.signs_known)
     }
 
     /// Whether a chunk packet's sign-type entries are stored under
     /// `sign_epoch`, the world's current one. Only then are they up to date,
     /// because no update can have been missed while no client kept signs.
     pub fn signs_known_at(&self, sign_epoch: u64) -> bool {
-        self.signs_known && self.sign_epoch == sign_epoch
+        self.0
+            .as_ref()
+            .is_some_and(|e| e.signs_known && e.sign_epoch == sign_epoch)
     }
 
     /// Mark a chunk packet's sign-type entries as stored under `sign_epoch`.
     pub fn set_signs_known(&mut self, sign_epoch: u64) {
-        self.signs_known = true;
-        self.sign_epoch = sign_epoch;
+        let entries = self.entries_mut();
+        entries.signs_known = true;
+        entries.sign_epoch = sign_epoch;
     }
 
     /// Call before an update under `epoch`. A set of an older epoch loses its
@@ -243,9 +290,12 @@ impl ChunkBlockEntities {
     /// comes back as current with only the latest change in it. Sign-type
     /// entries stay.
     pub fn reset_to(&mut self, epoch: u64) {
-        if self.epoch != epoch {
-            self.clear_lazy();
-            self.epoch = epoch;
+        // the stamp is kept even in a set that holds nothing yet: the entry
+        // that the caller is about to store belongs to this epoch
+        let entries = self.entries_mut();
+        if entries.epoch != epoch {
+            entries.clear_lazy();
+            entries.epoch = epoch;
         }
     }
 
@@ -253,28 +303,108 @@ impl ChunkBlockEntities {
     /// an older epoch are removed, and sign-type ones stay. Returns `true` if
     /// the set was cleared.
     pub fn clear_up_to(&mut self, upto: u64) -> bool {
-        if self.epoch > upto || (self.map.is_empty() && !self.known) {
+        let Some(entries) = &mut self.0 else {
+            return false;
+        };
+        if entries.epoch > upto || (entries.map.is_empty() && !entries.known) {
             return false;
         }
-        self.clear_lazy();
+        entries.clear_lazy();
         true
     }
 
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.0.as_ref().map_or(0, |e| e.map.len())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.len() == 0
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&ChunkBlockPos, &StoredBlockEntity)> {
-        self.map.iter()
+        self.0.iter().flat_map(|e| e.map.iter())
     }
 
-    /// Bytes held on the heap (NBT and map slots).
+    /// Bytes held on the heap (NBT, map slots and the set's own allocation).
     pub fn heap_bytes(&self) -> usize {
-        self.map.capacity() * size_of::<(ChunkBlockPos, StoredBlockEntity)>()
-            + self.map.values().map(|e| e.nbt.len()).sum::<usize>()
+        self.0.as_ref().map_or(0, |e| {
+            size_of::<Entries>()
+                + e.map.capacity() * size_of::<(ChunkBlockPos, StoredBlockEntity)>()
+                + e.map.values().map(|e| e.nbt.len()).sum::<usize>()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unused_set_is_a_null_pointer() {
+        assert_eq!(size_of::<ChunkBlockEntities>(), size_of::<usize>());
+        let set = ChunkBlockEntities::default();
+        assert_eq!(set.heap_bytes(), 0);
+        assert_eq!((set.len(), set.iter().count()), (0, 0));
+        assert!(!set.known() && !set.signs_known());
+        assert!(!set.known_at(0) && !set.signs_known_at(0));
+        assert_eq!(set.epoch(), 0);
+    }
+
+    /// Reading, removing from and clearing a set that was never used
+    /// allocates nothing for it.
+    #[test]
+    fn reads_and_removals_leave_an_unused_set_unused() {
+        let mut set = ChunkBlockEntities::default();
+        let pos = ChunkBlockPos { x: 1, y: 2, z: 3 };
+        assert_eq!(set.get(&pos), None);
+        assert_eq!(set.remove(&pos), None);
+        set.clear();
+        assert!(!set.clear_up_to(u64::MAX));
+        assert!(set.0.is_none());
+        // too large to store: the set stays unused
+        let big = vec![0u8; BLOCK_ENTITY_NBT_CAP + 1].into();
+        assert!(!set.set(pos, BlockEntityKind::Chest, big));
+        assert!(set.0.is_none());
+    }
+
+    /// A set that was used behaves as before it was boxed: an entry stored
+    /// after `reset_to` survives the next `reset_to` of the same epoch, and
+    /// `clear` keeps the epoch.
+    #[test]
+    fn the_epoch_stamp_is_kept_with_the_set() {
+        let mut set = ChunkBlockEntities::default();
+        let pos = ChunkBlockPos { x: 1, y: 2, z: 3 };
+        set.reset_to(4);
+        assert!(set.set(pos, BlockEntityKind::Chest, Box::from([1u8, 2, 3])));
+        set.reset_to(4);
+        assert_eq!(set.len(), 1);
+        assert!(!set.known_at(4), "an update doesn't make a whole set");
+        set.set_known(4);
+        assert!(set.known_at(4) && !set.known_at(5));
+        set.clear();
+        assert_eq!((set.len(), set.epoch(), set.known()), (0, 4, false));
+        set.reset_to(5);
+        assert!(set.set(pos, BlockEntityKind::Chest, Box::from([1u8])));
+        set.reset_to(6);
+        assert_eq!(set.len(), 0, "an entry of an older epoch goes");
+        assert_eq!(
+            set.heap_bytes(),
+            size_of::<Entries>(),
+            "an emptied map holds nothing"
+        );
+    }
+
+    #[test]
+    fn a_used_set_without_contents_equals_an_unused_one() {
+        let mut used = ChunkBlockEntities::default();
+        let pos = ChunkBlockPos { x: 0, y: 0, z: 0 };
+        assert!(used.set(pos, BlockEntityKind::Chest, Box::from([1u8])));
+        assert_ne!(used, ChunkBlockEntities::default());
+        used.remove(&pos);
+        assert!(used.0.is_some());
+        assert_eq!(used, ChunkBlockEntities::default());
+        assert_eq!(ChunkBlockEntities::default(), used);
+        used.set_known(1);
+        assert_ne!(used, ChunkBlockEntities::default());
     }
 }

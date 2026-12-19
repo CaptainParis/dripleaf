@@ -491,7 +491,7 @@ mod tests {
         let FormattedText::Text(t) = &c else {
             panic!("{c:?}")
         };
-        let Some(HoverEvent::ShowItem(item)) = &t.base.style.hover_event else {
+        let Some(HoverEvent::ShowItem(item)) = &t.base.style().hover_event else {
             panic!("hover dropped: {c:?}")
         };
         assert_eq!(item.id, "minecraft:diamond_sword");
@@ -517,7 +517,7 @@ mod tests {
         let FormattedText::Text(t) = &c else {
             panic!("{c:?}")
         };
-        let Some(HoverEvent::ShowEntity { kind, id, name }) = &t.base.style.hover_event else {
+        let Some(HoverEvent::ShowEntity { kind, id, name }) = &t.base.style().hover_event else {
             panic!("hover dropped: {c:?}")
         };
         assert_eq!(kind, "minecraft:player");
@@ -595,7 +595,7 @@ mod tests {
         let FormattedText::Text(t) = &c else {
             panic!("{c:?}")
         };
-        let Some(HoverEvent::ShowItem(item)) = &t.base.style.hover_event else {
+        let Some(HoverEvent::ShowItem(item)) = &t.base.style().hover_event else {
             panic!("hover dropped: {c:?}")
         };
         assert_eq!(item.id, "minecraft:diamond_sword");
@@ -663,7 +663,7 @@ mod tests {
             panic!("{c:?}")
         };
         assert_eq!(
-            t.base.style.hover_event,
+            t.base.style().hover_event,
             Some(HoverEvent::ShowItem(ItemStackInfo::new(
                 "minecraft:stone",
                 1

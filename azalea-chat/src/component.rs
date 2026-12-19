@@ -11,17 +11,29 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 
 use crate::{
     base_component::BaseComponent,
-    style::{ChatFormatting, Style},
+    keybind_component::KeybindComponent,
+    nbt_component::{NbtComponent, NbtSource},
+    score_component::ScoreComponent,
+    selector_component::SelectorComponent,
+    style::{Ansi, ChatFormatting, RenderStyle, Style},
     text_component::TextComponent,
     translatable_component::{PrimitiveOrComponent, TranslatableComponent},
 };
 
 /// A chat component, basically anything you can see in chat.
+///
+/// These are the six kinds of component that vanilla 1.21.4 has. A server
+/// resolves the score, selector and NBT ones before it sends them, so those
+/// are rare, but a client must still be able to read them.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum FormattedText {
     Text(TextComponent),
     Translatable(TranslatableComponent),
+    Keybind(KeybindComponent),
+    Score(ScoreComponent),
+    Selector(SelectorComponent),
+    Nbt(NbtComponent),
 }
 
 pub static DEFAULT_STYLE: LazyLock<Style> = LazyLock::new(|| Style {
@@ -36,6 +48,10 @@ impl FormattedText {
         match self {
             Self::Text(c) => &mut c.base,
             Self::Translatable(c) => &mut c.base,
+            Self::Keybind(c) => &mut c.base,
+            Self::Score(c) => &mut c.base,
+            Self::Selector(c) => &mut c.base,
+            Self::Nbt(c) => &mut c.base,
         }
     }
 
@@ -43,6 +59,10 @@ impl FormattedText {
         match self {
             Self::Text(c) => &c.base,
             Self::Translatable(c) => &c.base,
+            Self::Keybind(c) => &c.base,
+            Self::Score(c) => &c.base,
+            Self::Selector(c) => &c.base,
+            Self::Nbt(c) => &c.base,
         }
     }
 
@@ -61,24 +81,24 @@ impl FormattedText {
         Ok(None)
     }
 
+    /// The "separator" component from the NBT. This is `None` if there is no
+    /// such field, and `Some(None)` if there is one that is not a component.
     #[cfg(feature = "simdnbt")]
-    fn parse_separator_nbt(nbt: &simdnbt::borrow::NbtCompound) -> Option<FormattedText> {
+    fn parse_separator_nbt(nbt: &simdnbt::borrow::NbtCompound) -> Option<Option<FormattedText>> {
         use simdnbt::FromNbtTag;
 
-        if let Some(separator) = nbt.get("separator") {
-            FormattedText::from_nbt_tag(separator)
-        } else {
-            None
-        }
+        nbt.get("separator").map(FormattedText::from_nbt_tag)
     }
 
     /// Render all components into a single `String`, using your custom
     /// closures to drive styling, text transformation, and final cleanup.
     ///
+    /// The closures get a [`RenderStyle`], which is the color and the
+    /// decorations of a [`Style`].
+    ///
     /// # Type parameters
     ///
-    /// - `F`: `(running, component, default) -> (prefix, suffix)` for
-    ///   per-component styling
+    /// - `F`: `(running, new) -> (prefix, suffix)` for per-component styling
     /// - `S`: `&str -> String` for text tweaks (escaping, mapping, etc.)
     /// - `C`: `&final_running_style -> String` for any trailing cleanup
     ///
@@ -122,52 +142,69 @@ impl FormattedText {
         default_style: &Style,
     ) -> String
     where
-        F: FnMut(&Style, &Style) -> (String, String),
+        F: FnMut(&RenderStyle, &RenderStyle) -> (String, String),
         S: FnMut(&str) -> String,
-        C: FnMut(&Style) -> String,
+        C: FnMut(&RenderStyle) -> String,
     {
-        // One render budget covers the whole text.
-        let _render = crate::translatable_component::Render::enter();
-        let mut output = String::new();
-
-        let mut running_style = Style::default();
-        self.to_custom_format_recursive(
-            &mut output,
-            &mut style_formatter,
-            &mut text_formatter,
-            &default_style.clone(),
-            &mut running_style,
-        );
-        output.push_str(&cleanup_formatter(&running_style));
-
-        output
-    }
-
-    fn to_custom_format_recursive<F, S>(
-        &self,
-        output: &mut String,
-        style_formatter: &mut F,
-        text_formatter: &mut S,
-        parent_style: &Style,
-        running_style: &mut Style,
-    ) where
-        F: FnMut(&Style, &Style) -> (String, String),
-        S: FnMut(&str) -> String,
-    {
-        let component_style = &self.get_base().style;
-        let new_style = parent_style.merged_for_render(component_style);
-
-        let mut append_text = |text: &str| {
-            if !text.is_empty() {
+        let (mut output, running_style) =
+            self.render(default_style.into(), |output, running, new, text| {
                 let (formatted_style_prefix, formatted_style_suffix) =
-                    style_formatter(running_style, &new_style);
+                    style_formatter(running, new);
                 let formatted_text = text_formatter(text);
 
                 output.push_str(&formatted_style_prefix);
                 output.push_str(&formatted_text);
                 output.push_str(&formatted_style_suffix);
+            });
+        output.push_str(&cleanup_formatter(&running_style));
 
-                *running_style = new_style.clone();
+        output
+    }
+
+    /// Walks the component tree in the order it is displayed, and calls
+    /// `write_text(output, running, new, text)` for every text in it that is
+    /// not empty. `new` is the style of that text, merged with the styles of
+    /// its parents and `default_style`. `running` is the style of the text
+    /// written before it.
+    ///
+    /// Returns the output, and the style of the last text written.
+    fn render<W>(&self, default_style: RenderStyle, mut write_text: W) -> (String, RenderStyle)
+    where
+        W: FnMut(&mut String, &RenderStyle, &RenderStyle, &str),
+    {
+        // One render budget covers the whole text.
+        let _render = crate::translatable_component::Render::enter();
+        let mut output = String::new();
+
+        let mut running_style = RenderStyle::default();
+        self.render_recursive(
+            &mut output,
+            &mut write_text,
+            default_style,
+            &mut running_style,
+        );
+
+        (output, running_style)
+    }
+
+    fn render_recursive<W>(
+        &self,
+        output: &mut String,
+        write_text: &mut W,
+        parent_style: RenderStyle,
+        running_style: &mut RenderStyle,
+    ) where
+        W: FnMut(&mut String, &RenderStyle, &RenderStyle, &str),
+    {
+        // Only the color and the decorations are inherited here. They are
+        // `Copy`, so no click or hover event is cloned for a descendant.
+        let new_style = parent_style.merged_with(self.get_base().style().into());
+
+        let mut append_text = |text: &str| {
+            if !text.is_empty() {
+                write_text(output, running_style, &new_style, text);
+
+                *running_style = new_style;
             }
         };
 
@@ -177,11 +214,10 @@ impl FormattedText {
             }
             Self::Translatable(c) => match c.read() {
                 Ok(c) => {
-                    FormattedText::Text(c).to_custom_format_recursive(
+                    FormattedText::Text(c).render_recursive(
                         output,
-                        style_formatter,
-                        text_formatter,
-                        &new_style,
+                        write_text,
+                        new_style,
                         running_style,
                     );
                 }
@@ -189,16 +225,14 @@ impl FormattedText {
                     append_text(&c.key);
                 }
             },
+            Self::Keybind(c) => append_text(c.display_name()),
+            Self::Selector(c) => append_text(&c.selector),
+            // an unresolved score or NBT has no text of its own
+            Self::Score(_) | Self::Nbt(_) => {}
         };
 
         for sibling in &self.get_base().siblings {
-            sibling.to_custom_format_recursive(
-                output,
-                style_formatter,
-                text_formatter,
-                &new_style,
-                running_style,
-            );
+            sibling.render_recursive(output, write_text, new_style, running_style);
         }
     }
 
@@ -208,12 +242,17 @@ impl FormattedText {
     /// This is the same as [`FormattedText::to_ansi`], but you can specify a
     /// default [`Style`] to use.
     pub fn to_ansi_with_custom_style(&self, default_style: &Style) -> String {
-        self.to_custom_format(
-            |running, new| (running.compare_ansi(new), "".to_owned()),
-            |text| text.to_owned(),
-            |style| if !style.is_empty() { "\u{1b}[m" } else { "" }.to_owned(),
-            default_style,
-        )
+        let (mut output, running_style) =
+            self.render(default_style.into(), |output, running, new, text| {
+                // writing to a `String` does not fail
+                let _ = running.write_ansi_diff(new, output);
+                output.push_str(text);
+            });
+        if !running_style.is_empty() {
+            output.push_str(Ansi::RESET);
+        }
+
+        output
     }
 
     /// Convert this component into an
@@ -246,32 +285,29 @@ impl FormattedText {
 
     /// Similar to [`Self::to_ansi`] but renders the result as HTML instead.
     pub fn to_html(&self) -> String {
-        self.to_custom_format(
-            |running, new| {
-                (
-                    format!(
-                        "<span style=\"{}\">",
-                        running.merged_for_render(new).get_html_style()
-                    ),
-                    "</span>".to_owned(),
-                )
-            },
-            |text| {
-                let mut escaped = String::with_capacity(text.len());
-                for c in text.chars() {
-                    match c {
-                        '&' => escaped.push_str("&amp;"),
-                        '<' => escaped.push_str("&lt;"),
-                        '>' => escaped.push_str("&gt;"),
-                        '\n' => escaped.push_str("<br>"),
-                        c => escaped.push(c),
-                    }
+        let default_style = RenderStyle::from(&*DEFAULT_STYLE);
+        // Every span is closed after its text, so it only needs the style
+        // of that text (`new` is already merged with its parents). Merging
+        // in the style of the text before it would leak, say, the bold of
+        // one sibling into the next.
+        let (output, _) = self.render(default_style, |output, _running, new, text| {
+            output.push_str("<span style=\"");
+            // writing to a `String` does not fail
+            let _ = new.write_html_style(output);
+            output.push_str("\">");
+            for c in text.chars() {
+                match c {
+                    '&' => output.push_str("&amp;"),
+                    '<' => output.push_str("&lt;"),
+                    '>' => output.push_str("&gt;"),
+                    '\n' => output.push_str("<br>"),
+                    c => output.push(c),
                 }
-                escaped
-            },
-            |_| "".to_owned(),
-            &DEFAULT_STYLE,
-        )
+            }
+            output.push_str("</span>");
+        });
+
+        output
     }
 }
 
@@ -360,47 +396,54 @@ impl FormattedText {
                         Vec::new(),
                     ));
                 }
+            } else if let Some(keybind) = json.get("keybind") {
+                let keybind = keybind
+                    .as_str()
+                    .ok_or_else(|| serde_json::Error::custom("\"keybind\" must be a string"))?;
+                component = FormattedText::Keybind(KeybindComponent::new(keybind));
             } else if let Some(score) = json.get("score") {
-                // object = GsonHelper.getAsJsonObject(jsonObject, "score");
-                if score.get("name").is_none() || score.get("objective").is_none() {
-                    return Err(serde_json::Error::missing_field(
-                        "A score component needs at least a name and an objective",
-                    ));
-                }
-                // TODO
-                return Err(serde_json::Error::custom(
-                    "score text components aren't yet supported",
+                let field = |name| {
+                    score.get(name).and_then(|v| v.as_str()).ok_or_else(|| {
+                        serde_json::Error::custom("A score component needs a name and an objective")
+                    })
+                };
+                component =
+                    FormattedText::Score(ScoreComponent::new(field("name")?, field("objective")?));
+            } else if let Some(selector) = json.get("selector") {
+                let selector = selector
+                    .as_str()
+                    .ok_or_else(|| serde_json::Error::custom("\"selector\" must be a string"))?;
+                component = FormattedText::Selector(SelectorComponent::new(
+                    selector,
+                    FormattedText::parse_separator(json)?,
                 ));
-            } else if json.get("selector").is_some() {
-                return Err(serde_json::Error::custom(
-                    "selector text components aren't yet supported",
-                ));
-            } else if json.get("keybind").is_some() {
-                return Err(serde_json::Error::custom(
-                    "keybind text components aren't yet supported",
-                ));
-            } else if json.get("object").is_some() {
-                return Err(serde_json::Error::custom(
-                    "object text components aren't yet supported",
-                ));
+            } else if let Some(nbt) = json.get("nbt") {
+                let nbt = nbt
+                    .as_str()
+                    .ok_or_else(|| serde_json::Error::custom("\"nbt\" must be a string"))?;
+                let source = NbtSource::find(|key| json.get(key)?.as_str().map(str::to_owned))
+                    .ok_or_else(|| {
+                        serde_json::Error::custom(
+                            "An nbt component needs an entity, a block or a storage",
+                        )
+                    })?;
+                let mut nbt = NbtComponent::new(nbt, source);
+                // A value that isn't a bool counts as false. Unwrapping it
+                // would let a server's JSON component cause a panic.
+                nbt.interpret = json
+                    .get("interpret")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                // Vanilla reads this separator leniently. One that is not a
+                // component is as if there was none.
+                nbt.separator = FormattedText::parse_separator(json)
+                    .ok()
+                    .flatten()
+                    .map(Box::new);
+                component = FormattedText::Nbt(nbt);
             } else {
-                let Some(_nbt) = json.get("nbt") else {
-                    return Err(serde_json::Error::custom(
-                        format!("Don't know how to turn {json} into a FormattedText").as_str(),
-                    ));
-                };
-                let _separator =
-                    FormattedText::parse_separator(json).map_err(serde_json::Error::custom)?;
-
-                let _interpret = match json.get("interpret") {
-                    // A value that isn't a bool counts as false. Unwrapping it
-                    // would let a server's JSON component cause a panic.
-                    Some(v) => v.as_bool().unwrap_or(false),
-                    None => false,
-                };
-                if let Some(_block) = json.get("block") {}
                 return Err(serde_json::Error::custom(
-                    "nbt text components aren't yet supported",
+                    format!("Don't know how to turn {json} into a FormattedText").as_str(),
                 ));
             }
             if let Some(extra) = json.get("extra") {
@@ -419,7 +462,7 @@ impl FormattedText {
             }
 
             let style = Style::deserialize(json);
-            *component.get_base_mut().style = style;
+            component.get_base_mut().set_style(style);
 
             return Ok(component);
         }
@@ -494,6 +537,32 @@ pub(crate) fn component_compound(component: &FormattedText) -> simdnbt::owned::N
                 );
             }
         }
+        FormattedText::Keybind(c) => {
+            compound.insert("keybind", c.keybind.clone());
+        }
+        FormattedText::Score(c) => {
+            let mut score = simdnbt::owned::NbtCompound::new();
+            score.insert("name", c.name.clone());
+            score.insert("objective", c.objective.clone());
+            compound.insert("score", simdnbt::owned::NbtTag::Compound(score));
+        }
+        FormattedText::Selector(c) => {
+            compound.insert("selector", c.selector.clone());
+            if let Some(separator) = &c.separator {
+                compound.insert("separator", separator.to_vanilla_nbt_tag());
+            }
+        }
+        FormattedText::Nbt(c) => {
+            compound.insert("nbt", c.nbt.clone());
+            // optional fields are left out when they have their default
+            if c.interpret {
+                compound.insert("interpret", true);
+            }
+            if let Some(separator) = &c.separator {
+                compound.insert("separator", separator.to_vanilla_nbt_tag());
+            }
+            compound.insert(c.source.key(), c.source.value().to_owned());
+        }
     }
     let base = component.get_base();
     if !base.siblings.is_empty() {
@@ -507,7 +576,7 @@ pub(crate) fn component_compound(component: &FormattedText) -> simdnbt::owned::N
             ),
         );
     }
-    compound.extend((*base.style).clone().to_compound());
+    compound.extend(base.style().clone().to_compound());
     compound
 }
 
@@ -569,7 +638,7 @@ impl FormattedText {
     pub fn to_vanilla_nbt_tag(&self) -> simdnbt::owned::NbtTag {
         if let FormattedText::Text(c) = self
             && c.base.siblings.is_empty()
-            && c.base.style.is_unstyled()
+            && c.base.style().is_unstyled()
         {
             return simdnbt::owned::NbtTag::String(c.text.as_str().into());
         }
@@ -603,24 +672,41 @@ impl FormattedText {
     fn from_nbt_string(s: &simdnbt::Mutf8Str) -> Self {
         FormattedText::from(s)
     }
-    fn from_nbt_list(list: simdnbt::borrow::NbtList) -> Option<FormattedText> {
+    /// The components in a list tag, one for each element. An empty list has
+    /// none. This is `None` if an element is not a component.
+    fn nbt_list_components(list: simdnbt::borrow::NbtList) -> Option<Vec<FormattedText>> {
         use tracing::debug;
 
-        let mut component;
         if let Some(compounds) = list.compounds() {
-            component = FormattedText::from_nbt_compound(compounds.first()?)?;
-            for compound in compounds.into_iter().skip(1) {
-                component.append(FormattedText::from_nbt_compound(compound)?);
-            }
+            compounds
+                .into_iter()
+                .map(FormattedText::from_nbt_compound)
+                .collect()
         } else if let Some(strings) = list.strings() {
-            component = FormattedText::from(*(strings.first()?));
-            for &string in strings.iter().skip(1) {
-                component.append(FormattedText::from(string));
-            }
+            Some(strings.iter().map(|&s| FormattedText::from(s)).collect())
+        } else if let Some(lists) = list.lists() {
+            lists
+                .into_iter()
+                .map(FormattedText::from_nbt_list)
+                .collect()
+        } else if list.empty() {
+            Some(Vec::new())
         } else {
-            debug!("couldn't parse {list:?} as FormattedText");
-            return None;
+            debug!("couldn't parse {list:?} as a list of FormattedText");
+            None
         }
+    }
+
+    /// The component a list tag is: its first element, with the others as
+    /// siblings.
+    fn from_nbt_list(list: simdnbt::borrow::NbtList) -> Option<FormattedText> {
+        let mut components = FormattedText::nbt_list_components(list)?.into_iter();
+        // An empty list is an empty component, like `[]` is in JSON. Vanilla
+        // rejects it, but failing the whole packet for it gains nothing.
+        let Some(mut component) = components.next() else {
+            return Some(FormattedText::default());
+        };
+        component.get_base_mut().siblings.extend(components);
         Some(component)
     }
 
@@ -710,7 +796,7 @@ impl FormattedText {
                                 match c {
                                     FormattedText::Text(text_component)
                                         if text_component.base.siblings.is_empty()
-                                            && text_component.base.style.is_unstyled() =>
+                                            && text_component.base.style().is_unstyled() =>
                                     {
                                         with_array.push(PrimitiveOrComponent::String(
                                             text_component.text,
@@ -722,6 +808,13 @@ impl FormattedText {
                                 warn!("couldn't parse {item:?} as FormattedText");
                                 with_array.push(PrimitiveOrComponent::String("?".to_owned()));
                             }
+                        }
+                    } else if let Some(with) = with_list.lists() {
+                        // an argument can be a component in its list form
+                        for item in with {
+                            with_array.push(PrimitiveOrComponent::FormattedText(
+                                FormattedText::from_nbt_list(item)?,
+                            ));
                         }
                     } else {
                         warn!(
@@ -742,66 +835,67 @@ impl FormattedText {
                     Vec::new(),
                 ));
             }
+        } else if let Some(keybind) = compound.string("keybind") {
+            component = FormattedText::Keybind(KeybindComponent::new(keybind.to_string()));
         } else if let Some(score) = compound.compound("score") {
-            if score.get("name").is_none() || score.get("objective").is_none() {
-                trace!("A score component needs at least a name and an objective");
+            let (Some(name), Some(objective)) = (score.string("name"), score.string("objective"))
+            else {
+                trace!("A score component needs a name and an objective");
                 return None;
-            }
-            // TODO: implement these
-            return None;
-        } else if compound.get("selector").is_some() {
-            trace!("selector text components aren't supported");
-            return None;
-        } else if compound.get("keybind").is_some() {
-            trace!("keybind text components aren't supported");
-            return None;
-        } else if compound.get("object").is_some() {
-            trace!("object text components aren't supported");
-            return None;
+            };
+            component =
+                FormattedText::Score(ScoreComponent::new(name.to_string(), objective.to_string()));
+        } else if let Some(selector) = compound.string("selector") {
+            // SelectorContents.CODEC reads the separator with optionalFieldOf,
+            // so one that is not a component is an error.
+            let separator = match FormattedText::parse_separator_nbt(&compound) {
+                Some(separator) => Some(separator?),
+                None => None,
+            };
+            component =
+                FormattedText::Selector(SelectorComponent::new(selector.to_string(), separator));
+        } else if let Some(nbt) = compound.string("nbt") {
+            let Some(source) = NbtSource::find(|key| compound.string(key).map(|s| s.to_string()))
+            else {
+                trace!("An nbt component needs an entity, a block or a storage");
+                return None;
+            };
+            let mut nbt = NbtComponent::new(nbt.to_string(), source);
+            nbt.interpret = compound
+                .get("interpret")
+                .is_some_and(|v| v.byte().unwrap_or_default() != 0);
+            // NbtContents.CODEC reads the separator with
+            // lenientOptionalFieldOf, so one that is not a component is as if
+            // there was none.
+            nbt.separator = FormattedText::parse_separator_nbt(&compound)
+                .flatten()
+                .map(Box::new);
+            component = FormattedText::Nbt(nbt);
         } else if let Some(tag) = compound.get("") {
             return FormattedText::from_nbt_tag(tag);
         } else {
-            let _nbt = compound.get("nbt")?;
-            let _separator = FormattedText::parse_separator_nbt(&compound)?;
-
-            let _interpret = match compound.get("interpret") {
-                Some(v) => v.byte().unwrap_or_default() != 0,
-                None => false,
-            };
-            if let Some(_block) = compound.get("block") {}
-            trace!("nbt text components aren't yet supported");
+            trace!("couldn't parse {compound:?} as FormattedText");
             return None;
         }
         if let Some(extra) = compound.get("extra") {
-            // if it's an array, deserialize every item
+            // if it's a list, every item is a sibling
             if let Some(items) = extra.list() {
-                if let Some(items) = items.compounds() {
-                    for item in items {
-                        component.append(FormattedText::from_nbt_compound(item)?);
-                    }
-                } else if let Some(items) = items.strings() {
-                    for item in items {
-                        component.append(FormattedText::from_nbt_string(item));
-                    }
-                } else if let Some(items) = items.lists() {
-                    for item in items {
-                        component.append(FormattedText::from_nbt_list(item)?);
-                    }
-                } else {
-                    warn!(
-                        "couldn't parse {items:?} as FormattedText because it's not a list of compounds or strings"
-                    );
-                }
+                let siblings = FormattedText::nbt_list_components(items)?;
+                component.get_base_mut().siblings.extend(siblings);
             } else {
                 component.append(FormattedText::from_nbt_tag(extra)?);
             }
         }
 
         let base_style = Style::from_compound(compound).ok()?;
-        let new_style = &mut component.get_base_mut().style;
-        // Merge by value. Cloning the hover event at every level of a nested
-        // chain is quadratic.
-        **new_style = std::mem::take(&mut **new_style).merged_with_owned(base_style);
+        // Merging a style that sets nothing changes nothing, and skipping it
+        // leaves a component with no style fields without an allocated style.
+        if !base_style.is_unstyled() {
+            let new_style = component.get_base_mut().style_mut();
+            // Merge by value. Cloning the hover event at every level of a
+            // nested chain is quadratic.
+            *new_style = std::mem::take(new_style).merged_with_owned(base_style);
+        }
 
         Some(component)
     }
@@ -816,6 +910,8 @@ impl From<&simdnbt::Mutf8Str> for FormattedText {
 
 #[cfg(all(feature = "azalea-buf", feature = "simdnbt"))]
 impl AzBuf for FormattedText {
+    const MIN_ENCODED_SIZE: usize = 1; // the NBT type id
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         use simdnbt::FromNbtTag;
         use tracing::trace;
@@ -828,7 +924,7 @@ impl AzBuf for FormattedText {
         );
         match nbt {
             Some(nbt) => FormattedText::from_nbt_tag(nbt.as_tag()).ok_or(BufReadError::Custom(
-                "couldn't convert nbt to chat message".to_owned(),
+                "couldn't convert nbt to chat message".into(),
             )),
             _ => Ok(FormattedText::default()),
         }
@@ -865,8 +961,28 @@ impl Display for FormattedText {
         match self {
             FormattedText::Text(c) => c.fmt(f),
             FormattedText::Translatable(c) => c.fmt(f),
+            FormattedText::Keybind(c) => c.fmt(f),
+            FormattedText::Score(c) => c.fmt(f),
+            FormattedText::Selector(c) => c.fmt(f),
+            FormattedText::Nbt(c) => c.fmt(f),
         }
     }
+}
+
+/// Writes `text`, then every sibling in `base`, with no styling. This is the
+/// `Display` of a component whose own text is `text`.
+pub(crate) fn fmt_with_siblings(
+    f: &mut fmt::Formatter<'_>,
+    text: &str,
+    base: &BaseComponent,
+) -> fmt::Result {
+    // One render budget covers the text and all its siblings.
+    let _render = crate::translatable_component::Render::enter();
+    f.write_str(text)?;
+    for sibling in &base.siblings {
+        sibling.fmt(f)?;
+    }
+    Ok(())
 }
 
 impl Default for FormattedText {
@@ -880,7 +996,7 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
-    use crate::style::TextColor;
+    use crate::style::{Ansi, TextColor};
 
     // Found by fuzzing. NbtOps writes a homogeneous list of shorts, floats or
     // doubles as a typed list, and such `with` lists used to not read back.
@@ -994,15 +1110,182 @@ mod tests {
 
     #[test]
     fn json_nbt_component_with_a_non_bool_interpret_is_an_error() {
-        // This used to unwrap an Err and panic.
+        // This used to unwrap an Err and panic. An nbt component with no
+        // source is an error, and with one the interpret counts as false.
         let j = serde_json::json!({"nbt": "a", "interpret": 5});
         assert!(FormattedText::deserialize(&j).is_err());
+        let j = serde_json::json!({"nbt": "a", "interpret": 5, "entity": "@s"});
+        let FormattedText::Nbt(c) = FormattedText::deserialize(&j).unwrap() else {
+            panic!("not an nbt component");
+        };
+        assert!(!c.interpret);
         let j = serde_json::json!(["a", {"text": "b"}]);
         assert_eq!(FormattedText::deserialize(&j).unwrap().to_string(), "ab");
         let j = serde_json::json!([]);
         assert_eq!(
             FormattedText::deserialize(&j).unwrap(),
             FormattedText::default()
+        );
+    }
+
+    /// One of each kind of component that used to fail to read, with a style
+    /// and a sibling.
+    fn other_components() -> Vec<(serde_json::Value, FormattedText, &'static str)> {
+        let finish = |mut c: FormattedText| {
+            c.get_base_mut().style_mut().bold = Some(true);
+            c.append(FormattedText::from("!"));
+            c
+        };
+        vec![
+            (
+                serde_json::json!({"keybind": "key.jump", "extra": ["!"], "bold": true}),
+                finish(KeybindComponent::new("key.jump").into()),
+                // the translated name of the action
+                "Jump!",
+            ),
+            (
+                serde_json::json!({
+                    "score": {"name": "@s", "objective": "kills"},
+                    "extra": ["!"],
+                    "bold": true
+                }),
+                finish(ScoreComponent::new("@s", "kills").into()),
+                "!",
+            ),
+            (
+                serde_json::json!({
+                    "selector": "@a[distance=..5]",
+                    "separator": {"text": "; ", "color": "gray"},
+                    "extra": ["!"],
+                    "bold": true
+                }),
+                finish(
+                    SelectorComponent::new(
+                        "@a[distance=..5]",
+                        Some(FormattedText::Text(
+                            TextComponent::new("; ")
+                                .with_style(Style::new().color(TextColor::parse("gray"))),
+                        )),
+                    )
+                    .into(),
+                ),
+                "@a[distance=..5]!",
+            ),
+            (
+                serde_json::json!({
+                    "nbt": "Inventory[0].id",
+                    "interpret": true,
+                    "separator": ", ",
+                    "entity": "@s",
+                    "extra": ["!"],
+                    "bold": true
+                }),
+                finish({
+                    let mut c =
+                        NbtComponent::new("Inventory[0].id", NbtSource::Entity("@s".to_owned()));
+                    c.interpret = true;
+                    c.separator = Some(Box::new(FormattedText::from(", ")));
+                    c.into()
+                }),
+                "!",
+            ),
+            (
+                serde_json::json!({
+                    "nbt": "Items",
+                    "block": "~ ~1 ~",
+                    "extra": ["!"],
+                    "bold": true
+                }),
+                finish(NbtComponent::new("Items", NbtSource::Block("~ ~1 ~".to_owned())).into()),
+                "!",
+            ),
+            (
+                serde_json::json!({
+                    "nbt": "a.b",
+                    "storage": "minecraft:foo",
+                    "extra": ["!"],
+                    "bold": true
+                }),
+                finish(
+                    NbtComponent::new("a.b", NbtSource::Storage("minecraft:foo".to_owned())).into(),
+                ),
+                "!",
+            ),
+        ]
+    }
+
+    /// Keybind, score, selector and nbt components in JSON used to be errors
+    /// ("aren't yet supported").
+    #[test]
+    fn json_keybind_score_selector_and_nbt_components() {
+        for (json, component, plain) in other_components() {
+            let read = FormattedText::deserialize(&json).unwrap_or_else(|e| panic!("{json}: {e}"));
+            assert_eq!(read, component, "{json}");
+            assert_eq!(read.to_string(), plain, "{json}");
+            // and they are written back as they were
+            assert_eq!(serde_json::to_value(&read).unwrap(), json);
+        }
+
+        // a keybind with no translation is shown as it is
+        let c = FormattedText::deserialize(&serde_json::json!({"keybind": "key.unknown.x"}));
+        assert_eq!(c.unwrap().to_string(), "key.unknown.x");
+
+        // malformed ones are still errors
+        for json in [
+            serde_json::json!({"keybind": 5}),
+            serde_json::json!({"score": {"name": "a"}}),
+            serde_json::json!({"score": "a"}),
+            serde_json::json!({"selector": {}}),
+            serde_json::json!({"selector": "@a", "separator": {"oops": 1}}),
+            serde_json::json!({"nbt": "a"}),
+            serde_json::json!({"nbt": "a", "entity": 5}),
+            serde_json::json!({"object": "atlas"}),
+        ] {
+            assert!(FormattedText::deserialize(&json).is_err(), "{json}");
+        }
+        // vanilla reads the separator of an nbt component leniently
+        let json = serde_json::json!({"nbt": "a", "block": "0 0 0", "separator": {"oops": 1}});
+        let FormattedText::Nbt(c) = FormattedText::deserialize(&json).unwrap() else {
+            panic!("not an nbt component");
+        };
+        assert_eq!(c.separator, None);
+    }
+
+    /// The styled text of these components. A keybind and a selector have
+    /// text, and an unresolved score or NBT has none.
+    #[test]
+    fn rendering_keybind_score_selector_and_nbt_components() {
+        let json = serde_json::json!({"text": "[", "extra": [
+            {"keybind": "key.jump", "color": "red"},
+            {"score": {"name": "a", "objective": "b"}},
+            {"selector": "@p", "bold": true},
+            {"nbt": "a", "storage": "b:c"},
+            "]"
+        ]});
+        let c = FormattedText::deserialize(&json).unwrap();
+        assert_eq!(c.to_string(), "[Jump@p]");
+        assert_eq!(
+            c.to_ansi(),
+            format!(
+                "{WHITE}[{RED}Jump{BOLD}{WHITE}@p{RESET}{WHITE}]{RESET}",
+                WHITE = Ansi::rgb(ChatFormatting::White.color().unwrap()),
+                RED = Ansi::rgb(ChatFormatting::Red.color().unwrap()),
+                BOLD = Ansi::BOLD,
+                RESET = Ansi::RESET,
+            )
+        );
+        // as a translation argument, and as the sibling of one
+        let json = serde_json::json!({
+            "translate": "chat.square_brackets",
+            "with": [{"keybind": "key.jump"}],
+            "extra": [{"selector": "@e"}]
+        });
+        let c = FormattedText::deserialize(&json).unwrap();
+        assert_eq!(c.to_string(), "[Jump]@e");
+        let json = serde_json::json!({"text": "a", "extra": [json]});
+        assert_eq!(
+            FormattedText::deserialize(&json).unwrap().to_string(),
+            "a[Jump]@e"
         );
     }
 
@@ -1018,12 +1301,347 @@ mod tests {
         assert!(ansi.contains("\u{1b}[38;2;85;255;85m"));
     }
 
+    /// Every span of `to_html` has the style of its own text. It used to be
+    /// merged with the style of the text before it, so one bold sibling made
+    /// the next one bold.
+    #[test]
+    fn html_does_not_leak_style_into_the_next_sibling() {
+        let json = serde_json::json!({"text": "", "extra": [
+            {"text": "a", "bold": true, "underlined": true, "color": "red"},
+            {"text": "b"},
+            {"text": "c", "underlined": true, "strikethrough": true}
+        ]});
+        assert_eq!(
+            FormattedText::deserialize(&json).unwrap().to_html(),
+            concat!(
+                "<span style=\"color:#FF5555;font-weight:bold;text-decoration:underline;\">a</span>",
+                "<span style=\"color:#FFFFFF;\">b</span>",
+                "<span style=\"color:#FFFFFF;text-decoration:underline line-through;\">c</span>",
+            )
+        );
+        // a child still has the style of its parent
+        let json = serde_json::json!({"text": "a", "italic": true, "extra": [{"text": "b"}]});
+        assert_eq!(
+            FormattedText::deserialize(&json).unwrap().to_html(),
+            concat!(
+                "<span style=\"color:#FFFFFF;font-style:italic;\">a</span>",
+                "<span style=\"color:#FFFFFF;font-style:italic;\">b</span>",
+            )
+        );
+    }
+
+    /// Three levels of components. The color and the decorations come down
+    /// from every parent, a child can turn one off, and the text after a
+    /// child is back in the style of its own parents.
+    #[test]
+    fn nested_styles_are_inherited_and_reset() {
+        let json = serde_json::json!({
+            "text": "a",
+            "color": "red",
+            "bold": true,
+            "insertion": "not a look",
+            "hoverEvent": {"action": "show_text", "contents": {"text": "hover", "italic": true}},
+            "extra": [
+                {"text": "b", "italic": true, "extra": [
+                    {"text": "c", "bold": false, "color": "#00ff00", "extra": [
+                        {"text": "d", "underlined": true}
+                    ]},
+                    {"text": "e"}
+                ]},
+                {"text": "f"},
+                // no text, so its style is never the running one
+                {"text": "", "obfuscated": true},
+                {"text": "g", "color": "red"}
+            ]
+        });
+        let c = FormattedText::deserialize(&json).unwrap();
+        assert_eq!(c.to_string(), "abcdefg");
+        assert_eq!(
+            c.to_ansi(),
+            format!(
+                "{BOLD}{RED}a{ITALIC}b{RESET}{ITALIC}{GREEN}c{UNDERLINED}d\
+                 {RESET}{BOLD}{ITALIC}{RED}e{RESET}{BOLD}{RED}fg{RESET}",
+                BOLD = Ansi::BOLD,
+                ITALIC = Ansi::ITALIC,
+                UNDERLINED = Ansi::UNDERLINED,
+                RESET = Ansi::RESET,
+                RED = Ansi::rgb(ChatFormatting::Red.color().unwrap()),
+                GREEN = Ansi::rgb(0x00ff00),
+            )
+        );
+        assert_eq!(
+            c.to_html(),
+            concat!(
+                "<span style=\"color:#FF5555;font-weight:bold;\">a</span>",
+                "<span style=\"color:#FF5555;font-weight:bold;font-style:italic;\">b</span>",
+                "<span style=\"color:#00FF00;font-weight:normal;font-style:italic;\">c</span>",
+                "<span style=\"color:#00FF00;font-weight:normal;font-style:italic;",
+                "text-decoration:underline;\">d</span>",
+                "<span style=\"color:#FF5555;font-weight:bold;font-style:italic;\">e</span>",
+                "<span style=\"color:#FF5555;font-weight:bold;\">f</span>",
+                "<span style=\"color:#FF5555;font-weight:bold;\">g</span>",
+            )
+        );
+
+        // the default style is under all of it
+        assert_eq!(
+            FormattedText::deserialize(&serde_json::json!({"text": "a", "extra": [
+                {"text": "b", "bold": false},
+                {"text": "c", "color": "red"}
+            ]}))
+            .unwrap()
+            .to_ansi_with_custom_style(&Style::default().bold(true).underlined(true)),
+            format!(
+                "{BOLD}{UNDERLINED}a{RESET}{UNDERLINED}b{BOLD}{RED}c{RESET}",
+                BOLD = Ansi::BOLD,
+                UNDERLINED = Ansi::UNDERLINED,
+                RESET = Ansi::RESET,
+                RED = Ansi::rgb(ChatFormatting::Red.color().unwrap()),
+            )
+        );
+
+        // the text of a translation has the style of the translation
+        let json = serde_json::json!({
+            "text": "",
+            "italic": true,
+            "extra": [{
+                "translate": "chat.square_brackets",
+                "color": "green",
+                "bold": true,
+                "with": [{"text": "x", "color": "red", "bold": false}],
+                "extra": [{"text": "y", "italic": false}]
+            }]
+        });
+        let c = FormattedText::deserialize(&json).unwrap();
+        assert_eq!(
+            c.to_ansi(),
+            format!(
+                "{BOLD}{ITALIC}{GREEN}[x]{RESET}{BOLD}{GREEN}y{RESET}",
+                BOLD = Ansi::BOLD,
+                ITALIC = Ansi::ITALIC,
+                RESET = Ansi::RESET,
+                GREEN = Ansi::rgb(ChatFormatting::Green.color().unwrap()),
+            )
+        );
+        let span = "<span style=\"color:#55FF55;font-weight:bold;font-style:italic;\">";
+        assert_eq!(
+            c.to_html(),
+            format!(
+                "{span}[</span>{span}x</span>{span}]</span>\
+                 <span style=\"color:#55FF55;font-weight:bold;font-style:normal;\">y</span>"
+            )
+        );
+    }
+
+    /// The closures of `to_custom_format` get the style of the text written
+    /// before and the style of the text, as the color and the decorations.
+    #[test]
+    fn custom_format_gets_the_running_and_the_new_style() {
+        let json = serde_json::json!({
+            "text": "a",
+            "color": "red",
+            "insertion": "not a look",
+            "extra": [{"text": "b", "bold": true}, {"text": "", "bold": false}, "c"]
+        });
+        let c = FormattedText::deserialize(&json).unwrap();
+        let mut seen = Vec::new();
+        let formatted = c.to_custom_format(
+            |running, new| {
+                seen.push((*running, *new));
+                ("<".to_owned(), ">".to_owned())
+            },
+            |text| text.to_uppercase(),
+            |last| format!("|{:?}", last.bold),
+            &Style::default().italic(true),
+        );
+        assert_eq!(formatted, "<A><B><C>|None");
+
+        let red = RenderStyle {
+            color: ChatFormatting::Red.color(),
+            italic: Some(true),
+            ..RenderStyle::default()
+        };
+        let red_bold = RenderStyle {
+            bold: Some(true),
+            ..red
+        };
+        assert_eq!(
+            seen,
+            [
+                (RenderStyle::default(), red),
+                (red, red_bold),
+                (red_bold, red)
+            ]
+        );
+    }
+
     #[cfg(all(feature = "azalea-buf", feature = "simdnbt"))]
     fn round_trip(c: &FormattedText) -> (Vec<u8>, FormattedText) {
         let mut buf = Vec::new();
         c.azalea_write(&mut buf).unwrap();
         let back = FormattedText::azalea_read(&mut Cursor::new(&buf[..])).unwrap();
         (buf, back)
+    }
+
+    /// Keybind, score, selector and nbt components used to fail the read of
+    /// the whole packet they were in.
+    #[cfg(all(feature = "azalea-buf", feature = "simdnbt"))]
+    #[test]
+    fn nbt_keybind_score_selector_and_nbt_components_round_trip() {
+        for (json, component, _) in other_components() {
+            let (buf, back) = round_trip(&component);
+            assert_eq!(buf[0], 10, "{json}: a compound tag");
+            assert_eq!(back, component, "{json}");
+        }
+
+        // nested: as a sibling, as a translation argument and in a hover
+        let mut parent = TextComponent::new("a");
+        parent.base.style_mut().hover_event = Some(crate::hover_event::HoverEvent::ShowText {
+            value: Box::new(KeybindComponent::new("key.use").into()),
+        });
+        for (_, component, _) in other_components() {
+            parent.base.siblings.push(component.clone());
+            parent
+                .base
+                .siblings
+                .push(FormattedText::Translatable(TranslatableComponent::new(
+                    "chat.square_brackets".to_owned(),
+                    vec![PrimitiveOrComponent::FormattedText(component)],
+                )));
+        }
+        let parent = FormattedText::Text(parent);
+        let (_, back) = round_trip(&parent);
+        assert_eq!(back, parent);
+    }
+
+    /// Reads a component from network NBT made of the tag `id` and `payload`.
+    #[cfg(all(feature = "azalea-buf", feature = "simdnbt"))]
+    fn read_tag(id: u8, payload: &[u8]) -> Result<FormattedText, BufReadError> {
+        let mut buf = vec![id];
+        buf.extend_from_slice(payload);
+        FormattedText::azalea_read(&mut Cursor::new(&buf[..]))
+    }
+
+    /// The payload of a compound with these fields. A field is its tag id,
+    /// its name and its payload.
+    #[cfg(all(feature = "azalea-buf", feature = "simdnbt"))]
+    fn compound_payload(fields: &[(u8, &str, &[u8])]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        for (id, name, payload) in fields {
+            buf.push(*id);
+            buf.extend_from_slice(&(name.len() as u16).to_be_bytes());
+            buf.extend_from_slice(name.as_bytes());
+            buf.extend_from_slice(payload);
+        }
+        buf.push(0);
+        buf
+    }
+
+    /// The payload of a string tag.
+    #[cfg(all(feature = "azalea-buf", feature = "simdnbt"))]
+    fn string_payload(s: &str) -> Vec<u8> {
+        let mut buf = (s.len() as u16).to_be_bytes().to_vec();
+        buf.extend_from_slice(s.as_bytes());
+        buf
+    }
+
+    /// An empty list, as a component or as the `extra` or `with` of one, used
+    /// to fail the read of the whole packet.
+    #[cfg(all(feature = "azalea-buf", feature = "simdnbt"))]
+    #[test]
+    fn nbt_empty_lists_are_read() {
+        // the payload of a list is its element type and its length
+        const EMPTY: [u8; 5] = [0, 0, 0, 0, 0];
+        const NO_COMPOUNDS: [u8; 5] = [10, 0, 0, 0, 0];
+        const NO_STRINGS: [u8; 5] = [8, 0, 0, 0, 0];
+        const NO_LISTS: [u8; 5] = [9, 0, 0, 0, 0];
+
+        for list in [EMPTY, NO_COMPOUNDS, NO_STRINGS, NO_LISTS] {
+            assert_eq!(
+                read_tag(9, &list).unwrap(),
+                FormattedText::default(),
+                "{list:?}"
+            );
+
+            let text = string_payload("hi");
+            let c = compound_payload(&[(8, "text", &text), (9, "extra", &list)]);
+            assert_eq!(
+                read_tag(10, &c).unwrap(),
+                FormattedText::from("hi"),
+                "{list:?}"
+            );
+
+            let key = string_payload("a.key");
+            let c = compound_payload(&[(8, "translate", &key), (9, "with", &list)]);
+            assert_eq!(
+                read_tag(10, &c).unwrap(),
+                FormattedText::Translatable(TranslatableComponent::new("a.key".to_owned(), vec![])),
+                "{list:?}"
+            );
+        }
+
+        // a list of lists is a list of components in their list form
+        let mut lists = vec![9, 0, 0, 0, 2];
+        // ["a", "b"]
+        lists.extend_from_slice(&[8, 0, 0, 0, 2]);
+        lists.extend_from_slice(&string_payload("a"));
+        lists.extend_from_slice(&string_payload("b"));
+        // []
+        lists.extend_from_slice(&EMPTY);
+        assert_eq!(read_tag(9, &lists).unwrap().to_string(), "ab");
+        let key = string_payload("%s|%s");
+        let c = compound_payload(&[(8, "translate", &key), (9, "with", &lists)]);
+        assert_eq!(read_tag(10, &c).unwrap().to_string(), "ab|");
+
+        // a list of something that is not a component is still an error
+        assert!(read_tag(9, &[5, 0, 0, 0, 1, 0, 0, 0, 0]).is_err());
+    }
+
+    /// Fields of the wrong type, and a missing or malformed separator.
+    #[cfg(all(feature = "azalea-buf", feature = "simdnbt"))]
+    #[test]
+    fn nbt_malformed_keybind_score_selector_and_nbt_components() {
+        let s = string_payload("x");
+        let int = [0, 0, 0, 1];
+        let empty_compound = [0];
+
+        // a selector with no separator used to be the only one checked, and
+        // an nbt component with no separator used to fail
+        let c = compound_payload(&[(8, "nbt", &s), (8, "storage", &s)]);
+        assert_eq!(
+            read_tag(10, &c).unwrap(),
+            NbtComponent::new("x", NbtSource::Storage("x".to_owned())).into()
+        );
+        // its separator is lenient, and the one of a selector is not
+        let c = compound_payload(&[
+            (8, "nbt", &s),
+            (8, "block", &s),
+            (10, "separator", &empty_compound),
+            (1, "interpret", &[1]),
+        ]);
+        let mut expected = NbtComponent::new("x", NbtSource::Block("x".to_owned()));
+        expected.interpret = true;
+        assert_eq!(read_tag(10, &c).unwrap(), expected.into());
+        let c = compound_payload(&[(8, "selector", &s), (10, "separator", &empty_compound)]);
+        assert!(read_tag(10, &c).is_err());
+
+        for fields in [
+            // not strings
+            &[(3u8, "keybind", &int[..])][..],
+            &[(3, "selector", &int)],
+            &[(3, "nbt", &int), (8, "entity", &s)],
+            // a score needs a name and an objective, and nbt needs a source
+            &[(10, "score", &empty_compound)],
+            &[(8, "nbt", &s)],
+            &[(8, "nbt", &s), (3, "entity", &int)],
+            // not a component at all
+            &[(3, "object", &int)],
+        ] {
+            assert!(
+                read_tag(10, &compound_payload(fields)).is_err(),
+                "{fields:?}"
+            );
+        }
     }
 
     #[cfg(all(feature = "azalea-buf", feature = "simdnbt"))]
@@ -1043,7 +1661,7 @@ mod tests {
 
         // what Paper 1.21.4 sends for "CorpusBot1 joined the game"
         let mut name = TextComponent::new("CorpusBot1".to_owned());
-        name.base.style = Box::new(Style {
+        name.base.set_style(Style {
             insertion: Some("CorpusBot1".to_owned()),
             click_event: Some(ClickEvent::SuggestCommand {
                 command: "/tell CorpusBot1 ".to_owned(),
@@ -1061,7 +1679,7 @@ mod tests {
                 name,
             ))],
         );
-        joined.base.style = Box::new(Style {
+        joined.base.set_style(Style {
             color: TextColor::parse("yellow"),
             ..Style::default()
         });
@@ -1122,9 +1740,17 @@ mod tests {
     fn deep_translate_with_chain_is_linear_inner() {
         let levels = 255;
         let buf = deep_translate_chain(levels);
-        let start = std::time::Instant::now();
-        let c = FormattedText::azalea_read(&mut Cursor::new(&buf[..])).unwrap();
-        let elapsed = start.elapsed();
+        // The fastest of a few reads: one read takes about 2 ms, and on a busy
+        // host the thread can lose more than the limit to the scheduler. A read
+        // that isn't linear is over the limit every time.
+        let (elapsed, c) = (0..5)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                let c = FormattedText::azalea_read(&mut Cursor::new(&buf[..])).unwrap();
+                (start.elapsed(), c)
+            })
+            .min_by_key(|(elapsed, _)| *elapsed)
+            .unwrap();
         assert!(
             elapsed < std::time::Duration::from_millis(10),
             "took {elapsed:?}"
@@ -1284,7 +1910,7 @@ mod tests {
                 hover.base.siblings.push(FormattedText::from("a"));
             }
             let mut c = TextComponent::new("x");
-            c.base.style = Box::new(Style {
+            c.base.set_style(Style {
                 hover_event: Some(HoverEvent::ShowText {
                     value: Box::new(FormattedText::Text(hover)),
                 }),

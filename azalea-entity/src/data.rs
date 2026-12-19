@@ -36,6 +36,8 @@ pub struct EntityDataItem {
 }
 
 impl AzBuf for EntityMetadataItems {
+    const MIN_ENCODED_SIZE: usize = 1; // the 0xff that ends the list
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let mut metadata = Vec::new();
         loop {
@@ -144,6 +146,8 @@ pub struct WolfVariantData {
 }
 
 impl AzBuf for OptionalUnsignedInt {
+    const MIN_ENCODED_SIZE: usize = 1; // a VarInt
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let val = u32::azalea_read_var(buf)?;
         Ok(OptionalUnsignedInt(if val == 0 {

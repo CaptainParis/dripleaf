@@ -62,10 +62,12 @@ pub struct PermissionLevel(pub u8);
 /// For convenience, `TabList` is also a resource in the ECS as
 /// [`TabListResource`].
 ///
-/// It's set to be the same as the tab list for the last client whose tab list
-/// was updated.
+/// It follows the tab list of the last client whose tab list was updated:
+/// it takes over the entries of each update, and is copied whole from that
+/// client when the update shows that the two don't hold the same players.
 /// This means you should avoid using `TabList` as a resource unless you know
-/// all of your clients will have the same tab list.
+/// all of your clients will have the same tab list. With clients whose lists
+/// differ, it can hold entries of more than one of them.
 #[derive(Clone, Debug, Default, Deref, DerefMut, Component)]
 pub struct TabList(HashMap<Uuid, PlayerInfo>);
 
@@ -105,12 +107,13 @@ impl Default for Hunger {
     }
 }
 impl Hunger {
-    /// Returns true if we have enough food level to sprint.
+    /// Returns true if we have enough food level to sprint: more than 6 (3
+    /// drumsticks), like vanilla's `getFoodLevel() > 6.0F`.
     ///
     /// Note that this doesn't consider our gamemode or passenger status.
     pub fn is_enough_to_sprint(&self) -> bool {
-        // hasEnoughFoodToSprint
-        self.food >= 6
+        // LocalPlayer.hasEnoughFoodToStartSprinting
+        self.food > 6
     }
 }
 
@@ -156,18 +159,33 @@ impl WorldHolder {
     }
 
     /// Reset the [`World`] to be a reference to an empty world, but with
-    /// the same registries as the current one.
+    /// the same registries as the current one (shared with it, not copied).
     ///
-    /// This is used by Azalea when entering the config state.
+    /// This is used by Azalea when entering the config state. The registries
+    /// are the old server's until the new configuration sends its own: see
+    /// [`CarriedRegistries`](crate::packet::config::CarriedRegistries).
     pub fn reset(&mut self) {
-        let registries = self.shared.read().registries.clone();
-
-        let new_world = World {
-            registries,
-            ..Default::default()
-        };
-        self.shared = Arc::new(RwLock::new(new_world));
+        let registries = Arc::clone(&self.shared.read().registries);
+        self.shared = Arc::new(RwLock::new(World::new(Default::default(), registries)));
 
         self.partial.write().reset();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Vanilla sprints with a food level above 6 (`getFoodLevel() > 6.0F`).
+    #[test]
+    fn sprinting_needs_more_than_six_food() {
+        let hunger = |food| Hunger {
+            food,
+            saturation: 0.,
+        };
+        assert!(!hunger(5).is_enough_to_sprint());
+        assert!(!hunger(6).is_enough_to_sprint());
+        assert!(hunger(7).is_enough_to_sprint());
+        assert!(hunger(20).is_enough_to_sprint());
     }
 }

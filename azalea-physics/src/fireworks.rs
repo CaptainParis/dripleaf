@@ -2,7 +2,7 @@
 
 use azalea_core::{entity_id::MinecraftEntityId, position::Vec3};
 use azalea_entity::{
-    LocalEntity, LookDirection, Physics,
+    Frozen, LocalEntity, LookDirection, Physics,
     metadata::{AttachedToTarget, FallFlying, FireworkRocket},
     view_vector,
 };
@@ -31,7 +31,8 @@ pub fn boost_from_attached_fireworks(
             &LookDirection,
             &mut Physics,
         ),
-        With<LocalEntity>,
+        // a frozen player isn't moved by the client
+        (With<LocalEntity>, Without<Frozen>),
     >,
 ) {
     for (attached, rocket_world) in &rockets {

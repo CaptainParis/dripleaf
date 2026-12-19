@@ -3,6 +3,7 @@ mod profile;
 use core::f64;
 use std::{
     any::Any,
+    borrow::Borrow,
     fmt::{self, Debug, Display},
     io::{self, Cursor, Write},
     mem::ManuallyDrop,
@@ -81,15 +82,39 @@ fn read_component_as<T: AzBuf>(
 /// See [`read_component_as`].
 #[inline(never)]
 fn clone_component_as<T: Clone>(
-    value: &ManuallyDrop<T>,
+    value: &T,
     wrap: impl FnOnce(T) -> DataComponentUnion,
 ) -> DataComponentUnion {
     wrap(T::clone(value))
 }
 
+/// Put a component in the storage that its field of [`DataComponentUnion`]
+/// has: the component itself (`S` is `T`) or a box of it (`S` is `Box<T>`).
+fn store<T, S: From<T>>(value: T) -> ManuallyDrop<S> {
+    ManuallyDrop::new(S::from(value))
+}
+
+/// The component in a field of [`DataComponentUnion`], whether the field
+/// holds it inline or boxed. The inverse of [`store`].
+fn stored<T, S: Borrow<T>>(storage: &ManuallyDrop<S>) -> &T {
+    <S as Borrow<T>>::borrow(storage)
+}
+
+/// Defines [`DataComponentUnion`] from the list of every component.
+///
+/// A component followed by `in Box` is kept in the union as a `Box` of it.
+/// The union is as large as its largest field and a [`DataComponentPatch`]
+/// has one for each of its entries, so the components that are larger than
+/// three words (the size of a `Vec` or a `String`) are boxed.
+///
+/// [`DataComponentPatch`]: crate::DataComponentPatch
 #[macro_export]
 macro_rules! define_data_components {
-    ( $( $x:ident ),* $(,)? ) => {
+    // the type of a component's field in the union
+    (@storage $x:ident) => { $x };
+    (@storage $x:ident in Box) => { Box<$x> };
+
+    ( $( $x:ident $( in $storage:ident )? ),* $(,)? ) => {
         /// A union of all data components.
         ///
         /// You probably don't want to use this directly. Consider [`DataComponentPatch`] instead.
@@ -98,10 +123,14 @@ macro_rules! define_data_components {
         /// `DataComponentKind` to be passed in. Passing the wrong `DataComponentKind` will result
         /// in undefined behavior. Also, all of the values are `ManuallyDrop`.
         ///
+        /// The large components are behind a `Box` (see [`define_data_components`]), which
+        /// [`Self::drop_as`] frees with the component.
+        ///
         /// [`DataComponentPatch`]: crate::DataComponentPatch
+        /// [`define_data_components`]: crate::define_data_components
         #[allow(non_snake_case)]
         pub union DataComponentUnion {
-            $( $x: ManuallyDrop<$x>, )*
+            $( $x: ManuallyDrop<$crate::define_data_components!(@storage $x $( in $storage )?)>, )*
         }
         impl DataComponentUnion {
             /// # Safety
@@ -113,14 +142,22 @@ macro_rules! define_data_components {
                 kind: DataComponentKind,
             ) -> Result<(), S::Error> {
                 match kind {
-                    $( DataComponentKind::$x => { unsafe { serializer.serialize_entry(&kind, &*self.$x) } }, )*
+                    // SAFETY: the caller says that the union holds a value of `kind`, which
+                    // is this field
+                    $( DataComponentKind::$x => { unsafe { serializer.serialize_entry(&kind, stored::<$x, _>(&self.$x)) } }, )*
                 }
             }
+            /// Drop the value, with its box if it has one. The union must not be used again.
+            ///
             /// # Safety
             ///
-            /// `kind` must be the correct value for this union.
+            /// `kind` must be the correct value for this union, and the value must not have
+            /// been dropped already.
             pub unsafe fn drop_as(&mut self, kind: DataComponentKind) {
                 match kind {
+                    // SAFETY: the caller says that the union holds a value of `kind`, which
+                    // is this field, and that it's dropped only this once. Dropping the field
+                    // drops what it stores: the component, or the box that owns it.
                     $( DataComponentKind::$x => { unsafe { ManuallyDrop::drop(&mut self.$x) } }, )*
                 }
             }
@@ -129,7 +166,9 @@ macro_rules! define_data_components {
             /// `kind` must be the correct value for this union.
             pub unsafe fn as_kind(&self, kind: DataComponentKind) -> &dyn EncodableDataComponent {
                 match kind {
-                    $( DataComponentKind::$x => { unsafe { &**(&self.$x as &ManuallyDrop<dyn EncodableDataComponent>) } }, )*
+                    // SAFETY: the caller says that the union holds a value of `kind`, which
+                    // is this field
+                    $( DataComponentKind::$x => { unsafe { stored::<$x, _>(&self.$x) } }, )*
                 }
             }
             pub fn azalea_read_as(
@@ -142,10 +181,12 @@ macro_rules! define_data_components {
                 // stack frame stays small (item stacks nest through it)
                 match kind {
                     $( DataComponentKind::$x => {
-                        read_component_as::<$x>(buf, |v| Self { $x: ManuallyDrop::new(v) })
+                        read_component_as::<$x>(buf, |v| Self { $x: store(v) })
                     }, )*
                 }
             }
+            /// Write the value as its component writes itself, straight into `buf`.
+            ///
             /// # Safety
             ///
             /// `kind` must be the correct value for this union.
@@ -154,13 +195,11 @@ macro_rules! define_data_components {
                 kind: DataComponentKind,
                 buf: &mut impl std::io::Write,
             ) -> io::Result<()> {
-                let mut value = Vec::new();
                 match kind {
-                    $( DataComponentKind::$x => unsafe { self.$x.encode(&mut value)? }, )*
-                };
-                buf.write_all(&value)?;
-
-                Ok(())
+                    // SAFETY: the caller says that the union holds a value of `kind`, which
+                    // is this field
+                    $( DataComponentKind::$x => unsafe { stored::<$x, _>(&self.$x) }.azalea_write(buf), )*
+                }
             }
             /// # Safety
             ///
@@ -170,8 +209,10 @@ macro_rules! define_data_components {
                 kind: DataComponentKind,
             ) -> Self {
                 match kind {
+                    // SAFETY: the caller says that the union holds a value of `kind`, which
+                    // is this field
                     $( DataComponentKind::$x => {
-                        clone_component_as::<$x>(unsafe { &self.$x }, |v| Self { $x: ManuallyDrop::new(v) })
+                        clone_component_as::<$x>(unsafe { stored(&self.$x) }, |v| Self { $x: store(v) })
                     }, )*
                 }
             }
@@ -184,14 +225,16 @@ macro_rules! define_data_components {
                 kind: DataComponentKind,
             ) -> bool {
                 match kind {
-                    $( DataComponentKind::$x => unsafe { self.$x.eq(&other.$x) }, )*
+                    // SAFETY: the caller says that both unions hold a value of `kind`, which
+                    // is this field
+                    $( DataComponentKind::$x => unsafe { stored::<$x, _>(&self.$x) == stored::<$x, _>(&other.$x) }, )*
                 }
             }
         }
         $(
             impl From<$x> for DataComponentUnion {
                 fn from(value: $x) -> Self {
-                    DataComponentUnion { $x: ManuallyDrop::new(value) }
+                    DataComponentUnion { $x: store(value) }
                 }
             }
         )*
@@ -208,22 +251,26 @@ macro_rules! define_data_components {
 // decompiled vanilla code to see how to implement new components
 
 // note that this statement is updated by genitemcomponents.py
+//
+// the components that are larger than 24 bytes are `in Box`, see
+// `define_data_components`. `union_and_patch_entry_are_small` in
+// tests/components.rs fails if one of them isn't.
 define_data_components!(
-    CustomData,
+    CustomData in Box,
     MaxStackSize,
     MaxDamage,
     Damage,
     Unbreakable,
-    CustomName,
-    ItemName,
+    CustomName in Box,
+    ItemName in Box,
     ItemModel,
     Lore,
     Rarity,
-    Enchantments,
-    CanPlaceOn,
-    CanBreak,
-    AttributeModifiers,
-    CustomModelData,
+    Enchantments in Box,
+    CanPlaceOn in Box,
+    CanBreak in Box,
+    AttributeModifiers in Box,
+    CustomModelData in Box,
     HideAdditionalTooltip,
     HideTooltip,
     RepairCost,
@@ -231,18 +278,18 @@ define_data_components!(
     EnchantmentGlintOverride,
     IntangibleProjectile,
     Food,
-    Consumable,
+    Consumable in Box,
     UseRemainder,
-    UseCooldown,
+    UseCooldown in Box,
     DamageResistant,
-    Tool,
+    Tool in Box,
     Enchantable,
-    Equippable,
-    Repairable,
+    Equippable in Box,
+    Repairable in Box,
     Glider,
     TooltipStyle,
     DeathProtection,
-    StoredEnchantments,
+    StoredEnchantments in Box,
     DyedColor,
     MapColor,
     MapId,
@@ -250,29 +297,29 @@ define_data_components!(
     MapPostProcessing,
     ChargedProjectiles,
     BundleContents,
-    PotionContents,
+    PotionContents in Box,
     SuspiciousStewEffects,
     WritableBookContent,
-    WrittenBookContent,
-    Trim,
+    WrittenBookContent in Box,
+    Trim in Box,
     DebugStickState,
     EntityData,
     BucketEntityData,
     BlockEntityData,
-    Instrument,
+    Instrument in Box,
     OminousBottleAmplifier,
-    JukeboxPlayable,
+    JukeboxPlayable in Box,
     Recipes,
-    LodestoneTracker,
-    FireworkExplosion,
-    Fireworks,
-    Profile,
+    LodestoneTracker in Box,
+    FireworkExplosion in Box,
+    Fireworks in Box,
+    Profile in Box,
     NoteBlockSound,
     BannerPatterns,
     BaseColor,
     PotDecorations,
     Container,
-    BlockState,
+    BlockState in Box,
     Bees,
     Lock,
     ContainerLoot,
@@ -387,6 +434,8 @@ pub enum BlockStateValueMatcher {
 // vanilla encodes this with `ByteBufCodecs.either`, so it's a bool that's true
 // for `Exact` (the left side) and false for `Range`.
 impl AzBuf for BlockStateValueMatcher {
+    const MIN_ENCODED_SIZE: usize = 2; // the bool, and a string's length or two presence bytes
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         if bool::azalea_read(buf)? {
             Ok(Self::Exact {
@@ -462,6 +511,54 @@ pub enum EquipmentSlotGroup {
     Head,
     Armor,
     Body,
+}
+impl EquipmentSlotGroup {
+    /// The group with this name in vanilla's data (`mainhand`, `armor`, ...),
+    /// as an enchantment definition's `slots` names it.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "any" => Self::Any,
+            "mainhand" => Self::Mainhand,
+            "offhand" => Self::Offhand,
+            "hand" => Self::Hand,
+            "feet" => Self::Feet,
+            "legs" => Self::Legs,
+            "chest" => Self::Chest,
+            "head" => Self::Head,
+            "armor" => Self::Armor,
+            "body" => Self::Body,
+            _ => return None,
+        })
+    }
+
+    /// Whether an item in `slot` is in this group, like 1.21.4's
+    /// `EquipmentSlotGroup.test`.
+    ///
+    /// Attribute modifiers and enchantment effects only apply while their item
+    /// is in a slot that matches their group. [`Self::Armor`] is vanilla's
+    /// `EquipmentSlot.isArmor`: the four humanoid armor slots and the
+    /// animal armor slot ([`EquipmentSlot::Body`]).
+    pub fn matches(self, slot: EquipmentSlot) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Mainhand => slot == EquipmentSlot::Mainhand,
+            Self::Offhand => slot == EquipmentSlot::Offhand,
+            Self::Hand => matches!(slot, EquipmentSlot::Mainhand | EquipmentSlot::Offhand),
+            Self::Feet => slot == EquipmentSlot::Feet,
+            Self::Legs => slot == EquipmentSlot::Legs,
+            Self::Chest => slot == EquipmentSlot::Chest,
+            Self::Head => slot == EquipmentSlot::Head,
+            Self::Armor => matches!(
+                slot,
+                EquipmentSlot::Feet
+                    | EquipmentSlot::Legs
+                    | EquipmentSlot::Chest
+                    | EquipmentSlot::Head
+                    | EquipmentSlot::Body
+            ),
+            Self::Body => slot == EquipmentSlot::Body,
+        }
+    }
 }
 
 // this is duplicated in azalea-entity, BUT the one there has a different
@@ -542,6 +639,8 @@ pub struct IntangibleProjectile;
 // vanilla has no stream codec for this component, so it's sent as the NBT
 // encoding of `Unit.CODEC` (an empty compound).
 impl AzBuf for IntangibleProjectile {
+    const MIN_ENCODED_SIZE: usize = 1; // the NBT type id
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         NbtTag::azalea_read(buf)?;
         Ok(Self)
@@ -862,6 +961,8 @@ pub struct Recipes {
 // vanilla has no stream codec for this component, so it's sent as NBT (a list
 // of strings).
 impl AzBuf for Recipes {
+    const MIN_ENCODED_SIZE: usize = 1; // the NBT type id
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let tag = NbtTag::azalea_read(buf)?;
         let mut recipes = Vec::new();
@@ -1055,6 +1156,8 @@ pub enum JukeboxSongHolder {
 }
 // `ByteBufCodecs.either`: true for the holder (left), false for the key.
 impl AzBuf for JukeboxSongHolder {
+    const MIN_ENCODED_SIZE: usize = 1; // the bool (and then a holder or a key)
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         if bool::azalea_read(buf)? {
             Ok(Self::Holder(AzBuf::azalea_read(buf)?))
@@ -1213,6 +1316,8 @@ fn is_default_equip_sound(sound: &Holder<SoundEvent, CustomSound>) -> bool {
 // written by hand because the slot uses vanilla's `EquipmentSlot.id` here,
 // which isn't the same as the ordinal (see `EquipmentSlot::component_id`).
 impl AzBuf for Equippable {
+    const MIN_ENCODED_SIZE: usize = 1; // the VarInt slot (and then the rest)
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let slot_id = u32::azalea_read_var(buf)?;
         // vanilla's ByIdMap uses OutOfBoundsStrategy.ZERO

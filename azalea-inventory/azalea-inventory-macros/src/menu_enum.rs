@@ -4,13 +4,17 @@
 use proc_macro2::TokenStream;
 use quote::quote;
 
-use crate::parse_macro::{DeclareMenus, Field, Menu};
+use crate::parse_macro::{DataField, DeclareMenus, Field, Menu};
 
 pub fn generate(input: &DeclareMenus) -> TokenStream {
     let mut variants = quote! {};
     let mut player_fields = None;
     for menu in &input.menus {
         if menu.name == "Player" {
+            assert!(
+                menu.data_fields.is_empty(),
+                "the Player menu can only have slots"
+            );
             player_fields = Some(generate_fields(&menu.fields, true));
         } else {
             variants.extend(generate_variant_for_menu(menu));
@@ -43,12 +47,22 @@ pub fn generate(input: &DeclareMenus) -> TokenStream {
 fn generate_variant_for_menu(menu: &Menu) -> TokenStream {
     let name = &menu.name;
     let fields = generate_fields(&menu.fields, false);
+    let data_fields = generate_data_fields(&menu.data_fields);
 
     quote! {
         #name {
             #fields
+            #data_fields
         },
     }
+}
+
+fn generate_data_fields(fields: &[DataField]) -> TokenStream {
+    let mut generated_fields = quote! {};
+    for DataField { name, ty } in fields {
+        generated_fields.extend(quote! { #name: #ty, })
+    }
+    generated_fields
 }
 
 fn generate_fields(fields: &[Field], public: bool) -> TokenStream {

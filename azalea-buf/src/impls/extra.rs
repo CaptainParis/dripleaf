@@ -1,7 +1,8 @@
 use std::{
+    cell::RefCell,
     collections::HashMap,
     hash::Hash,
-    io::{self, Cursor, Write},
+    io::{self, Cursor, Read, Write},
     sync::Arc,
 };
 
@@ -84,19 +85,6 @@ macro_rules! impl_for_map_type {
 impl_for_map_type!(HashMap);
 impl_for_map_type!(IndexMap);
 
-/// Read `length` elements of `T` into a `Vec`, preallocating at most what
-/// [`limits::initial_capacity`] allows.
-fn read_elements<T: AzBuf>(buf: &mut Cursor<&[u8]>, length: usize) -> Result<Vec<T>, BufReadError> {
-    let min = T::MIN_ENCODED_SIZE;
-    limits::charge_memory::<T>(length)?;
-    let mut contents = Vec::with_capacity(limits::initial_capacity::<T>(buf, length, min));
-    for _ in 0..length {
-        limits::charge_element_if_zero_size(min)?;
-        contents.push(T::azalea_read(buf)?);
-    }
-    Ok(contents)
-}
-
 macro_rules! impl_for_list_type {
     ($ty: ty) => {
         impl<T: AzBuf> AzBuf for $ty {
@@ -104,7 +92,7 @@ macro_rules! impl_for_list_type {
 
             default fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
                 let length = limits::read_collection_len(buf, T::MIN_ENCODED_SIZE)?;
-                Ok(read_elements::<T>(buf, length)?.into())
+                Ok(limits::read_elements::<T>(buf, length)?.into())
             }
             default fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
                 (self.len() as u32).azalea_write_var(buf)?;
@@ -135,21 +123,13 @@ macro_rules! impl_for_list_type {
             }
         }
         impl<T: AzBuf> AzBufLimited for $ty {
-            fn azalea_read_limited(
+            default fn azalea_read_limited(
                 buf: &mut Cursor<&[u8]>,
                 limit: u32,
             ) -> Result<Self, BufReadError> {
                 // ByteBufCodecs.readCount
-                let length = limits::read_collection_len(buf, 0)?;
-                if length > limit as usize {
-                    return Err(limits::limit_error(
-                        limits::LimitKind::CollectionLength,
-                        length as u64,
-                        limit as u64,
-                    ));
-                }
-                limits::check_collection_len(buf, length, T::MIN_ENCODED_SIZE)?;
-                Ok(read_elements::<T>(buf, length)?.into())
+                let length = limits::read_limited_collection_len(buf, limit, T::MIN_ENCODED_SIZE)?;
+                Ok(limits::read_elements::<T>(buf, length)?.into())
             }
         }
     };
@@ -160,7 +140,8 @@ impl_for_list_type!(Box<[T]>);
 // `Arc<[T]>` is deliberately not implemented here, because converting a
 // `Vec<T>` to `Arc<[T]>` results in allocations (since `Arc` stores the
 // counters on the heap) and we'd like to avoid that. for us it's typically
-// better to do `Arc<Box<[T]>>`.
+// better to do `Arc<Box<[T]>>`. Bytes are the exception (`Arc<[u8]>` below):
+// they are copied from the buffer straight into the `Arc`.
 
 impl AzBuf for Vec<u8> {
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
@@ -181,6 +162,31 @@ impl AzBuf for Box<[u8]> {
     fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
         (self.len() as u32).azalea_write_var(buf)?;
         buf.write_all(self)
+    }
+}
+
+/// Read a byte array of at most `limit` bytes, with the checks, in the order,
+/// of the `AzBufLimited` impl for a list of any other type, and the bytes
+/// taken from the buffer in one piece.
+fn read_limited_bytes<'a>(
+    buf: &'a mut Cursor<&[u8]>,
+    limit: u32,
+) -> Result<&'a [u8], BufReadError> {
+    let length = limits::read_limited_collection_len(buf, limit, u8::MIN_ENCODED_SIZE)?;
+    // `limits::read_elements` charges the elements before it reads them
+    limits::charge_memory::<u8>(length)?;
+    read_bytes(buf, length)
+}
+
+impl AzBufLimited for Vec<u8> {
+    fn azalea_read_limited(buf: &mut Cursor<&[u8]>, limit: u32) -> Result<Self, BufReadError> {
+        read_limited_bytes(buf, limit).map(|b| b.to_vec())
+    }
+}
+
+impl AzBufLimited for Box<[u8]> {
+    fn azalea_read_limited(buf: &mut Cursor<&[u8]>, limit: u32) -> Result<Self, BufReadError> {
+        read_limited_bytes(buf, limit).map(Box::from)
     }
 }
 
@@ -272,23 +278,57 @@ impl<T: AzBufLimited> AzBufLimited for Option<T> {
 impl<T: AzBuf, const N: usize> AzBuf for [T; N] {
     const MIN_ENCODED_SIZE: usize = T::MIN_ENCODED_SIZE * N;
 
-    fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
-        let mut contents = Vec::with_capacity(N);
-        for _ in 0..N {
-            contents.push(T::azalea_read(buf)?);
-        }
-        Ok(contents
-            .try_into()
-            // network-safe: exactly N elements were pushed above (any read
-            // error returned early)
-            .unwrap_or_else(|_| unreachable!("The vec is the same size as the array")))
+    default fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
+        // the elements are read in order, into the array itself
+        std::array::try_from_fn(|_| T::azalea_read(buf))
     }
-    fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
+    default fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
         for i in self {
             i.azalea_write(buf)?;
         }
         Ok(())
     }
+}
+
+impl<const N: usize> AzBuf for [u8; N] {
+    fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
+        // `read_exact` and not `read_bytes`, so that too few bytes are the
+        // error that reading them one at a time is (an `Io` error, with the
+        // cursor at the end of the data)
+        let mut bytes = [0; N];
+        buf.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+    fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
+        buf.write_all(self)
+    }
+}
+
+const NBT_WRITE_SCRATCH_CAP: usize = 64 * 1024;
+
+fn with_nbt_write_scratch(
+    buf: &mut impl Write,
+    encode: impl FnOnce(&mut Vec<u8>),
+) -> io::Result<()> {
+    thread_local! {
+        static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+    SCRATCH.with(|cell| {
+        let mut own = Vec::new();
+        let mut borrowed = cell.try_borrow_mut();
+        let data = match &mut borrowed {
+            Ok(scratch) => &mut **scratch,
+            Err(_) => &mut own,
+        };
+        data.clear();
+        encode(data);
+        let res = buf.write_all(data);
+        if data.capacity() > NBT_WRITE_SCRATCH_CAP {
+            data.clear();
+            data.shrink_to(NBT_WRITE_SCRATCH_CAP);
+        }
+        res
+    })
 }
 
 impl AzBuf for simdnbt::owned::NbtTag {
@@ -299,9 +339,7 @@ impl AzBuf for simdnbt::owned::NbtTag {
         Ok(simdnbt::owned::read_tag(buf).map_err(simdnbt::Error::from)?)
     }
     fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
-        let mut data = Vec::new();
-        self.write(&mut data);
-        buf.write_all(&data)
+        with_nbt_write_scratch(buf, |data| self.write(data))
     }
 }
 
@@ -312,13 +350,16 @@ impl AzBuf for simdnbt::owned::NbtCompound {
         crate::nbt::check_network_nbt(buf)?;
         match simdnbt::owned::read_tag(buf).map_err(simdnbt::Error::from)? {
             simdnbt::owned::NbtTag::Compound(compound) => Ok(compound),
-            _ => Err(BufReadError::Custom("Expected compound tag".to_owned())),
+            _ => Err(BufReadError::Custom("Expected compound tag".into())),
         }
     }
     fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
-        let mut data = Vec::new();
-        simdnbt::owned::NbtTag::Compound(self.clone()).write(&mut data);
-        buf.write_all(&data)
+        // what `NbtTag::Compound` writes (the type id and then the tags),
+        // without cloning the compound into a tag
+        with_nbt_write_scratch(buf, |data| {
+            data.push(crate::nbt::COMPOUND);
+            self.write(data);
+        })
     }
 }
 
@@ -330,9 +371,7 @@ impl AzBuf for simdnbt::owned::Nbt {
         Ok(simdnbt::owned::read_unnamed(buf)?)
     }
     fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
-        let mut data = Vec::new();
-        self.write_unnamed(&mut data);
-        buf.write_all(&data)
+        with_nbt_write_scratch(buf, |data| self.write_unnamed(data))
     }
 }
 
@@ -361,6 +400,24 @@ impl<A: AzBuf, B: AzBuf> AzBuf for (A, B) {
     fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
         self.0.azalea_write(buf)?;
         self.1.azalea_write(buf)
+    }
+}
+
+/// A byte array that is cheap to clone, with a length prefix like
+/// `Box<[u8]>`.
+///
+/// It is read with one allocation and one copy of the bytes. An
+/// `Arc<Box<[u8]>>` takes two allocations.
+impl AzBuf for Arc<[u8]> {
+    const MIN_ENCODED_SIZE: usize = 1;
+
+    fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
+        let length = limits::read_collection_len(buf, 1)?;
+        read_bytes(buf, length).map(Arc::from)
+    }
+    fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
+        (self.len() as u32).azalea_write_var(buf)?;
+        buf.write_all(self)
     }
 }
 

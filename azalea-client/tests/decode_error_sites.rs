@@ -174,6 +174,42 @@ const NOT_DECODE_ERRORS: &[(&str, &str, usize, &str)] = &[
         1,
         "diagnostic of our own bookkeeping; the update is still applied or refused by the same rules",
     ),
+    (
+        "src/plugins/packet/relative_updates.rs",
+        "let Some(new_updates_received) =",
+        1,
+        "another client of the shared world applied this update already; it is counted for this client and not applied twice",
+    ),
+    (
+        "src/plugins/packet/relative_updates.rs",
+        "let Some(new_updates_received) = count_update(",
+        1,
+        "another client of the shared world applied this update already; it is counted for this client and not applied twice",
+    ),
+    (
+        "src/plugins/packet/relative_updates.rs",
+        "let Some(&minecraft_entity_id) = entity_mut.get::<MinecraftEntityId>() else {",
+        1,
+        "the command form of the despawn race above: an entity that lost its id between the packet and the command",
+    ),
+    (
+        "src/plugins/packet/relative_updates.rs",
+        "debug!(\"got a RelativeEntityUpdate for an entity without an id {entity:?}\");",
+        1,
+        "the command form of the despawn race above: an entity that lost its id between the packet and the command",
+    ),
+    (
+        "src/plugins/packet/game/mod.rs",
+        "if let Ok((_, mut loaded_by)) = loaded_by_query.get_mut(self.player) {",
+        1,
+        "the Login of a client that has no LoadedBy yet: the else branch inserts it, nothing is dropped",
+    ),
+    (
+        "../azalea-core/src/registry_holder/mod.rs",
+        "let Some(value) = value else {",
+        1,
+        "a registry entry without data: RegistryType::append_without_data counts it",
+    ),
     // Registry parsing. These return an error (or None, which the caller turns
     // into an error) instead of skipping, so the failure reaches
     // RegistryType::append_nbt, which counts it.

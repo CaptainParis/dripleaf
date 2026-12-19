@@ -53,6 +53,8 @@ fn jump(amplifier: i32) -> String {
         pose: Pose::Standing,
         dimensions,
         fall_flying: false,
+        swimming: false,
+        fluid_on_eyes: Default::default(),
         on_climbable: false,
         attributes: Attributes::new(EntityKind::Player),
         movement: ClientMovementState::default(),

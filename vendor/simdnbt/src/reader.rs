@@ -29,16 +29,34 @@ impl<'a> Reader<'a> {
         self.end as usize
     }
 
+    /// The number of bytes that haven't been read yet.
+    #[inline]
+    pub fn remaining(&self) -> usize {
+        // cur is never past end (every read and skip checks this before it moves cur), so this
+        // doesn't underflow
+        self.end as usize - self.cur as usize
+    }
+
+    /// Check that `size` more bytes can be read.
+    ///
+    /// This compares `size` with the number of bytes that are left instead
+    /// of computing where the read would end, which overflows for a `size`
+    /// that's large enough.
+    #[inline]
     pub fn ensure_can_read(&self, size: usize) -> Result<(), UnexpectedEofError> {
-        let data_addr = self.cur as usize;
-        let end_addr = self.end as usize;
-        if data_addr + size > end_addr {
+        if size > self.remaining() {
             Err(UnexpectedEofError)
         } else {
             Ok(())
         }
     }
 
+    /// Read a `T` without checking that there are enough bytes for it.
+    ///
+    /// # Safety
+    ///
+    /// There must be at least `size_of::<T>()` bytes left to read, and they
+    /// must be a valid `T`.
     #[inline]
     pub unsafe fn read_type_unchecked<T>(&mut self) -> T {
         let value = unsafe { self.cur.cast::<T>().read_unaligned() };
@@ -46,27 +64,17 @@ impl<'a> Reader<'a> {
         value
     }
 
+    /// Read a `T`, which must be a type that every bit pattern is valid for.
+    ///
+    /// The position doesn't change if there aren't enough bytes left.
     #[inline]
     pub fn read_type<T: Copy>(&mut self) -> Result<T, UnexpectedEofError> {
-        let addr = self.cur;
-
-        #[cfg(miri)]
-        if self.cur as usize + mem::size_of::<T>() > self.end as usize {
-            return Err(UnexpectedEofError);
-        }
-
-        // SAFETY: This could leave our pointer in an invalid state, but this is fine
-        // because we never dereference it if there's an error.
-        self.cur = unsafe { self.cur.add(mem::size_of::<T>()) };
-
-        #[cfg(not(miri))]
-        // it's faster to add and then check for eof
-        if self.cur > self.end {
-            return Err(UnexpectedEofError);
-        }
-
-        let value = unsafe { addr.cast::<T>().read_unaligned() };
-        Ok(value)
+        // This has to come before the pointer moves. A pointer that's past the end of the data
+        // is undefined behavior to make, even if nothing reads from it, and ReaderFromCursor
+        // would store it as the Cursor's position.
+        self.ensure_can_read(mem::size_of::<T>())?;
+        // SAFETY: we just checked that there are enough bytes
+        Ok(unsafe { self.read_type_unchecked() })
     }
 
     #[inline]
@@ -115,16 +123,22 @@ impl<'a> Reader<'a> {
         self.read_u64().map(f64::from_bits)
     }
 
+    /// Skip `size` bytes.
+    ///
+    /// The position doesn't change if there aren't that many bytes left.
     #[inline]
     pub fn skip(&mut self, size: usize) -> Result<(), UnexpectedEofError> {
-        self.cur = unsafe { self.cur.add(size) };
-        if self.cur > self.end {
-            return Err(UnexpectedEofError);
-        }
-
+        self.ensure_can_read(size)?;
+        // SAFETY: we just checked that there are enough bytes
+        unsafe { self.skip_unchecked(size) };
         Ok(())
     }
 
+    /// Skip `size` bytes without checking that there are that many.
+    ///
+    /// # Safety
+    ///
+    /// There must be at least `size` bytes left to read.
     #[inline]
     pub unsafe fn skip_unchecked(&mut self, size: usize) {
         self.cur = unsafe { self.cur.add(size) };
@@ -133,6 +147,7 @@ impl<'a> Reader<'a> {
     #[inline]
     pub fn read_slice(&mut self, size: usize) -> Result<&'a [u8], UnexpectedEofError> {
         self.ensure_can_read(size)?;
+        // SAFETY: we just checked that there are enough bytes
         let slice = unsafe { std::slice::from_raw_parts(self.cur, size) };
         unsafe { self.skip_unchecked(size) };
         Ok(slice)
@@ -165,6 +180,8 @@ impl<'a, 'cursor> ReaderFromCursor<'a, 'cursor> {
 }
 impl Drop for ReaderFromCursor<'_, '_> {
     fn drop(&mut self) {
+        // the reader's position is never past the end of the data, also after a failed read, so
+        // neither is the position that the Cursor gets
         self.original_cursor.set_position(
             (self.reader.cur as usize - self.original_cursor.get_ref().as_ptr() as usize) as u64,
         );
@@ -181,5 +198,82 @@ impl<'a> Deref for ReaderFromCursor<'a, '_> {
 impl DerefMut for ReaderFromCursor<'_, '_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.reader
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_reads_keep_the_position() {
+        let data = [1u8, 2, 3];
+        let mut reader = Reader::new(&data);
+        let start = reader.cur;
+
+        assert!(reader.read_u32().is_err());
+        assert!(reader.read_u64().is_err());
+        assert!(reader.read_f64().is_err());
+        assert_eq!(reader.cur, start);
+
+        // what's there can still be read
+        assert_eq!(reader.read_u16().ok(), Some(0x0102));
+        assert!(reader.read_u16().is_err());
+        assert_eq!(reader.read_u8().ok(), Some(3));
+        assert!(reader.read_u8().is_err());
+        assert_eq!(reader.cur, data.as_ptr_range().end);
+    }
+
+    #[test]
+    fn failed_skips_keep_the_position() {
+        let data = [1u8, 2, 3, 4];
+        let mut reader = Reader::new(&data);
+        let start = reader.cur;
+
+        // sizes that reach past the data, and past the end of the address space
+        for size in [5, 1 << 40, isize::MAX as usize, usize::MAX - 1, usize::MAX] {
+            assert!(reader.skip(size).is_err(), "{size}");
+            assert!(reader.ensure_can_read(size).is_err(), "{size}");
+            assert!(reader.read_slice(size).is_err(), "{size}");
+            assert_eq!(reader.cur, start);
+        }
+
+        assert!(reader.skip(4).is_ok());
+        assert_eq!(reader.cur, data.as_ptr_range().end);
+        assert!(reader.skip(0).is_ok());
+        assert!(reader.skip(1).is_err());
+        assert_eq!(reader.read_slice(0).ok(), Some(&[][..]));
+    }
+
+    #[test]
+    fn empty_data() {
+        let mut reader = Reader::new(&[]);
+        assert!(reader.read_u8().is_err());
+        assert!(reader.skip(1).is_err());
+        assert!(reader.read_slice(usize::MAX).is_err());
+        assert!(reader.ensure_can_read(0).is_ok());
+    }
+
+    #[test]
+    fn cursor_position_stays_in_the_data() {
+        let data = [0u8, 0, 0, 7, 9];
+        let mut cursor = Cursor::new(&data[..]);
+        cursor.set_position(2);
+        {
+            let mut reader = ReaderFromCursor::new(&mut cursor);
+            assert_eq!(reader.read_u16().ok(), Some(7));
+            // neither of these may move the position past the data
+            assert!(reader.read_u64().is_err());
+            assert!(reader.skip(usize::MAX).is_err());
+        }
+        assert_eq!(cursor.position(), 4);
+
+        // a Cursor that's already past the end has nothing to read
+        cursor.set_position(100);
+        {
+            let mut reader = ReaderFromCursor::new(&mut cursor);
+            assert!(reader.read_u8().is_err());
+        }
+        assert_eq!(cursor.position(), data.len() as u64);
     }
 }

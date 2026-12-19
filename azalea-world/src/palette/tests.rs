@@ -532,16 +532,121 @@ fn random_block_state_sets_match_the_old_container() {
 fn random_biome_sets_match_the_old_container() {
     random_sets_match(
         // below 16: a global biome palette made by a resize without the
-        // registry size has 4 bits (Biome::storage_bits(4, None)), so a
-        // larger id trips BitStorage's debug assertion, before and after
+        // registry size has 4 bits (Biome::storage_bits(4, None)). The old
+        // container kept only the low 4 bits of a larger id (BitStorage's
+        // debug assertion); this one widens its storage. See
+        // `biome_ids_past_the_storage_bits_are_kept`.
         |id: u32| Biome::from(id % 16),
         &[
             (container_bytes(0, Some(&[3]), 0, 0), None),
             (container_bytes(0, Some(&[3]), 0, 0), Some(65)),
             (container_bytes(2, Some(&[1, 2]), 2, 1), None),
-            (container_bytes(16, None, 0, 2), Some(1)),
         ],
     );
+}
+
+/// Every cell of a biome container set to `ids` in turn reads back the id it
+/// was set to, at every step.
+fn assert_biome_sets_are_kept(mut container: PalettedContainer<Biome>, ids: &[u32], what: &str) {
+    let mut want: Vec<Biome> = (0..64).map(|i| container.get_at_index(i)).collect();
+    for (step, &id) in ids.iter().enumerate() {
+        let index = (step * 7) % 64;
+        let previous = container.get_and_set(container.pos_from_index(index), Biome::from(id));
+        assert_eq!(previous, want[index], "{what}: step {step}");
+        want[index] = Biome::from(id);
+        let got: Vec<Biome> = (0..64).map(|i| container.get_at_index(i)).collect();
+        assert_eq!(got, want, "{what}: after biome {id} at step {step}");
+    }
+    // and it reads back from its own bytes
+    let bytes = bytes_of(&container);
+    let read = PalettedContainer::<Biome>::read(&mut Cursor::new(&bytes[..])).unwrap();
+    let got: Vec<Biome> = (0..64).map(|i| read.get_at_index(i)).collect();
+    assert_eq!(got, want, "{what}: read back");
+}
+
+/// A biome container that outgrows its linear palette (8 biomes) becomes a
+/// global one of 4 bits, since the registry's size isn't known there.
+/// Vanilla 1.21.4 has 65 biomes: an id of 16 or more was stored as its low 4
+/// bits, another biome.
+#[test]
+fn biome_ids_past_the_storage_bits_are_kept() {
+    // out of a single value, through the linear palette, into the global one
+    let ids: Vec<u32> = (0..=60u32).rev().chain([64, 200, 16, 15, 0]).collect();
+    assert_biome_sets_are_kept(PalettedContainer::new(), &ids, "new");
+    let ids: Vec<u32> = (0..64u32).map(|i| i * 3).collect();
+    assert_biome_sets_are_kept(PalettedContainer::new(), &ids, "new, growing ids");
+
+    // a full linear palette (biome 0 and 7 large ids), then one more
+    let large = [40u32, 41, 42, 43, 44, 45, 46];
+    let mut linear = PalettedContainer::<Biome>::new();
+    for (i, id) in large.into_iter().enumerate() {
+        linear.set_at_index(i, Biome::from(id));
+    }
+    assert_eq!(linear.palette_kind(), PaletteKind::Linear);
+    assert_eq!(linear.bits_per_entry(), 3);
+    linear.set_at_index(63, Biome::from(47));
+    assert_eq!(linear.palette_kind(), PaletteKind::Global);
+    assert_eq!(linear.bits_per_entry(), 6);
+    for (i, id) in large.into_iter().enumerate() {
+        assert_eq!(linear.get_at_index(i), Biome::from(id));
+    }
+    assert_eq!(linear.get_at_index(63), Biome::from(47));
+    assert_eq!(linear.get_at_index(62), Biome::from(0));
+
+    // a global container read with the bits that were sent (no registry
+    // size), then set to an id past them
+    let sent = container_bytes(4, None, 4, 3);
+    let read = PalettedContainer::<Biome>::read(&mut Cursor::new(&sent[..])).unwrap();
+    assert_eq!(
+        (read.palette_kind(), read.bits_per_entry()),
+        (PaletteKind::Global, 4)
+    );
+    assert_biome_sets_are_kept(read, &[16, 64, 3, 255, 4096, u32::MAX], "read with 4 bits");
+
+    // a global container of a registry of one biome has no bits at all: the
+    // old container dropped every write to it
+    let sent = container_bytes(16, None, 0, 2);
+    let read =
+        PalettedContainer::<Biome>::read_with_registry_size(&mut Cursor::new(&sent[..]), Some(1))
+            .unwrap();
+    assert_eq!(
+        (read.palette_kind(), read.bits_per_entry()),
+        (PaletteKind::Global, 0)
+    );
+    assert_biome_sets_are_kept(read, &[1, 0, 5, 64], "read without bits");
+
+    // a container read with the registry's size has its bits from the start
+    let sent = container_bytes(7, None, 8, 5);
+    let read =
+        PalettedContainer::<Biome>::read_with_registry_size(&mut Cursor::new(&sent[..]), Some(65))
+            .unwrap();
+    assert_eq!(read.bits_per_entry(), 7);
+    let mut same_bits = read.clone();
+    same_bits.set_at_index(0, Biome::from(64));
+    assert_eq!(same_bits.bits_per_entry(), 7);
+    assert_biome_sets_are_kept(read, &[64, 0, 127], "read with the registry size");
+}
+
+/// Block states never widen: the global palette has the bits of the last
+/// state from the start.
+#[test]
+fn the_global_block_state_storage_keeps_its_15_bits() {
+    let mut states = PalettedContainer::<BlockState>::new();
+    for i in 0..4096usize {
+        let id = (i as u32 * 7) % (BlockState::MAX_STATE as u32 + 1);
+        states.set_at_index(i, BlockState::try_from(id).unwrap());
+    }
+    assert_eq!(states.palette_kind(), PaletteKind::Global);
+    assert_eq!(states.bits_per_entry(), 15);
+    states.set_at_index(
+        0,
+        BlockState::try_from(BlockState::MAX_STATE as u32).unwrap(),
+    );
+    assert_eq!(states.bits_per_entry(), 15);
+    for i in 1..4096usize {
+        let id = (i as u32 * 7) % (BlockState::MAX_STATE as u32 + 1);
+        assert_eq!(states.get_at_index(i), BlockState::try_from(id).unwrap());
+    }
 }
 
 #[test]

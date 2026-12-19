@@ -11,13 +11,20 @@
 //! others come out without their data (counted).
 //!
 //! Entities: `AddEntity` from Azalea's model (kind, UUID, position,
-//! rotation, head yaw = body yaw, velocity, object data 0). Kinds whose
-//! spawn data matters are left out rather than sent wrong.
+//! rotation, head yaw = body yaw, velocity, object data 0), with the base
+//! metadata the model has as components and the equipment the shadow store
+//! kept. Kinds whose spawn data matters are left out rather than sent wrong,
+//! but for hanging entities the shadow store kept as they were spawned.
 
 use azalea::{
     block::BlockState,
     core::position::ChunkBlockPos,
-    protocol::packets::game::{ClientboundAddEntity, c_level_chunk_with_light::BlockEntity},
+    entity::{EntityDataItem, EntityDataValue, EntityMetadataItems, Pose},
+    inventory::{ItemStack, components::EquipmentSlot},
+    protocol::packets::game::{
+        ClientboundAddEntity, ClientboundSetEntityData, ClientboundSetEquipment,
+        c_level_chunk_with_light::BlockEntity, c_set_equipment::EquipmentSlots,
+    },
     registry::builtin::{BlockEntityKind, BlockKind, EntityKind},
     world::Chunk,
 };
@@ -141,12 +148,14 @@ pub struct ChunkDegraded {
 
 /// The block entities of a chunk whose set isn't known: one entry per block
 /// whose state has a block entity; sign-type ones from the store when its
-/// signs are current (`signs_current`), the rest with empty NBT. Sections
-/// whose palette holds no such state are skipped whole.
+/// signs are current (`signs_current`), the others from `kept` (the shadow
+/// store's, by position in the chunk and kind) or else with empty NBT.
+/// Sections whose palette holds no such state are skipped whole.
 pub fn synthesized_block_entities(
     chunk: &Chunk,
     min_y: i32,
     signs_current: bool,
+    mut kept: impl FnMut(ChunkBlockPos, BlockEntityKind) -> Option<azalea_protocol::simdnbt::owned::Nbt>,
 ) -> (Vec<BlockEntity>, ChunkDegraded) {
     let mut out = Vec::new();
     let mut d = ChunkDegraded {
@@ -154,7 +163,7 @@ pub fn synthesized_block_entities(
         ..ChunkDegraded::default()
     };
     for (si, section) in chunk.sections.iter().enumerate() {
-        let states = &section.states;
+        let states = section.states();
         // None is the global palette, which can hold any state.
         let maybe = match states.palette_entries() {
             Some(v) => v.iter().any(|s| state_block_entity_kind(*s).is_some()),
@@ -189,6 +198,8 @@ pub fn synthesized_block_entities(
                         empty_nbt()
                     }
                 }
+            } else if let Some(data) = kept(pos, kind) {
+                data
             } else {
                 if !data_is_empty(kind) {
                     d.without_data += 1;
@@ -198,13 +209,13 @@ pub fn synthesized_block_entities(
             out.push(BlockEntity {
                 packed_xz: (x << 4) | z,
                 // network-safe: a 16-bit y as the protocol carries it
-                y: y as u16,
+                y: y as i16,
                 kind,
                 data,
             });
         }
     }
-    out.sort_by_key(|b| (b.y, b.packed_xz));
+    crate::encode::sort_block_entities(&mut out);
     (out, d)
 }
 
@@ -247,7 +258,7 @@ pub fn spawn_data_matters(kind: EntityKind) -> bool {
 }
 
 /// What the model says about an entity the refresh didn't re-track.
-pub struct ModelEntity {
+pub struct ModelEntity<'a> {
     pub id: azalea::core::entity_id::MinecraftEntityId,
     pub uuid: uuid::Uuid,
     pub kind: EntityKind,
@@ -255,26 +266,127 @@ pub struct ModelEntity {
     pub y_rot: f32,
     pub x_rot: f32,
     pub velocity: azalea::Vec3,
+    /// The entity's base state as the model has it.
+    pub base: BaseState<'a>,
+    /// What it wears and holds, as the shadow store kept it.
+    pub equipment: &'a [(EquipmentSlot, ItemStack)],
+    /// A hanging entity as the shadow store kept it.
+    pub hanging: Option<&'a crate::shadow::Hanging>,
 }
 
-/// The degraded entity's packets: its `AddEntity` as one bundle, as Paper
-/// pairs an entity (the direct join's bundle delimiters), or nothing
-/// for a kind left out.
+/// The part of an entity's metadata every kind has (1.21.4 `Entity`'s own
+/// data, indexes 0 to 6), from the components Azalea keeps it in.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BaseState<'a> {
+    pub on_fire: bool,
+    pub shift_key_down: bool,
+    pub sprinting: bool,
+    pub swimming: bool,
+    pub invisible: bool,
+    pub glowing: bool,
+    pub fall_flying: bool,
+    pub custom_name: Option<&'a azalea::FormattedText>,
+    pub custom_name_visible: bool,
+    pub silent: bool,
+    pub no_gravity: bool,
+    pub pose: Pose,
+}
+
+impl BaseState<'_> {
+    /// The metadata items that differ from a new entity's, as a server
+    /// sends them when it pairs one (1.21.4 `SynchedEntityData`'s non-default
+    /// values).
+    pub fn items(&self) -> Vec<EntityDataItem> {
+        let mut out = Vec::new();
+        let mut item = |index, value| out.push(EntityDataItem { index, value });
+        // 1.21.4 `Entity`'s shared flags (bit 2 is unused)
+        let flags = u8::from(self.on_fire)
+            | u8::from(self.shift_key_down) << 1
+            | u8::from(self.sprinting) << 3
+            | u8::from(self.swimming) << 4
+            | u8::from(self.invisible) << 5
+            | u8::from(self.glowing) << 6
+            | u8::from(self.fall_flying) << 7;
+        if flags != 0 {
+            item(0, EntityDataValue::Byte(flags));
+        }
+        if let Some(name) = self.custom_name {
+            item(
+                2,
+                EntityDataValue::OptionalFormattedText(Some(Box::new(name.clone()))),
+            );
+        }
+        if self.custom_name_visible {
+            item(3, EntityDataValue::Boolean(true));
+        }
+        if self.silent {
+            item(4, EntityDataValue::Boolean(true));
+        }
+        if self.no_gravity {
+            item(5, EntityDataValue::Boolean(true));
+        }
+        if self.pose != Pose::Standing {
+            item(6, EntityDataValue::Pose(self.pose));
+        }
+        out
+    }
+}
+
+/// The degraded entity's packets: its `AddEntity`, the metadata there is
+/// for it and its equipment as one bundle, as Paper pairs an entity (the
+/// direct join's bundle delimiters), or nothing for a kind left out.
 pub fn entity_packets(
     e: &ModelEntity,
 ) -> Vec<azalea::protocol::packets::game::ClientboundGamePacket> {
     use azalea::protocol::packets::game::{ClientboundBundleDelimiter, ClientboundGamePacket as G};
-    add_entity(e).map_or_else(Vec::new, |add| {
-        vec![
-            G::BundleDelimiter(ClientboundBundleDelimiter),
-            G::AddEntity(add),
-            G::BundleDelimiter(ClientboundBundleDelimiter),
-        ]
-    })
+    let Some(add) = add_entity(e) else {
+        return Vec::new();
+    };
+    let mut out = vec![
+        G::BundleDelimiter(ClientboundBundleDelimiter),
+        G::AddEntity(add),
+    ];
+    // a hanging entity's own metadata is whole (kept from its spawn on);
+    // any other entity gets the base items the model has
+    let metadata = match e.hanging {
+        Some(h) => h
+            .metadata
+            .iter()
+            .map(|(index, value)| EntityDataItem {
+                index: *index,
+                value: value.clone(),
+            })
+            .collect(),
+        None => e.base.items(),
+    };
+    if !metadata.is_empty() {
+        out.push(G::SetEntityData(ClientboundSetEntityData {
+            id: e.id,
+            packed_items: EntityMetadataItems(metadata),
+        }));
+    }
+    if !e.equipment.is_empty() {
+        out.push(G::SetEquipment(ClientboundSetEquipment {
+            entity_id: e.id,
+            slots: EquipmentSlots {
+                slots: e.equipment.to_vec(),
+            },
+        }));
+    }
+    out.push(G::BundleDelimiter(ClientboundBundleDelimiter));
+    out
 }
 
-/// The degraded `AddEntity`, or `None` for a kind left out.
+/// The degraded `AddEntity`, or `None` for a kind left out. A hanging
+/// entity is sent as it was spawned (it doesn't move, and its spawn data is
+/// its facing); without that it is left out.
 pub fn add_entity(e: &ModelEntity) -> Option<ClientboundAddEntity> {
+    if crate::shadow::is_hanging(e.kind) {
+        return e
+            .hanging
+            .filter(|h| h.spawn.entity_type == e.kind)
+            .map(|h| h.spawn.clone());
+    }
     if spawn_data_matters(e.kind) {
         return None;
     }
@@ -396,23 +508,21 @@ mod tests {
             BlockEntityKind::Sign,
             nbt.into()
         ));
-        let (be, d) = synthesized_block_entities(&chunk, min_y, true);
-        let kinds: Vec<_> = be
-            .iter()
-            .map(|b| (b.kind, b.packed_xz, b.y as i16))
-            .collect();
+        let (be, d) = synthesized_block_entities(&chunk, min_y, true, |_, _| None);
+        let kinds: Vec<_> = be.iter().map(|b| (b.kind, b.packed_xz, b.y)).collect();
         assert_eq!(
             kinds,
-            // in the replay's order (by the encoded y, as `chunk_packet`)
+            // in the replay's order (bottom up, as `chunk_packet`): the y is
+            // signed, so the one below zero comes first
             [
+                (BlockEntityKind::Campfire, (5 << 4) | 6, -60),
                 (BlockEntityKind::Sign, (1 << 4) | 2, 70),
                 (BlockEntityKind::Chest, (3 << 4) | 4, 70),
                 (BlockEntityKind::Bed, (7 << 4) | 8, 70),
-                (BlockEntityKind::Campfire, (5 << 4) | 6, -60),
             ]
         );
-        assert_eq!(be[0].data, text, "the sign from the store");
-        assert_eq!(be[1].data, empty_nbt());
+        assert_eq!(be[1].data, text, "the sign from the store");
+        assert_eq!(be[2].data, empty_nbt());
         assert_eq!(
             d,
             ChunkDegraded {
@@ -422,8 +532,15 @@ mod tests {
             }
         );
         // signs not current: blank, counted
-        let (_, d) = synthesized_block_entities(&chunk, min_y, false);
+        let (_, d) = synthesized_block_entities(&chunk, min_y, false, |_, _| None);
         assert_eq!(d.signs_blank, 1);
+        // the campfire's data kept by the shadow store: sent, not counted
+        let (be, d) = synthesized_block_entities(&chunk, min_y, true, |pos, kind| {
+            (pos == ChunkBlockPos { x: 5, y: -60, z: 6 } && kind == BlockEntityKind::Campfire)
+                .then(|| text.clone())
+        });
+        assert_eq!(be[0].data, text);
+        assert_eq!(d.without_data, 0);
     }
 
     /// An empty update tag goes as vanilla's no tag: one `TAG_End` byte
@@ -435,9 +552,8 @@ mod tests {
         assert_eq!(v, [0]);
     }
 
-    #[test]
-    fn excluded_entity_kinds_are_left_out() {
-        let e = |kind| ModelEntity {
+    fn model(kind: EntityKind) -> ModelEntity<'static> {
+        ModelEntity {
             id: azalea::core::entity_id::MinecraftEntityId(3),
             uuid: uuid::Uuid::from_u128(3),
             kind,
@@ -445,7 +561,138 @@ mod tests {
             y_rot: 90.,
             x_rot: 0.,
             velocity: azalea::Vec3::ZERO,
+            base: BaseState::default(),
+            equipment: &[],
+            hanging: None,
+        }
+    }
+
+    /// A degraded entity came as a bare `AddEntity`: a burning, sneaking,
+    /// named or invisible mob looked like a plain one, and nobody wore
+    /// anything. The base metadata the model has and the kept equipment go
+    /// into its bundle now, non-default values only.
+    #[test]
+    fn a_degraded_entity_shows_its_base_state_and_equipment() {
+        use azalea::protocol::packets::game::ClientboundGamePacket as G;
+        let name = azalea::FormattedText::from("Bob");
+        let worn = [(
+            EquipmentSlot::Head,
+            ItemStack::new(azalea::registry::builtin::ItemKind::IronHelmet, 1),
+        )];
+        let zombie = ModelEntity {
+            base: BaseState {
+                on_fire: true,
+                sprinting: true,
+                glowing: true,
+                custom_name: Some(&name),
+                custom_name_visible: true,
+                pose: Pose::Crouching,
+                ..BaseState::default()
+            },
+            equipment: &worn,
+            ..model(EntityKind::Zombie)
         };
+        let packets = entity_packets(&zombie);
+        let [
+            G::BundleDelimiter(_),
+            G::AddEntity(_),
+            G::SetEntityData(data),
+            G::SetEquipment(equipment),
+            G::BundleDelimiter(_),
+        ] = &packets[..]
+        else {
+            panic!("{packets:?}")
+        };
+        let items: Vec<_> = data
+            .packed_items
+            .0
+            .iter()
+            .map(|i| (i.index, &i.value))
+            .collect();
+        assert_eq!(
+            items,
+            [
+                (0, &EntityDataValue::Byte(0x01 | 0x08 | 0x40)),
+                (
+                    2,
+                    &EntityDataValue::OptionalFormattedText(Some(Box::new(name.clone())))
+                ),
+                (3, &EntityDataValue::Boolean(true)),
+                (6, &EntityDataValue::Pose(Pose::Crouching)),
+            ]
+        );
+        assert_eq!(equipment.entity_id, zombie.id);
+        assert_eq!(equipment.slots.slots, worn);
+        // every flag bit where 1.21.4 `Entity` has it
+        let all = BaseState {
+            on_fire: true,
+            shift_key_down: true,
+            sprinting: true,
+            swimming: true,
+            invisible: true,
+            glowing: true,
+            fall_flying: true,
+            silent: true,
+            no_gravity: true,
+            ..BaseState::default()
+        };
+        let items = all.items();
+        assert_eq!(items[0].value, EntityDataValue::Byte(0b1111_1011));
+        assert_eq!(items.iter().map(|i| i.index).collect::<Vec<_>>(), [0, 4, 5]);
+        // a plain entity: no metadata packet at all
+        assert!(BaseState::default().items().is_empty());
+    }
+
+    /// Item frames and paintings were left out of the degraded replay (their
+    /// facing is spawn data the model doesn't have). Kept by the shadow
+    /// store, they come as the server spawned them, with their metadata.
+    #[test]
+    fn a_kept_hanging_entity_is_replayed_as_it_was_spawned() {
+        use azalea::protocol::packets::game::ClientboundGamePacket as G;
+        let hanging = crate::shadow::Hanging {
+            spawn: ClientboundAddEntity {
+                id: azalea::core::entity_id::MinecraftEntityId(3),
+                uuid: uuid::Uuid::from_u128(3),
+                entity_type: EntityKind::ItemFrame,
+                position: azalea::Vec3::new(57., -59., 2.),
+                x_rot: 0,
+                y_rot: 0,
+                y_head_rot: 0,
+                data: 3,
+                movement: Default::default(),
+            },
+            metadata: [(9u8, EntityDataValue::Int(2))].into(),
+        };
+        let frame = ModelEntity {
+            hanging: Some(&hanging),
+            // the model has the frame's centre, not its block
+            position: azalea::Vec3::new(57.5, -58.5, 2.03125),
+            ..model(EntityKind::ItemFrame)
+        };
+        let packets = entity_packets(&frame);
+        let [
+            G::BundleDelimiter(_),
+            G::AddEntity(add),
+            G::SetEntityData(data),
+            G::BundleDelimiter(_),
+        ] = &packets[..]
+        else {
+            panic!("{packets:?}")
+        };
+        assert_eq!(add, &hanging.spawn);
+        assert_eq!(data.packed_items.0.len(), 1);
+        // not kept (over the cap, or spawned as another kind): left out
+        assert!(entity_packets(&model(EntityKind::ItemFrame)).is_empty());
+        let painting = ModelEntity {
+            hanging: Some(&hanging),
+            ..model(EntityKind::Painting)
+        };
+        assert!(entity_packets(&painting).is_empty());
+    }
+
+    #[test]
+    fn excluded_entity_kinds_are_left_out() {
+        let e = model;
         for k in [
             EntityKind::ItemFrame,
             EntityKind::Painting,

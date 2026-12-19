@@ -5,6 +5,10 @@ use azalea_core::position::{BlockPos, ChunkPos};
 
 /// An octahedron iterator, useful for iterating over blocks in a world.
 ///
+/// It yields every block at most `max_distance` blocks (Manhattan distance,
+/// `|x| + |y| + |z|`) from `start`, each one once, nearest first: `start`
+/// itself, then the shell at distance 1, then the one at 2, and so on.
+///
 /// ```
 /// # use azalea_core::position::BlockPos;
 /// # use azalea_world::iterators::BlockIterator;
@@ -18,7 +22,9 @@ pub struct BlockIterator {
     start: BlockPos,
     max_distance: u32,
 
+    /// The signs of the octant being walked: each -1 or 1.
     pos: BlockPos,
+    /// The distance of the shell being walked.
     apothem: u32,
     left: i32,
     right: i32,
@@ -34,9 +40,10 @@ impl BlockIterator {
                 y: -1,
                 z: -1,
             },
-            apothem: 1,
-            left: 1,
-            right: 2,
+            // the shell at distance 0 is `start` alone
+            apothem: 0,
+            left: 0,
+            right: 1,
         }
     }
 }
@@ -45,39 +52,67 @@ impl Iterator for BlockIterator {
     type Item = BlockPos;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.apothem > self.max_distance {
-            return None;
-        }
-
-        self.right -= 1;
-        if self.right < 0 {
-            self.left -= 1;
-            if self.left < 0 {
-                self.pos.z += 2;
-                if self.pos.z > 1 {
-                    self.pos.y += 2;
-                    if self.pos.y > 1 {
-                        self.pos.x += 2;
-                        if self.pos.x > 1 {
-                            self.apothem += 1;
-                            self.pos.x = -1;
-                        }
-                        self.pos.y = -1;
-                    }
-                    self.pos.z = -1;
-                }
-                self.left = self.apothem as i32;
+        loop {
+            if self.apothem > self.max_distance {
+                return None;
             }
-            self.right = self.left;
+
+            self.right -= 1;
+            if self.right < 0 {
+                self.left -= 1;
+                if self.left < 0 {
+                    self.pos.z += 2;
+                    if self.pos.z > 1 {
+                        self.pos.y += 2;
+                        if self.pos.y > 1 {
+                            self.pos.x += 2;
+                            if self.pos.x > 1 {
+                                // The shell is done. The check is here and
+                                // not only at the top: the first block of
+                                // the next shell is past `max_distance`.
+                                self.apothem += 1;
+                                if self.apothem > self.max_distance {
+                                    return None;
+                                }
+                                self.pos.x = -1;
+                            }
+                            self.pos.y = -1;
+                        }
+                        self.pos.z = -1;
+                    }
+                    self.left = self.apothem as i32;
+                }
+                self.right = self.left;
+            }
+            let (x, y, z) = (
+                self.right,
+                (self.apothem as i32) - self.left,
+                self.left - self.right,
+            );
+            // A coordinate of 0 is the same block in both octants along its
+            // axis. It is yielded in the negative one only.
+            if (x == 0 && self.pos.x > 0)
+                || (y == 0 && self.pos.y > 0)
+                || (z == 0 && self.pos.z > 0)
+            {
+                continue;
+            }
+            return Some(
+                BlockPos {
+                    x: self.pos.x * x,
+                    y: self.pos.y * y,
+                    z: self.pos.z * z,
+                } + self.start,
+            );
         }
-        let x = self.pos.x * self.right;
-        let y = self.pos.y * ((self.apothem as i32) - self.left);
-        let z = self.pos.z * ((self.apothem as i32) - (i32::abs(x) + i32::abs(y)));
-        Some(BlockPos { x, y, z } + self.start)
     }
 }
 
 /// A spiral iterator, useful for iterating over chunks in a world.
+///
+/// It yields every chunk less than `max_distance` chunks from `start` on
+/// both axes (a square with a side of `max_distance * 2 - 1`), each one once,
+/// starting with `start` and spiraling out.
 ///
 /// You can use [`ChunkIterator`] instead to sort by x+y+z (Manhattan) distance.
 ///
@@ -146,11 +181,11 @@ impl Iterator for SquareChunkIterator {
     type Item = ChunkPos;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.number_of_points == 0 || self.current_iter > self.number_of_points {
+        if self.current_iter >= self.number_of_points {
             return None;
         }
 
-        let output = self.start + self.dir;
+        let output = self.start + self.pos;
 
         // make a step, add the direction to the current position
         self.pos.x += self.dir.x;
@@ -262,6 +297,102 @@ impl Iterator for ChunkIterator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The spiral yielded `start + dir` (one of the 4 chunks next to the
+    /// start, over and over) instead of `start + pos`, and one chunk too
+    /// many.
+    #[test]
+    fn square_chunk_iterator_yields_each_chunk_of_the_square_once() {
+        let start = ChunkPos::new(7, -3);
+        for max_distance in 1..=6u32 {
+            let got: Vec<ChunkPos> = SquareChunkIterator::new(start, max_distance).collect();
+            let r = max_distance as i32 - 1;
+            let mut want = Vec::new();
+            for x in -r..=r {
+                for z in -r..=r {
+                    want.push(ChunkPos::new(start.x + x, start.z + z));
+                }
+            }
+            assert_eq!(got.len(), want.len(), "max_distance {max_distance}");
+            assert_eq!(got[0], start);
+            let key = |c: &ChunkPos| (c.x, c.z);
+            let mut sorted = got.clone();
+            sorted.sort_by_key(key);
+            want.sort_by_key(key);
+            assert_eq!(sorted, want, "max_distance {max_distance}");
+            // a spiral: the rings come in order
+            let ring = |c: &ChunkPos| (c.x - start.x).abs().max((c.z - start.z).abs());
+            assert!(got.is_sorted_by_key(ring), "max_distance {max_distance}");
+        }
+        assert_eq!(
+            SquareChunkIterator::new(ChunkPos::new(0, 0), 2)
+                .map(|c| (c.x, c.z))
+                .collect::<Vec<_>>(),
+            [
+                (0, 0),
+                (1, 0),
+                (1, 1),
+                (0, 1),
+                (-1, 1),
+                (-1, 0),
+                (-1, -1),
+                (0, -1),
+                (1, -1)
+            ]
+        );
+    }
+
+    #[test]
+    fn square_chunk_iterator_goes_on_after_a_larger_max_distance() {
+        let mut iter = SquareChunkIterator::new(ChunkPos::default(), 2);
+        let mut got: Vec<ChunkPos> = iter.by_ref().collect();
+        assert_eq!(got.len(), 9);
+        assert_eq!(iter.next(), None);
+        iter.set_max_distance(3);
+        got.extend(iter);
+        assert_eq!(got.len(), 25);
+        let unique: std::collections::HashSet<_> = got.iter().map(|c| (c.x, c.z)).collect();
+        assert_eq!(unique.len(), 25);
+    }
+
+    /// The octahedron left out its center, yielded a block with a
+    /// coordinate of 0 once per sign of that coordinate, and yielded one
+    /// block of the shell past `max_distance`.
+    #[test]
+    fn block_iterator_yields_each_block_of_the_octahedron_once() {
+        let start = BlockPos::new(10, -60, -7);
+        for max_distance in 0..=6u32 {
+            let got: Vec<BlockPos> = BlockIterator::new(start, max_distance).collect();
+            let r = max_distance as i32;
+            let mut want = Vec::new();
+            for x in -r..=r {
+                for y in -r..=r {
+                    for z in -r..=r {
+                        if x.abs() + y.abs() + z.abs() <= r {
+                            want.push(start + BlockPos::new(x, y, z));
+                        }
+                    }
+                }
+            }
+            assert_eq!(got.len(), want.len(), "max_distance {max_distance}");
+            assert_eq!(got[0], start);
+            let key = |p: &BlockPos| (p.x, p.y, p.z);
+            let mut sorted = got.clone();
+            sorted.sort_by_key(key);
+            want.sort_by_key(key);
+            assert_eq!(sorted, want, "max_distance {max_distance}");
+            // nearest first
+            let distance = |p: &BlockPos| (*p - start).length_manhattan();
+            assert!(
+                got.is_sorted_by_key(distance),
+                "max_distance {max_distance}"
+            );
+        }
+        // 1, then 4 n^2 + 2 blocks in the shell at distance n
+        assert_eq!(BlockIterator::new(start, 0).collect::<Vec<_>>(), [start]);
+        assert_eq!(BlockIterator::new(start, 1).count(), 1 + 6);
+        assert_eq!(BlockIterator::new(start, 2).count(), 1 + 6 + 18);
+    }
 
     #[test]
     fn zero_distance_iterates_over_nothing() {

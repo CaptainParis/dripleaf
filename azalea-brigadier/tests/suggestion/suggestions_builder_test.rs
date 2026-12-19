@@ -131,3 +131,33 @@ fn sort_mixed() {
     .collect::<HashSet<_>>();
     assert_eq!(actual, expected);
 }
+
+/// `remaining_lowercase` used to cut the lowercase input at `start`, an offset
+/// into the original input. That panicked, or gave the wrong text, when
+/// lowercasing changed the length of the text before it.
+#[test]
+fn remaining_lowercase_after_text_whose_lowercase_has_another_length() {
+    // the Kelvin sign is 3 bytes and its lowercase `k` is 1
+    let builder = SuggestionsBuilder::new("\u{212a} WORLD", 4);
+    assert_eq!(builder.remaining(), "WORLD");
+    assert_eq!(builder.remaining_lowercase(), "world");
+
+    // `İ` is 2 bytes and its lowercase `i̇` is 3
+    let builder = SuggestionsBuilder::new("\u{130}\u{130} WORLD", 5);
+    assert_eq!(builder.remaining(), "WORLD");
+    assert_eq!(builder.remaining_lowercase(), "world");
+    // an offset builder maps its own start
+    let offset = builder.create_offset(7);
+    assert_eq!(offset.remaining(), "RLD");
+    assert_eq!(offset.remaining_lowercase(), "rld");
+
+    // a start past the end, or inside a character, has nothing remaining
+    for start in [1, 100] {
+        let builder = SuggestionsBuilder::new("\u{130}x", start);
+        assert_eq!(builder.remaining(), "", "start {start}");
+    }
+    assert_eq!(
+        SuggestionsBuilder::new("\u{130}x", 100).remaining_lowercase(),
+        ""
+    );
+}

@@ -194,7 +194,8 @@ fn take_link_and_read_pipelined(port: &AttachPort) -> ServerboundConfigPacket {
     }
 }
 
-/// The login limit is 1 per 3 s (burst 3), loopback included.
+/// The login limit is 1 per 3 s (burst 3), loopback included. Awaited
+/// before connecting: a connection that says nothing for 2 s is closed.
 async fn pace() {
     tokio::time::sleep(Duration::from_millis(3100)).await;
 }
@@ -279,7 +280,7 @@ fn offline_status_refusals_admission_and_handoff() {
             panic!()
         };
         assert_eq!(r.description.to_string(), "A: Offline");
-        assert_eq!(r.version.protocol, PROTOCOL_VERSION);
+        assert_eq!(r.version.unwrap().protocol, PROTOCOL_VERSION);
         cl.send(ServerboundStatusPacket::PingRequest(
             ServerboundPingRequest { time: 77 },
         ))
@@ -309,8 +310,8 @@ fn offline_status_refusals_admission_and_handoff() {
     // a pause: the login limit is 1 per 3 s, burst 3 (loopback too)
     std::thread::sleep(Duration::from_secs(4));
     rt.block_on(async {
-        let mut cl = Client::connect(aa).await;
         pace().await;
+        let mut cl = Client::connect(aa).await;
         cl.hello("pilot", pilot).await;
         assert_eq!(
             disconnect_text(cl.login_packet().await),
@@ -319,8 +320,8 @@ fn offline_status_refusals_admission_and_handoff() {
     });
     allow(&s, &[pilot]);
     rt.block_on(async {
-        let mut cl = Client::connect(aa).await;
         pace().await;
+        let mut cl = Client::connect(aa).await;
         cl.hello("pilot", pilot).await;
         let t = disconnect_text(cl.login_packet().await);
         assert!(t.starts_with("A is not in a session (state Offline"), "{t}");
@@ -330,8 +331,8 @@ fn offline_status_refusals_admission_and_handoff() {
     }
     std::thread::sleep(Duration::from_secs(4));
     rt.block_on(async {
-        let mut cl = Client::connect(aa).await;
         pace().await;
+        let mut cl = Client::connect(aa).await;
         cl.hello("pilot", pilot).await;
         finish(&mut cl).await;
         // the handoff: the pipelined client information decodes on the
@@ -339,29 +340,29 @@ fn offline_status_refusals_admission_and_handoff() {
         assert_eq!(take_link_and_read_pipelined(&pa), client_info());
         assert_eq!(pa.attached().map(|a| a.uuid), Some(pilot));
 
-        let mut cl2 = Client::connect(aa).await;
         pace().await;
+        let mut cl2 = Client::connect(aa).await;
         cl2.hello("pilot", pilot).await;
         let t = disconnect_text(cl2.login_packet().await);
         assert!(t.starts_with("TestBot already has a pilot (since "), "{t}");
 
         s.margin.store(false, Ordering::SeqCst);
-        let mut cl3 = Client::connect(ab).await;
         pace().await;
+        let mut cl3 = Client::connect(ab).await;
         cl3.hello("pilot", pilot).await;
         assert_eq!(
             disconnect_text(cl3.login_packet().await),
             "Proxy memory margin too small; try later."
         );
         s.margin.store(true, Ordering::SeqCst);
-        let mut cl3 = Client::connect(ab).await;
         pace().await;
+        let mut cl3 = Client::connect(ab).await;
         cl3.hello("pilot", pilot).await;
         finish(&mut cl3).await;
         assert_eq!(take_link_and_read_pipelined(&pb), client_info());
         // max_attached (2) + 1
-        let mut cl4 = Client::connect(ac).await;
         pace().await;
+        let mut cl4 = Client::connect(ac).await;
         cl4.hello("pilot", pilot).await;
         assert_eq!(
             disconnect_text(cl4.login_packet().await),
@@ -589,7 +590,11 @@ fn a_deadline_during_has_joined_frees_its_in_flight_slot() {
     let url = format!("{}/session/minecraft/hasJoined", fake.url());
     let pilot = Uuid::parse_str(&fake.profile("Pilot").uuid).unwrap();
     allow(&s, &[pilot]);
-    let a = listener(&s, "A", ClientAuth::Online, "127.0.0.1:0", &url);
+    let mut a = listener(&s, "A", ClientAuth::Online, "127.0.0.1:0", &url);
+    // shorter than the stage timeouts plus the hasJoined timeout, so the
+    // deadline (not a timeout) is what ends the calls
+    let deadline = Duration::from_secs(6);
+    a.login_deadline = deadline;
     let acc = Acceptor::start().unwrap();
     let guard = acc.add(a).unwrap();
     let addr = guard.addr;
@@ -604,28 +609,23 @@ fn a_deadline_during_has_joined_frees_its_in_flight_slot() {
     let rt = rt();
     let t0 = Instant::now();
     rt.block_on(async {
-        let leak = |delay: u64| {
+        let leak = |delay: Duration| {
             let fake = &fake;
             async move {
-                let mut cl = online_login_after(
-                    addr,
-                    fake,
-                    ("Pilot", pilot),
-                    "Pilot",
-                    true,
-                    Duration::from_secs(delay),
-                )
-                .await;
+                let mut cl =
+                    online_login_after(addr, fake, ("Pilot", pilot), "Pilot", true, delay).await;
                 // the deadline closes the connection, with no reply
                 let got = cl.login_packet().await;
-                assert!(got.is_none(), "{delay} s: {got:?}");
+                assert!(got.is_none(), "{delay:?}: {got:?}");
             }
         };
-        tokio::join!(leak(7), leak(11));
+        // the hasJoined limit is one call per 2 s: start them 2.5 s apart,
+        // each within the key stage's time
+        tokio::join!(leak(Duration::ZERO), leak(Duration::from_millis(2500)));
     });
     let took = t0.elapsed();
     assert!(
-        took >= azalea_attach::limits::LOGIN_DEADLINE && took < Duration::from_secs(18),
+        took >= deadline && took < deadline + Duration::from_secs(3),
         "both closed by the login deadline, mid-call ({took:?})"
     );
     assert_eq!(
@@ -665,4 +665,165 @@ fn dropping_the_guard_ends_its_connections() {
         assert!(cl.frame().await.is_none(), "closed");
         assert!(t0.elapsed() < Duration::from_secs(5), "closed late");
     });
+}
+
+/// The accepted socket has `TCP_NODELAY` set, so the link the bot takes over
+/// doesn't hold small frames back for the peer's delayed ACK.
+#[test]
+fn the_handed_over_link_has_nodelay() {
+    let s = setup(2);
+    let a = listener(
+        &s,
+        "A",
+        ClientAuth::Offline,
+        "127.0.0.1:0",
+        "http://127.0.0.1:1/",
+    );
+    let acc = Acceptor::start().unwrap();
+    let guard = acc.add(a).unwrap();
+    let port = s.registry.port("A");
+    joinable(&port);
+    // an offline listener derives the uuid from the name
+    let pilot = azalea_crypto::offline::generate_uuid("pilot");
+    allow(&s, &[pilot]);
+    rt().block_on(async {
+        let mut cl = Client::connect(guard.addr).await;
+        cl.hello("pilot", pilot).await;
+        finish(&mut cl).await;
+        let t = Instant::now();
+        let link = loop {
+            if let Some(l) = port.take_link() {
+                break l;
+            }
+            assert!(t.elapsed() < Duration::from_secs(10), "no link handed over");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert!(link.stream.nodelay().unwrap(), "TCP_NODELAY on the link");
+    });
+}
+
+/// A client that says nothing is closed by the stage's own timeout (long
+/// before the 15 s login deadline) and counted as a pre-auth fault.
+#[test]
+fn silent_pre_auth_clients_time_out_per_stage_and_are_counted() {
+    let s = setup(2);
+    let a = listener(
+        &s,
+        "A",
+        ClientAuth::Offline,
+        "127.0.0.1:0",
+        "http://127.0.0.1:1/",
+    );
+    let acc = Acceptor::start().unwrap();
+    let guard = acc.add(a).unwrap();
+    let rt = rt();
+    rt.block_on(async {
+        // no handshake at all
+        let t = Instant::now();
+        let mut cl = Client::connect(guard.addr).await;
+        assert!(cl.frame().await.is_none(), "closed, no reply");
+        let took = t.elapsed();
+        assert!(
+            took >= azalea_attach::limits::HANDSHAKE_TIMEOUT
+                && took < azalea_attach::limits::HANDSHAKE_TIMEOUT + Duration::from_secs(1),
+            "{took:?}"
+        );
+        // a handshake, then no Hello
+        let t = Instant::now();
+        let mut cl = Client::connect(guard.addr).await;
+        cl.intention(PROTOCOL_VERSION, ClientIntention::Login).await;
+        assert!(cl.frame().await.is_none(), "closed, no reply");
+        let took = t.elapsed();
+        assert!(
+            took >= azalea_attach::limits::HELLO_TIMEOUT
+                && took < azalea_attach::limits::HELLO_TIMEOUT + Duration::from_secs(1),
+            "{took:?}"
+        );
+    });
+    assert_eq!(acc.observed.refused.lock().get("timeout"), Some(&2));
+}
+
+/// Garbage where a handshake goes is a counted decode fault, not a silent
+/// close.
+#[test]
+fn a_malformed_pre_auth_frame_is_counted() {
+    let s = setup(2);
+    let a = listener(
+        &s,
+        "A",
+        ClientAuth::Offline,
+        "127.0.0.1:0",
+        "http://127.0.0.1:1/",
+    );
+    let acc = Acceptor::start().unwrap();
+    let guard = acc.add(a).unwrap();
+    rt().block_on(async {
+        let mut cl = Client::connect(guard.addr).await;
+        // a 3-byte frame whose packet id varint never ends
+        cl.s.write_all(&[3, 0xff, 0xff, 0xff]).await.unwrap();
+        assert!(cl.frame().await.is_none(), "closed, no reply");
+        // the 4 KiB cap: counted too
+        let mut cl = Client::connect(guard.addr).await;
+        cl.s.write_all(&[0x81, 0x20]).await.unwrap();
+        assert!(cl.frame().await.is_none());
+    });
+    assert_eq!(acc.observed.refused.lock().get("decode"), Some(&2));
+}
+
+/// A transfer intention is a login attempt for the rate limit (1 per 3 s,
+/// burst 3, loopback included).
+#[test]
+fn transfers_are_rate_limited_like_logins() {
+    let s = setup(2);
+    let a = listener(
+        &s,
+        "A",
+        ClientAuth::Offline,
+        "127.0.0.1:0",
+        "http://127.0.0.1:1/",
+    );
+    let acc = Acceptor::start().unwrap();
+    let guard = acc.add(a).unwrap();
+    let answered = rt().block_on(async {
+        let mut answered = 0;
+        for _ in 0..10 {
+            let mut cl = Client::connect(guard.addr).await;
+            cl.intention(PROTOCOL_VERSION, ClientIntention::Transfer)
+                .await;
+            if cl.login_packet().await.is_some() {
+                answered += 1;
+            }
+        }
+        answered
+    });
+    assert_eq!(answered, 3);
+}
+
+/// An encryption response that doesn't decrypt is counted (and closes the
+/// connection without a reply).
+#[test]
+fn an_undecryptable_key_response_is_counted() {
+    let s = setup(2);
+    let fake = FakeMojang::start(&["Pilot"]).unwrap();
+    let url = format!("{}/session/minecraft/hasJoined", fake.url());
+    let pilot = Uuid::parse_str(&fake.profile("Pilot").uuid).unwrap();
+    allow(&s, &[pilot]);
+    let a = listener(&s, "A", ClientAuth::Online, "127.0.0.1:0", &url);
+    let acc = Acceptor::start().unwrap();
+    let guard = acc.add(a).unwrap();
+    rt().block_on(async {
+        let mut cl = Client::connect(guard.addr).await;
+        cl.hello("Pilot", pilot).await;
+        let Some(ClientboundLoginPacket::Hello(_)) = cl.login_packet().await else {
+            panic!("want an encryption request")
+        };
+        cl.send(ServerboundLoginPacket::Key(ServerboundKey {
+            key_bytes: vec![7; 128],
+            encrypted_challenge: vec![9; 128],
+        }))
+        .await;
+        assert!(cl.frame().await.is_none(), "closed, no reply");
+    });
+    assert_eq!(acc.observed.refused.lock().get("decrypt"), Some(&1));
+    assert_eq!(fake.count("/session/minecraft/hasJoined"), 0);
 }

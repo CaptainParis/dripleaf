@@ -139,11 +139,11 @@ fn random_light_packets_replay_as_canonical_packets() {
         assert_eq!(got, want, "round {round}");
 
         // through the wire and back: the same packet, and the same light
-        let p = ClientboundGamePacket::LightUpdate(ClientboundLightUpdate {
+        let p = ClientboundGamePacket::LightUpdate(Box::new(ClientboundLightUpdate {
             x: 3,
             z: -2,
             light_data: got,
-        });
+        }));
         let raw = azalea::protocol::write::serialize_packet(&p).unwrap();
         let back: ClientboundGamePacket = codec::decode(&raw).unwrap();
         assert_eq!(back, p, "round {round}");

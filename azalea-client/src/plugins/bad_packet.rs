@@ -526,6 +526,31 @@ pub struct BadPacketLog {
     ids: HashMap<(ConnectionProtocol, Option<u32>), IdLog>,
 }
 
+impl BadPacketLog {
+    /// Forget the packet ids that last went bad longer than `window` ago
+    /// (the alert window): they count for nothing anymore, and only another
+    /// bad packet of the same id would have removed their times. Returns how
+    /// many ids are left.
+    pub(crate) fn prune_expired(&mut self, now: Instant, window: Duration) -> usize {
+        self.ids.retain(|_, id_log| {
+            while id_log
+                .hits
+                .front()
+                .is_some_and(|&t| now.duration_since(t) > window)
+            {
+                id_log.hits.pop_front();
+            }
+            if id_log.hits.is_empty() {
+                return false;
+            }
+            id_log.hits.shrink_to_fit();
+            true
+        });
+        self.ids.shrink_to_fit();
+        self.ids.len()
+    }
+}
+
 #[derive(Debug, Default)]
 struct IdLog {
     hits: VecDeque<Instant>,
@@ -1311,7 +1336,7 @@ fn despawn_placeholder(ecs: &mut World, entity: Entity) {
             index.remove_by_minecraft_entity(id);
         }
         if let Some(mut loaded_by) = ecs.get_mut::<LoadedBy>(entity) {
-            loaded_by.remove(&player);
+            LoadedBy::remove_from(&mut loaded_by, player);
         }
         crate::resources::forget_entity_updates(ecs, player, [id]);
     }
@@ -1437,16 +1462,54 @@ fn unload_pending_unknown_chunks(mut query: Query<(&WorldHolder, &mut UnknownChu
 mod tests {
     use super::*;
 
+    /// A respawn prunes the log: ids whose bad packets have all left the
+    /// alert window go, with their times; the others keep what still counts.
     #[test]
-    fn every_clientbound_game_packet_has_a_class() {
-        let src = include_str!("../../../azalea-protocol/src/packets/game/mod.rs");
+    fn pruning_the_log_keeps_what_is_in_the_alert_window() {
+        let window = Duration::from_secs(3600);
+        let now = Instant::now() + window * 3;
+        let ago = |secs| now - Duration::from_secs(secs);
+        let mut log = BadPacketLog::default();
+        let old = (ConnectionProtocol::Game, Some(1));
+        let mixed = (ConnectionProtocol::Game, Some(2));
+        log.ids
+            .entry(old)
+            .or_default()
+            .hits
+            .extend([ago(9000), ago(4000)]);
+        log.ids
+            .entry(mixed)
+            .or_default()
+            .hits
+            .extend([ago(5000), ago(100), ago(1)]);
+
+        assert_eq!(log.prune_expired(now, window), 1);
+        assert!(!log.ids.contains_key(&old));
+        assert_eq!(log.ids[&mixed].hits, [ago(100), ago(1)]);
+
+        // later, nothing counts anymore
+        assert_eq!(log.prune_expired(now + window * 2, window), 0);
+        assert!(log.ids.is_empty());
+    }
+
+    /// The names of the clientbound packets that a `declare_state_packets!`
+    /// lists in `src`, without the `box` that marks a boxed variant.
+    fn listed_clientbound(src: &str) -> Vec<&str> {
         let start = src.find("Clientbound => [").unwrap();
         let end = start + src[start..].find(']').unwrap();
-        let names: Vec<&str> = src[start + "Clientbound => [".len()..end]
+        src[start + "Clientbound => [".len()..end]
             .split(',')
-            .map(str::trim)
+            .map(|name| name.trim())
+            .map(|name| name.strip_prefix("box ").unwrap_or(name).trim())
             .filter(|s| !s.is_empty())
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn every_clientbound_game_packet_has_a_class() {
+        let names = listed_clientbound(include_str!(
+            "../../../azalea-protocol/src/packets/game/mod.rs"
+        ));
         assert!(names.len() > 100, "{names:?}");
         for name in names {
             assert!(classify_game(name).is_some(), "{name} has no class");
@@ -1455,14 +1518,9 @@ mod tests {
 
     #[test]
     fn every_clientbound_config_packet_has_a_class() {
-        let src = include_str!("../../../azalea-protocol/src/packets/config/mod.rs");
-        let start = src.find("Clientbound => [").unwrap();
-        let end = start + src[start..].find(']').unwrap();
-        let names: Vec<&str> = src[start + "Clientbound => [".len()..end]
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
+        let names = listed_clientbound(include_str!(
+            "../../../azalea-protocol/src/packets/config/mod.rs"
+        ));
         assert!(names.len() > 15, "{names:?}");
         for name in names {
             assert!(classify_config(name).is_some(), "{name} has no class");

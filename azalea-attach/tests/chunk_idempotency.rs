@@ -40,7 +40,7 @@ fn chunk_now(s: &Simulation) -> ClientboundGamePacket {
     let h = s.app.world().get::<WorldHolder>(s.entity).expect("world");
     let p = h.partial.read();
     let c = p.chunks.limited_get(&CHUNK).expect("chunk loaded");
-    ClientboundGamePacket::LevelChunkWithLight(encode::chunk_packet(CHUNK, &c.read()))
+    ClientboundGamePacket::LevelChunkWithLight(Box::new(encode::chunk_packet(CHUNK, &c.read())))
 }
 
 fn bytes(p: &ClientboundGamePacket) -> Vec<u8> {
@@ -109,8 +109,9 @@ fn a_chunk_encoded_at_any_point_then_the_queue_equals_the_direct_apply() {
     let _lock = init();
     for seed in [1, 7, 42] {
         let queue = frames(seed, 24);
-        let first =
-            ClientboundGamePacket::LevelChunkWithLight(make_basic_empty_chunk(CHUNK, SECTIONS));
+        let first = ClientboundGamePacket::LevelChunkWithLight(Box::new(make_basic_empty_chunk(
+            CHUNK, SECTIONS,
+        )));
         let mut direct = sim();
         apply(&mut direct, std::slice::from_ref(&first));
         apply(&mut direct, &queue);

@@ -1,4 +1,4 @@
-use std::{any::Any, fmt::Debug, mem::ManuallyDrop, str::FromStr};
+use std::{any::Any, fmt::Debug, str::FromStr};
 
 use azalea_registry::builtin::{EnchantmentEffectComponentKind, SoundEvent};
 use simdnbt::{
@@ -12,55 +12,39 @@ use crate::registry_holder::{
     value::{AttributeEffect, ValueEffect},
 };
 
-#[macro_export]
 macro_rules! define_effect_components {
     ( $( $x:ident: $t:ty ),* $(,)? ) => {
-        #[allow(non_snake_case)]
-        pub union EffectComponentUnion {
-            $( $x: ManuallyDrop<$t>, )*
+        /// One parsed enchantment effect component, as its kind.
+        ///
+        /// Each value is boxed, so an entry of an enchantment's effect list
+        /// is two words whatever the kind (the kinds differ a lot in size).
+        #[derive(Clone, Debug, PartialEq)]
+        pub enum EffectComponent {
+            $( $x(Box<$t>), )*
         }
 
-        impl EffectComponentUnion {
-            /// # Safety
-            ///
-            /// `kind` must be the correct value for this union.
-            pub unsafe fn drop_as(&mut self, kind: EnchantmentEffectComponentKind) {
-                match kind {
-                    $( EnchantmentEffectComponentKind::$x => { unsafe { ManuallyDrop::drop(&mut self.$x) } }, )*
-                }
-            }
-
+        impl EffectComponent {
+            /// Parse `tag` as the component of `kind`.
             pub fn from_effect_nbt_tag_as(
                 kind: EnchantmentEffectComponentKind,
                 tag: EffectNbtTag,
             ) -> Result<Self, DeserializeError> {
                 Ok(match kind {
                     $( EnchantmentEffectComponentKind::$x => {
-                        Self { $x: ManuallyDrop::new(<$t>::from_effect_nbt_tag(tag)?) }
+                        Self::$x(Box::new(<$t>::from_effect_nbt_tag(tag)?))
                     }, )*
                 })
             }
 
-            /// # Safety
-            ///
-            /// `kind` must be the correct value for this union.
-            pub unsafe fn clone_as(
-                &self,
-                kind: EnchantmentEffectComponentKind,
-            ) -> Self {
-                match kind {
-                    $( EnchantmentEffectComponentKind::$x => {
-                        Self { $x: unsafe { self.$x.clone() } }
-                    }, )*
+            pub fn kind(&self) -> EnchantmentEffectComponentKind {
+                match self {
+                    $( Self::$x(_) => EnchantmentEffectComponentKind::$x, )*
                 }
             }
 
-            /// # Safety
-            ///
-            /// `kind` must be the correct value for this union.
-            pub unsafe fn as_kind(&self, kind: EnchantmentEffectComponentKind) -> &dyn ResolvedEffectComponent {
-                match kind {
-                    $( EnchantmentEffectComponentKind::$x => { unsafe { &**(&self.$x as &ManuallyDrop<dyn ResolvedEffectComponent>) } }, )*
+            pub fn as_resolved(&self) -> &dyn ResolvedEffectComponent {
+                match self {
+                    $( Self::$x(value) => &**value, )*
                 }
             }
         }
@@ -106,52 +90,10 @@ define_effect_components!(
     TridentSpinAttackStrength: TridentSpinAttackStrength,
 );
 
-/// An [`EffectComponentUnion`] with its kind, which drops (and clones) the
-/// value as that kind.
-///
-/// The union alone never drops its value, because its fields are
-/// `ManuallyDrop`. Without this wrapper every parsed enchantment effect leaked
-/// when its registry was dropped, a few KB per session.
-pub struct EffectComponent {
-    kind: EnchantmentEffectComponentKind,
-    value: EffectComponentUnion,
-}
-
 impl EffectComponent {
-    pub fn from_effect_nbt_tag_as(
-        kind: EnchantmentEffectComponentKind,
-        tag: EffectNbtTag,
-    ) -> Result<Self, DeserializeError> {
-        Ok(Self {
-            kind,
-            value: EffectComponentUnion::from_effect_nbt_tag_as(kind, tag)?,
-        })
-    }
-
-    pub fn kind(&self) -> EnchantmentEffectComponentKind {
-        self.kind
-    }
-
-    pub fn as_resolved(&self) -> &dyn ResolvedEffectComponent {
-        // SAFETY: the value was made as `kind`
-        unsafe { self.value.as_kind(self.kind) }
-    }
-}
-
-impl Drop for EffectComponent {
-    fn drop(&mut self) {
-        // SAFETY: the value was made as `kind` and is dropped once, here
-        unsafe { self.value.drop_as(self.kind) }
-    }
-}
-
-impl Clone for EffectComponent {
-    fn clone(&self) -> Self {
-        Self {
-            kind: self.kind,
-            // SAFETY: the value was made as `kind`
-            value: unsafe { self.value.clone_as(self.kind) },
-        }
+    /// The component as a `T`, or `None` if it is of another kind.
+    pub fn downcast_ref<T: EffectComponentTrait>(&self) -> Option<&T> {
+        (self.as_resolved() as &dyn Any).downcast_ref()
     }
 }
 
@@ -173,7 +115,7 @@ impl<T: EffectComponentTrait> ResolvedEffectComponent for T {}
 /// just use `from_nbt_tag`, because `borrow::NbtTag` can't be constructed on
 /// its own. To work around this, we have this `EffectNbtTag` struct that we
 /// *can* construct that we use when deserializing.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EffectNbtTag<'a, 'tape> {
     Compound(NbtCompound<'a, 'tape>),
     List(NbtList<'a, 'tape>),
@@ -215,12 +157,12 @@ macro_rules! impl_from_effect_nbt_tag {
 }
 pub(crate) use impl_from_effect_nbt_tag;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ConditionalEffect<T: simdnbt::Deserialize + Debug + Clone> {
     pub effect: T,
     // pub requirements
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TargetedConditionalEffect<T: simdnbt::Deserialize + Debug + Clone> {
     pub effect: T,
     // pub enchanted
@@ -252,7 +194,7 @@ impl<T: simdnbt::Deserialize + Debug + Clone> simdnbt::Deserialize
 macro_rules! declare_newtype_components {
     ( $( $struct_name:ident: $inner_type:ty ),* $(,)? ) => {
         $(
-            #[derive(Clone, Debug, simdnbt::Deserialize)]
+            #[derive(Clone, Debug, simdnbt::Deserialize, PartialEq)]
             pub struct $struct_name(pub $inner_type);
             impl_from_effect_nbt_tag!($struct_name);
         )*
@@ -286,11 +228,11 @@ declare_newtype_components! {
 
 }
 
-#[derive(Clone, Debug, simdnbt::Deserialize)]
+#[derive(Clone, Debug, simdnbt::Deserialize, PartialEq)]
 pub struct DamageImmunity {}
 impl_from_effect_nbt_tag!(DamageImmunity);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CrossbowChargingSounds(pub Vec<CrossbowChargingSound>);
 impl simdnbt::FromNbtTag for CrossbowChargingSounds {
     fn from_nbt_tag(tag: NbtTag) -> Option<Self> {
@@ -317,14 +259,14 @@ impl CrossbowChargingSounds {
     }
 }
 
-#[derive(Clone, Debug, simdnbt::Deserialize)]
+#[derive(Clone, Debug, simdnbt::Deserialize, PartialEq)]
 pub struct CrossbowChargingSound {
     pub start: Option<SoundEvent>,
     pub mid: Option<SoundEvent>,
     pub end: Option<SoundEvent>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TridentSound(pub Vec<SoundEvent>);
 impl simdnbt::FromNbtTag for TridentSound {
     fn from_nbt_tag(tag: NbtTag) -> Option<Self> {
@@ -353,16 +295,16 @@ impl TridentSound {
     }
 }
 
-#[derive(Clone, Debug, simdnbt::Deserialize)]
+#[derive(Clone, Debug, simdnbt::Deserialize, PartialEq)]
 pub struct LocationBasedEffect {
     // TODO
 }
 impl_from_effect_nbt_tag!(LocationBasedEffect);
 
-#[derive(Clone, Debug, simdnbt::Deserialize)]
+#[derive(Clone, Debug, simdnbt::Deserialize, PartialEq)]
 pub struct PreventEquipmentDrop {}
 impl_from_effect_nbt_tag!(PreventEquipmentDrop);
 
-#[derive(Clone, Debug, simdnbt::Deserialize)]
+#[derive(Clone, Debug, simdnbt::Deserialize, PartialEq)]
 pub struct PreventArmorChange {}
 impl_from_effect_nbt_tag!(PreventArmorChange);

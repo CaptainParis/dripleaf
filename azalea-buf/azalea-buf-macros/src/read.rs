@@ -81,40 +81,10 @@ pub fn create_fn_azalea_read(
                         }
                     }
                     syn::Fields::Unnamed(fields) => {
-                        let mut reader_code = quote! {};
-                        for f in &fields.unnamed {
-                            let is_variable_length =
-                                f.attrs.iter().any(|a| a.path().is_ident("var"));
-                            let limit =
-                                f.attrs
-                                    .iter()
-                                    .find(|a| a.path().is_ident("limit"))
-                                    .map(|a| {
-                                        a.parse_args::<syn::LitInt>()
-                                            .unwrap()
-                                            .base10_parse::<u32>()
-                                            .unwrap()
-                                    });
-
-                            if is_variable_length && limit.is_some() {
-                                panic!("Fields cannot have both var and limit attributes");
-                            }
-
-                            if is_variable_length {
-                                reader_code.extend(quote! {
-                                    Self::#variant_name(azalea_buf::AzBufVar::azalea_read_var(buf)?),
-                                });
-                            } else if let Some(limit) = limit {
-                                reader_code.extend(quote! {
-                                    Self::#variant_name(azalea_buf::AzBufLimited::azalea_read_limited(buf, #limit)?),
-                                });
-                            } else {
-                                reader_code.extend(quote! {
-                                    Self::#variant_name(azalea_buf::AzBuf::azalea_read(buf)?),
-                                });
-                            }
-                        }
-                        quote! { Ok(#reader_code) }
+                        // one constructor call with every field, read in
+                        // order: `Self::Variant(read_a?, read_b?)`
+                        let read_fields = read_unnamed_fields(&fields.unnamed);
+                        quote! { Ok(Self::#variant_name(#(#read_fields),*)) }
                     }
                     syn::Fields::Unit => quote! {
                         Ok(Self::#variant_name)
@@ -203,7 +173,7 @@ fn get_reader_call(f: &Field) -> proc_macro2::TokenStream {
     // do a different buf.write_* for each field depending on the type
     // if it's a string, use buf.write_string
     match field_type {
-        syn::Type::Path(_) | syn::Type::Array(_) => {
+        syn::Type::Path(_) | syn::Type::Array(_) | syn::Type::Tuple(_) => {
             if is_variable_length {
                 quote! {
                     azalea_buf::AzBufVar::azalea_read_var(buf)?

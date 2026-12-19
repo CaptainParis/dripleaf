@@ -104,6 +104,52 @@ mod tests {
             .unwrap();
     }
 
+    /// Every packet is moved out of its decoder and into an `Arc` as its
+    /// enum, so the enums must stay small. A packet over 64 bytes is held in
+    /// a `Box`: mark it with `box` in `packets/game/mod.rs`.
+    #[test]
+    fn packet_enums_stay_small() {
+        use crate::packets::game::{
+            ClientboundGamePacket, ClientboundPlayerChat, ClientboundSystemChat,
+            ServerboundGamePacket,
+        };
+
+        assert!(
+            size_of::<ClientboundGamePacket>() <= 72,
+            "{}",
+            size_of::<ClientboundGamePacket>()
+        );
+        assert!(
+            size_of::<ServerboundGamePacket>() <= 72,
+            "{}",
+            size_of::<ServerboundGamePacket>()
+        );
+        // the clientbound enum was as large as its largest packet
+        assert!(size_of::<ClientboundPlayerChat>() > 500);
+        assert!(
+            size_of::<ServerboundChat>() <= 64,
+            "a chat message is inline, with its signature boxed"
+        );
+
+        // a boxed packet goes into the enum from the packet and from its box,
+        // and reads back as it was written
+        let chat = ClientboundSystemChat {
+            content: Default::default(),
+            overlay: true,
+        };
+        let packet: ClientboundGamePacket = chat.clone().into_variant();
+        let ClientboundGamePacket::SystemChat(boxed) = packet.clone() else {
+            panic!("{packet:?}");
+        };
+        let _: &ClientboundSystemChat = &boxed;
+        assert_eq!(*boxed, chat);
+        assert_eq!(boxed.into_variant(), packet);
+        let raw = serialize_packet(&packet).unwrap();
+        let read = crate::read::deserialize_packet::<ClientboundGamePacket>(&mut Cursor::new(&raw))
+            .unwrap();
+        assert_eq!(read, packet);
+    }
+
     #[tokio::test]
     async fn test_read_long_compressed_chat() {
         let compression_threshold = 256;

@@ -115,6 +115,9 @@ fn create_simulation_player_complete_bundle(
         GameMode::Survival,
         PreviousGameMode(None),
         MineBundle::default(),
+        // a stop of mining restarts the attack cooldown, and isn't handled
+        // for a player without one
+        azalea_client::attack::TicksSinceLastAttack::default(),
         BlockStatePredictionHandler::default(),
         azalea_client::local_player::PermissionLevel::default(),
         azalea_entity::PlayerAbilities::default(),
@@ -152,6 +155,12 @@ impl Simulation {
         self.app.world_mut().despawn(self.entity);
         let entity = create_simulation_player(self.app.world_mut(), self.world.clone(), player);
         self.entity = entity;
+    }
+
+    /// Replace the chunks of the simulated world, to reuse the simulation
+    /// for another world or for the same one after chunks were loaded.
+    pub fn set_chunks(&mut self, chunks: ChunkStorage) {
+        self.world.write().chunks = chunks;
     }
 
     pub fn tick(&mut self) {

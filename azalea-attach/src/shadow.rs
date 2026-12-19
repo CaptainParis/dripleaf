@@ -16,13 +16,17 @@ use std::{
 };
 
 use azalea::{
+    BlockPos,
+    core::{entity_id::MinecraftEntityId, position::ChunkPos},
+    entity::EntityDataValue,
+    inventory::{ItemStack, components::EquipmentSlot},
     protocol::packets::{
         config::ClientboundConfigPacket,
         game::{
-            ClientboundBossEvent, ClientboundCooldown, ClientboundGamePacket,
+            ClientboundAddEntity, ClientboundBossEvent, ClientboundCooldown, ClientboundGamePacket,
             ClientboundInitializeBorder, ClientboundMapItemData, ClientboundSetDisplayObjective,
             ClientboundSetObjective, ClientboundSetPlayerTeam, ClientboundSetScore,
-            ClientboundUpdateMobEffect,
+            ClientboundSetTitlesAnimation, ClientboundUpdateMobEffect,
             c_boss_event::{AddOperation, Operation},
             c_game_event::EventType,
             c_map_item_data::{MapPatch, OptionalMapPatch},
@@ -30,7 +34,10 @@ use azalea::{
             c_set_player_team::{self, Parameters},
         },
     },
-    registry::identifier::Identifier,
+    registry::{
+        builtin::{BlockEntityKind, EntityKind},
+        identifier::Identifier,
+    },
 };
 use uuid::Uuid;
 
@@ -51,6 +58,80 @@ pub const EFFECTS_CAP: usize = 128;
 pub const COOLDOWNS_CAP: usize = 256;
 /// Configuration frames of one phase (a large public server sends about 20).
 pub const CONFIG_FRAMES_CAP: usize = 256;
+/// Entities whose equipment is kept (those that wear or hold something).
+pub const EQUIPMENT_CAP: usize = 512;
+/// Hanging entities (item frames, paintings) kept with their spawn packet
+/// and metadata.
+pub const HANGING_CAP: usize = 256;
+/// Block entities of the kinds in [`keeps_block_entity`], and the bytes of
+/// their data over all of them and for one (the engine's replay storage has
+/// the same bound per block entity).
+pub const BLOCK_ENTITIES_CAP: usize = 512;
+pub const BLOCK_ENTITY_BYTES_CAP: usize = 256 << 10;
+pub const BLOCK_ENTITY_NBT_CAP: usize = 8 << 10;
+
+/// The vanilla title times (fade in, stay, fade out), in ticks.
+const TITLE_TIMES: (u32, u32, u32) = (10, 70, 20);
+
+/// Whether a block entity of this kind is kept for a replay without replay
+/// storage (the degraded replay): the kinds that are rare in a world and
+/// that a client draws from their data (a head's skin, a banner's patterns,
+/// what lies on a campfire or in a spawner). Signs have the engine's own
+/// store; containers show nothing of their data.
+pub fn keeps_block_entity(kind: BlockEntityKind) -> bool {
+    use BlockEntityKind as K;
+    matches!(
+        kind,
+        K::Skull
+            | K::Banner
+            | K::Campfire
+            | K::DecoratedPot
+            | K::BrushableBlock
+            | K::MobSpawner
+            | K::TrialSpawner
+            | K::Vault
+            | K::Beacon
+            | K::Conduit
+            | K::EndGateway
+    )
+}
+
+/// Whether this is a hanging entity: it spawns at its block with its facing
+/// in the spawn data, which Azalea's model doesn't keep.
+pub fn is_hanging(kind: EntityKind) -> bool {
+    matches!(
+        kind,
+        EntityKind::ItemFrame | EntityKind::GlowItemFrame | EntityKind::Painting
+    )
+}
+
+/// A hanging entity as the server spawned it, with its metadata merged (an
+/// item frame's item and rotation, a painting's variant).
+#[derive(Clone, Debug)]
+pub struct Hanging {
+    pub spawn: ClientboundAddEntity,
+    pub metadata: BTreeMap<u8, EntityDataValue>,
+}
+
+/// One kept block entity: its kind and its data as the server sent it.
+#[derive(Clone, Debug)]
+struct KeptBlockEntity {
+    kind: BlockEntityKind,
+    nbt: Box<[u8]>,
+}
+
+/// A block's place in the kept block entities: by chunk first, so a chunk's
+/// entries are one range.
+type BlockKey = (i32, i32, i32, i32, i32);
+
+fn block_key(pos: BlockPos) -> BlockKey {
+    (pos.x >> 4, pos.z >> 4, pos.y, pos.x, pos.z)
+}
+
+fn chunk_keys(chunk: ChunkPos) -> std::ops::RangeInclusive<BlockKey> {
+    (chunk.x, chunk.z, i32::MIN, i32::MIN, i32::MIN)
+        ..=(chunk.x, chunk.z, i32::MAX, i32::MAX, i32::MAX)
+}
 
 /// Singleton play packets, replayed as the latest one received.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -72,8 +153,10 @@ pub enum One {
 
 #[derive(Clone, Debug)]
 struct Team {
+    /// The team's name, shared with [`Shadow::team_of`].
+    name: Arc<str>,
     params: Parameters,
-    players: BTreeSet<String>,
+    players: BTreeSet<Arc<str>>,
 }
 
 #[derive(Clone, Debug)]
@@ -99,6 +182,27 @@ struct Titles {
     at: Instant,
 }
 
+/// What is left of a title that has been up for `elapsed` ticks, as the
+/// times a client starts it with now: the rest of the fade in, of the stay
+/// and of the fade out. `None` once it is gone.
+fn title_times_left(
+    (fade_in, stay, fade_out): (u32, u32, u32),
+    elapsed: u64,
+) -> Option<(u32, u32, u32)> {
+    let left = |phase: u32, before: u64| {
+        // network-safe: at most `phase`, which is a u32
+        u64::from(phase).saturating_sub(elapsed.saturating_sub(before)) as u32
+    };
+    let fade_in_left = left(fade_in, 0);
+    let stay_left = left(stay, u64::from(fade_in));
+    let fade_out_left = left(fade_out, u64::from(fade_in) + u64::from(stay));
+    (fade_in_left > 0 || stay_left > 0 || fade_out_left > 0).then_some((
+        fade_in_left,
+        stay_left,
+        fade_out_left,
+    ))
+}
+
 /// One bot's login data: handles into the per-process store, for the
 /// configuration replay and the T0 replay.
 #[derive(Debug, Default)]
@@ -108,6 +212,9 @@ pub struct LoginSet {
     /// The allow-listed frames of the latest configuration phase, in stream
     /// order (`FinishConfiguration` is the replay's to add).
     pub frames: Vec<Arc<Entry>>,
+    /// The latest play `UpdateTags` (a server sends one on a data pack
+    /// reload; it replaces the configuration phase's tags on the client).
+    pub tags: Option<Arc<Entry>>,
     /// The latest `UpdateRecipes` and `ServerData` (play; sent at join and on
     /// reload, the same across bots).
     pub recipes: Option<Arc<Entry>>,
@@ -138,7 +245,16 @@ pub struct Shadow {
     /// Members over every team, and their names' bytes.
     team_members: usize,
     team_member_bytes: usize,
-    effects: BTreeMap<u32, ClientboundUpdateMobEffect>,
+    /// The team each member is on (a name is on one team at a time).
+    team_of: HashMap<Arc<str>, Arc<str>>,
+    /// Own effects, with when each came (its duration runs from then).
+    effects: BTreeMap<u32, (ClientboundUpdateMobEffect, Instant)>,
+    /// What entities wear and hold, by entity id (only those with
+    /// something).
+    equipment: HashMap<MinecraftEntityId, Vec<(EquipmentSlot, ItemStack)>>,
+    hanging: HashMap<MinecraftEntityId, Hanging>,
+    block_entities: BTreeMap<BlockKey, KeptBlockEntity>,
+    block_entity_bytes: usize,
     cooldowns: HashMap<Identifier, (u32, Instant)>,
     maps: BTreeMap<u32, Map>,
     map_clock: u64,
@@ -253,19 +369,21 @@ impl Shadow {
                 // a new player entity: effects and cooldowns are the old one's
                 self.effects.clear();
                 self.cooldowns.clear();
+                // and a new level: its entities and blocks are gone
+                self.clear_level();
                 return;
             }
             P::ChangeDifficulty(_) => One::Difficulty,
             P::PlayerAbilities(_) => One::Abilities,
             // login data: handles into the process store; commands
             // replay from the engine's CommandTree
-            P::UpdateRecipes(_) | P::ServerData(_) => {
+            P::UpdateRecipes(_) | P::ServerData(_) | P::UpdateTags(_) => {
                 let raw = crate::plugin::raw_of(&**p);
                 let e = self.keep(azalea::protocol::packets::ConnectionProtocol::Game, raw);
-                if matches!(&**p, P::UpdateRecipes(_)) {
-                    self.login.recipes = Some(e);
-                } else {
-                    self.login.server_data = Some(e);
+                match &**p {
+                    P::UpdateRecipes(_) => self.login.recipes = Some(e),
+                    P::ServerData(_) => self.login.server_data = Some(e),
+                    _ => self.login.tags = Some(e),
                 }
                 return;
             }
@@ -303,7 +421,7 @@ impl Shadow {
                         if full {
                             self.capped += 1;
                         } else {
-                            e.insert(s.clone());
+                            e.insert((**s).clone());
                         }
                     }
                 }
@@ -324,7 +442,7 @@ impl Shadow {
                 if self.effects.len() >= EFFECTS_CAP && !self.effects.contains_key(&k) {
                     self.capped += 1;
                 } else {
-                    self.effects.insert(k, e.clone());
+                    self.effects.insert(k, (e.clone(), now));
                 }
                 return;
             }
@@ -393,7 +511,7 @@ impl Shadow {
                 let t = self.titles.get_or_insert(Titles {
                     title: None,
                     subtitle: None,
-                    times: (10, 70, 20),
+                    times: TITLE_TIMES,
                     at: now,
                 });
                 match &**p {
@@ -402,7 +520,26 @@ impl Shadow {
                         t.at = now;
                     }
                     P::SetSubtitleText(_) => t.subtitle = Some(p.clone()),
-                    P::SetTitlesAnimation(a) => t.times = (a.fade_in, a.stay, a.fade_out),
+                    P::SetTitlesAnimation(a) => {
+                        // 1.21.4 `Gui.setTimes`: a title that is up starts
+                        // again with the new times; negative values keep the
+                        // previous component.
+                        if t.title.is_some()
+                            && title_times_left(
+                                t.times,
+                                tick_ms(now.saturating_duration_since(t.at)),
+                            )
+                            .is_some()
+                        {
+                            t.at = now;
+                        }
+                        let keep = |new: u32, old: u32| if (new as i32) >= 0 { new } else { old };
+                        t.times = (
+                            keep(a.fade_in, t.times.0),
+                            keep(a.stay, t.times.1),
+                            keep(a.fade_out, t.times.2),
+                        );
+                    }
                     _ => {}
                 }
                 return;
@@ -416,9 +553,203 @@ impl Shadow {
                 }
                 return;
             }
+            P::SetEquipment(e) => return self.equip(e.entity_id, &e.slots.slots),
+            P::AddEntity(a) if is_hanging(a.entity_type) => {
+                if self.hanging.len() >= HANGING_CAP && !self.hanging.contains_key(&a.id) {
+                    self.capped += 1;
+                } else {
+                    self.hanging.insert(
+                        a.id,
+                        Hanging {
+                            spawn: a.clone(),
+                            metadata: BTreeMap::new(),
+                        },
+                    );
+                }
+                return;
+            }
+            P::SetEntityData(d) => {
+                if let Some(h) = self.hanging.get_mut(&d.id) {
+                    for item in d.packed_items.0.iter() {
+                        h.metadata.insert(item.index, item.value.clone());
+                    }
+                }
+                return;
+            }
+            P::RemoveEntities(r) => {
+                if !(self.equipment.is_empty() && self.hanging.is_empty()) {
+                    for id in &r.entity_ids {
+                        self.equipment.remove(id);
+                        self.hanging.remove(id);
+                    }
+                }
+                return;
+            }
+            P::LevelChunkWithLight(c) => {
+                let chunk = ChunkPos::new(c.x, c.z);
+                self.forget_chunk(chunk);
+                for b in &c.chunk_data.block_entities {
+                    if keeps_block_entity(b.kind) {
+                        let pos = BlockPos::new(
+                            (c.x << 4) | i32::from(b.packed_xz >> 4),
+                            i32::from(b.y),
+                            (c.z << 4) | i32::from(b.packed_xz & 15),
+                        );
+                        self.keep_block_entity(pos, b.kind, &b.data);
+                    }
+                }
+                return;
+            }
+            P::ForgetLevelChunk(f) => return self.forget_chunk(f.pos),
+            P::BlockEntityData(b) => {
+                if keeps_block_entity(b.block_entity_type) {
+                    self.keep_block_entity(b.pos, b.block_entity_type, &b.tag);
+                }
+                return;
+            }
+            P::BlockUpdate(b) => return self.block_changed(b.pos, b.block_state),
+            P::SectionBlocksUpdate(u) => {
+                if !self.block_entities.is_empty() {
+                    for s in &u.states {
+                        let pos = BlockPos::new(
+                            (u.section_pos.x << 4) | i32::from(s.pos.x),
+                            (u.section_pos.y << 4) | i32::from(s.pos.y),
+                            (u.section_pos.z << 4) | i32::from(s.pos.z),
+                        );
+                        self.block_changed(pos, s.state);
+                    }
+                }
+                return;
+            }
             _ => return,
         };
         self.ones.insert(one, p.clone());
+    }
+
+    /// Merge a `SetEquipment` into what the entity wears; an entity with
+    /// nothing left is not kept.
+    fn equip(&mut self, id: MinecraftEntityId, slots: &[(EquipmentSlot, ItemStack)]) {
+        let Some(worn) = self.equipment.get_mut(&id) else {
+            let worn: Vec<_> = slots
+                .iter()
+                .filter(|(_, item)| item.is_present())
+                .cloned()
+                .collect();
+            if worn.is_empty() {
+                return;
+            }
+            if self.equipment.len() >= EQUIPMENT_CAP {
+                self.capped += 1;
+            } else {
+                self.equipment.insert(id, worn);
+            }
+            return;
+        };
+        for (slot, item) in slots {
+            worn.retain(|(s, _)| s != slot);
+            if item.is_present() {
+                worn.push((*slot, item.clone()));
+            }
+        }
+        if worn.is_empty() {
+            self.equipment.remove(&id);
+        }
+    }
+
+    /// What an entity wears and holds, if anything.
+    pub fn equipment(&self, id: MinecraftEntityId) -> &[(EquipmentSlot, ItemStack)] {
+        self.equipment.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    /// A hanging entity as it was spawned, with its metadata.
+    pub fn hanging(&self, id: MinecraftEntityId) -> Option<&Hanging> {
+        self.hanging.get(&id)
+    }
+
+    /// The data of a kept block entity of `kind` at `pos`.
+    pub fn block_entity(
+        &self,
+        pos: BlockPos,
+        kind: BlockEntityKind,
+    ) -> Option<azalea_protocol::simdnbt::owned::Nbt> {
+        let kept = self.block_entities.get(&block_key(pos))?;
+        if kept.kind != kind {
+            return None;
+        }
+        azalea::buf::AzBuf::azalea_read(&mut std::io::Cursor::new(&kept.nbt[..])).ok()
+    }
+
+    fn keep_block_entity(
+        &mut self,
+        pos: BlockPos,
+        kind: BlockEntityKind,
+        nbt: &azalea_protocol::simdnbt::owned::Nbt,
+    ) {
+        let key = block_key(pos);
+        self.forget_block_entity(key);
+        let mut raw = Vec::new();
+        // network-safe: writing into a Vec has no IO to fail
+        let _ = azalea::buf::AzBuf::azalea_write(nbt, &mut raw);
+        if raw.len() > BLOCK_ENTITY_NBT_CAP
+            || self.block_entities.len() >= BLOCK_ENTITIES_CAP
+            || self.block_entity_bytes + raw.len() > BLOCK_ENTITY_BYTES_CAP
+        {
+            self.capped += 1;
+            return;
+        }
+        self.block_entity_bytes += raw.len();
+        self.block_entities.insert(
+            key,
+            KeptBlockEntity {
+                kind,
+                nbt: raw.into(),
+            },
+        );
+    }
+
+    fn forget_block_entity(&mut self, key: BlockKey) {
+        if let Some(old) = self.block_entities.remove(&key) {
+            self.block_entity_bytes -= old.nbt.len();
+        }
+    }
+
+    fn forget_chunk(&mut self, chunk: ChunkPos) {
+        if self.block_entities.is_empty() {
+            return;
+        }
+        let keys: Vec<BlockKey> = self
+            .block_entities
+            .range(chunk_keys(chunk))
+            .map(|(k, _)| *k)
+            .collect();
+        for key in keys {
+            self.forget_block_entity(key);
+        }
+    }
+
+    /// A block changed: a kept block entity there goes unless the new block
+    /// has one of the same kind.
+    fn block_changed(&mut self, pos: BlockPos, state: azalea::block::BlockState) {
+        if self.block_entities.is_empty() {
+            return;
+        }
+        let key = block_key(pos);
+        if self
+            .block_entities
+            .get(&key)
+            .is_some_and(|kept| crate::degraded::state_block_entity_kind(state) != Some(kept.kind))
+        {
+            self.forget_block_entity(key);
+        }
+    }
+
+    /// The level is replaced (a respawn): what was kept of its entities and
+    /// blocks is gone with it.
+    fn clear_level(&mut self) {
+        self.equipment.clear();
+        self.hanging.clear();
+        self.block_entities.clear();
+        self.block_entity_bytes = 0;
     }
 
     /// A server `StartConfiguration` was handled: the next configuration
@@ -531,6 +862,7 @@ impl Shadow {
                     self.team_order.push(t.name.clone());
                 }
                 let mut team = Team {
+                    name: Arc::from(t.name.as_str()),
                     params: params.clone(),
                     players: BTreeSet::new(),
                 };
@@ -557,7 +889,8 @@ impl Shadow {
             M::Leave(players) => {
                 if let Some(team) = self.teams.get_mut(&t.name) {
                     for p in players {
-                        if team.players.remove(p) {
+                        if team.players.remove(p.as_str()) {
+                            self.team_of.remove(p.as_str());
                             self.team_members -= 1;
                             self.team_member_bytes -= p.len();
                         }
@@ -568,13 +901,30 @@ impl Shadow {
     }
 
     fn forget_members(&mut self, team: &Team) {
+        for p in &team.players {
+            self.team_of.remove(p);
+        }
         self.team_members -= team.players.len();
-        self.team_member_bytes -= team.players.iter().map(String::len).sum::<usize>();
+        self.team_member_bytes -= team.players.iter().map(|p| p.len()).sum::<usize>();
     }
 
+    /// `players` join `team`, which is out of [`Self::teams`] meanwhile. As
+    /// on a vanilla scoreboard (1.21.4 `Scoreboard.addPlayerToTeam`), a name
+    /// that is on another team leaves that one first: replayed on two
+    /// teams, the client would put it on whichever came last in the replay,
+    /// not on the one the server has it on.
     fn join(&mut self, team: &mut Team, players: &[String]) {
         for p in players {
-            if team.players.contains(p) {
+            if team.players.contains(p.as_str()) {
+                continue;
+            }
+            if let Some((name, old)) = self.team_of.remove_entry(p.as_str()) {
+                // moving costs no room: the name is counted already
+                if let Some(old) = self.teams.get_mut(&*old) {
+                    old.players.remove(&name);
+                }
+                self.team_of.insert(name.clone(), team.name.clone());
+                team.players.insert(name);
                 continue;
             }
             if self.team_members >= TEAM_MEMBERS_CAP
@@ -585,7 +935,9 @@ impl Shadow {
             }
             self.team_members += 1;
             self.team_member_bytes += p.len();
-            team.players.insert(p.clone());
+            let name: Arc<str> = Arc::from(p.as_str());
+            self.team_of.insert(name.clone(), team.name.clone());
+            team.players.insert(name);
         }
     }
 
@@ -637,16 +989,29 @@ impl Shadow {
         self.ones.get(&kind)
     }
 
-    /// Own effects and cooldowns, cooldowns with what is left.
+    /// Own effects and cooldowns, both with what is left of them (an effect
+    /// that has run out by now is not replayed: the server's removal may
+    /// still be on its way).
     pub fn own_player(&self, now: Instant) -> Vec<ClientboundGamePacket> {
         let mut out: Vec<ClientboundGamePacket> = self
             .effects
             .values()
-            .cloned()
-            .map(ClientboundGamePacket::UpdateMobEffect)
+            .filter_map(|(effect, at)| {
+                let mut effect = effect.clone();
+                // 1.21.4 `MobEffectInstance.INFINITE_DURATION`
+                if effect.data.duration != -1 {
+                    let left = i64::from(effect.data.duration).saturating_sub(
+                        i64::try_from(tick_ms(now.saturating_duration_since(*at)))
+                            .unwrap_or(i64::MAX),
+                    );
+                    effect.data.duration = i32::try_from(left).ok().filter(|left| *left > 0)?;
+                }
+                Some(ClientboundGamePacket::UpdateMobEffect(effect))
+            })
             .collect();
         for (group, (duration, at)) in &self.cooldowns {
-            let left = u64::from(*duration).saturating_sub(tick_ms(now - *at));
+            let left =
+                u64::from(*duration).saturating_sub(tick_ms(now.saturating_duration_since(*at)));
             if left > 0 {
                 out.push(ClientboundGamePacket::Cooldown(ClientboundCooldown {
                     cooldown_group: group.clone(),
@@ -662,7 +1027,8 @@ impl Shadow {
         let b = self.border.as_ref()?;
         let mut p = b.packet.clone();
         if p.lerp_time > 0 {
-            let done = u64::try_from((now - b.at).as_millis()).unwrap_or(u64::MAX);
+            let done =
+                u64::try_from(now.saturating_duration_since(b.at).as_millis()).unwrap_or(u64::MAX);
             if done >= p.lerp_time {
                 p.old_size = p.new_size;
                 p.lerp_time = 0;
@@ -707,47 +1073,61 @@ impl Shadow {
         }
         for id in &self.bar_order {
             if let Some(a) = self.bars.get(id) {
-                out.push(P::BossEvent(ClientboundBossEvent {
+                out.push(P::BossEvent(Box::new(ClientboundBossEvent {
                     id: *id,
                     operation: Operation::Add(a.clone()),
-                }));
+                })));
             }
         }
         for n in &self.objective_order {
             if let Some(o) = self.objectives.get(n) {
-                out.push(P::SetObjective(o.clone()));
+                out.push(P::SetObjective(Box::new(o.clone())));
             }
         }
         out.extend(self.display.values().cloned().map(P::SetDisplayObjective));
-        out.extend(self.scores.values().cloned().map(P::SetScore));
+        out.extend(
+            self.scores
+                .values()
+                .map(|s| P::SetScore(Box::new(s.clone()))),
+        );
         for n in &self.team_order {
             if let Some(t) = self.teams.get(n) {
-                out.push(P::SetPlayerTeam(ClientboundSetPlayerTeam {
+                out.push(P::SetPlayerTeam(Box::new(ClientboundSetPlayerTeam {
                     name: n.clone(),
                     method: c_set_player_team::Method::Add((
                         t.params.clone(),
-                        t.players.iter().cloned().collect(),
+                        t.players.iter().map(|p| p.to_string()).collect(),
                     )),
-                }));
+                })));
             }
         }
         if let Some(t) = &self.titles {
-            let (i, s, o) = t.times;
-            let life = u64::from(i) + u64::from(s) + u64::from(o);
-            if t.title.is_some() && tick_ms(now - t.at) < life {
-                out.push(P::SetTitlesAnimation(
-                    azalea::protocol::packets::game::ClientboundSetTitlesAnimation {
-                        fade_in: 0,
-                        stay: u32::try_from(life - tick_ms(now - t.at)).unwrap_or(0),
-                        fade_out: o,
-                    },
-                ));
-                if let Some(st) = &t.subtitle {
-                    out.push((**st).clone());
+            let animation = |(fade_in, stay, fade_out)| {
+                P::SetTitlesAnimation(ClientboundSetTitlesAnimation {
+                    fade_in,
+                    stay,
+                    fade_out,
+                })
+            };
+            let left = t.title.as_ref().and_then(|_| {
+                title_times_left(t.times, tick_ms(now.saturating_duration_since(t.at)))
+            });
+            match (left, &t.title) {
+                // a title that is still up: with what is left of each of its
+                // phases (the client starts it now). The client keeps these
+                // times for its next title, as it would the server's; they
+                // can't be set back while this one shows (`Gui.setTimes`
+                // would start it again).
+                (Some(left), Some(title)) => {
+                    out.push(animation(left));
+                    if let Some(st) = &t.subtitle {
+                        out.push((**st).clone());
+                    }
+                    out.push((**title).clone());
                 }
-                if let Some(tt) = &t.title {
-                    out.push((**tt).clone());
-                }
+                // no title up: the times the server set, for the next one
+                _ if t.times != TITLE_TIMES => out.push(animation(t.times)),
+                _ => {}
             }
         }
         out
@@ -765,6 +1145,9 @@ impl Shadow {
             + self.effects.len()
             + self.cooldowns.len()
             + self.maps.len()
+            + self.equipment.len()
+            + self.hanging.len()
+            + self.block_entities.len()
     }
 }
 
@@ -846,36 +1229,36 @@ mod tests {
         let mut s = Shadow::default();
         let bar = Uuid::from_u128(1);
         for p in [
-            P::TabList(ClientboundTabList {
+            P::TabList(Box::new(ClientboundTabList {
                 header: "h1".into(),
                 footer: "f".into(),
-            }),
-            P::TabList(ClientboundTabList {
+            })),
+            P::TabList(Box::new(ClientboundTabList {
                 header: "h2".into(),
                 footer: "f".into(),
-            }),
-            P::BossEvent(ClientboundBossEvent {
+            })),
+            P::BossEvent(Box::new(ClientboundBossEvent {
                 id: bar,
                 operation: Operation::Add(add_bar()),
-            }),
-            P::BossEvent(ClientboundBossEvent {
+            })),
+            P::BossEvent(Box::new(ClientboundBossEvent {
                 id: bar,
                 operation: Operation::UpdateProgress(0.9),
-            }),
-            P::SetScore(ClientboundSetScore {
+            })),
+            P::SetScore(Box::new(ClientboundSetScore {
                 owner: "a".into(),
                 objective_name: "o".into(),
                 score: 1,
                 display: None,
                 number_format: None,
-            }),
-            P::SetScore(ClientboundSetScore {
+            })),
+            P::SetScore(Box::new(ClientboundSetScore {
                 owner: "a".into(),
                 objective_name: "o".into(),
                 score: 2,
                 display: None,
                 number_format: None,
-            }),
+            })),
             P::SetDisplayObjective(ClientboundSetDisplayObjective {
                 slot: DisplaySlot::Sidebar,
                 objective_name: "o".into(),
@@ -899,10 +1282,10 @@ mod tests {
             now,
         );
         s.game_packet(
-            &arc(P::BossEvent(ClientboundBossEvent {
+            &arc(P::BossEvent(Box::new(ClientboundBossEvent {
                 id: bar,
                 operation: Operation::Remove,
-            })),
+            }))),
             Some(1),
             now,
         );
@@ -910,10 +1293,10 @@ mod tests {
         // caps
         for i in 0..BOSS_BARS_CAP as u128 + 3 {
             s.game_packet(
-                &arc(P::BossEvent(ClientboundBossEvent {
+                &arc(P::BossEvent(Box::new(ClientboundBossEvent {
                     id: Uuid::from_u128(100 + i),
                     operation: Operation::Add(add_bar()),
-                })),
+                }))),
                 Some(1),
                 now,
             );
@@ -923,12 +1306,12 @@ mod tests {
     }
 
     fn team_packet(name: &str, method: c_set_player_team::Method) -> Arc<ClientboundGamePacket> {
-        arc(ClientboundGamePacket::SetPlayerTeam(
+        arc(ClientboundGamePacket::SetPlayerTeam(Box::new(
             ClientboundSetPlayerTeam {
                 name: name.into(),
                 method,
             },
-        ))
+        )))
     }
 
     fn params() -> Parameters {
@@ -990,7 +1373,7 @@ mod tests {
             .collect();
         s.game_packet(&team_packet("t", M::Add((params(), long))), None, now);
         assert!(s.team_member_bytes <= TEAM_MEMBER_BYTES_CAP);
-        let kept: usize = s.teams["t"].players.iter().map(String::len).sum();
+        let kept: usize = s.teams["t"].players.iter().map(|p| p.len()).sum();
         assert_eq!(kept, s.team_member_bytes);
         assert_eq!(s.teams["t"].players.len(), TEAM_MEMBER_BYTES_CAP / 32_005);
         // an Add over an existing team replaces its members
@@ -1057,8 +1440,546 @@ mod tests {
         ));
         assert!(s.own_player(t0 + Duration::from_secs(2)).is_empty());
         // a Login resets the play state, not the configuration
-        s.game_packet(&arc(P::Login(crate::testutil::login())), None, t0);
+        s.game_packet(&arc(P::Login(Box::new(crate::testutil::login()))), None, t0);
         assert!(s.border(t0).is_none());
+    }
+
+    /// A name joined a second team and stayed on the first (a vanilla
+    /// scoreboard moves it): the replay's two `Add`s put it on whichever
+    /// came last, not where the server has it.
+    #[test]
+    fn a_name_joining_a_team_leaves_its_old_one() {
+        use c_set_player_team::Method as M;
+        let now = Instant::now();
+        let mut s = Shadow::default();
+        let names = |s: &Shadow, team: &str| -> Vec<String> {
+            s.teams[team]
+                .players
+                .iter()
+                .map(|p| p.to_string())
+                .collect()
+        };
+        s.game_packet(
+            &team_packet("red", M::Add((params(), vec!["ann".into(), "bob".into()]))),
+            None,
+            now,
+        );
+        s.game_packet(&team_packet("blue", M::Add((params(), vec![]))), None, now);
+        // by Join
+        s.game_packet(&team_packet("blue", M::Join(vec!["ann".into()])), None, now);
+        assert_eq!(names(&s, "red"), ["bob"]);
+        assert_eq!(names(&s, "blue"), ["ann"]);
+        // by another team's Add
+        s.game_packet(
+            &team_packet("green", M::Add((params(), vec!["bob".into()]))),
+            None,
+            now,
+        );
+        assert!(names(&s, "red").is_empty());
+        assert_eq!(names(&s, "green"), ["bob"]);
+        // a move takes no room: two names, counted once each
+        assert_eq!((s.team_members, s.team_member_bytes), (2, 6));
+        assert_eq!(s.team_of.len(), 2);
+        // leaving and removing forget where the names were
+        s.game_packet(
+            &team_packet("blue", M::Leave(vec!["ann".into()])),
+            None,
+            now,
+        );
+        s.game_packet(&team_packet("green", M::Remove), None, now);
+        assert_eq!((s.team_members, s.team_member_bytes), (0, 0));
+        assert!(s.team_of.is_empty());
+        // and the names can join again
+        s.game_packet(&team_packet("red", M::Join(vec!["ann".into()])), None, now);
+        assert_eq!(names(&s, "red"), ["ann"]);
+        // each name is on one team in the replay
+        let mut seen = BTreeSet::new();
+        for p in s.hud(now) {
+            if let ClientboundGamePacket::SetPlayerTeam(t) = p
+                && let M::Add((_, players)) = t.method
+            {
+                for name in players {
+                    assert!(seen.insert(name.clone()), "{name} on two teams");
+                }
+            }
+        }
+    }
+
+    fn effect(duration: i32) -> Arc<ClientboundGamePacket> {
+        arc(ClientboundGamePacket::UpdateMobEffect(
+            ClientboundUpdateMobEffect {
+                entity_id: MinecraftEntityId(1),
+                mob_effect: azalea::registry::builtin::MobEffect::Speed,
+                data: azalea::entity::MobEffectData {
+                    amplifier: 1,
+                    duration,
+                    flags: Default::default(),
+                },
+            },
+        ))
+    }
+
+    /// An effect was replayed with the duration it had when the server sent
+    /// it, however long ago: the client showed (and predicted with) a speed
+    /// effect that had long run out.
+    #[test]
+    fn own_effects_are_replayed_with_what_is_left() {
+        use ClientboundGamePacket as P;
+        let t0 = Instant::now();
+        let left = |s: &Shadow, at: Instant| -> Vec<i32> {
+            s.own_player(at)
+                .iter()
+                .map(|p| match p {
+                    P::UpdateMobEffect(e) => e.data.duration,
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        let mut s = Shadow::default();
+        s.game_packet(&effect(200), Some(1), t0);
+        assert_eq!(left(&s, t0), [200]);
+        assert_eq!(left(&s, t0 + Duration::from_secs(4)), [120]);
+        // run out: not replayed
+        assert!(left(&s, t0 + Duration::from_secs(10)).is_empty());
+        assert!(left(&s, t0 + Duration::from_secs(3600)).is_empty());
+        // an infinite effect stays infinite
+        s.game_packet(&effect(-1), Some(1), t0);
+        assert_eq!(left(&s, t0 + Duration::from_secs(3600)), [-1]);
+        // a new packet for the same effect starts its time again
+        s.game_packet(&effect(100), Some(1), t0 + Duration::from_secs(60));
+        assert_eq!(left(&s, t0 + Duration::from_secs(62)), [60]);
+    }
+
+    /// The replayed title's times were `fade_in: 0`, `stay`: everything
+    /// left of the whole title (fade out included), `fade_out`: the whole
+    /// fade out. A title that had 1 tick of its fade out left stayed up
+    /// for 1 tick and then faded for the whole fade out again.
+    #[test]
+    fn a_title_is_replayed_with_what_is_left_of_each_phase() {
+        use ClientboundGamePacket as P;
+        assert_eq!(title_times_left((10, 70, 20), 0), Some((10, 70, 20)));
+        assert_eq!(title_times_left((10, 70, 20), 4), Some((6, 70, 20)));
+        assert_eq!(title_times_left((10, 70, 20), 10), Some((0, 70, 20)));
+        assert_eq!(title_times_left((10, 70, 20), 50), Some((0, 30, 20)));
+        assert_eq!(title_times_left((10, 70, 20), 80), Some((0, 0, 20)));
+        assert_eq!(title_times_left((10, 70, 20), 99), Some((0, 0, 1)));
+        assert_eq!(title_times_left((10, 70, 20), 100), None);
+        assert_eq!(
+            title_times_left((u32::MAX, u32::MAX, u32::MAX), u64::MAX),
+            None
+        );
+
+        let t0 = Instant::now();
+        let ticks = |n: u64| Duration::from_millis(50 * n);
+        let times = |s: &Shadow, at: Instant| -> Vec<(u32, u32, u32)> {
+            s.hud(at)
+                .iter()
+                .filter_map(|p| match p {
+                    P::SetTitlesAnimation(a) => Some((a.fade_in, a.stay, a.fade_out)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut s = Shadow::default();
+        s.game_packet(
+            &arc(P::SetTitlesAnimation(ClientboundSetTitlesAnimation {
+                fade_in: 20,
+                stay: 100,
+                fade_out: 40,
+            })),
+            None,
+            t0,
+        );
+        // times set, no title yet: the times alone, for the next title
+        assert_eq!(times(&s, t0), [(20, 100, 40)]);
+        assert_eq!(s.hud(t0).len(), 1);
+        s.game_packet(
+            &arc(P::SetTitleText(Box::new(
+                azalea::protocol::packets::game::ClientboundSetTitleText {
+                    text: "hello".into(),
+                },
+            ))),
+            None,
+            t0,
+        );
+        assert_eq!(times(&s, t0 + ticks(130)), [(0, 0, 30)]);
+        assert_eq!(s.hud(t0 + ticks(130)).len(), 2, "times, then the title");
+        // gone: the server's times again
+        assert_eq!(times(&s, t0 + ticks(160)), [(20, 100, 40)]);
+        assert_eq!(s.hud(t0 + ticks(160)).len(), 1);
+        // new times while the title is up start it again (`Gui.setTimes`)
+        s.game_packet(
+            &arc(P::SetTitlesAnimation(ClientboundSetTitlesAnimation {
+                fade_in: 0,
+                stay: 60,
+                fade_out: 0,
+            })),
+            None,
+            t0 + ticks(100),
+        );
+        // negative (-1) times keep the previous values (`Gui.setTimes`),
+        // instead of overflowing to `u32::MAX`
+        s.game_packet(
+            &arc(P::SetTitlesAnimation(ClientboundSetTitlesAnimation {
+                fade_in: u32::MAX,
+                stay: 20,
+                fade_out: u32::MAX,
+            })),
+            None,
+            t0 + ticks(100),
+        );
+        assert_eq!(times(&s, t0 + ticks(130)), [(0, 20, 0)]);
+
+        // a clock earlier than `at` never panics in replay
+        assert_eq!(times(&s, t0), [(0, 20, 0)]);
+    }
+
+    /// A reload's `UpdateTags` in play wasn't kept: the replayed client
+    /// had the configuration phase's tags, the server and the bot the new
+    /// ones. It is login data like the recipes: kept through a respawn,
+    /// replaced with the next configuration phase.
+    #[test]
+    fn a_play_update_tags_is_kept_with_the_login_set() {
+        use ClientboundGamePacket as P;
+        let now = Instant::now();
+        let mut s = Shadow::default();
+        s.config_packet(&brand("paper"));
+        s.config_packet(&finish());
+        assert!(s.login().tags.is_none());
+        let tags = arc(P::UpdateTags(Box::new(
+            azalea::protocol::packets::game::ClientboundUpdateTags {
+                tags: azalea::protocol::common::tags::TagMap(Default::default()),
+            },
+        )));
+        s.game_packet(&tags, None, now);
+        let kept = s.login().tags.clone().expect("kept");
+        assert_eq!(&*kept.raw, &*crate::plugin::raw_of(&*tags));
+        s.start_configuration();
+        s.config_packet(&brand("velocity"));
+        assert!(s.login().tags.is_none());
+    }
+
+    fn add_entity(id: i32, kind: EntityKind) -> Arc<ClientboundGamePacket> {
+        arc(ClientboundGamePacket::AddEntity(ClientboundAddEntity {
+            id: MinecraftEntityId(id),
+            uuid: Uuid::from_u128(id as u128),
+            entity_type: kind,
+            position: azalea::Vec3::new(1., 64., 1.),
+            x_rot: 0,
+            y_rot: 0,
+            y_head_rot: 0,
+            data: 3,
+            movement: Default::default(),
+        }))
+    }
+
+    fn equipment(id: i32, slot: EquipmentSlot, item: ItemStack) -> Arc<ClientboundGamePacket> {
+        arc(ClientboundGamePacket::SetEquipment(
+            azalea::protocol::packets::game::ClientboundSetEquipment {
+                entity_id: MinecraftEntityId(id),
+                slots: azalea::protocol::packets::game::c_set_equipment::EquipmentSlots {
+                    slots: vec![(slot, item)],
+                },
+            },
+        ))
+    }
+
+    /// What the degraded replay lacked and no refresh brings back when it
+    /// is skipped: what entities wear, hanging entities, and the data of the
+    /// block entities a client draws from. Kept from connect, merged as a
+    /// client applies them, gone with their entity, chunk, block or level,
+    /// and bounded.
+    #[test]
+    fn equipment_hanging_entities_and_drawn_block_entities_are_kept_bounded() {
+        use ClientboundGamePacket as P;
+        use azalea::registry::builtin::ItemKind;
+        let now = Instant::now();
+        let mut s = Shadow::default();
+        let id = MinecraftEntityId;
+        let helmet = ItemStack::new(ItemKind::IronHelmet, 1);
+        let sword = ItemStack::new(ItemKind::IronSword, 1);
+
+        // equipment merges by slot; an entity with nothing isn't kept
+        s.game_packet(
+            &equipment(5, EquipmentSlot::Head, helmet.clone()),
+            None,
+            now,
+        );
+        s.game_packet(
+            &equipment(5, EquipmentSlot::Mainhand, sword.clone()),
+            None,
+            now,
+        );
+        s.game_packet(
+            &equipment(6, EquipmentSlot::Head, ItemStack::Empty),
+            None,
+            now,
+        );
+        assert_eq!(
+            s.equipment(id(5)),
+            [
+                (EquipmentSlot::Head, helmet.clone()),
+                (EquipmentSlot::Mainhand, sword.clone())
+            ]
+        );
+        assert!(s.equipment(id(6)).is_empty());
+        assert_eq!(s.equipment.len(), 1);
+        s.game_packet(
+            &equipment(5, EquipmentSlot::Head, ItemStack::Empty),
+            None,
+            now,
+        );
+        assert_eq!(
+            s.equipment(id(5)),
+            [(EquipmentSlot::Mainhand, sword.clone())]
+        );
+        s.game_packet(
+            &equipment(5, EquipmentSlot::Mainhand, ItemStack::Empty),
+            None,
+            now,
+        );
+        assert!(s.equipment.is_empty());
+
+        // a hanging entity with its metadata; other kinds aren't kept
+        s.game_packet(&add_entity(7, EntityKind::ItemFrame), None, now);
+        s.game_packet(&add_entity(8, EntityKind::Cow), None, now);
+        let data = |id: i32, index: u8, value: i32| {
+            arc(P::SetEntityData(
+                azalea::protocol::packets::game::ClientboundSetEntityData {
+                    id: MinecraftEntityId(id),
+                    packed_items: azalea::entity::EntityMetadataItems(vec![
+                        azalea::entity::EntityDataItem {
+                            index,
+                            value: EntityDataValue::Int(value),
+                        },
+                    ]),
+                },
+            ))
+        };
+        s.game_packet(&data(7, 9, 1), None, now);
+        s.game_packet(&data(7, 9, 2), None, now);
+        s.game_packet(&data(8, 9, 2), None, now);
+        let frame = s.hanging(id(7)).expect("kept");
+        assert_eq!(frame.spawn.data, 3);
+        assert_eq!(frame.metadata, [(9, EntityDataValue::Int(2))].into());
+        assert!(s.hanging(id(8)).is_none());
+
+        // gone with the entity
+        s.game_packet(
+            &equipment(7, EquipmentSlot::Head, helmet.clone()),
+            None,
+            now,
+        );
+        s.game_packet(
+            &arc(P::RemoveEntities(
+                azalea::protocol::packets::game::ClientboundRemoveEntities {
+                    entity_ids: vec![id(7)],
+                },
+            )),
+            None,
+            now,
+        );
+        assert!(s.hanging(id(7)).is_none() && s.equipment(id(7)).is_empty());
+
+        // block entities: only the kinds a client draws from their data
+        let nbt = |text: &str| {
+            azalea_protocol::simdnbt::owned::Nbt::Some(
+                azalea_protocol::simdnbt::owned::BaseNbt::new(
+                    "",
+                    azalea_protocol::simdnbt::owned::NbtCompound::from_values(vec![(
+                        "note".into(),
+                        azalea_protocol::simdnbt::owned::NbtTag::String(text.into()),
+                    )]),
+                ),
+            )
+        };
+        let block_entity = |pos: BlockPos, kind, tag: &azalea_protocol::simdnbt::owned::Nbt| {
+            arc(P::BlockEntityData(
+                azalea::protocol::packets::game::ClientboundBlockEntityData {
+                    pos,
+                    block_entity_type: kind,
+                    tag: tag.clone(),
+                },
+            ))
+        };
+        let skull = BlockPos::new(-3, 70, 21);
+        let chest = BlockPos::new(-4, 70, 21);
+        s.game_packet(
+            &block_entity(skull, BlockEntityKind::Skull, &nbt("steve")),
+            None,
+            now,
+        );
+        s.game_packet(
+            &block_entity(chest, BlockEntityKind::Chest, &nbt("loot")),
+            None,
+            now,
+        );
+        assert_eq!(
+            s.block_entity(skull, BlockEntityKind::Skull),
+            Some(nbt("steve"))
+        );
+        assert_eq!(s.block_entity(skull, BlockEntityKind::Banner), None);
+        assert_eq!(s.block_entity(chest, BlockEntityKind::Chest), None);
+        // an update replaces it, and its bytes
+        let before = s.block_entity_bytes;
+        s.game_packet(
+            &block_entity(skull, BlockEntityKind::Skull, &nbt("alex!")),
+            None,
+            now,
+        );
+        assert_eq!(
+            s.block_entity(skull, BlockEntityKind::Skull),
+            Some(nbt("alex!"))
+        );
+        assert_eq!(s.block_entity_bytes, before);
+        // the block changes to one without that block entity: gone
+        let air = azalea::block::BlockState::AIR;
+        let head = azalea::block::BlockState::from(azalea::block::blocks::PlayerHead::default());
+        s.game_packet(
+            &arc(P::BlockUpdate(
+                azalea::protocol::packets::game::ClientboundBlockUpdate {
+                    pos: skull,
+                    block_state: head,
+                },
+            )),
+            None,
+            now,
+        );
+        assert!(
+            s.block_entity(skull, BlockEntityKind::Skull).is_some(),
+            "still a head"
+        );
+        s.game_packet(
+            &arc(P::BlockUpdate(
+                azalea::protocol::packets::game::ClientboundBlockUpdate {
+                    pos: skull,
+                    block_state: air,
+                },
+            )),
+            None,
+            now,
+        );
+        assert!(s.block_entity(skull, BlockEntityKind::Skull).is_none());
+        assert_eq!(s.block_entity_bytes, 0);
+        // gone with its chunk, and only with its own
+        let far = BlockPos::new(40, 70, 40);
+        s.game_packet(
+            &block_entity(skull, BlockEntityKind::Skull, &nbt("a")),
+            None,
+            now,
+        );
+        s.game_packet(
+            &block_entity(far, BlockEntityKind::Banner, &nbt("b")),
+            None,
+            now,
+        );
+        s.game_packet(
+            &arc(P::ForgetLevelChunk(
+                azalea::protocol::packets::game::ClientboundForgetLevelChunk {
+                    pos: ChunkPos::new(-1, 1),
+                },
+            )),
+            None,
+            now,
+        );
+        assert!(s.block_entity(skull, BlockEntityKind::Skull).is_none());
+        assert!(s.block_entity(far, BlockEntityKind::Banner).is_some());
+
+        // the caps: count for each, bytes for the block entities
+        let capped = s.capped;
+        for i in 0..(EQUIPMENT_CAP as i32 + 5) {
+            s.game_packet(
+                &equipment(1000 + i, EquipmentSlot::Head, helmet.clone()),
+                None,
+                now,
+            );
+        }
+        for i in 0..(HANGING_CAP as i32 + 5) {
+            s.game_packet(&add_entity(5000 + i, EntityKind::Painting), None, now);
+        }
+        assert_eq!(s.equipment.len(), EQUIPMENT_CAP);
+        assert_eq!(s.hanging.len(), HANGING_CAP);
+        assert_eq!(s.capped, capped + 10);
+        let big = nbt(&"x".repeat(BLOCK_ENTITY_NBT_CAP));
+        s.game_packet(
+            &block_entity(skull, BlockEntityKind::Skull, &big),
+            None,
+            now,
+        );
+        assert!(
+            s.block_entity(skull, BlockEntityKind::Skull).is_none(),
+            "over 8 KiB"
+        );
+        let chunky = nbt(&"x".repeat(BLOCK_ENTITY_NBT_CAP - 64));
+        for i in 0..64 {
+            let at = BlockPos::new(i, 80, 0);
+            s.game_packet(
+                &block_entity(at, BlockEntityKind::Skull, &chunky),
+                None,
+                now,
+            );
+        }
+        assert!(s.block_entity_bytes <= BLOCK_ENTITY_BYTES_CAP);
+        assert!(s.block_entities.len() < 64);
+        let kept: usize = s.block_entities.values().map(|b| b.nbt.len()).sum();
+        assert_eq!(kept, s.block_entity_bytes);
+
+        // a respawn is a new level: nothing of the old one is left
+        s.game_packet(
+            &arc(P::Respawn(Box::new(
+                azalea::protocol::packets::game::ClientboundRespawn {
+                    common: crate::testutil::common(
+                        "minecraft:the_nether",
+                        azalea::core::game_type::GameMode::Survival,
+                    ),
+                    data_to_keep: 0,
+                },
+            ))),
+            None,
+            now,
+        );
+        assert!(s.equipment.is_empty() && s.hanging.is_empty() && s.block_entities.is_empty());
+        assert_eq!(s.block_entity_bytes, 0);
+    }
+
+    /// A chunk packet's block entities of the kept kinds are kept at their
+    /// world position (also in negative chunks), replacing what the chunk
+    /// had before.
+    #[test]
+    fn a_chunks_drawn_block_entities_are_kept_at_their_world_position() {
+        use azalea::protocol::packets::game::c_level_chunk_with_light::BlockEntity;
+        let now = Instant::now();
+        let mut s = Shadow::default();
+        let chunk = |entities: Vec<BlockEntity>| {
+            let mut p = crate::encode::chunk_packet(ChunkPos::new(-2, 3), &Default::default());
+            p.chunk_data.block_entities = entities;
+            arc(ClientboundGamePacket::LevelChunkWithLight(Box::new(p)))
+        };
+        let entity = |x: u8, y: i16, z: u8, kind| BlockEntity {
+            packed_xz: (x << 4) | z,
+            y,
+            kind,
+            data: crate::degraded::empty_nbt(),
+        };
+        s.game_packet(
+            &chunk(vec![
+                entity(5, -60, 9, BlockEntityKind::Banner),
+                entity(6, -60, 9, BlockEntityKind::Chest),
+            ]),
+            None,
+            now,
+        );
+        let banner = BlockPos::new(-32 + 5, -60, 48 + 9);
+        assert!(s.block_entity(banner, BlockEntityKind::Banner).is_some());
+        assert_eq!(s.block_entities.len(), 1, "the chest isn't kept");
+        // the chunk again, without it
+        s.game_packet(
+            &chunk(vec![entity(1, 0, 1, BlockEntityKind::Skull)]),
+            None,
+            now,
+        );
+        assert!(s.block_entity(banner, BlockEntityKind::Banner).is_none());
+        assert_eq!(s.block_entities.len(), 1);
     }
 
     fn cfg(p: ClientboundConfigPacket) -> Arc<ClientboundConfigPacket> {
@@ -1081,12 +2002,12 @@ mod tests {
     }
 
     fn server_data(motd: &str) -> Arc<ClientboundGamePacket> {
-        arc(ClientboundGamePacket::ServerData(
+        arc(ClientboundGamePacket::ServerData(Box::new(
             azalea::protocol::packets::game::ClientboundServerData {
                 motd: FormattedText::from(motd),
                 icon_bytes: None,
             },
-        ))
+        )))
     }
 
     #[test]
@@ -1101,13 +2022,17 @@ mod tests {
         assert_eq!(s.login().generation, 1);
         assert!(s.login().complete);
         assert_eq!(s.config_replay().len(), 1);
-        s.game_packet(&arc(P::Login(crate::testutil::login())), None, now);
+        s.game_packet(
+            &arc(P::Login(Box::new(crate::testutil::login()))),
+            None,
+            now,
+        );
         s.game_packet(&server_data("hello"), None, now);
         let frame = s.config_replay()[0].clone();
         assert!(s.login().server_data.is_some());
         // a Respawn: the same login set
         s.game_packet(
-            &arc(P::Respawn(
+            &arc(P::Respawn(Box::new(
                 azalea::protocol::packets::game::ClientboundRespawn {
                     common: crate::testutil::common(
                         "minecraft:the_nether",
@@ -1115,7 +2040,7 @@ mod tests {
                     ),
                     data_to_keep: 0,
                 },
-            )),
+            ))),
             None,
             now,
         );

@@ -4,8 +4,12 @@ pub mod base_component;
 pub mod click_event;
 mod component;
 pub mod hover_event;
+pub mod keybind_component;
+pub mod nbt_component;
 #[cfg(feature = "numbers")]
 pub mod numbers;
+pub mod score_component;
+pub mod selector_component;
 pub mod style;
 pub mod text_component;
 pub mod translatable_component;

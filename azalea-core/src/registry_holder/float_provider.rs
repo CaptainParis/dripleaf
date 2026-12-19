@@ -8,7 +8,7 @@ use simdnbt::{
 
 use crate::registry_holder::get_in_compound;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum FloatProvider {
     Constant(f32),
     Uniform {

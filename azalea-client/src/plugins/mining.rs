@@ -1,7 +1,7 @@
 use azalea_block::{BlockState, fluid_state::FluidState};
 use azalea_core::{direction::Direction, game_type::GameMode, position::BlockPos, tick::GameTick};
 use azalea_entity::{
-    ActiveEffects, Attributes, FluidOnEyes, Physics, PlayerAbilities, Position,
+    ActiveEffects, Attributes, FluidOnEyes, Frozen, Physics, PlayerAbilities, Position,
     inventory::Inventory, mining::get_mine_progress,
 };
 use azalea_inventory::ItemStack;
@@ -14,6 +14,7 @@ use derive_more::{Deref, DerefMut};
 use tracing::{debug, trace, warn};
 
 use crate::{
+    attack::TicksSinceLastAttack,
     interact::{
         BlockStatePredictionHandler, SwingArmEvent, can_use_game_master_blocks,
         check_is_interaction_restricted, pick::HitResultComponent,
@@ -45,7 +46,13 @@ impl Plugin for MiningPlugin {
                     .before(PhysicsSystems)
                     .before(super::movement::send_position)
                     .before(super::interact::handle_start_use_item_queued)
-                    .after(azalea_entity::update_fluid_on_eyes)
+                    // 1.21.4 Minecraft.handleKeybinds: a click hits an entity
+                    // (`startAttack`) before a held button goes on breaking a
+                    // block (`continueAttack`). An aborted break restarts the
+                    // attack cooldown, and `Player.tick` counts it up after
+                    // the clicks of the tick.
+                    .after(crate::attack::handle_attack_queued)
+                    .before(crate::attack::increment_ticks_since_last_attack)
                     .in_set(MiningSystems),
             )
             .add_systems(
@@ -61,10 +68,11 @@ impl Plugin for MiningPlugin {
                     .after(crate::interact::pick::update_hit_result_component)
                     .after(crate::attack::handle_attack_event),
             )
-            .add_observer(handle_finish_mining_block_observer)
-            // attach hook: a frozen player doesn't mine
-            .configure_sets(GameTick, MiningSystems.run_if(azalea_entity::not_frozen))
-            .configure_sets(Update, MiningSystems.run_if(azalea_entity::not_frozen));
+            // attach hook: a frozen player doesn't mine. The systems of
+            // `MiningSystems` skip it (`Without<Frozen>`, or a check of the
+            // event's entity). A run condition on the set would stop the
+            // mining of every player of a swarm.
+            .add_observer(handle_finish_mining_block_observer);
     }
 }
 
@@ -89,7 +97,7 @@ fn handle_auto_mine(
             &MineBlockPos,
             &MineItem,
         ),
-        With<LeftClickMine>,
+        (With<LeftClickMine>, Without<Frozen>),
     >,
     mut start_mining_block_event: MessageWriter<StartMiningBlockEvent>,
     mut stop_mining_block_event: MessageWriter<StopMiningBlockEvent>,
@@ -162,9 +170,14 @@ fn handle_start_mining_block_event(
     mut commands: Commands,
     mut events: MessageReader<StartMiningBlockEvent>,
     mut query: Query<&HitResultComponent>,
+    frozen: Query<(), With<Frozen>>,
 ) {
     for event in events.read() {
         trace!("{event:?}");
+        // a frozen player doesn't mine
+        if frozen.contains(event.entity) {
+            continue;
+        }
         let Ok(hit_result) = query.get_mut(event.entity) else {
             warn!("StartMiningBlockEvent for an entity without a HitResultComponent");
             continue;
@@ -225,26 +238,29 @@ pub fn handle_mining_queued(
     mut commands: Commands,
     mut attack_block_events: MessageWriter<AttackBlockEvent>,
     mut mine_block_progress_events: MessageWriter<MineBlockProgressEvent>,
-    query: Query<(
-        Entity,
-        &MiningQueued,
-        &WorldHolder,
-        &GameMode,
-        &Inventory,
-        &ActiveEffects,
-        &FluidOnEyes,
-        &Physics,
-        &Attributes,
-        Option<&mut Mining>,
-        &mut BlockStatePredictionHandler,
+    query: Query<
         (
-            &mut MineDelay,
-            &mut MineProgress,
-            &mut MineTicks,
-            &mut MineItem,
-            &mut MineBlockPos,
+            Entity,
+            &MiningQueued,
+            &WorldHolder,
+            &GameMode,
+            &Inventory,
+            &ActiveEffects,
+            &FluidOnEyes,
+            &Physics,
+            &Attributes,
+            Option<&mut Mining>,
+            &mut BlockStatePredictionHandler,
+            (
+                &mut MineDelay,
+                &mut MineProgress,
+                &mut MineTicks,
+                &mut MineItem,
+                &mut MineBlockPos,
+            ),
         ),
-    )>,
+        Without<Frozen>,
+    >,
 ) {
     for (
         entity,
@@ -268,6 +284,14 @@ pub fn handle_mining_queued(
     ) in query
     {
         trace!("handle_mining_queued {mining_queued:?}");
+        // 1.21.4 continueDestroyBlock: nothing is broken while the delay
+        // after a broken block runs. The request waits for it here instead of
+        // being dropped. (A vanilla player can start sooner with a new click,
+        // but a bot that does so for every block is what Grim's FastBreak
+        // counts: a start less than 6 ticks after a finished block.)
+        if **mine_delay > 0 {
+            continue;
+        }
         commands.entity(entity).remove::<MiningQueued>();
 
         let world = world_holder.shared.read();
@@ -359,6 +383,17 @@ pub fn handle_mining_queued(
                     entity,
                     position: mining_queued.position,
                 });
+                if mining.is_some() {
+                    // the block that was being mined before got its abort
+                    // above. Vanilla keeps `isDestroying` here, and goes on
+                    // with that block (without a new start) if the crosshair
+                    // returns to it; a forced target never leaves it, so it's
+                    // dropped instead.
+                    commands.entity(entity).remove::<Mining>();
+                    **current_mining_pos = None;
+                    **current_mining_item = ItemStack::Empty;
+                    **mine_progress = 0.;
+                }
             } else {
                 let mining = Mining {
                     pos: mining_queued.position,
@@ -417,8 +452,67 @@ fn is_same_mining_target(
     current_mining_pos: &MineBlockPos,
     current_mining_item: &MineItem,
 ) -> bool {
-    let held_item = inventory.held_item();
-    Some(target_block) == current_mining_pos.0 && held_item == &current_mining_item.0
+    Some(target_block) == current_mining_pos.0
+        && is_same_item_same_components(inventory.held_item(), &current_mining_item.0)
+}
+
+/// 1.21.4 `ItemStack.isSameItemSameComponents`: the count doesn't matter, and
+/// two empty stacks are the same.
+fn is_same_item_same_components(a: &ItemStack, b: &ItemStack) -> bool {
+    match (a.as_present(), b.as_present()) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.is_same_item_and_components(b),
+        _ => false,
+    }
+}
+
+/// The components that say what's being mined, for [`MineTarget::clear`].
+#[derive(bevy_ecs::query::QueryData)]
+#[query_data(mutable)]
+pub struct MineTarget {
+    progress: &'static mut MineProgress,
+    pos: &'static mut MineBlockPos,
+    item: &'static mut MineItem,
+}
+impl MineTargetItem<'_, '_> {
+    /// Forget the block that was being mined, after it broke or the mining
+    /// was aborted: [`MineBlockPos`] is `None` whenever nothing is being
+    /// mined, so a second stop has nothing to abort.
+    fn clear(&mut self) {
+        **self.progress = 0.;
+        **self.pos = None;
+        **self.item = ItemStack::Empty;
+    }
+}
+
+/// 1.21.4 `MultiPlayerGameMode.stopDestroyBlock`: tell the server that the
+/// block at `pos` isn't being mined anymore, and forget it.
+fn abort_mining(
+    commands: &mut Commands,
+    mine_block_progress_events: &mut MessageWriter<MineBlockProgressEvent>,
+    entity: Entity,
+    pos: BlockPos,
+    target: &mut MineTargetItem,
+    ticks_since_last_attack: &mut TicksSinceLastAttack,
+) {
+    commands.trigger(SendGamePacketEvent::new(
+        entity,
+        ServerboundPlayerAction {
+            action: s_player_action::Action::AbortDestroyBlock,
+            pos,
+            direction: Direction::Down,
+            seq: 0,
+        },
+    ));
+    commands.entity(entity).remove::<Mining>();
+    target.clear();
+    mine_block_progress_events.write(MineBlockProgressEvent {
+        entity,
+        position: pos,
+        destroy_stage: None,
+    });
+    // `player.resetAttackStrengthTicker()`: the attack cooldown starts over
+    **ticks_since_last_attack = 0;
 }
 
 /// A component bundle for players that can mine blocks.
@@ -550,37 +644,44 @@ pub fn handle_stop_mining_block_event(
     mut events: MessageReader<StopMiningBlockEvent>,
     mut commands: Commands,
     mut mine_block_progress_events: MessageWriter<MineBlockProgressEvent>,
-    mut query: Query<(&MineBlockPos, &mut MineProgress)>,
+    mut query: Query<(MineTarget, &mut TicksSinceLastAttack, Has<Mining>)>,
+    frozen: Query<(), With<Frozen>>,
 ) {
     for event in events.read() {
-        let Ok((mine_block_pos, mut mine_progress)) = query.get_mut(event.entity) else {
+        // a frozen player sends no mining packets
+        if frozen.contains(event.entity) {
+            continue;
+        }
+        let Ok((mut target, mut ticks_since_last_attack, is_mining)) = query.get_mut(event.entity)
+        else {
             warn!("StopMiningBlockEvent for an entity without the mining components");
             continue;
         };
-        // not mining: nothing to stop
-        let Some(mine_block_pos) = **mine_block_pos else {
+        // a start that's still waiting (for the delay after the last block)
+        // is given up too
+        commands.entity(event.entity).remove::<MiningQueued>();
+        // not mining: nothing to stop (vanilla's `if (this.isDestroying)`)
+        let Some(mine_block_pos) = **target.pos else {
             continue;
         };
-        commands.trigger(SendGamePacketEvent::new(
+        if !is_mining {
+            // the block is gone or the player looked away without an abort
+            // having been sent; there's nothing left for the server to stop
+            target.clear();
+            continue;
+        }
+        abort_mining(
+            &mut commands,
+            &mut mine_block_progress_events,
             event.entity,
-            ServerboundPlayerAction {
-                action: s_player_action::Action::AbortDestroyBlock,
-                pos: mine_block_pos,
-                direction: Direction::Down,
-                seq: 0,
-            },
-        ));
-        commands.entity(event.entity).remove::<Mining>();
-        **mine_progress = 0.;
-        mine_block_progress_events.write(MineBlockProgressEvent {
-            entity: event.entity,
-            position: mine_block_pos,
-            destroy_stage: None,
-        });
+            mine_block_pos,
+            &mut target,
+            &mut ticks_since_last_attack,
+        );
     }
 }
 
-pub fn decrement_mine_delay(mut query: Query<&mut MineDelay>) {
+pub fn decrement_mine_delay(mut query: Query<&mut MineDelay, Without<Frozen>>) {
     for mut mine_delay in &mut query {
         if **mine_delay > 0 {
             **mine_delay -= 1;
@@ -590,23 +691,24 @@ pub fn decrement_mine_delay(mut query: Query<&mut MineDelay>) {
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn continue_mining_block(
-    mut query: Query<(
-        Entity,
-        &WorldHolder,
-        &GameMode,
-        &Inventory,
-        &MineBlockPos,
-        &MineItem,
-        &ActiveEffects,
-        &FluidOnEyes,
-        &Physics,
-        &Attributes,
-        &Mining,
-        &mut MineDelay,
-        &mut MineProgress,
-        &mut MineTicks,
-        &mut BlockStatePredictionHandler,
-    )>,
+    mut query: Query<
+        (
+            Entity,
+            &WorldHolder,
+            &GameMode,
+            &Inventory,
+            MineTarget,
+            &ActiveEffects,
+            &FluidOnEyes,
+            &Physics,
+            &Attributes,
+            &Mining,
+            &mut MineDelay,
+            &mut MineTicks,
+            &mut BlockStatePredictionHandler,
+        ),
+        Without<Frozen>,
+    >,
     mut commands: Commands,
     mut mine_block_progress_events: MessageWriter<MineBlockProgressEvent>,
 ) {
@@ -615,20 +717,23 @@ pub fn continue_mining_block(
         world_holder,
         &game_mode,
         inventory,
-        current_mining_pos,
-        current_mining_item,
+        mut target,
         active_effects,
         fluid_on_eyes,
         physics,
         attributes,
         mining,
         mut mine_delay,
-        mut mine_progress,
         mut mine_ticks,
         mut prediction_handler,
     ) in query.iter_mut()
     {
-        if game_mode == GameMode::Creative {
+        if **mine_delay > 0 {
+            // 1.21.4 continueDestroyBlock: the delay after a broken block
+            // (counted down by `decrement_mine_delay`) passes with the arm
+            // swinging and nothing else
+            commands.trigger(SwingArmEvent { entity });
+        } else if game_mode == GameMode::Creative {
             // TODO: worldborder check
             **mine_delay = 5;
             commands.trigger(SendGamePacketEvent::new(
@@ -645,14 +750,7 @@ pub fn continue_mining_block(
                 position: mining.pos,
             });
             commands.trigger(SwingArmEvent { entity });
-        } else if mining.force
-            || is_same_mining_target(
-                mining.pos,
-                inventory,
-                current_mining_pos,
-                current_mining_item,
-            )
-        {
+        } else if is_same_mining_target(mining.pos, inventory, &target.pos, &target.item) {
             trace!("continue mining block at {:?}", mining.pos);
             let world = world_holder.shared.read();
             let target_block_state = world.get_block_state(mining.pos).unwrap_or_default();
@@ -660,13 +758,15 @@ pub fn continue_mining_block(
             trace!("target_block_state: {target_block_state:?}");
 
             if target_block_state.is_air() {
+                // vanilla only sets `isDestroying = false` here: no packet
                 commands.entity(entity).remove::<Mining>();
+                target.clear();
                 continue;
             }
             let block = target_block_state.to_trait();
-            **mine_progress += get_mine_progress(
+            **target.progress += get_mine_progress(
                 block,
-                current_mining_item,
+                &target.item,
                 fluid_on_eyes,
                 physics,
                 attributes,
@@ -678,7 +778,7 @@ pub fn continue_mining_block(
             }
             **mine_ticks += 1.;
 
-            if **mine_progress >= 1. {
+            if **target.progress >= 1. {
                 // MiningQueued is removed in case we were doing an infinite
                 // loop that repeatedly inserts MiningQueued
                 commands.entity(entity).remove::<(Mining, MiningQueued)>();
@@ -696,7 +796,7 @@ pub fn continue_mining_block(
                         seq: prediction_handler.start_predicting(),
                     },
                 ));
-                **mine_progress = 0.;
+                target.clear();
                 **mine_ticks = 0.;
                 **mine_delay = 5;
             }
@@ -704,15 +804,20 @@ pub fn continue_mining_block(
             mine_block_progress_events.write(MineBlockProgressEvent {
                 entity,
                 position: mining.pos,
-                destroy_stage: mine_progress.destroy_stage(),
+                destroy_stage: target.progress.destroy_stage(),
             });
             commands.trigger(SwingArmEvent { entity });
         } else {
+            // another block, or another item in the hand (also when the block
+            // was forced: the server works out its own progress from the item
+            // that's held, so going on at the old item's speed would finish
+            // too early for it). `handle_mining_queued` aborts and starts
+            // over on the next tick, as vanilla's startDestroyBlock does.
             trace!("switching mining target to {:?}", mining.pos);
             commands.entity(entity).insert(MiningQueued {
                 position: mining.pos,
                 direction: mining.dir,
-                force: false,
+                force: mining.force,
             });
         }
     }
@@ -720,9 +825,21 @@ pub fn continue_mining_block(
 
 pub fn update_mining_component(
     mut commands: Commands,
-    mut query: Query<(Entity, &mut Mining, &HitResultComponent)>,
+    mut mine_block_progress_events: MessageWriter<MineBlockProgressEvent>,
+    mut query: Query<
+        (
+            Entity,
+            &mut Mining,
+            &HitResultComponent,
+            MineTarget,
+            &mut TicksSinceLastAttack,
+        ),
+        Without<Frozen>,
+    >,
 ) {
-    for (entity, mut mining, hit_result_component) in &mut query.iter_mut() {
+    for (entity, mut mining, hit_result_component, mut target, mut ticks_since_last_attack) in
+        &mut query.iter_mut()
+    {
         if let Some(block_hit_result) = hit_result_component.as_block_hit_result_if_not_miss() {
             if mining.force && block_hit_result.block_pos != mining.pos {
                 continue;
@@ -741,8 +858,22 @@ pub fn update_mining_component(
                 continue;
             }
 
-            debug!("Removing mining component because we're no longer looking at the block");
-            commands.entity(entity).remove::<Mining>();
+            // 1.21.4 Minecraft.continueAttack: with no block under the
+            // crosshair, `stopDestroyBlock` tells the server
+            debug!("Aborting mining because we're no longer looking at a block");
+            match **target.pos {
+                Some(pos) => abort_mining(
+                    &mut commands,
+                    &mut mine_block_progress_events,
+                    entity,
+                    pos,
+                    &mut target,
+                    &mut ticks_since_last_attack,
+                ),
+                None => {
+                    commands.entity(entity).remove::<Mining>();
+                }
+            }
         }
     }
 }

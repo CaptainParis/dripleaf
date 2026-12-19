@@ -2,9 +2,9 @@ use azalea_core::{
     entity_id::MinecraftEntityId, game_type::GameMode, position::Vec3, tick::GameTick,
 };
 use azalea_entity::{
-    ActiveEffects, Attributes, Crouching, EntityGeometryUpdateSystems, HasClientLoaded, Jumping,
-    LastSentPosition, LocalEntity, LookDirection, OnClimbable, Physics, PlayerAbilities, Pose,
-    Position,
+    ActiveEffects, Attributes, Crouching, EntityGeometryUpdateSystems, Frozen, HasClientLoaded,
+    Jumping, LastSentPosition, LocalEntity, LookDirection, OnClimbable, Physics, PlayerAbilities,
+    Pose, Position,
     inventory::Inventory,
     metadata::{self, FallFlying, Sprinting},
     update_bounding_box,
@@ -14,14 +14,13 @@ use azalea_inventory::{
     components::{self, EquipmentSlot},
 };
 use azalea_physics::{
-    PhysicsSystems, ai_step,
+    TickPhase,
     client_movement::{ClientMovementState, SprintDirection, WalkDirection},
     collision::entity_collisions::{
         AabbQuery, CollidableEntityQuery, EcsColliders, update_last_bounding_box,
     },
     player::{AiStepEnv, PoseEnv},
     predict::SentInput,
-    travel::travel,
 };
 use azalea_protocol::{
     common::movements::MoveFlags,
@@ -36,6 +35,7 @@ use azalea_protocol::{
         },
     },
 };
+use azalea_registry::builtin::MobEffect;
 use bevy_app::{App, Plugin, Update};
 use bevy_ecs::prelude::*;
 
@@ -54,11 +54,14 @@ impl Plugin for MovementPlugin {
                 Update,
                 (handle_sprint, handle_walk)
                     .chain()
-                    .run_if(azalea_entity::not_frozen)
                     .in_set(MoveEventsSystems)
                     .after(update_bounding_box)
                     .after(update_last_bounding_box),
             )
+            // attach hook: a frozen player's own movement doesn't run and
+            // isn't sent. Each of these systems skips it with
+            // `Without<Frozen>`. A run condition would stop them for every
+            // player of a swarm.
             .add_systems(
                 GameTick,
                 (
@@ -68,24 +71,22 @@ impl Plugin for MovementPlugin {
                         process_fall_flying_activation,
                     )
                         .chain()
-                        .in_set(PhysicsSystems)
-                        .before(ai_step)
-                        .before(azalea_physics::fluids::update_in_water_state_and_do_fluid_pushing),
-                    update_pose.before(EntityGeometryUpdateSystems),
-                    send_shift_key_state,
-                    send_player_input_packet,
-                    send_sprinting_if_needed
-                        .after(azalea_entity::update_in_loaded_chunk)
-                        .after(travel)
-                        .after(EntityGeometryUpdateSystems),
-                    send_position,
+                        .in_set(TickPhase::LocalAiStep),
+                    update_pose
+                        .in_set(TickPhase::PoseAndGeometry)
+                        .before(EntityGeometryUpdateSystems),
+                    (
+                        send_shift_key_state,
+                        send_player_input_packet,
+                        send_sprinting_if_needed,
+                        send_position,
+                    )
+                        .chain()
+                        .in_set(TickPhase::SendMovement),
                     // rockets tick after the local player in the client level
-                    azalea_physics::fireworks::boost_from_attached_fireworks,
-                )
-                    .chain()
-                    // attach hook: a frozen player's own movement doesn't run
-                    // and isn't sent
-                    .run_if(azalea_entity::not_frozen),
+                    azalea_physics::fireworks::boost_from_attached_fireworks
+                        .in_set(TickPhase::PostMovement),
+                ),
             )
             .add_observer(handle_knockback);
     }
@@ -114,7 +115,7 @@ pub fn send_position(
             &mut Physics,
             &mut LastSentLookDirection,
         ),
-        With<HasClientLoaded>,
+        (With<HasClientLoaded>, Without<Frozen>),
     >,
     mut commands: Commands,
 ) {
@@ -224,7 +225,10 @@ pub fn send_position(
 /// not from [`ServerboundPlayerInput`]. Like `LocalPlayer.sendShiftKeyState`,
 /// this runs every tick before the player input and position are sent.
 pub fn send_shift_key_state(
-    mut query: Query<(Entity, &MinecraftEntityId, &mut ClientMovementState), With<HasClientLoaded>>,
+    mut query: Query<
+        (Entity, &MinecraftEntityId, &mut ClientMovementState),
+        (With<HasClientLoaded>, Without<Frozen>),
+    >,
     mut commands: Commands,
 ) {
     for (entity, minecraft_entity_id, mut physics_state) in query.iter_mut() {
@@ -261,12 +265,17 @@ impl LastSentInput {
     }
 }
 pub fn send_player_input_packet(
-    mut query: Query<(
-        Entity,
-        &ClientMovementState,
-        &Jumping,
-        Option<&LastSentInput>,
-    )>,
+    mut query: Query<
+        (
+            Entity,
+            &ClientMovementState,
+            &Jumping,
+            Option<&LastSentInput>,
+        ),
+        // `LocalPlayer.tick` sends nothing before the level around the
+        // player has loaded
+        (With<HasClientLoaded>, Without<Frozen>),
+    >,
     mut commands: Commands,
 ) {
     for (entity, physics_state, jumping, last_sent_input) in query.iter_mut() {
@@ -297,12 +306,15 @@ pub fn send_player_input_packet(
 }
 
 pub fn send_sprinting_if_needed(
-    mut query: Query<(
-        Entity,
-        &MinecraftEntityId,
-        &Sprinting,
-        &mut ClientMovementState,
-    )>,
+    mut query: Query<
+        (
+            Entity,
+            &MinecraftEntityId,
+            &Sprinting,
+            &mut ClientMovementState,
+        ),
+        (With<HasClientLoaded>, Without<Frozen>),
+    >,
     mut commands: Commands,
 ) {
     for (entity, minecraft_entity_id, sprinting, mut physics_state) in query.iter_mut() {
@@ -331,7 +343,7 @@ pub fn send_sprinting_if_needed(
 ///
 /// Like 1.21.4 `KeyboardInput.tick`, the impulses are -1, 0 or 1 on each axis
 /// and are not normalized.
-pub(crate) fn tick_controls(mut query: Query<&mut ClientMovementState>) {
+pub(crate) fn tick_controls(mut query: Query<&mut ClientMovementState, Without<Frozen>>) {
     for mut physics_state in query.iter_mut() {
         azalea_physics::player::tick_controls(&mut physics_state);
     }
@@ -353,14 +365,20 @@ pub fn local_player_ai_step(
             &Position,
             Option<&Hunger>,
             Option<&LastSentInput>,
-            &FallFlying,
-            &Pose,
             &mut Physics,
             &mut Sprinting,
             &mut Crouching,
             &mut Attributes,
+            // nested: a query takes at most 15 items
+            (
+                &FallFlying,
+                &Pose,
+                &ActiveEffects,
+                &metadata::AbstractLivingUsingItem,
+                &Inventory,
+            ),
         ),
-        (With<HasClientLoaded>, With<LocalEntity>),
+        (With<HasClientLoaded>, With<LocalEntity>, Without<Frozen>),
     >,
     aabb_query: AabbQuery,
     collidable_entity_query: CollidableEntityQuery,
@@ -375,12 +393,11 @@ pub fn local_player_ai_step(
         position,
         hunger,
         last_sent_input,
-        fall_flying,
-        pose,
         mut physics,
         mut sprinting,
         mut crouching,
         mut attributes,
+        (fall_flying, pose, active_effects, using_item, inventory),
     ) in query.iter_mut()
     {
         let world = world_holder.shared.read();
@@ -400,12 +417,15 @@ pub fn local_player_ai_step(
             last_sent: last_sent_input.map(LastSentInput::sent),
             fall_flying: **fall_flying,
             pose: *pose,
+            using_item: **using_item,
+            has_blindness: active_effects.get_level(MobEffect::Blindness).is_some(),
+            leather_boots: inventory.has_leather_boots(),
         };
         // the copies are written back only on a change, so change detection
         // still works
         let mut new_sprinting = **sprinting;
         let mut new_crouching = **crouching;
-        azalea_physics::player::local_player_ai_step(
+        let modifier_changed = azalea_physics::player::local_player_ai_step(
             &env,
             &mut physics_state,
             &mut physics,
@@ -418,7 +438,8 @@ pub fn local_player_ai_step(
         }
         if new_sprinting != **sprinting {
             **sprinting = new_sprinting;
-            // the sprint modifier changed with it
+        }
+        if modifier_changed {
             attributes.set_changed();
         }
     }
@@ -442,7 +463,7 @@ pub fn process_fall_flying_activation(
             &OnClimbable,
             &mut FallFlying,
         ),
-        (With<HasClientLoaded>, With<LocalEntity>),
+        (With<HasClientLoaded>, With<LocalEntity>, Without<Frozen>),
     >,
     mut commands: Commands,
 ) {
@@ -461,7 +482,7 @@ pub fn process_fall_flying_activation(
     {
         let last_sent = last_sent_input.map(LastSentInput::sent);
         // the inventory is read only when the rest could start a glide
-        let has_glider = **jumping && last_sent.is_some_and(|i| !i.jump) && has_usable_glider(inv);
+        let has_glider = **jumping && last_sent.is_none_or(|i| !i.jump) && has_usable_glider(inv);
         let mut new_fall_flying = **fall_flying;
         if azalea_physics::player::process_fall_flying_activation(
             **jumping,
@@ -531,7 +552,8 @@ pub struct StartWalkEvent {
 /// [`StartWalkEvent`].
 pub fn handle_walk(
     mut events: MessageReader<StartWalkEvent>,
-    mut query: Query<(&mut ClientMovementState, &mut Sprinting, &mut Attributes)>,
+    // a walk requested for a frozen player does nothing
+    mut query: Query<(&mut ClientMovementState, &mut Sprinting, &mut Attributes), Without<Frozen>>,
 ) {
     for event in events.read() {
         if let Ok((mut physics_state, mut sprinting, mut attributes)) = query.get_mut(event.entity)
@@ -554,7 +576,8 @@ pub struct StartSprintEvent {
 /// The system that makes the player start sprinting when they receive a
 /// [`StartSprintEvent`].
 pub fn handle_sprint(
-    mut query: Query<&mut ClientMovementState>,
+    // a sprint requested for a frozen player does nothing
+    mut query: Query<&mut ClientMovementState, Without<Frozen>>,
     mut events: MessageReader<StartSprintEvent>,
 ) {
     for event in events.read() {
@@ -602,20 +625,25 @@ pub fn handle_knockback(knockback: On<KnockbackEvent>, mut query: Query<&mut Phy
     }
 }
 
+#[allow(clippy::type_complexity)]
 pub fn update_pose(
-    mut query: Query<(
-        Entity,
-        &mut Pose,
-        &Physics,
-        &ClientMovementState,
-        &FallFlying,
-        &GameMode,
-        &WorldHolder,
-        &Position,
-        &PlayerAbilities,
-        &metadata::Swimming,
-        &metadata::SleepingPos,
-    )>,
+    mut query: Query<
+        (
+            Entity,
+            &mut Pose,
+            &Physics,
+            &ClientMovementState,
+            &FallFlying,
+            &GameMode,
+            &WorldHolder,
+            &Position,
+            &PlayerAbilities,
+            &metadata::Swimming,
+            &metadata::SleepingPos,
+            Option<&Inventory>,
+        ),
+        Without<Frozen>,
+    >,
     aabb_query: AabbQuery,
     collidable_entity_query: CollidableEntityQuery,
 ) {
@@ -631,6 +659,7 @@ pub fn update_pose(
         abilities,
         swimming,
         sleeping_pos,
+        inventory,
     ) in query.iter_mut()
     {
         let world = world_holder.shared.read();
@@ -650,6 +679,7 @@ pub fn update_pose(
             trying_to_crouch: physics_state.trying_to_crouch,
             flying: abilities.flying,
             game_mode,
+            leather_boots: inventory.is_some_and(Inventory::has_leather_boots),
         });
 
         // avoid triggering change detection

@@ -67,25 +67,35 @@ def set_packets(packets_report):
             packets_report[mojmap_state].get("clientbound", {})
         )
 
+        # packets that are marked `box` by hand stay marked
+        boxed_packets = get_boxed_packets(mod_rs_dir)
+
+        def list_entry(direction: str, packet_name: str):
+            name = get_packet_partial_module_name(packet_name)
+            prefix = "box " if name in boxed_packets[direction] else ""
+            return f"        {prefix}{name},"
+
         code = []
         code.append(
             "// NOTE: This file is @generated automatically by codegen/packet.py."
         )
         code.append("// Don't edit it directly!")
+        if boxed_packets["clientbound"] or boxed_packets["serverbound"]:
+            code.extend(BOXED_PACKETS_NOTE)
         code.append("")
         code.append("use azalea_protocol_macros::declare_state_packets;")
         code.append("")
         code.append(f"declare_state_packets!({to_camel_case(state)}Packet,")
         code.append("    Clientbound => [")
         for packet_id, packet_name in enumerate(clientbound_packets):
-            code.append(f"        {get_packet_partial_module_name(packet_name)},")
+            code.append(list_entry("clientbound", packet_name))
             expected_packet_module_names.add(
                 get_packet_module_name(packet_name, "clientbound")
             )
         code.append("    ],")
         code.append("    Serverbound => [")
         for packet_id, packet_name in enumerate(serverbound_packets):
-            code.append(f"        {get_packet_partial_module_name(packet_name)},")
+            code.append(list_entry("serverbound", packet_name))
             expected_packet_module_names.add(
                 get_packet_module_name(packet_name, "serverbound")
             )
@@ -113,6 +123,36 @@ def set_packets(packets_report):
                 raise Exception(f"Invalid packet module name: {packet_module_name}")
             packet = packet_module_name[2:]
             generate_packet(packets_report, packet, direction, state)
+
+
+BOXED_PACKETS_NOTE = [
+    "//",
+    "// The one thing that is kept by hand is `box` before a packet's name: the",
+    "// packet is then held in a `Box` by its enum variant. Every packet larger than",
+    "// 64 bytes has it, so that the packet enums stay small (they are moved and",
+    "// put in an `Arc` once per packet received). The codegen keeps the marks, and",
+    "// `packet_enums_stay_small` fails when a new packet needs one.",
+]
+
+
+def get_boxed_packets(mod_rs_dir: str):
+    """
+    The packets that the existing mod.rs marks with `box`, per direction.
+    """
+    boxed = {"clientbound": set(), "serverbound": set()}
+    if not os.path.exists(mod_rs_dir):
+        return boxed
+    direction = None
+    with open(mod_rs_dir, "r") as f:
+        for line in f.read().splitlines():
+            line = line.strip()
+            if line == "Clientbound => [":
+                direction = "clientbound"
+            elif line == "Serverbound => [":
+                direction = "serverbound"
+            elif direction and line.startswith("box "):
+                boxed[direction].add(line[len("box ") :].rstrip(","))
+    return boxed
 
 
 def packet_direction_report_to_packet_names(report):

@@ -11,7 +11,9 @@ use azalea_entity::HumanoidArm;
 #[cfg_attr(feature = "bevy_ecs", derive(bevy_ecs::component::Component))]
 #[derive(AzBuf, Clone, Debug, Eq, PartialEq)]
 pub struct ClientInformation {
-    /// The locale of the client, formatted like "en_us".
+    /// The locale of the client, formatted like "en_us". At most 16
+    /// characters, as vanilla's `ClientInformation` reads it.
+    #[limit(16)]
     pub language: String,
     /// The view distance of the client in chunks, same as the render distance
     /// in-game.
@@ -27,8 +29,12 @@ pub struct ClientInformation {
     pub model_customization: ModelCustomization,
     pub main_hand: HumanoidArm,
     pub text_filtering_enabled: bool,
-    /// Whether the client should show up as "Anonymous Player" in the server
-    /// list.
+    /// Whether the server may list this player by name in its status
+    /// response (the player sample of the server list). If this is false,
+    /// the player shows up there as "Anonymous Player".
+    ///
+    /// The vanilla client's "Allow Server Listings" option, which is on by
+    /// default.
     pub allows_listing: bool,
     pub particle_status: ParticleStatus,
 }
@@ -43,7 +49,7 @@ impl Default for ClientInformation {
             model_customization: ModelCustomization::default(),
             main_hand: HumanoidArm::Right,
             text_filtering_enabled: false,
-            allows_listing: false,
+            allows_listing: true,
             particle_status: ParticleStatus::default(),
         }
     }
@@ -95,6 +101,8 @@ impl Default for ModelCustomization {
 }
 
 impl AzBuf for ModelCustomization {
+    const MIN_ENCODED_SIZE: usize = 1; // a byte of flags
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, azalea_buf::BufReadError> {
         let set = FixedBitSet::<7>::azalea_read(buf)?;
         Ok(Self {
@@ -179,5 +187,31 @@ mod tests {
 
         let read_data = ClientInformation::azalea_read(&mut data_cursor).unwrap();
         assert_eq!(read_data, data);
+    }
+
+    /// A vanilla client has "Allow Server Listings" on unless the player
+    /// turned it off.
+    #[test]
+    fn default_allows_listing() {
+        assert!(ClientInformation::default().allows_listing);
+    }
+
+    #[test]
+    fn language_is_limited_to_16_characters() {
+        let mut data = ClientInformation {
+            language: "a".repeat(16),
+            ..Default::default()
+        };
+        let mut buf = Vec::new();
+        data.azalea_write(&mut buf).unwrap();
+        assert_eq!(
+            ClientInformation::azalea_read(&mut Cursor::new(&buf[..])).unwrap(),
+            data
+        );
+
+        data.language.push('a');
+        let mut buf = Vec::new();
+        data.azalea_write(&mut buf).unwrap();
+        assert!(ClientInformation::azalea_read(&mut Cursor::new(&buf[..])).is_err());
     }
 }

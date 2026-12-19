@@ -3,12 +3,14 @@ use std::{
     borrow::Cow,
     fmt::{self, Debug},
     io::{self, Cursor, Write},
-    sync::LazyLock,
+    sync::Arc,
 };
 
 use azalea_buf::{AzBuf, AzBufVar, BufReadError};
-use azalea_core::codec_utils::is_default;
-use azalea_registry::builtin::{DataComponentKind, ItemKind};
+use azalea_core::{
+    codec_utils::is_default, data_registry::ResolvableDataRegistry, registry_holder::RegistryHolder,
+};
+use azalea_registry::builtin::{DataComponentKind, EnchantmentEffectComponentKind, ItemKind};
 use indexmap::IndexMap;
 use serde::{Serialize, ser::SerializeMap};
 
@@ -18,11 +20,23 @@ use crate::{
 };
 
 /// Either an item in an inventory or nothing.
-#[derive(Clone, Debug, Default, PartialEq)]
+///
+/// A `Present` stack that [is empty](ItemStackData::is_empty) (a count of zero
+/// or less, or air) is the same as [`ItemStack::Empty`]: the two compare equal
+/// and are written to the network identically.
+#[derive(Clone, Debug, Default)]
 pub enum ItemStack {
     #[default]
     Empty,
     Present(ItemStackData),
+}
+
+impl PartialEq for ItemStack {
+    fn eq(&self, other: &Self) -> bool {
+        // as_present_non_empty folds an empty `Present` into `Empty`, like
+        // vanilla where every empty stack is interchangeable
+        self.as_present_non_empty() == other.as_present_non_empty()
+    }
 }
 
 impl ItemStack {
@@ -116,9 +130,15 @@ impl ItemStack {
         }
     }
 
+    /// Like [`Self::as_present`], but also `None` for a `Present` stack that
+    /// [is empty](ItemStackData::is_empty).
+    fn as_present_non_empty(&self) -> Option<&ItemStackData> {
+        self.as_present().filter(|i| !i.is_empty())
+    }
+
     pub fn component_patch(&self) -> &DataComponentPatch {
         self.as_present()
-            .map_or_else(|| &*EMPTY_DATA_COMPONENT_PATCH, |i| &i.component_patch)
+            .map_or(&EMPTY_DATA_COMPONENT_PATCH, |i| &i.component_patch)
     }
 
     /// Get the value of a data component for this item.
@@ -191,8 +211,10 @@ impl ItemStackData {
 
     /// Remove `count` items from this slot, returning the removed items.
     pub fn split(&mut self, count: u32) -> ItemStackData {
-        // counts come from the server (any positive i32), so no overflow
-        let returning_count = i32::min(i32::try_from(count).unwrap_or(i32::MAX), self.count);
+        // counts come from the server (any i32), so no overflow. A stack with
+        // a negative count has nothing to give, and taking "a negative amount"
+        // from it would add items to it.
+        let returning_count = i32::min(i32::try_from(count).unwrap_or(i32::MAX), self.count).max(0);
         let mut returning = self.clone();
         returning.count = returning_count;
         self.count = self.count.saturating_sub(returning_count);
@@ -224,12 +246,55 @@ impl ItemStackData {
     ///
     /// This is used for things like getting the damage of an item, or seeing
     /// how much food it replenishes.
+    ///
+    /// A component that the patch explicitly removes is `None`, even if the
+    /// item kind has it by default.
     pub fn get_component<'a, T: components::DataComponentTrait>(&'a self) -> Option<Cow<'a, T>> {
-        if let Some(c) = self.component_patch.get::<T>() {
-            Some(Cow::Borrowed(c))
-        } else {
-            get_default_component::<T>(self.kind).map(|c| Cow::Owned(c))
+        match self.component_patch.get_entry::<T>() {
+            Some(Some(c)) => Some(Cow::Borrowed(c)),
+            // removed by the patch, so the default doesn't apply
+            Some(None) => None,
+            None => get_default_component::<T>(self.kind).map(|c| Cow::Owned(c)),
         }
+    }
+
+    /// Set the value of a data component for this item, like 1.21.4
+    /// `ItemStack.set`.
+    ///
+    /// A value that's the default of the item's kind is taken out of the
+    /// patch instead of being written to it (vanilla's
+    /// `PatchedDataComponentMap.set`), so that the stack still compares equal
+    /// to one that the server sends.
+    pub fn set_component<T>(&mut self, value: T)
+    where
+        T: components::EncodableDataComponent + components::DataComponentTrait + PartialEq,
+    {
+        if get_default_component::<T>(self.kind).as_ref() == Some(&value) {
+            self.component_patch.remove_entry(T::KIND);
+        } else {
+            // SAFETY: the union is made from a T, whose kind is T::KIND
+            unsafe {
+                self.component_patch
+                    .unchecked_insert_component(T::KIND, Some(value.into()))
+            };
+        }
+    }
+
+    /// Whether one of this item's enchantments has the `prevent_armor_change`
+    /// effect, which is what Curse of Binding is in vanilla's data (1.21.4
+    /// `EnchantmentHelper.has(stack, PREVENT_ARMOR_CHANGE)`).
+    ///
+    /// Enchantments are defined by the server, so this needs its registries.
+    /// An enchantment that isn't in them doesn't count.
+    pub fn prevents_armor_change(&self, registries: &RegistryHolder) -> bool {
+        self.get_component::<components::Enchantments>()
+            .is_some_and(|enchantments| {
+                enchantments.levels.keys().any(|enchantment| {
+                    enchantment.resolve(registries).is_some_and(|(_, data)| {
+                        data.has_kind(EnchantmentEffectComponentKind::PreventArmorChange)
+                    })
+                })
+            })
     }
 }
 
@@ -254,9 +319,13 @@ impl AzBuf for ItemStack {
         }
     }
     fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
-        match self {
-            ItemStack::Empty => 0_i32.azalea_write_var(buf)?,
-            ItemStack::Present(i) => {
+        // 1.21.4 ItemStack.OPTIONAL_STREAM_CODEC writes only a zero count for
+        // every empty stack. The reader stops after a count <= 0, so writing
+        // the kind and components of an empty `Present` would corrupt the
+        // rest of the packet.
+        match self.as_present_non_empty() {
+            None => 0_i32.azalea_write_var(buf)?,
+            Some(i) => {
                 i.count.azalea_write_var(buf)?;
                 i.kind.azalea_write(buf)?;
                 i.component_patch.azalea_write(buf)?;
@@ -300,13 +369,86 @@ impl From<(ItemKind, i32)> for ItemStackData {
 ///
 /// Note that in vanilla items come with their own set of default components,
 /// and Azalea does not implement that yet.
-#[derive(Default)]
+///
+/// Cloning a patch is cheap: the clones share their entries until one of
+/// them is changed, which then gets its own copy.
+#[derive(Clone, Default)]
 pub struct DataComponentPatch {
-    components: Option<Box<IndexMap<DataComponentKind, Option<DataComponentUnion>>>>,
+    /// `None` for a patch without entries, which is most items: it has no
+    /// allocation. The entries are shared between clones and copied on write
+    /// ([`Arc::make_mut`]).
+    components: Option<Arc<PatchEntries>>,
 }
 
-static EMPTY_DATA_COMPONENT_PATCH: LazyLock<DataComponentPatch> =
-    LazyLock::new(DataComponentPatch::default);
+static EMPTY_DATA_COMPONENT_PATCH: DataComponentPatch = DataComponentPatch { components: None };
+
+/// The entries of a [`DataComponentPatch`], in the order that they were first
+/// set: the value that the patch sets for a component, or `None` for a
+/// component that it removes.
+///
+/// Invariant: every value is of the kind that it's the entry of. The values
+/// are `ManuallyDrop` (they're in a union), so this drops and clones them as
+/// their kind.
+#[derive(Default)]
+struct PatchEntries(IndexMap<DataComponentKind, Option<DataComponentUnion>>);
+
+impl PatchEntries {
+    /// Set the entry of `kind`, dropping the value that it replaces.
+    ///
+    /// # Safety
+    /// A `Some` value must be of `kind`.
+    unsafe fn insert(&mut self, kind: DataComponentKind, value: Option<DataComponentUnion>) {
+        if let Some(Some(mut replaced)) = self.0.insert(kind, value) {
+            // SAFETY: it was the entry of `kind`, so it's of that kind
+            // (invariant). It's out of the map, so nothing drops it again.
+            unsafe { replaced.drop_as(kind) };
+        }
+    }
+
+    /// Take the entry of `kind` out, dropping its value.
+    fn remove_entry(&mut self, kind: DataComponentKind) {
+        if let Some(Some(mut removed)) = self.0.shift_remove(&kind) {
+            // SAFETY: it was the entry of `kind`, so it's of that kind
+            // (invariant). It's out of the map, so nothing drops it again.
+            unsafe { removed.drop_as(kind) };
+        }
+    }
+}
+
+impl Clone for PatchEntries {
+    fn clone(&self) -> Self {
+        // the values go into a PatchEntries as they're cloned, so that they
+        // are dropped if a later clone panics
+        let mut cloned = PatchEntries(IndexMap::with_capacity(self.0.len()));
+        for (&kind, component) in &self.0 {
+            // SAFETY: the value is of its entry's kind (invariant)
+            let component = component.as_ref().map(|c| unsafe { c.clone_as(kind) });
+            cloned.0.insert(kind, component);
+        }
+        cloned
+    }
+}
+
+impl Drop for PatchEntries {
+    fn drop(&mut self) {
+        // the component values are ManuallyDrop since they're in a union
+        for (kind, component) in &mut self.0 {
+            if let Some(component) = component {
+                // SAFETY: the value is of its entry's kind (invariant), and
+                // the map is dropped after this without dropping its values
+                unsafe { component.drop_as(*kind) };
+            }
+        }
+    }
+}
+
+impl From<PatchEntries> for DataComponentPatch {
+    fn from(entries: PatchEntries) -> Self {
+        DataComponentPatch {
+            components: (!entries.0.is_empty()).then(|| Arc::new(entries)),
+        }
+    }
+}
 
 impl DataComponentPatch {
     /// Returns the value of the component in the generic argument for this
@@ -321,22 +463,63 @@ impl DataComponentPatch {
     /// # }
     /// ```
     pub fn get<T: components::DataComponentTrait>(&self) -> Option<&T> {
-        let component = self.get_kind(T::KIND)?;
-        let component_any = component as &dyn Any;
-        component_any.downcast_ref::<T>()
+        self.get_entry::<T>().flatten()
+    }
+
+    /// Returns what this patch says about the component in the generic
+    /// argument.
+    ///
+    /// - `None`: the patch doesn't mention it, so the item's default applies.
+    /// - `Some(None)`: the patch removes it, so the item doesn't have it even
+    ///   if its kind has one by default.
+    /// - `Some(Some(_))`: the patch sets it.
+    ///
+    /// ```
+    /// # use azalea_inventory::{ItemStack, components};
+    /// # use azalea_registry::builtin::ItemKind;
+    /// let item = ItemStack::from(ItemKind::Apple).with_component::<components::Food>(None);
+    /// let patch = item.component_patch();
+    /// assert!(matches!(patch.get_entry::<components::Food>(), Some(None)));
+    /// assert!(patch.get_entry::<components::Damage>().is_none());
+    /// ```
+    pub fn get_entry<T: components::DataComponentTrait>(&self) -> Option<Option<&T>> {
+        self.get_kind_entry(T::KIND)
+            .map(|component| component.and_then(|c| (c as &dyn Any).downcast_ref::<T>()))
     }
 
     pub fn get_kind(
         &self,
         kind: DataComponentKind,
     ) -> Option<&dyn components::EncodableDataComponent> {
-        self.components.as_deref()?.get(&kind).and_then(|c| {
+        self.get_kind_entry(kind).flatten()
+    }
+
+    /// Like [`Self::get_entry`], but for a component kind known only at
+    /// runtime.
+    pub fn get_kind_entry(
+        &self,
+        kind: DataComponentKind,
+    ) -> Option<Option<&dyn components::EncodableDataComponent>> {
+        self.entries()?.get(&kind).map(|c| {
             c.as_ref().map(|c| {
                 // SAFETY: we just got the component from the map, so it must be
                 // the correct kind
                 unsafe { c.as_kind(kind) }
             })
         })
+    }
+
+    /// Returns whether this patch removes the component in the generic
+    /// argument (so the item doesn't have it, whatever its kind's default
+    /// is).
+    pub fn is_removed<T: components::DataComponentTrait>(&self) -> bool {
+        self.is_removed_kind(T::KIND)
+    }
+
+    /// Like [`Self::is_removed`], but for a component kind known only at
+    /// runtime.
+    pub fn is_removed_kind(&self, kind: DataComponentKind) -> bool {
+        matches!(self.get_kind_entry(kind), Some(None))
     }
 
     /// Returns whether the component in the generic argument is present for
@@ -365,18 +548,40 @@ impl DataComponentPatch {
             Option<&'a dyn components::EncodableDataComponent>,
         ),
     > + 'a {
-        self.components
-            .as_deref()
-            .map(|components| {
-                components.iter().map(|(&kind, component)| {
-                    component
-                        .as_ref()
-                        .map_or((kind, None), |c| (kind, unsafe { Some(c.as_kind(kind)) }))
-                })
-            })
+        self.entries()
             .into_iter()
             .flatten()
+            .map(|(&kind, component)| {
+                // SAFETY: the value is of its entry's kind
+                let component = component.as_ref().map(|c| unsafe { c.as_kind(kind) });
+                (kind, component)
+            })
     }
+
+    /// The entries of this patch, or `None` if it never had any.
+    fn entries(&self) -> Option<&IndexMap<DataComponentKind, Option<DataComponentUnion>>> {
+        self.components.as_deref().map(|entries| &entries.0)
+    }
+
+    /// Take what this patch says about a component out of it, so that the
+    /// default of the item's kind applies again.
+    fn remove_entry(&mut self, kind: DataComponentKind) {
+        let Some(components) = &mut self.components else {
+            return;
+        };
+        // checked first, so that entries that are shared with a clone aren't
+        // copied to take nothing out of them
+        if !components.0.contains_key(&kind) {
+            return;
+        }
+        if components.0.len() == 1 {
+            // it was the only entry: back to the patch without an allocation
+            self.components = None;
+        } else {
+            Arc::make_mut(components).remove_entry(kind);
+        }
+    }
+
     /// Insert a new component into this patch, or mark a component as removed.
     ///
     /// # Safety
@@ -386,34 +591,17 @@ impl DataComponentPatch {
         kind: DataComponentKind,
         value: Option<DataComponentUnion>,
     ) {
-        let components = self
-            .components
-            .get_or_insert_with(|| Box::new(IndexMap::new()));
-        let existing = components.insert(kind, value);
-        if let Some(Some(mut existing)) = existing {
-            // SAFETY: we just got it from self.components, so it must already
-            // be the correct type
-            unsafe { existing.drop_as(kind) };
-        }
-    }
-}
-
-impl Drop for DataComponentPatch {
-    fn drop(&mut self) {
-        // the component values are ManuallyDrop since they're in a union
-        let Some(components) = self.components.as_deref_mut() else {
-            return;
-        };
-        for (kind, component) in components.iter_mut() {
-            if let Some(component) = component {
-                // SAFETY: we got the kind and component from the map
-                unsafe { component.drop_as(*kind) };
-            }
-        }
+        // entries that are shared with a clone are copied here, and the copy
+        // is what's changed
+        let entries = Arc::make_mut(self.components.get_or_insert_default());
+        // SAFETY: the caller says that the value is of `kind`
+        unsafe { entries.insert(kind, value) };
     }
 }
 
 impl AzBuf for DataComponentPatch {
+    const MIN_ENCODED_SIZE: usize = 2; // two VarInt counts
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let components_with_data_count = u32::azalea_read_var(buf)?;
         let components_without_data_count = u32::azalea_read_var(buf)?;
@@ -422,28 +610,30 @@ impl AzBuf for DataComponentPatch {
             return Ok(DataComponentPatch::default());
         }
 
-        let mut components = DataComponentPatch::default();
+        // if a later component can't be read, dropping this drops the ones
+        // that were
+        let mut entries = PatchEntries::default();
 
         for _ in 0..components_with_data_count {
             let component_kind = DataComponentKind::azalea_read(buf)?;
             let component_data = DataComponentUnion::azalea_read_as(component_kind, buf)?;
             // SAFETY: it must be of the correct type because we just read using
             // azalea_read_as
-            unsafe { components.unchecked_insert_component(component_kind, Some(component_data)) };
+            unsafe { entries.insert(component_kind, Some(component_data)) };
         }
 
         for _ in 0..components_without_data_count {
             let component_kind = DataComponentKind::azalea_read(buf)?;
             // SAFETY: the value is None so the kind doesn't matter anyways
-            unsafe { components.unchecked_insert_component(component_kind, None) };
+            unsafe { entries.insert(component_kind, None) };
         }
 
-        Ok(components)
+        Ok(entries.into())
     }
     fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
         let mut components_with_data_count: u32 = 0;
         let mut components_without_data_count: u32 = 0;
-        if let Some(components) = self.components.as_deref() {
+        if let Some(components) = self.entries() {
             for component in components.values() {
                 if component.is_some() {
                     components_with_data_count += 1;
@@ -456,19 +646,18 @@ impl AzBuf for DataComponentPatch {
         components_with_data_count.azalea_write_var(buf)?;
         components_without_data_count.azalea_write_var(buf)?;
 
-        let Some(components) = self.components.as_deref() else {
+        let Some(components) = self.entries() else {
             return Ok(());
         };
-        let mut component_buf = Vec::new();
         for (kind, component) in components.iter() {
             if let Some(component) = component {
                 kind.azalea_write(buf)?;
-
-                component_buf.clear();
+                // 1.21.4 DataComponentPatch.STREAM_CODEC: the value follows
+                // its type with no length in between, so it's written
+                // straight into the buffer.
                 // SAFETY: we got the component from the map and are passing in
                 // the same kind
-                unsafe { component.as_kind(*kind).encode(&mut component_buf) }?;
-                buf.write_all(&component_buf)?;
+                unsafe { component.azalea_write_as(*kind, buf) }?;
             }
         }
 
@@ -482,26 +671,9 @@ impl AzBuf for DataComponentPatch {
     }
 }
 
-impl Clone for DataComponentPatch {
-    fn clone(&self) -> Self {
-        let Some(components) = self.components.as_deref() else {
-            return Self::default();
-        };
-        let mut cloned = IndexMap::with_capacity(components.len());
-        for (kind, component) in components.iter() {
-            cloned.insert(
-                *kind,
-                component.as_ref().map(|c| unsafe { c.clone_as(*kind) }),
-            );
-        }
-        DataComponentPatch {
-            components: Some(Box::new(cloned)),
-        }
-    }
-}
 impl Debug for DataComponentPatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(components) = self.components.as_deref() {
+        if let Some(components) = self.entries() {
             f.debug_set().entries(components.keys()).finish()
         } else {
             f.debug_set().finish()
@@ -510,11 +682,9 @@ impl Debug for DataComponentPatch {
 }
 impl PartialEq for DataComponentPatch {
     fn eq(&self, other: &Self) -> bool {
-        let (Some(components), Some(other_components)) =
-            (self.components.as_deref(), other.components.as_deref())
-        else {
-            return self.components.as_deref().map_or(0, IndexMap::len)
-                == other.components.as_deref().map_or(0, IndexMap::len);
+        let (Some(components), Some(other_components)) = (self.entries(), other.entries()) else {
+            return self.entries().map_or(0, IndexMap::len)
+                == other.entries().map_or(0, IndexMap::len);
         };
         if components.len() != other_components.len() {
             return false;
@@ -547,10 +717,11 @@ impl Serialize for DataComponentPatch {
     where
         S: serde::Serializer,
     {
-        let components = self.components.as_deref();
+        let components = self.entries();
         let mut s = serializer.serialize_map(Some(components.map_or(0, IndexMap::len)))?;
         for (kind, component) in components.into_iter().flatten() {
             if let Some(component) = component {
+                // SAFETY: the value is of its entry's kind
                 unsafe { component.serialize_entry_as(&mut s, *kind) }?;
             } else {
                 #[derive(Serialize)]
@@ -565,12 +736,151 @@ impl Serialize for DataComponentPatch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::components::MapId;
+    use crate::components::{Food, MapId};
+
+    // a stack whose count the server made negative has nothing to split off
+    #[test]
+    fn splitting_a_negative_stack_takes_nothing() {
+        let mut negative = ItemStackData::new(ItemKind::Stone, -3);
+        let taken = negative.split(5);
+        assert_eq!(taken.count, 0);
+        assert_eq!(negative.count, -3);
+
+        let mut some = ItemStackData::new(ItemKind::Stone, 10);
+        assert_eq!(some.split(4).count, 4);
+        assert_eq!(some.count, 6);
+        assert_eq!(some.split(u32::MAX).count, 6);
+        assert_eq!(some.count, 0);
+        assert_eq!(some.split(1).count, 0);
+    }
+
+    // PatchedDataComponentMap.set: the default of the item's kind isn't
+    // written to the patch
+    #[test]
+    fn setting_a_component_to_its_default_leaves_no_patch() {
+        use crate::components::BundleContents;
+
+        let mut bundle = ItemStackData::new(ItemKind::Bundle, 1);
+        let fresh = bundle.clone();
+        bundle.set_component(BundleContents {
+            items: vec![ItemStack::new(ItemKind::Stone, 1)],
+        });
+        assert!(!bundle.is_same_item_and_components(&fresh));
+        assert_eq!(
+            bundle
+                .get_component::<BundleContents>()
+                .unwrap()
+                .items
+                .len(),
+            1
+        );
+
+        bundle.set_component(BundleContents { items: vec![] });
+        assert!(bundle.is_same_item_and_components(&fresh));
+        assert!(
+            bundle
+                .component_patch
+                .get_entry::<BundleContents>()
+                .is_none()
+        );
+
+        // an item without that default keeps what it's given
+        let mut stone = ItemStackData::new(ItemKind::Stone, 1);
+        stone.set_component(MapId { id: 3 });
+        assert_eq!(stone.get_component::<MapId>().unwrap().id, 3);
+    }
 
     #[test]
     fn test_get_component() {
         let item = ItemStack::from(ItemKind::Map).with_component(MapId { id: 1 });
         let map_id = item.get_component::<MapId>().unwrap();
         assert_eq!(map_id.id, 1);
+    }
+
+    /// A component the patch removes must not come back through the item
+    /// kind's default (an apple whose `food` was removed isn't edible).
+    #[test]
+    fn removed_component_does_not_fall_back_to_the_default() {
+        let apple = ItemStack::from(ItemKind::Apple);
+        assert!(apple.get_component::<Food>().is_some());
+        assert!(apple.component_patch().get_entry::<Food>().is_none());
+        assert!(!apple.component_patch().is_removed::<Food>());
+
+        let inedible = apple.with_component::<Food>(None);
+        assert!(inedible.get_component::<Food>().is_none());
+        assert!(matches!(
+            inedible.component_patch().get_entry::<Food>(),
+            Some(None)
+        ));
+        assert!(inedible.component_patch().is_removed::<Food>());
+        assert!(inedible.component_patch().get::<Food>().is_none());
+
+        let patched = ItemStack::from(ItemKind::Stone).with_component(MapId { id: 7 });
+        assert_eq!(
+            patched
+                .component_patch()
+                .get_entry::<MapId>()
+                .flatten()
+                .map(|m| m.id),
+            Some(7)
+        );
+    }
+
+    fn written(stack: &ItemStack) -> Vec<u8> {
+        let mut buf = Vec::new();
+        stack.azalea_write(&mut buf).unwrap();
+        buf
+    }
+
+    /// An empty `Present` (count 0, negative, or air) is written as the
+    /// single zero count the reader expects. It used to be followed by the
+    /// kind and components, which the server then read as the next fields of
+    /// the packet.
+    #[test]
+    fn empty_present_stack_is_written_as_a_single_zero() {
+        let empties = [
+            ItemStack::Empty,
+            ItemStack::Present(ItemStackData::new(ItemKind::Stone, 0)),
+            ItemStack::Present(ItemStackData::new(ItemKind::Stone, -3)),
+            ItemStack::Present(ItemStackData::new(ItemKind::Air, 5)),
+        ];
+        for stack in &empties {
+            assert_eq!(written(stack), [0], "{stack:?}");
+        }
+
+        // a packet with an empty stack followed by another field round-trips
+        let mut buf = written(&empties[1]);
+        42_u8.azalea_write(&mut buf).unwrap();
+        let mut cursor = Cursor::new(buf.as_slice());
+        assert_eq!(
+            ItemStack::azalea_read(&mut cursor).unwrap(),
+            ItemStack::Empty
+        );
+        assert_eq!(u8::azalea_read(&mut cursor).unwrap(), 42);
+
+        let stone = ItemStack::new(ItemKind::Stone, 3);
+        let bytes = written(&stone);
+        assert_eq!(
+            ItemStack::azalea_read(&mut Cursor::new(bytes.as_slice())).unwrap(),
+            stone
+        );
+    }
+
+    #[test]
+    fn empty_present_stack_equals_empty() {
+        let zero = ItemStack::Present(ItemStackData::new(ItemKind::Stone, 0));
+        let air = ItemStack::Present(ItemStackData::new(ItemKind::Air, 1));
+        assert_eq!(zero, ItemStack::Empty);
+        assert_eq!(ItemStack::Empty, zero);
+        assert_eq!(zero, air);
+        assert_ne!(ItemStack::new(ItemKind::Stone, 1), ItemStack::Empty);
+        assert_ne!(
+            ItemStack::new(ItemKind::Stone, 1),
+            ItemStack::new(ItemKind::Stone, 2)
+        );
+        assert_eq!(
+            ItemStack::new(ItemKind::Stone, 2),
+            ItemStack::new(ItemKind::Stone, 2)
+        );
     }
 }

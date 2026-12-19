@@ -12,6 +12,8 @@ pub struct ServerboundPlayerAbilities {
 }
 
 impl AzBuf for ServerboundPlayerAbilities {
+    const MIN_ENCODED_SIZE: usize = 1; // the byte of flags
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let set = FixedBitSet::<2>::azalea_read(buf)?;
         Ok(Self {

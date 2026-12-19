@@ -16,11 +16,11 @@ mod api;
 pub use allow::AllowList;
 pub use api::{
     AttachEvent, AttachHandle, AttachLimits, AttachPlugin, BotAttach, MOJANG_HAS_JOINED,
-    RefreshSettings, WAITING_TTL, process_limits,
+    ProcessLimits, RefreshSettings, WAITING_TTL, process_limits,
 };
-pub use config::{ClientAuth, RefreshMode};
+pub use config::{AttachConfigError, ClientAuth, RefreshMode};
 pub use plugin::Controller;
-pub use port::{AttachInfo, AttachPhase};
+pub use port::{AttachInfo, AttachPhase, DetachReason};
 
 #[doc(hidden)]
 pub mod acceptor;

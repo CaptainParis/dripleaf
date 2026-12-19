@@ -17,6 +17,11 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::{
+    cache::unix_now,
+    http::{self, snippet},
+};
+
 /// The Minecraft Java launcher's Microsoft client ID (a title ID: the
 /// sign-in page names the Minecraft launcher).
 pub const JAVA_CLIENT_ID: &str = "00000000402b5328";
@@ -120,13 +125,6 @@ fn signed_bytes(path: &str, body: &[u8], unix_secs: u64) -> (Vec<u8>, [u8; 12]) 
     (msg, head)
 }
 
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 async fn signed_post(
     client: &reqwest::Client,
     key: &DeviceKey,
@@ -141,11 +139,11 @@ async fn signed_post(
         .post(url)
         .header("Content-Type", "application/json")
         .header("Accept", "application/json")
-        .header("Signature", key.signature(path, &bytes, now_secs())?);
+        .header("Signature", key.signature(path, &bytes, unix_now())?);
     for (k, v) in extra {
         req = req.header(*k, *v);
     }
-    let res = req.body(bytes).send().await?;
+    let res = http::send(req.body(bytes)).await?;
     read_json(step, res).await
 }
 
@@ -168,36 +166,6 @@ pub(crate) async fn read_json(
         step,
         detail: e.to_string(),
     })
-}
-
-/// At most 300 characters of an error body, tokens blanked: the string
-/// value of any key ending in `oken` (`Token`, `access_token`, ...).
-pub(crate) fn snippet(text: &str) -> String {
-    let mut s = String::new();
-    let mut rest = text;
-    while let Some(i) = rest.find("oken\"") {
-        let (a, b) = rest.split_at(i + 5);
-        s.push_str(a);
-        rest = b;
-        // only `: "value"` is hidden; an object value is scanned on, so its
-        // own token keys are found next
-        let t = rest.trim_start();
-        let Some(t) = t.strip_prefix(':') else {
-            continue;
-        };
-        let t = t.trim_start();
-        let Some(v) = t.strip_prefix('"') else {
-            continue;
-        };
-        let Some(end) = v.find('"') else { continue };
-        s.push_str(":\"(hidden)\"");
-        rest = &v[end + 1..];
-    }
-    s.push_str(rest);
-    if s.trim().is_empty() {
-        return "(empty)".into();
-    }
-    s.chars().take(300).collect()
 }
 
 /// Xbox device token, then SISU: the XSTS token for Minecraft.
@@ -312,16 +280,5 @@ mod tests {
         let x = parse_sisu(&v).unwrap();
         assert_eq!((x.token.as_str(), x.user_hash.as_str()), ("T", "U"));
         assert!(parse_sisu(&json!({"AuthorizationToken": {}})).is_err());
-    }
-
-    #[test]
-    fn snippet_hides_tokens_and_marks_empty() {
-        assert_eq!(snippet(""), "(empty)");
-        let s = snippet(r#"{"Token":"secret","x":1,"access_token" : "abc"}"#);
-        assert!(!s.contains("secret") && !s.contains("abc"), "{s}");
-        assert!(s.contains("\"x\":1"));
-        let s =
-            snippet(r#"{"AuthorizationToken":{"Token":"secret2"},"UserToken" : {"Token": "s3"}}"#);
-        assert!(!s.contains("secret2") && !s.contains("s3"), "{s}");
     }
 }

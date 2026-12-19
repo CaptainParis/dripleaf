@@ -21,6 +21,8 @@ pub enum NumberFormat {
 
 #[cfg(feature = "azalea-buf")]
 impl AzBuf for NumberFormat {
+    const MIN_ENCODED_SIZE: usize = 1; // the VarInt kind
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, azalea_buf::BufReadError> {
         let kind = NumberFormatKind::azalea_read(buf)?;
         match kind {

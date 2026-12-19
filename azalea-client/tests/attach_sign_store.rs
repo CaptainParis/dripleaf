@@ -56,7 +56,7 @@ fn nbt_bytes(n: &Nbt) -> Vec<u8> {
 fn entry(pos: BlockPos, kind: BlockEntityKind, text: &str) -> BlockEntity {
     BlockEntity {
         packed_xz: (((pos.x & 15) as u8) << 4) | (pos.z & 15) as u8,
-        y: pos.y as u16,
+        y: pos.y as i16,
         kind,
         data: text_nbt(text),
     }

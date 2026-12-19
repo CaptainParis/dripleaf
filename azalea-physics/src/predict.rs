@@ -4,12 +4,17 @@
 //! systems that move a local player, so there is one implementation and not
 //! two. The order is:
 //!
-//! 1. from `azalea-client`'s movement plugin: `tick_controls`,
-//!    `local_player_ai_step`, `process_fall_flying_activation`;
-//! 2. this crate's chain: fluid state and pushing, old position, `ai_step`,
-//!    `travel`, `apply_effects_from_blocks`;
-//! 3. `update_pose`, `update_dimensions`, `update_bounding_box`, the sent
+//! 1. [`TickPhase::FluidTick`]: the old position, the underwater memory, the
+//!    fluid state and pushing, the fluid at the eyes, the swimming flag;
+//! 2. [`TickPhase::LocalAiStep`], from `azalea-client`'s movement plugin:
+//!    `tick_controls`, `local_player_ai_step`,
+//!    `process_fall_flying_activation`;
+//! 3. `ai_step`, `travel`, `apply_effects_from_blocks`;
+//! 4. `update_pose`, `update_dimensions`, `update_bounding_box`, the sent
 //!    input, and the boost of attached firework rockets.
+//!
+//! [`TickPhase::FluidTick`]: crate::TickPhase::FluidTick
+//! [`TickPhase::LocalAiStep`]: crate::TickPhase::LocalAiStep
 //!
 //! The systems are thin adapters over these functions, so a state taken from
 //! the ECS and stepped here ends bit for bit where the client's own tick
@@ -21,6 +26,7 @@
 //! ([`snapshot_for`], checked with [`Snapshot::take_read_outside`]). Entity
 //! collisions (boats, shulkers) come through [`EntityColliders`].
 
+use azalea_block::fluid_state::FluidKind;
 use azalea_core::{
     game_type::GameMode,
     position::{BlockPos, Vec3},
@@ -29,17 +35,18 @@ use azalea_entity::{
     ActiveEffects, Attributes, Jumping, LookDirection, OnClimbable, Physics, PlayerAbilities, Pose,
     Position,
     dimensions::{EntityDimensions, calculate_dimensions},
+    fluid_at_eyes,
     metadata::Sprinting,
     on_climbable_at,
 };
-use azalea_registry::builtin::EntityKind;
+use azalea_registry::builtin::{EntityKind, MobEffect};
 use azalea_world::{World, snapshot::Snapshot};
 
 pub use crate::collision::entity_collisions::{EntityColliders, NoEntityColliders};
 use crate::{
     client_movement::{ClientMovementState, WalkDirection},
     collision::{MoveCtx, MoverType},
-    player::{self, AiStepEnv, PoseEnv},
+    player::{self, AiStepEnv, PoseEnv, SwimmingEnv},
 };
 
 /// The input keys the player sent last (`LastSentInput` in the client): the
@@ -67,6 +74,11 @@ pub struct PhysState {
     pub pose: Pose,
     pub dimensions: EntityDimensions,
     pub fall_flying: bool,
+    /// The swimming flag (entity metadata; each step sets it as
+    /// `Player.updateSwimming` does).
+    pub swimming: bool,
+    /// The fluid at the eyes, as the last tick found it.
+    pub fluid_on_eyes: FluidKind,
     /// Set from the feet block at the start of each step (the client sets it
     /// in the `Update` before each tick), kept for a spectator.
     pub on_climbable: bool,
@@ -89,8 +101,8 @@ pub struct Env<'a> {
     pub enough_food_to_sprint: bool,
     pub game_mode: GameMode,
     pub sleeping: bool,
-    /// The server's swimming flag (entity metadata).
-    pub swimming: bool,
+    /// The player is using an item (the server's flag, entity metadata).
+    pub using_item: bool,
     /// The dimension is ultrawarm (lava pushes harder).
     pub ultrawarm: bool,
     /// Firework rockets attached to the player (each boosts once a tick
@@ -108,7 +120,7 @@ pub struct OwnedEnv {
     pub enough_food_to_sprint: bool,
     pub game_mode: GameMode,
     pub sleeping: bool,
-    pub swimming: bool,
+    pub using_item: bool,
     pub ultrawarm: bool,
     pub rockets: u32,
 }
@@ -123,7 +135,7 @@ impl OwnedEnv {
             enough_food_to_sprint: self.enough_food_to_sprint,
             game_mode: self.game_mode,
             sleeping: self.sleeping,
-            swimming: self.swimming,
+            using_item: self.using_item,
             ultrawarm: self.ultrawarm,
             rockets: self.rockets,
         }
@@ -131,8 +143,8 @@ impl OwnedEnv {
 }
 
 /// One tick's inputs, as the bot's control code writes them before physics.
-/// The look is used as given. The client clamps a look only when it was
-/// written before `Update`, and the control code writes it in `GameTick`.
+/// The look's pitch is clamped to ±90, as every look that the client sends
+/// is.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Inputs {
     pub walk: WalkDirection,
@@ -184,15 +196,40 @@ pub fn step(
     state.movement.trying_to_sprint = inputs.sprint;
     state.movement.trying_to_crouch = inputs.sneak;
     state.jumping = inputs.jump;
-    state.look = inputs.look;
+    state.look = inputs.look.clamped();
 
     // `Update` before the tick: `update_on_climbable`
     if env.game_mode != GameMode::Spectator {
         state.on_climbable = on_climbable_at(world, BlockPos::from(state.position));
     }
 
-    // azalea-client's movement chain: `tick_controls`,
-    // `local_player_ai_step`, `process_fall_flying_activation`
+    // `TickPhase::FluidTick`
+    state.physics.set_old_pos(Position::new(state.position));
+    state.movement.was_underwater = state.fluid_on_eyes == FluidKind::Water;
+    crate::fluids::update_in_water_state_and_do_fluid_pushing_one(
+        &mut state.physics,
+        world,
+        env.ultrawarm,
+        env.abilities.flying,
+    );
+    state.fluid_on_eyes = fluid_at_eyes(
+        |pos| world.get_block_state(pos),
+        state.position,
+        state.dimensions.eye_height,
+    );
+    state.swimming = player::update_swimming(&SwimmingEnv {
+        world,
+        position: state.position,
+        swimming: state.swimming,
+        sprinting: state.sprinting,
+        in_water: state.physics.is_in_water(),
+        underwater: state.movement.was_underwater,
+        flying: env.abilities.flying,
+    });
+
+    // `TickPhase::LocalAiStep`, azalea-client's movement chain:
+    // `tick_controls`, `local_player_ai_step`,
+    // `process_fall_flying_activation`
     player::tick_controls(&mut state.movement);
     player::local_player_ai_step(
         &AiStepEnv {
@@ -200,12 +237,15 @@ pub fn step(
             colliders,
             position: state.position,
             abilities: env.abilities,
-            swimming: env.swimming,
+            swimming: state.swimming,
             sleeping: env.sleeping,
             enough_food_to_sprint: env.enough_food_to_sprint,
             last_sent: state.last_sent,
             fall_flying: state.fall_flying,
             pose: state.pose,
+            using_item: env.using_item,
+            has_blindness: env.effects.get_level(MobEffect::Blindness).is_some(),
+            leather_boots: env.leather_boots,
         },
         &mut state.movement,
         &mut state.physics,
@@ -224,23 +264,21 @@ pub fn step(
         env.effects,
     );
 
-    // `PhysicsSystems`
-    crate::fluids::update_in_water_state_and_do_fluid_pushing_one(
-        &mut state.physics,
-        world,
-        env.ultrawarm,
-    );
-    state.physics.set_old_pos(Position::new(state.position));
+    // the rest of `PhysicsSystems`
     crate::ai_step_one(
         &mut state.physics,
-        state.jumping,
-        Position::new(state.position),
-        state.look,
-        Sprinting(state.sprinting),
-        env.effects,
-        Some(world),
-        state.movement.trying_to_crouch,
-        state.fall_flying,
+        &crate::LivingAiStep {
+            jumping: state.jumping,
+            position: Position::new(state.position),
+            look_direction: state.look,
+            sprinting: Sprinting(state.sprinting),
+            active_effects: env.effects,
+            world: Some(world),
+            trying_to_crouch: state.movement.trying_to_crouch,
+            fall_flying: state.fall_flying,
+            attributes: &state.attributes,
+            abilities: Some(env.abilities),
+        },
     );
     {
         let mut ctx = MoveCtx {
@@ -254,6 +292,8 @@ pub fn step(
             abilities: Some(env.abilities),
             dimensions: &state.dimensions,
             fall_flying: state.fall_flying,
+            swimming: state.swimming,
+            effects: Some(env.effects),
             direction: state.look,
             sprinting: Sprinting(state.sprinting),
             on_climbable: OnClimbable(state.on_climbable),
@@ -261,7 +301,7 @@ pub fn step(
             jumping: Jumping(state.jumping),
             leather_boots: env.leather_boots,
         };
-        crate::travel::travel_one(&mut ctx, state.fall_flying);
+        crate::travel::travel_one(&mut ctx);
     }
     crate::apply_effects_from_blocks_one(
         &mut state.physics,
@@ -270,7 +310,14 @@ pub fn step(
         world,
         env.abilities.flying,
         Some(env.effects),
+        state.movement.trying_to_crouch,
     );
+    // the server ends a glide on the ground or in water
+    // (`LivingEntity.updateFallFlying`, which the client doesn't run) and
+    // tells the client; with no server to tell it, the model ends it itself
+    if state.fall_flying && (state.physics.on_ground() || state.physics.is_in_water()) {
+        state.fall_flying = false;
+    }
 
     // after physics: `update_pose`, the sent shift key and input,
     // `update_dimensions`, `update_bounding_box`, the rockets
@@ -281,10 +328,11 @@ pub fn step(
         position: state.position,
         fall_flying: state.fall_flying,
         sleeping: env.sleeping,
-        swimming: env.swimming,
+        swimming: state.swimming,
         trying_to_crouch: state.movement.trying_to_crouch,
         flying: env.abilities.flying,
         game_mode: env.game_mode,
+        leather_boots: env.leather_boots,
     }) {
         state.pose = pose;
     }
@@ -323,7 +371,7 @@ pub fn state_bits(state: &PhysState) -> String {
     let mut p = s.physics.clone();
     p.set_last_on_ground(false);
     format!(
-        "pos {:?} {:?} look {:?} jump {} sprint {} crouch {} pose {:?} dims {:?} glide {} climb {} speed {:?} input {:?} {:?} {} {} shift {} sent {:?}",
+        "pos {:?} {:?} look {:?} jump {} sprint {} crouch {} pose {:?} dims {:?} glide {} swim {} eyes {:?} underwater {} climb {} speed {:?} input {:?} {:?} {} {} shift {} sent {:?}",
         [
             s.position.x.to_bits(),
             s.position.y.to_bits(),
@@ -337,6 +385,9 @@ pub fn state_bits(state: &PhysState) -> String {
         s.pose,
         s.dimensions,
         s.fall_flying,
+        s.swimming,
+        s.fluid_on_eyes,
+        s.movement.was_underwater,
         s.on_climbable,
         s.attributes.movement_speed.calculate().to_bits(),
         s.movement.move_direction,

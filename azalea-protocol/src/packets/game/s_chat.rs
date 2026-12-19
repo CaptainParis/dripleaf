@@ -9,7 +9,9 @@ pub struct ServerboundChat {
     pub message: String,
     pub timestamp: u64,
     pub salt: u64,
-    pub signature: Option<MessageSignature>,
+    /// Boxed, since a signature is 256 bytes and a client without a chat
+    /// session sends none.
+    pub signature: Option<Box<MessageSignature>>,
     pub last_seen_messages: LastSeenMessagesUpdate,
 }
 

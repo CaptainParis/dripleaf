@@ -615,13 +615,20 @@ impl From<EntityDataValue> for UpdateMetadataError {
                                 f"Some({default})" if default != "Empty" else "None"
                             )
                         elif type_name == "CompoundTag":
+                            is_empty = default == "Empty"
                             default = (
-                                f"simdnbt::owned::NbtCompound({default})"
-                                if default != "Empty"
-                                else "simdnbt::owned::NbtCompound::default()"
+                                "simdnbt::owned::NbtCompound::default()"
+                                if is_empty
+                                else f"simdnbt::owned::NbtCompound({default})"
                             )
                             if rust_type.startswith("Box<"):
-                                default = f"Box::new({default})"
+                                # clippy::box_default wants Box::default() for
+                                # a boxed default value
+                                default = (
+                                    "Box::default()"
+                                    if is_empty
+                                    else f"Box::new({default})"
+                                )
 
                         elif type_name == "Quaternion":
                             default = f"Quaternion {{ x: {float(default['x'])}, y: {float(default['y'])}, z: {float(default['z'])}, w: {float(default['w'])} }}"

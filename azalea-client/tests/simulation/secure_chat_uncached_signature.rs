@@ -28,7 +28,7 @@ fn chat(signature: u8, last_seen: Vec<PackedMessageSignature>) -> ClientboundPla
     ClientboundPlayerChat {
         sender: uuid::Uuid::from_u128(7),
         index: 0,
-        signature: Some(sig(signature)),
+        signature: Some(Box::new(sig(signature))),
         body: PackedSignedMessageBody {
             content: "hi".into(),
             timestamp: 0,

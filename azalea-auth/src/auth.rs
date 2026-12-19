@@ -2,9 +2,8 @@
 
 use std::{
     collections::HashMap,
-    path::{Path, PathBuf},
-    sync::LazyLock,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    path::PathBuf,
+    time::{Duration, Instant},
 };
 
 use chrono::{DateTime, Utc};
@@ -12,10 +11,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
 use tokio::time::sleep;
-use tracing::{error, trace};
+use tracing::{error, trace, warn};
 use uuid::Uuid;
 
-use crate::cache::{self, CachedAccount, ExpiringValue};
+use crate::{
+    cache::{self, CachedAccount, ExpiringValue},
+    http::{self, BadResponse, snippet},
+};
 
 #[derive(Default)]
 pub struct AuthOpts<'a> {
@@ -77,7 +79,23 @@ pub enum AuthError {
 /// If you want to use your own code to cache or show the auth code to the user
 /// in a different way, use [`get_ms_link_code`], [`get_ms_auth_token`],
 /// [`get_minecraft_token`] and [`get_profile`] instead.
+///
+/// The requests are made with [`http::default_client`]. To make them with a
+/// client of your own, use [`auth_with_client`].
 pub async fn auth(cache_key: &str, opts: AuthOpts<'_>) -> Result<AuthResult, AuthError> {
+    auth_with_client(&http::default_client(), cache_key, opts).await
+}
+
+/// [`auth`] with the requests made by `client`, for example one shared with
+/// the rest of your program or one with a proxy.
+///
+/// Every request gets [`http::REQUEST_TIMEOUT`]; make the client with
+/// [`http::client_builder`] for a connect timeout too.
+pub async fn auth_with_client(
+    client: &reqwest::Client,
+    cache_key: &str,
+    opts: AuthOpts<'_>,
+) -> Result<AuthResult, AuthError> {
     let cached_account = if let Some(cache_file) = &opts.cache_file {
         cache::get_account_in_cache(cache_file, cache_key).await
     } else {
@@ -101,8 +119,8 @@ pub async fn auth(cache_key: &str, opts: AuthOpts<'_>) -> Result<AuthResult, Aut
         let fresh_id = opts.client_id.unwrap_or(CLIENT_ID);
         let scope = opts.scope.unwrap_or(SCOPE);
 
-        static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
-        let client = HTTP_CLIENT.clone();
+        // whether `msa` is one the cache doesn't have yet
+        let mut msa_is_new = cached_account.is_none();
         let (mut msa, mut client_id, rest) = if let Some(account) = cached_account {
             // a cache without the field predates it: it was made with the
             // caller's own client ID, or Switch when that's the launcher one
@@ -118,57 +136,32 @@ pub async fn auth(cache_key: &str, opts: AuthOpts<'_>) -> Result<AuthResult, Aut
                 Some((account.xbl, account.mca, account.profile)),
             )
         } else {
-            let msa =
-                interactive_get_ms_auth_token(&client, cache_key, Some(fresh_id), Some(scope))
-                    .await?;
-            keep_sign_in(opts.cache_file.as_deref(), cache_key, fresh_id, &msa).await;
+            let msa = interactive_get_ms_auth_token(client, cache_key, Some(fresh_id), Some(scope))
+                .await?;
             (msa, fresh_id.to_owned(), None)
         };
         if msa.is_expired() {
             trace!("refreshing Microsoft auth token");
             match refresh_ms_auth_token(
-                &client,
+                client,
                 &msa.data.refresh_token,
                 Some(&client_id),
                 Some(scope),
             )
             .await
             {
-                Ok(new_msa) => {
-                    msa = new_msa;
-                    // keep the new refresh token now, even if a later step
-                    // fails (the old one may not work any more)
-                    if let (Some(cache_file), Some((xbl, mca, profile))) = (&opts.cache_file, rest)
-                    {
-                        let mut mca = mca;
-                        mca.expires_at = 0;
-                        let account = CachedAccount {
-                            cache_key: cache_key.to_owned(),
-                            client_id: Some(client_id.clone()),
-                            msa: msa.clone(),
-                            xbl,
-                            mca,
-                            profile,
-                        };
-                        if let Err(e) =
-                            cache::set_account_in_cache(cache_file, cache_key, account).await
-                        {
-                            error!("{}", e);
-                        }
-                    }
-                }
+                Ok(new_msa) => msa = new_msa,
                 Err(e) if e.needs_new_sign_in() => {
                     // Microsoft turned the refresh down for good, ask the
                     // user to auth again
                     error!("Error refreshing Microsoft auth token: {}", e);
                     msa = interactive_get_ms_auth_token(
-                        &client,
+                        client,
                         cache_key,
                         Some(fresh_id),
                         Some(scope),
                     )
                     .await?;
-                    keep_sign_in(opts.cache_file.as_deref(), cache_key, fresh_id, &msa).await;
                     client_id = fresh_id.to_owned();
                 }
                 // anything else (network, server trouble, rate limits) may
@@ -176,24 +169,35 @@ pub async fn auth(cache_key: &str, opts: AuthOpts<'_>) -> Result<AuthResult, Aut
                 // sign-in nobody may see
                 Err(e) => return Err(e.into()),
             }
+            msa_is_new = true;
+        }
+
+        // keep a new Microsoft token (a sign-in, or a refresh that may have
+        // made the old refresh token useless) now: if an Xbox or Minecraft
+        // step below fails, the next try must not need the user again
+        if msa_is_new && let Some(cache_file) = &opts.cache_file {
+            let account = account_with_new_msa(cache_key, &client_id, msa.clone(), rest);
+            if let Err(e) = cache::set_account_in_cache(cache_file, cache_key, account).await {
+                error!("{}", e);
+            }
         }
 
         let msa_token = &msa.data.access_token;
 
         let res = if client_id == crate::sisu::JAVA_CLIENT_ID {
-            get_minecraft_token_launcher(&client, msa_token, &client_id).await?
+            get_minecraft_token_launcher(client, msa_token, &client_id).await?
         } else {
-            get_minecraft_token(&client, msa_token).await?
+            get_minecraft_token(client, msa_token).await?
         };
 
         if opts.check_ownership {
-            let has_game = check_ownership(&client, &res.minecraft_access_token).await?;
+            let has_game = check_ownership(client, &res.minecraft_access_token).await?;
             if !has_game {
                 return Err(AuthError::DoesNotOwnGame);
             }
         }
 
-        let profile: ProfileResponse = get_profile(&client, &res.minecraft_access_token).await?;
+        let profile: ProfileResponse = get_profile(client, &res.minecraft_access_token).await?;
 
         if let Some(cache_file) = opts.cache_file
             && let Err(e) = cache::set_account_in_cache(
@@ -220,48 +224,62 @@ pub async fn auth(cache_key: &str, opts: AuthOpts<'_>) -> Result<AuthResult, Aut
     }
 }
 
-/// Cache a new Microsoft sign-in before the Xbox and Minecraft steps, so a
-/// later failure there (like Minecraft's per-address 429) is retried with
-/// this token instead of asking the user to sign in again.
-async fn keep_sign_in(
-    cache_file: Option<&Path>,
+/// The Xbox Live token, Minecraft token and profile a [`CachedAccount`] holds
+/// besides its Microsoft token.
+type CachedSession = (
+    ExpiringValue<XboxLiveAuth>,
+    ExpiringValue<MinecraftAuthResponse>,
+    ProfileResponse,
+);
+
+/// The account to cache for a Microsoft token that was just received, before
+/// the Xbox and Minecraft steps were done with it.
+///
+/// The Minecraft token is marked expired, so the next [`auth`] does those
+/// steps with the cached Microsoft token. `session` is what the cache held
+/// for the account before; without it (a first sign-in) the rest of the
+/// account is empty.
+fn account_with_new_msa(
     cache_key: &str,
     client_id: &str,
-    msa: &ExpiringValue<AccessTokenResponse>,
-) {
-    let Some(cache_file) = cache_file else {
-        return;
-    };
-    let account = CachedAccount {
+    msa: ExpiringValue<AccessTokenResponse>,
+    session: Option<CachedSession>,
+) -> CachedAccount {
+    let (xbl, mut mca, profile) = session.unwrap_or_else(|| {
+        (
+            ExpiringValue {
+                expires_at: 0,
+                data: XboxLiveAuth {
+                    token: String::new(),
+                    user_hash: String::new(),
+                },
+            },
+            ExpiringValue {
+                expires_at: 0,
+                data: MinecraftAuthResponse {
+                    username: String::new(),
+                    roles: Vec::new(),
+                    access_token: String::new(),
+                    token_type: String::new(),
+                    expires_in: 0,
+                },
+            },
+            ProfileResponse {
+                id: Uuid::nil(),
+                name: String::new(),
+                skins: Vec::new(),
+                capes: Vec::new(),
+            },
+        )
+    });
+    mca.expires_at = 0;
+    CachedAccount {
         cache_key: cache_key.to_owned(),
         client_id: Some(client_id.to_owned()),
-        msa: msa.clone(),
-        xbl: ExpiringValue {
-            expires_at: 0,
-            data: XboxLiveAuth {
-                token: String::new(),
-                user_hash: String::new(),
-            },
-        },
-        mca: ExpiringValue {
-            expires_at: 0,
-            data: MinecraftAuthResponse {
-                username: String::new(),
-                roles: Vec::new(),
-                access_token: String::new(),
-                token_type: String::new(),
-                expires_in: 0,
-            },
-        },
-        profile: ProfileResponse {
-            id: Uuid::nil(),
-            name: String::new(),
-            skins: Vec::new(),
-            capes: Vec::new(),
-        },
-    };
-    if let Err(e) = cache::set_account_in_cache(cache_file, cache_key, account).await {
-        error!("{}", e);
+        msa,
+        xbl,
+        mca,
+        profile,
     }
 }
 
@@ -415,6 +433,8 @@ pub enum GetMicrosoftAuthTokenError {
     Expired,
     #[error("Microsoft refused the sign-in: {0}")]
     Rejected(String),
+    #[error("Error asking Microsoft for a sign-in code: {0}")]
+    Response(#[from] BadResponse),
 }
 
 /// What a device-code poll answer means.
@@ -453,13 +473,32 @@ fn classify_poll_reply(success: bool, body: &str) -> PollReply {
         Some("slow_down") => PollReply::SlowDown,
         Some("access_denied" | "authorization_declined") => PollReply::Denied,
         Some("expired_token" | "bad_verification_code") => PollReply::Expired,
-        Some(_) => PollReply::Rejected(crate::sisu::snippet(body)),
-        None => PollReply::Unknown(crate::sisu::snippet(body)),
+        Some(_) => PollReply::Rejected(snippet(body)),
+        None => PollReply::Unknown(snippet(body)),
     }
 }
 
 /// Network errors in a row that end a device-code sign-in.
 const MAX_POLL_ERRORS: u32 = 5;
+
+/// The longest wait between two device-code polls, in seconds.
+const MAX_POLL_INTERVAL_SECS: u64 = 60;
+
+/// The longest a device-code sign-in is waited for, in seconds (Microsoft's
+/// codes last 15 minutes).
+const MAX_DEVICE_CODE_SECS: u64 = 60 * 60;
+
+/// The seconds to wait between polls for the `interval` Microsoft answered:
+/// at least 1, so an interval of 0 doesn't poll in a busy loop, and at most
+/// [`MAX_POLL_INTERVAL_SECS`].
+fn poll_interval(interval: u64) -> u64 {
+    interval.clamp(1, MAX_POLL_INTERVAL_SECS)
+}
+
+/// The poll interval after a `slow_down` answer: 5 s longer (RFC 8628).
+fn slowed_poll_interval(interval: u64) -> u64 {
+    poll_interval(interval.saturating_add(5))
+}
 
 /// Get the Microsoft link code that's shown to the user for logging into
 /// Microsoft.
@@ -497,17 +536,14 @@ pub async fn get_ms_link_code(
 
     let scope = if let Some(c) = scope { c } else { SCOPE };
 
-    Ok(client
+    let req = client
         .post("https://login.live.com/oauth20_connect.srf")
         .form(&[
             ("scope", scope),
             ("client_id", client_id),
             ("response_type", "device_code"),
-        ])
-        .send()
-        .await?
-        .json::<DeviceCodeResponse>()
-        .await?)
+        ]);
+    http::read_json(http::send(req).await?).await
 }
 
 /// Wait until the user logged into Microsoft with the given code.
@@ -527,8 +563,11 @@ pub async fn get_ms_auth_token(
         CLIENT_ID
     };
 
-    let login_expires_at = Instant::now() + Duration::from_secs(res.expires_in);
-    let mut interval = res.interval;
+    // both numbers are what Microsoft answered: bounded, so they can't
+    // overflow the clock or make a busy loop
+    let login_expires_at =
+        Instant::now() + Duration::from_secs(res.expires_in.min(MAX_DEVICE_CODE_SECS));
+    let mut interval = poll_interval(res.interval);
     let mut errors = 0;
 
     while Instant::now() < login_expires_at {
@@ -536,7 +575,7 @@ pub async fn get_ms_auth_token(
 
         trace!("Polling to check if user has logged in...");
         let reply = async {
-            let reply = client
+            let req = client
                 .post(format!(
                     "https://login.live.com/oauth20_token.srf?client_id={client_id}"
                 ))
@@ -544,9 +583,8 @@ pub async fn get_ms_auth_token(
                     ("client_id", client_id),
                     ("device_code", &res.device_code),
                     ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-                ])
-                .send()
-                .await?;
+                ]);
+            let reply = http::send(req).await?;
             let success = reply.status().is_success();
             Ok::<_, reqwest::Error>((success, reply.text().await?))
         }
@@ -564,20 +602,16 @@ pub async fn get_ms_auth_token(
         };
         match reply {
             PollReply::Token(access_token_response) => {
-                let expires_at =
-                    SystemTime::now() + Duration::from_secs(access_token_response.expires_in);
-                return Ok(ExpiringValue {
-                    data: access_token_response,
-                    expires_at: expires_at
-                        .duration_since(UNIX_EPOCH)
-                        .expect("Time went backwards")
-                        .as_secs(),
-                });
+                let expires_in = access_token_response.expires_in;
+                return Ok(ExpiringValue::expiring_in(
+                    access_token_response,
+                    expires_in,
+                ));
             }
             PollReply::Pending => errors = 0,
             PollReply::SlowDown => {
                 errors = 0;
-                interval += 5;
+                interval = slowed_poll_interval(interval);
             }
             PollReply::Denied => return Err(GetMicrosoftAuthTokenError::Denied),
             PollReply::Expired => return Err(GetMicrosoftAuthTokenError::Expired),
@@ -628,6 +662,10 @@ pub enum RefreshMicrosoftAuthTokenError {
         error: String,
         body: String,
     },
+    /// Microsoft answered with an error status that isn't an OAuth error
+    /// (for example a gateway's error page).
+    #[error("Microsoft answered HTTP {status}: {body}")]
+    Status { status: u16, body: String },
 }
 
 impl RefreshMicrosoftAuthTokenError {
@@ -653,38 +691,47 @@ pub async fn refresh_ms_auth_token(
     let client_id = client_id.unwrap_or(CLIENT_ID);
     let scope = scope.unwrap_or(SCOPE);
 
-    let res = client
+    let req = client
         .post("https://login.live.com/oauth20_token.srf")
         .form(&[
             ("scope", scope),
             ("client_id", client_id),
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token),
-        ])
-        .send()
-        .await?;
-    let status = res.status();
-    let access_token_response_text = res.text().await?;
-    if !status.is_success()
-        && let Some(error) = oauth_error(&access_token_response_text)
-    {
-        return Err(RefreshMicrosoftAuthTokenError::OAuth {
-            status: status.as_u16(),
-            error,
-            body: crate::sisu::snippet(&access_token_response_text),
+        ]);
+    let res = http::send(req).await?;
+    let status = res.status().as_u16();
+    let success = res.status().is_success();
+    read_refresh_reply(status, success, &res.text().await?)
+}
+
+/// The token in the answer to a refresh, or what went wrong by its status
+/// and body.
+fn read_refresh_reply(
+    status: u16,
+    success: bool,
+    body: &str,
+) -> Result<ExpiringValue<AccessTokenResponse>, RefreshMicrosoftAuthTokenError> {
+    if !success {
+        let body_snippet = snippet(body);
+        return Err(match oauth_error(body) {
+            Some(error) => RefreshMicrosoftAuthTokenError::OAuth {
+                status,
+                error,
+                body: body_snippet,
+            },
+            None => RefreshMicrosoftAuthTokenError::Status {
+                status,
+                body: body_snippet,
+            },
         });
     }
-    let access_token_response: AccessTokenResponse =
-        serde_json::from_str(&access_token_response_text)?;
-
-    let expires_at = SystemTime::now() + Duration::from_secs(access_token_response.expires_in);
-    Ok(ExpiringValue {
-        data: access_token_response,
-        expires_at: expires_at
-            .duration_since(UNIX_EPOCH)
-            .expect("Time went backwards")
-            .as_secs(),
-    })
+    let access_token_response: AccessTokenResponse = serde_json::from_str(body)?;
+    let expires_in = access_token_response.expires_in;
+    Ok(ExpiringValue::expiring_in(
+        access_token_response,
+        expires_in,
+    ))
 }
 
 #[derive(Debug, Error)]
@@ -695,6 +742,8 @@ pub enum XboxLiveAuthError {
     InvalidExpiryDate(String),
     #[error("unexpected answer from Xbox Live: {0}")]
     Decode(String),
+    #[error("Xbox Live: {0}")]
+    Response(#[from] BadResponse),
 }
 
 async fn auth_with_xbox_live(
@@ -713,24 +762,29 @@ async fn auth_with_xbox_live(
         "TokenType": "JWT"
     });
     let payload = auth_json.to_string();
-    let res = client
+    let req = client
         .post("https://user.auth.xboxlive.com/user/authenticate")
         .header("Content-Type", "application/json")
         .header("Accept", "application/json")
         .header("x-xbl-contract-version", "1")
         // .header("Cache-Control", "no-store, must-revalidate, no-cache")
         // .header("Signature", base64::encode(signature))
-        .body(payload)
-        .send()
-        .await?
-        .json::<XboxLiveAuthResponse>()
-        .await?;
+        .body(payload);
+    let res = http::send(req).await?;
+    xbox_live_auth(http::read_json::<_, XboxLiveAuthError>(res).await?)
+}
 
+/// The token, user hash and expiry in Xbox Live's answer.
+fn xbox_live_auth(
+    res: XboxLiveAuthResponse,
+) -> Result<ExpiringValue<XboxLiveAuth>, XboxLiveAuthError> {
     // not_after looks like 2020-12-21T19:52:08.4463796Z
     let expires_at = DateTime::parse_from_rfc3339(&res.not_after)
         .map_err(|e| XboxLiveAuthError::InvalidExpiryDate(format!("{}: {e}", res.not_after)))?
         .with_timezone(&Utc)
-        .timestamp() as u64;
+        .timestamp()
+        // a date before 1970 is one that has passed, not one far ahead
+        .max(0) as u64;
     let user_hash = res
         .display_claims
         .get("xui")
@@ -753,13 +807,15 @@ async fn auth_with_xbox_live(
 pub enum MinecraftXstsAuthError {
     #[error("Http error: {0}")]
     Http(#[from] reqwest::Error),
+    #[error("Xbox XSTS: {0}")]
+    Response(#[from] BadResponse),
 }
 
 async fn obtain_xsts_for_minecraft(
     client: &reqwest::Client,
     xbl_auth_token: &str,
 ) -> Result<String, MinecraftXstsAuthError> {
-    let res = client
+    let req = client
         .post("https://xsts.auth.xboxlive.com/xsts/authorize")
         .header("Accept", "application/json")
         .json(&json!({
@@ -769,11 +825,9 @@ async fn obtain_xsts_for_minecraft(
             },
             "RelyingParty": "rp://api.minecraftservices.com/",
             "TokenType": "JWT"
-        }))
-        .send()
-        .await?
-        .json::<XboxLiveAuthResponse>()
-        .await?;
+        }));
+    let res = http::send(req).await?;
+    let res: XboxLiveAuthResponse = http::read_json::<_, MinecraftXstsAuthError>(res).await?;
 
     Ok(res.token)
 }
@@ -812,7 +866,7 @@ async fn auth_with_minecraft(
         if wait > 120 {
             break res;
         }
-        println!("Minecraft says too many sign-ins; waiting {wait} s, then trying once more");
+        warn!("Minecraft says too many sign-ins; waiting {wait} s, then trying once more");
         sleep(Duration::from_secs(wait)).await;
     };
     let status = res.status();
@@ -820,18 +874,14 @@ async fn auth_with_minecraft(
     if !status.is_success() {
         return Err(MinecraftAuthError::Status {
             status: status.as_u16(),
-            body: crate::sisu::snippet(&text),
+            body: snippet(&text),
         });
     }
     let res: MinecraftAuthResponse =
         serde_json::from_str(&text).map_err(|e| MinecraftAuthError::Decode(e.to_string()))?;
 
-    let expires_at = SystemTime::now() + Duration::from_secs(res.expires_in);
-    Ok(ExpiringValue {
-        data: res,
-        // to seconds since epoch
-        expires_at: expires_at.duration_since(UNIX_EPOCH).unwrap().as_secs(),
-    })
+    let expires_in = res.expires_in;
+    Ok(ExpiringValue::expiring_in(res, expires_in))
 }
 
 async fn login_with_xbox(
@@ -839,33 +889,32 @@ async fn login_with_xbox(
     user_hash: &str,
     xsts_token: &str,
 ) -> Result<reqwest::Response, reqwest::Error> {
-    client
+    let req = client
         .post("https://api.minecraftservices.com/authentication/login_with_xbox")
         .header("Accept", "application/json")
         .json(&json!({
             "identityToken": format!("XBL3.0 x={user_hash};{xsts_token}")
-        }))
-        .send()
-        .await
+        }));
+    http::send(req).await
 }
 
 #[derive(Debug, Error)]
 pub enum CheckOwnershipError {
     #[error("Http error: {0}")]
     Http(#[from] reqwest::Error),
+    #[error("Minecraft entitlements: {0}")]
+    Response(#[from] BadResponse),
 }
 
 pub async fn check_ownership(
     client: &reqwest::Client,
     minecraft_access_token: &str,
 ) -> Result<bool, CheckOwnershipError> {
-    let res = client
+    let req = client
         .get("https://api.minecraftservices.com/entitlements/mcstore")
-        .header("Authorization", format!("Bearer {minecraft_access_token}"))
-        .send()
-        .await?
-        .json::<GameOwnershipResponse>()
-        .await?;
+        .header("Authorization", format!("Bearer {minecraft_access_token}"));
+    let res = http::send(req).await?;
+    let res: GameOwnershipResponse = http::read_json::<_, CheckOwnershipError>(res).await?;
     trace!("{:?}", res);
 
     // vanilla checks here to make sure the signatures are right, but it's not
@@ -878,19 +927,20 @@ pub async fn check_ownership(
 pub enum GetProfileError {
     #[error("Http error: {0}")]
     Http(#[from] reqwest::Error),
+    /// For example a 404: the account has no Minecraft profile.
+    #[error("Minecraft profile: {0}")]
+    Response(#[from] BadResponse),
 }
 
 pub async fn get_profile(
     client: &reqwest::Client,
     minecraft_access_token: &str,
 ) -> Result<ProfileResponse, GetProfileError> {
-    let res = client
+    let req = client
         .get("https://api.minecraftservices.com/minecraft/profile")
-        .header("Authorization", format!("Bearer {minecraft_access_token}"))
-        .send()
-        .await?
-        .json::<ProfileResponse>()
-        .await?;
+        .header("Authorization", format!("Bearer {minecraft_access_token}"));
+    let res = http::send(req).await?;
+    let res: ProfileResponse = http::read_json::<_, GetProfileError>(res).await?;
     trace!("{:?}", res);
 
     Ok(res)
@@ -928,6 +978,140 @@ mod tests {
         assert!(!oauth(503, "temporarily_unavailable").needs_new_sign_in());
         let json = serde_json::from_str::<AccessTokenResponse>("<html>").unwrap_err();
         assert!(!RefreshMicrosoftAuthTokenError::Json(json).needs_new_sign_in());
+    }
+
+    fn msa(refresh_token: &str) -> ExpiringValue<AccessTokenResponse> {
+        ExpiringValue::expiring_in(
+            AccessTokenResponse {
+                token_type: "bearer".into(),
+                expires_in: 3600,
+                scope: "s".into(),
+                access_token: "a".into(),
+                refresh_token: refresh_token.into(),
+                user_id: "u".into(),
+            },
+            3600,
+        )
+    }
+
+    #[test]
+    fn poll_interval_is_never_zero_or_huge() {
+        assert_eq!(poll_interval(0), 1);
+        assert_eq!(poll_interval(5), 5);
+        assert_eq!(poll_interval(u64::MAX), MAX_POLL_INTERVAL_SECS);
+        assert_eq!(slowed_poll_interval(5), 10);
+        assert_eq!(slowed_poll_interval(u64::MAX), MAX_POLL_INTERVAL_SECS);
+        assert_eq!(
+            slowed_poll_interval(MAX_POLL_INTERVAL_SECS),
+            MAX_POLL_INTERVAL_SECS
+        );
+    }
+
+    #[test]
+    fn refresh_reply_checks_the_status_first() {
+        let token = |expires_in: u64| {
+            format!(
+                r#"{{"token_type":"bearer","expires_in":{expires_in},"scope":"s",
+                "access_token":"a","refresh_token":"r","user_id":"u"}}"#
+            )
+        };
+        let ok = read_refresh_reply(200, true, &token(3600)).unwrap();
+        assert_eq!(ok.data.refresh_token, "r");
+        assert!(!ok.is_expired());
+
+        // an `expires_in` that would overflow the clock is capped
+        let capped = read_refresh_reply(200, true, &token(u64::MAX)).unwrap();
+        assert!(capped.expires_at <= cache::unix_now() + cache::MAX_EXPIRES_IN_SECS);
+
+        // an error page is its status, not a JSON error, and never asks for
+        // a new sign-in
+        let e = read_refresh_reply(502, false, "<html>Bad Gateway</html>").unwrap_err();
+        assert!(
+            matches!(
+                e,
+                RefreshMicrosoftAuthTokenError::Status { status: 502, .. }
+            ),
+            "{e}"
+        );
+        assert!(!e.needs_new_sign_in());
+        // a token-shaped body on an error status isn't taken
+        let e = read_refresh_reply(500, false, &token(3600)).unwrap_err();
+        assert!(matches!(
+            e,
+            RefreshMicrosoftAuthTokenError::Status { status: 500, .. }
+        ));
+        assert!(!e.to_string().contains("\"r\""), "{e}");
+
+        let e = read_refresh_reply(400, false, r#"{"error":"invalid_grant"}"#).unwrap_err();
+        assert!(e.needs_new_sign_in());
+    }
+
+    #[test]
+    fn xbox_expiry_before_1970_is_expired_not_far_ahead() {
+        let answer = |not_after: &str| XboxLiveAuthResponse {
+            issue_instant: String::new(),
+            not_after: not_after.to_owned(),
+            token: "t".into(),
+            display_claims: HashMap::from([(
+                "xui".to_owned(),
+                vec![HashMap::from([("uhs".to_owned(), "h".to_owned())])],
+            )]),
+        };
+        let old = xbox_live_auth(answer("1960-01-01T00:00:00Z")).unwrap();
+        assert_eq!(old.expires_at, 0);
+        assert!(old.is_expired());
+        let new = xbox_live_auth(answer("2100-01-01T00:00:00.4463796Z")).unwrap();
+        assert!(!new.is_expired());
+        assert_eq!(new.data.user_hash, "h");
+        assert!(matches!(
+            xbox_live_auth(answer("soon")),
+            Err(XboxLiveAuthError::InvalidExpiryDate(_))
+        ));
+    }
+
+    #[test]
+    fn new_msa_is_cached_without_a_minecraft_token() {
+        // a first sign-in: nothing else is known yet
+        let first = account_with_new_msa("key", "id", msa("new"), None);
+        assert_eq!(first.cache_key, "key");
+        assert_eq!(first.client_id.as_deref(), Some("id"));
+        assert_eq!(first.msa.data.refresh_token, "new");
+        assert!(!first.msa.is_expired());
+        assert!(first.mca.is_expired() && first.xbl.is_expired());
+        // it is a cache entry that parses again
+        let text = serde_json::to_string(&first).unwrap();
+        serde_json::from_str::<CachedAccount>(&text).unwrap();
+
+        // a refresh: the profile is kept, the old Minecraft token isn't used
+        let session = (
+            ExpiringValue::expiring_in(
+                XboxLiveAuth {
+                    token: "x".into(),
+                    user_hash: "h".into(),
+                },
+                3600,
+            ),
+            ExpiringValue::expiring_in(
+                MinecraftAuthResponse {
+                    username: "n".into(),
+                    roles: Vec::new(),
+                    access_token: "old".into(),
+                    token_type: "Bearer".into(),
+                    expires_in: 3600,
+                },
+                3600,
+            ),
+            ProfileResponse {
+                id: Uuid::from_u128(7),
+                name: "Steve".into(),
+                skins: Vec::new(),
+                capes: Vec::new(),
+            },
+        );
+        let refreshed = account_with_new_msa("key", "id", msa("rotated"), Some(session));
+        assert_eq!(refreshed.msa.data.refresh_token, "rotated");
+        assert!(refreshed.mca.is_expired());
+        assert_eq!(refreshed.profile.name, "Steve");
     }
 
     #[test]
@@ -976,37 +1160,5 @@ mod tests {
             classify_poll_reply(false, token),
             PollReply::Unknown(_)
         ));
-    }
-
-    /// A new sign-in is cached on its own, so the next try skips it and
-    /// only redoes the Minecraft steps.
-    #[tokio::test]
-    async fn a_new_sign_in_is_cached_before_the_minecraft_steps() {
-        let dir =
-            std::env::temp_dir().join(format!("azalea-auth-test-keep-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let file = dir.join("cache.json");
-        let msa = ExpiringValue {
-            expires_at: u64::MAX,
-            data: AccessTokenResponse {
-                token_type: "bearer".into(),
-                expires_in: 86400,
-                scope: SCOPE.into(),
-                access_token: "at".into(),
-                refresh_token: "rt".into(),
-                user_id: String::new(),
-            },
-        };
-        keep_sign_in(Some(&file), "alice", crate::sisu::JAVA_CLIENT_ID, &msa).await;
-
-        let cached = cache::get_account_in_cache(&file, "alice").await.unwrap();
-        assert_eq!(
-            cached.client_id.as_deref(),
-            Some(crate::sisu::JAVA_CLIENT_ID)
-        );
-        assert_eq!(cached.msa.data.refresh_token, "rt");
-        assert!(!cached.msa.is_expired());
-        assert!(cached.mca.is_expired());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

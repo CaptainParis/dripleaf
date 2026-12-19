@@ -30,7 +30,7 @@ impl Client {
     ///
     /// You may want to check the [`Pose`](azalea_entity::Pose) instead.
     pub fn crouching(&self) -> bool {
-        self.query_self::<&ClientMovementState, _>(|p| p.trying_to_crouch)
+        self.read_self::<ClientMovementState, _>(|p| p.trying_to_crouch)
             .unwrap_or(false)
     }
 

@@ -253,10 +253,30 @@ impl TraversedBlocks {
 /// its min corner crossed on the way from `from` to `to`, in vanilla's
 /// order (the swept ones first), each once.
 pub fn box_traverse_blocks(from: Vec3, to: Vec3, aabb: &Aabb) -> Vec<BlockPos> {
+    let mut blocks = Vec::new();
+    for_each_box_traversed_block(from, to, aabb, |pos| blocks.push(pos));
+    blocks
+}
+
+/// Give `visit` the blocks of [`box_traverse_blocks`], in its order.
+///
+/// A move of less than a block, which is nearly every tick's, visits the
+/// blocks of `aabb` as they are walked: there is no list of them and no
+/// allocation. A longer move collects its blocks first, since a block that
+/// the sweep already gave must not be given again.
+pub fn for_each_box_traversed_block(
+    from: Vec3,
+    to: Vec3,
+    aabb: &Aabb,
+    mut visit: impl FnMut(BlockPos),
+) {
     let delta = to - from;
     let traversed_blocks = Cursor3d::new(BlockPos::from(aabb.min), BlockPos::from(aabb.max));
     if delta.length_squared() < (0.99999_f32 * 0.99999) as f64 {
-        return traversed_blocks.map(|c| c.pos).collect();
+        for block in traversed_blocks {
+            visit(block.pos);
+        }
+        return;
     }
 
     let mut traversed_and_collided_blocks = TraversedBlocks::default();
@@ -271,7 +291,9 @@ pub fn box_traverse_blocks(from: Vec3, to: Vec3, aabb: &Aabb) -> Vec<BlockPos> {
     for pos in traversed_blocks.map(|c| c.pos) {
         traversed_and_collided_blocks.insert(pos);
     }
-    traversed_and_collided_blocks.into_vec()
+    for pos in traversed_and_collided_blocks.into_vec() {
+        visit(pos);
+    }
 }
 
 pub fn add_collisions_along_travel(
@@ -430,6 +452,91 @@ mod tests {
                 long
             );
         }
+    }
+
+    /// `box_traverse_blocks` as it was before it gave its blocks to a
+    /// visitor.
+    fn old_box_traverse_blocks(from: Vec3, to: Vec3, aabb: &Aabb) -> Vec<BlockPos> {
+        let delta = to - from;
+        let traversed_blocks = Cursor3d::new(BlockPos::from(aabb.min), BlockPos::from(aabb.max));
+        if delta.length_squared() < (0.99999_f32 * 0.99999) as f64 {
+            return traversed_blocks.map(|c| c.pos).collect();
+        }
+
+        let mut traversed_and_collided_blocks = TraversedBlocks::default();
+        let target_min_pos = aabb.min;
+        let from_min_pos = target_min_pos - delta;
+        add_collisions_along_travel(
+            &mut traversed_and_collided_blocks,
+            from_min_pos,
+            target_min_pos,
+            *aabb,
+        );
+        for pos in traversed_blocks.map(|c| c.pos) {
+            traversed_and_collided_blocks.insert(pos);
+        }
+        traversed_and_collided_blocks.into_vec()
+    }
+
+    // The visitor gets the blocks of the old list, in its order: for moves
+    // of nothing, of less than a block (also right at the length that
+    // decides), of several blocks, and of NaN and infinity; with boxes of
+    // every size of `entity_box`, at negative coordinates too.
+    #[test]
+    fn traversed_blocks_are_unchanged() {
+        use crate::collision::differential::{Rng, entity_box};
+
+        let mut rng = Rng::new(21);
+        let limit = ((0.99999_f32 * 0.99999) as f64).sqrt();
+        let (mut cases, mut short, mut long, mut blocks) = (0u64, 0u64, 0u64, 0u64);
+        for _ in 0..200_000 {
+            let aabb = entity_box(&mut rng);
+            let part = |rng: &mut Rng| match rng.below(8) {
+                0 => 0.,
+                1 => rng.nudge(),
+                2 => (rng.unit() - 0.5) * 12.,
+                3 => rng.pick(&[1., -1., limit, -limit, 0.99999, -0.99999]) + rng.nudge(),
+                _ => (rng.unit() - 0.5) * 1.2,
+            };
+            let mut delta = Vec3::new(part(&mut rng), part(&mut rng), part(&mut rng));
+            if rng.chance(8) {
+                // along one axis, where the length is that part exactly
+                let keep = rng.below(3);
+                delta = Vec3::new(
+                    if keep == 0 { delta.x } else { 0. },
+                    if keep == 1 { delta.y } else { 0. },
+                    if keep == 2 { delta.z } else { 0. },
+                );
+            }
+            if rng.chance(500) {
+                delta.x = rng.pick(&[f64::NAN, f64::INFINITY, f64::NEG_INFINITY]);
+            }
+            let to = Vec3::new(
+                (aabb.min.x + aabb.max.x) / 2.,
+                aabb.min.y,
+                (aabb.min.z + aabb.max.z) / 2.,
+            );
+            let from = to - delta;
+
+            let old = old_box_traverse_blocks(from, to, &aabb);
+            assert_eq!(box_traverse_blocks(from, to, &aabb), old, "{from:?} {to:?}");
+            let mut visited = Vec::new();
+            for_each_box_traversed_block(from, to, &aabb, |pos| visited.push(pos));
+            assert_eq!(visited, old, "{from:?} {to:?}");
+
+            cases += 1;
+            blocks += old.len() as u64;
+            if (to - from).length_squared() < (0.99999_f32 * 0.99999) as f64 {
+                short += 1;
+            } else {
+                long += 1;
+            }
+        }
+        assert_eq!(cases, 200_000);
+        // both ways through the function are taken, and blocks are given
+        assert!(short > cases / 4, "{short}");
+        assert!(long > cases / 4, "{long}");
+        assert!(blocks > cases * 4, "{blocks}");
     }
 
     // found by fuzzing: block steps past i32::MAX overflowed and panicked

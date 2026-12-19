@@ -7,7 +7,7 @@ use std::{
 
 use azalea_registry::{builtin::BlockKind, tags::RegistryTag};
 
-use crate::{BlockState, block_state::BlockStateIntegerRepr};
+use crate::{BlockState, block_state::BlockStateIntegerRepr, generated::BLOCK_KIND_STATE_RANGES};
 
 #[derive(Clone, Debug)]
 pub struct BlockStates {
@@ -60,9 +60,17 @@ impl BlockStates {
     fn from_kinds<'a>(kinds: impl IntoIterator<Item = &'a BlockKind>) -> Self {
         let ranges = kinds
             .into_iter()
-            .flat_map(|&block| Self::from(block).ranges.into_vec())
+            .map(|&block| BLOCK_KIND_STATE_RANGES[block as usize])
             .collect();
         Self::from_ranges(ranges)
+    }
+}
+
+impl From<BlockKind> for BlockStates {
+    fn from(block: BlockKind) -> Self {
+        Self {
+            ranges: Box::new([BLOCK_KIND_STATE_RANGES[block as usize]]),
+        }
     }
 }
 

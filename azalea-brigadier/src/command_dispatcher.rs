@@ -448,11 +448,16 @@ impl<S, R: CommandResultTrait> CommandDispatcher<S, R> {
     ) -> Suggestions {
         let context = parse.context;
 
+        let full_input = parse.reader.string();
+        // The cursor comes from the caller. One past the end of the input or
+        // inside a multi-byte character would make the slice below panic.
+        let cursor = full_input.floor_char_boundary(cursor);
+
         let node_before_cursor = context.find_suggestion_context(cursor);
         let parent = node_before_cursor.parent;
         let start = usize::min(node_before_cursor.start_pos, cursor);
 
-        let full_input = parse.reader.string();
+        // network-safe: `cursor` is a char boundary at or below the length
         let truncated_input = full_input[..cursor].to_string();
         let truncated_input_lowercase = truncated_input.to_lowercase();
 

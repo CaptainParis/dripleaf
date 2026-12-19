@@ -80,6 +80,19 @@ fn is_plain_ascii(slice: &[u8]) -> bool {
     is_plain_ascii
 }
 
+/// Decode MUTF-8 into the UTF-8 string that it stands for, with the result
+/// of [`mutf8::decode`].
+///
+/// Data that is UTF-8 as it is keeps its buffer. Only data that isn't (an
+/// encoded null character, a surrogate pair, or what isn't MUTF-8 either and
+/// is the error) goes through the decoder, into a new buffer.
+fn decode_owned(vec: Vec<u8>) -> Result<String, simd_cesu8::DecodingError> {
+    match String::from_utf8(vec) {
+        Ok(string) => Ok(string),
+        Err(error) => mutf8::decode(error.as_bytes()).map(Cow::into_owned),
+    }
+}
+
 impl Mutf8Str {
     // we can't implement FromStr on Cow<Mutf8Str>
     #[allow(clippy::should_implement_trait)]
@@ -192,7 +205,7 @@ impl Mutf8String {
             // SAFETY: &[u8] and &str are the same layout.
             unsafe { String::from_utf8_unchecked(self.vec) }
         } else {
-            mutf8::decode(&self.vec).unwrap_or_default().to_string()
+            decode_owned(self.vec).unwrap_or_default()
         }
     }
 
@@ -203,13 +216,21 @@ impl Mutf8String {
             // SAFETY: &[u8] and &str are the same layout.
             Ok(unsafe { String::from_utf8_unchecked(self.vec) })
         } else {
-            mutf8::decode(&self.vec).map(|cow| cow.into_owned())
+            decode_owned(self.vec)
         }
     }
 
+    /// Convert a UTF-8 string into a MUTF-8 string. The string's buffer is
+    /// kept if it's the same in MUTF-8, which it is unless it has a null
+    /// character or one outside of the Basic Multilingual Plane.
     #[inline]
     pub fn from_string(s: String) -> Mutf8String {
-        Self::from_vec(mutf8::encode(&s).into_owned())
+        let encoded = match mutf8::encode(&s) {
+            // the bytes of `s` itself
+            Cow::Borrowed(_) => None,
+            Cow::Owned(vec) => Some(vec),
+        };
+        Self::from_vec(encoded.unwrap_or_else(|| s.into_bytes()))
     }
 
     #[inline]
@@ -235,7 +256,8 @@ impl From<String> for Mutf8String {
 impl From<&str> for Mutf8String {
     #[inline]
     fn from(s: &str) -> Self {
-        Self::from_string(s.to_owned())
+        // one copy, into the Mutf8String: `s` as it is, or encoded
+        Mutf8Str::from_str(s).into_owned()
     }
 }
 
@@ -264,7 +286,137 @@ impl From<&Mutf8Str> for String {
 mod tests {
     use std::borrow::Cow;
 
-    use crate::mutf8::Mutf8Str;
+    use simd_cesu8::mutf8;
+
+    use crate::mutf8::{Mutf8Str, Mutf8String};
+
+    /// Strings that are the same in MUTF-8, and strings that aren't (a null
+    /// character, characters outside of the Basic Multilingual Plane).
+    const SAME_IN_MUTF8: [&str; 5] = ["", "a", "Hello, world!", "h\u{e9}llo \u{20ac}", "\u{ffff}"];
+    const NOT_SAME_IN_MUTF8: [&str; 5] = [
+        "\0",
+        "a\0b",
+        "\u{10401}",
+        "smile \u{1f600}!",
+        "\u{20ac}\0\u{10ffff}",
+    ];
+
+    #[test]
+    fn owned_from_str_and_string_encode_alike() {
+        for s in SAME_IN_MUTF8.into_iter().chain(NOT_SAME_IN_MUTF8) {
+            let expected = mutf8::encode(s);
+            assert_eq!(Mutf8String::from(s).as_bytes(), &*expected, "{s:?}");
+            assert_eq!(
+                Mutf8String::from(s.to_owned()).as_bytes(),
+                &*expected,
+                "{s:?}"
+            );
+            assert_eq!(
+                Mutf8String::from_string(s.to_owned()).as_bytes(),
+                &*expected,
+                "{s:?}"
+            );
+            assert_eq!(Mutf8Str::from_str(s).as_bytes(), &*expected, "{s:?}");
+            // and back
+            assert_eq!(Mutf8String::from(s).into_string(), s);
+            assert_eq!(Mutf8String::from(s).try_into_string().unwrap(), s);
+        }
+        // the encodings of the ones that change
+        assert_eq!(
+            Mutf8String::from("a\0b").as_bytes(),
+            [b'a', 0xc0, 0x80, b'b']
+        );
+        assert_eq!(
+            Mutf8String::from("\u{10401}".to_owned()).as_bytes(),
+            [0xed, 0xa0, 0x81, 0xed, 0xb0, 0x81]
+        );
+    }
+
+    #[test]
+    fn from_string_keeps_the_buffer_when_it_can() {
+        for s in SAME_IN_MUTF8 {
+            let string = s.to_owned();
+            let ptr = string.as_ptr();
+            let mutf8_string = Mutf8String::from_string(string);
+            assert_eq!(mutf8_string.as_bytes().as_ptr(), ptr, "{s:?}");
+            // and so does the way back
+            let string = mutf8_string.into_string();
+            assert_eq!(string.as_ptr(), ptr, "{s:?}");
+            let string = Mutf8String::from_string(string).try_into_string().unwrap();
+            assert_eq!(string.as_ptr(), ptr, "{s:?}");
+            assert_eq!(string, s);
+        }
+    }
+
+    /// `into_string` and `try_into_string` give what decoding the bytes
+    /// gives, for bytes that are and that aren't MUTF-8.
+    #[test]
+    fn into_string_decodes_like_to_str() {
+        fn check(bytes: &[u8]) {
+            let owned = Mutf8String::from_vec(bytes.to_vec());
+            let expected = Mutf8Str::from_slice(bytes).to_str();
+            assert_eq!(owned.clone().into_string(), expected, "{bytes:x?}");
+
+            let strict = owned.try_into_string();
+            if bytes.is_ascii() {
+                // plain ASCII is taken as it is, null bytes too
+                assert_eq!(strict.unwrap().as_bytes(), bytes);
+            } else {
+                let decoded = mutf8::decode(bytes).map(Cow::into_owned);
+                assert_eq!(strict.is_ok(), decoded.is_ok(), "{bytes:x?}");
+                assert_eq!(strict.unwrap_or_default(), decoded.unwrap_or_default());
+            }
+        }
+
+        let cases: [&[u8]; 14] = [
+            b"",
+            b"plain ascii",
+            b"a\0b",
+            "h\u{e9}llo \u{20ac}".as_bytes(),
+            // an encoded null character, and a surrogate pair
+            &[b'a', 0xc0, 0x80, b'b'],
+            &[0xed, 0xa0, 0x81, 0xed, 0xb0, 0x81],
+            // UTF-8 that isn't MUTF-8 (4 bytes for one character) is taken as it is
+            "\u{1f600}".as_bytes(),
+            // neither
+            &[0xff],
+            &[b'a', 0x80],
+            &[0xc3],
+            &[0xe2, 0x82],
+            &[0xed, 0xa0, 0x81],
+            &[0xc0, 0x80, 0xff],
+            &[0xf0, 0x9f, 0x98],
+        ];
+        for bytes in cases {
+            check(bytes);
+        }
+        assert_eq!(Mutf8String::from_vec(vec![0xff]).into_string(), "");
+        assert!(Mutf8String::from_vec(vec![0xff]).try_into_string().is_err());
+        assert_eq!(
+            Mutf8String::from_vec(vec![b'a', 0xc0, 0x80]).into_string(),
+            "a\0"
+        );
+
+        // short strings of the bytes that UTF-8 and MUTF-8 sequences are made of
+        let alphabet = [
+            0x00, b'a', 0x7f, 0x80, 0x81, 0xa0, 0xa9, 0xac, 0xb0, 0xbf, 0xc0, 0xc3, 0xe2, 0x82,
+            0xed, 0xf0, 0x9f, 0x98, 0xff,
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..20_000 {
+            let len = next() % 9;
+            let bytes = (0..len)
+                .map(|_| alphabet[next() as usize % alphabet.len()])
+                .collect::<Vec<u8>>();
+            check(&bytes);
+        }
+    }
 
     #[test]
     fn same_as_utf8() {

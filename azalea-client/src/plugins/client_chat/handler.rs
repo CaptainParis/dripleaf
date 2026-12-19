@@ -45,12 +45,27 @@ pub struct SendChatKindEvent {
 /// A message on its way out: client, text, kind, origin.
 pub type OutgoingChat = (Entity, String, ChatKind, Origin);
 
-/// The text as sent: control characters and `§` removed, 256 characters.
+/// The most UTF-16 code units of a chat message: where vanilla's chat screen
+/// cuts its input (`StringUtil.trimChatMessage`), and the most a server reads
+/// from a chat packet before it disconnects the client.
+pub const MAX_CHAT_UTF16_UNITS: usize = 256;
+
+/// The text as sent: control characters and `§` removed, then cut to
+/// [`MAX_CHAT_UTF16_UNITS`].
+///
+/// The limit is in UTF-16 code units because that is how both vanilla sides
+/// count it: a character outside the basic plane counts twice. One that would
+/// straddle the limit is left out whole, since half of it isn't a character.
 fn clean(content: &str) -> String {
+    let mut units_left = MAX_CHAT_UTF16_UNITS;
     content
         .chars()
         .filter(|c| !matches!(c, '\x00'..='\x1F' | '\x7F' | '§'))
-        .take(256)
+        .take_while(|c| {
+            let fits = units_left.checked_sub(c.len_utf16());
+            units_left = fits.unwrap_or(units_left);
+            fits.is_some()
+        })
         .collect()
 }
 
@@ -380,6 +395,13 @@ pub fn handle_send_chat_kind_event(
             origin,
         };
         let content = clean(&event.content);
+        if event.kind == ChatKind::Message && content.is_empty() {
+            // vanilla's chat screen sends nothing for an empty message (a
+            // lone `/` is still sent, as an empty command). Left out before
+            // anything is signed, so the chain doesn't move.
+            debug!("not sending a chat message that is empty once cleaned");
+            continue;
+        }
 
         let timestamp = SystemTime::now();
         let Ok((mut state, mutation)) = chat.get_mut(event.entity) else {
@@ -421,7 +443,7 @@ pub fn handle_send_chat_kind_event(
                     message: content,
                     timestamp: millis(timestamp),
                     salt,
-                    signature,
+                    signature: signature.map(Box::new),
                     last_seen_messages: update.update,
                 }
                 .into_variant()
@@ -522,6 +544,33 @@ mod tests {
 
     fn e(n: u32) -> Entity {
         Entity::from_raw_u32(n).unwrap()
+    }
+
+    fn utf16_units(s: &str) -> usize {
+        s.encode_utf16().count()
+    }
+
+    /// The server reads 256 UTF-16 code units of a chat message, so 256
+    /// characters of two units each would be twice what it accepts.
+    #[test]
+    fn clean_cuts_at_256_utf16_units() {
+        assert_eq!(clean(&"a".repeat(300)), "a".repeat(256));
+        assert_eq!(clean(&"😀".repeat(200)), "😀".repeat(128));
+        assert_eq!(utf16_units(&clean(&"😀".repeat(200))), 256);
+        // the character that would straddle the limit is left out whole
+        let straddling = format!("{}😀b", "a".repeat(255));
+        assert_eq!(clean(&straddling), "a".repeat(255));
+        let short = "short ✓ 😀";
+        assert_eq!(clean(short), short);
+    }
+
+    /// Removed characters don't count towards the limit.
+    #[test]
+    fn clean_removes_control_characters_before_it_cuts() {
+        assert_eq!(clean("a\u{0}b\nc\u{7f}d§e"), "abcde");
+        assert_eq!(clean("\n\t§\u{1f}"), "");
+        let padded = format!("{}{}", "\n".repeat(300), "a".repeat(256));
+        assert_eq!(clean(&padded), "a".repeat(256));
     }
     const UNSETTLED: ClientView = ClientView {
         exists: true,

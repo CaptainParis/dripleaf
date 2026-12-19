@@ -168,6 +168,7 @@ impl<'a, 'tape> NbtList<'a, 'tape> {
     pub(crate) fn write_fastvec(&self, data: &mut FastVec<u8>) {
         let el = self.element();
 
+        // every list is its element type, then its length as a u32, then its items
         data.push(self.id());
 
         match el.kind() {
@@ -237,6 +238,7 @@ impl<'a, 'tape> NbtList<'a, 'tape> {
                 // network-safe: the tape kind matched in this arm is ByteArrayList, so
                 // byte_arrays() is Some
                 let byte_arrays = self.byte_arrays().unwrap();
+                write_u32(data, byte_arrays.len() as u32);
                 for array in byte_arrays.iter() {
                     write_with_u32_length(data, 1, array);
                 }
@@ -245,6 +247,7 @@ impl<'a, 'tape> NbtList<'a, 'tape> {
                 // network-safe: the tape kind matched in this arm is StringList, so strings() is
                 // Some
                 let strings = self.strings().unwrap();
+                write_u32(data, strings.len() as u32);
                 for string in strings.iter() {
                     write_string(data, string);
                 }
@@ -252,6 +255,7 @@ impl<'a, 'tape> NbtList<'a, 'tape> {
             TapeTagKind::ListList => {
                 // network-safe: the tape kind matched in this arm is ListList, so lists() is Some
                 let lists = self.lists().unwrap();
+                write_u32(data, lists.len() as u32);
                 for list in lists {
                     list.write_fastvec(data);
                 }
@@ -260,7 +264,7 @@ impl<'a, 'tape> NbtList<'a, 'tape> {
                 // network-safe: the tape kind matched in this arm is CompoundList, so compounds()
                 // is Some
                 let compounds = self.compounds().unwrap();
-                write_u32(data, compounds.clone().len() as u32);
+                write_u32(data, compounds.len() as u32);
                 for compound in compounds {
                     compound.write_fastvec(data);
                 }
@@ -269,6 +273,7 @@ impl<'a, 'tape> NbtList<'a, 'tape> {
                 // network-safe: the tape kind matched in this arm is IntArrayList, so int_arrays()
                 // is Some
                 let int_arrays = self.int_arrays().unwrap();
+                write_u32(data, int_arrays.len() as u32);
                 for array in int_arrays.iter() {
                     write_with_u32_length(data, 4, array.as_big_endian());
                 }
@@ -277,6 +282,7 @@ impl<'a, 'tape> NbtList<'a, 'tape> {
                 // network-safe: the tape kind matched in this arm is LongArrayList, so
                 // long_arrays() is Some
                 let long_arrays = self.long_arrays().unwrap();
+                write_u32(data, long_arrays.len() as u32);
                 for array in long_arrays.iter() {
                     write_with_u32_length(data, 8, array.as_big_endian());
                 }
@@ -352,49 +358,86 @@ impl<'a, 'tape> NbtList<'a, 'tape> {
     pub fn doubles(&self) -> Option<Vec<f64>> {
         u32_prefixed_list_to_vec(TapeTagKind::DoubleList, self.element)
     }
-    pub fn byte_arrays(&self) -> Option<&'a [&'a [u8]]> {
+    /// The elements of a list whose items are stored in the extra tapes, or
+    /// `None` if this list isn't of the given kind.
+    ///
+    /// The slice is a view into the extra tapes, so it's only valid for
+    /// `'tape`. Its items point into the NBT data and are valid for `'a`.
+    ///
+    /// # Safety
+    ///
+    /// `T` must be the type of the [`ExtraTapeElement`] field that the parser
+    /// stores for each item of a list of this kind.
+    unsafe fn extra_tape_items<T>(&self, kind: TapeTagKind) -> Option<&'tape [T]> {
+        const {
+            // network-safe: evaluated at compile time, for each T that this is called with
+            assert!(mem::size_of::<T>() == mem::size_of::<ExtraTapeElement<'static>>());
+            // network-safe: evaluated at compile time, for each T that this is called with
+            assert!(mem::align_of::<T>() <= mem::align_of::<ExtraTapeElement<'static>>());
+        }
+
         let el = self.element();
-        if el.kind() != TapeTagKind::ByteArrayList {
+        if el.kind() != kind {
             return None;
         }
-        let index_to_extra_tapes = el.u32() as usize;
-        // network-safe: the parser stored the extra tape's length as this index and pushed the
-        // length element there right away, so it is in bounds
-        let length_ref = &self.extra_tapes.elements[index_to_extra_tapes];
-        let length = unsafe { length_ref.length as usize };
-        let slice = unsafe {
-            std::slice::from_raw_parts(
-                self.extra_tapes
-                    .elements
-                    .as_ptr()
-                    .add(index_to_extra_tapes + 1)
-                    .cast(),
-                length,
-            )
-        };
-        Some(slice)
+        let elements: &'tape [ExtraTapeElement<'a>] = &self.extra_tapes.elements;
+        let index_of_length = el.u32() as usize;
+        // SAFETY: the parser pushes the length element at the index that it stores in the tape
+        // element, followed by one element per item
+        let length = unsafe { elements.get(index_of_length)?.length } as usize;
+        let items = elements.get(index_of_length + 1..)?.get(..length)?;
+        // SAFETY: ExtraTapeElement is a repr(C) union, so each of its fields is at offset 0, and
+        // the caller guarantees that these elements were written as `T`
+        Some(unsafe { std::slice::from_raw_parts(items.as_ptr().cast::<T>(), items.len()) })
     }
-    pub fn strings(&self) -> Option<&'a [&'a Mutf8Str]> {
-        let el = self.element();
-        if el.kind() != TapeTagKind::StringList {
-            return None;
-        }
-        let index_to_extra_tapes = el.u32() as usize;
-        // network-safe: the parser stored the extra tape's length as this index and pushed the
-        // length element there right away, so it is in bounds
-        let length_ref = &self.extra_tapes.elements[index_to_extra_tapes];
-        let length = unsafe { length_ref.length as usize };
-        let slice = unsafe {
-            std::slice::from_raw_parts(
-                self.extra_tapes
-                    .elements
-                    .as_ptr()
-                    .add(index_to_extra_tapes + 1)
-                    .cast(),
-                length,
-            )
-        };
-        Some(slice)
+
+    /// The byte arrays in this list, if it's a list of byte arrays.
+    ///
+    /// The returned slice borrows the tapes of the parsed NBT, so it can't
+    /// outlive them:
+    ///
+    /// ```compile_fail
+    /// # use simdnbt::borrow::NbtList;
+    /// fn outlives_the_tape<'a, 'tape>(list: NbtList<'a, 'tape>) -> &'a [&'a [u8]] {
+    ///     list.byte_arrays().unwrap()
+    /// }
+    /// ```
+    ///
+    /// The arrays themselves are borrowed from the NBT data:
+    ///
+    /// ```
+    /// # use simdnbt::borrow::NbtList;
+    /// fn first<'a>(list: NbtList<'a, '_>) -> Option<&'a [u8]> {
+    ///     list.byte_arrays()?.first().copied()
+    /// }
+    /// ```
+    pub fn byte_arrays(&self) -> Option<&'tape [&'a [u8]]> {
+        // SAFETY: the items of a ByteArrayList are written as ExtraTapeElement::byte_array
+        unsafe { self.extra_tape_items(TapeTagKind::ByteArrayList) }
+    }
+    /// The strings in this list, if it's a list of strings.
+    ///
+    /// The returned slice borrows the tapes of the parsed NBT, so it can't
+    /// outlive them:
+    ///
+    /// ```compile_fail
+    /// # use simdnbt::{Mutf8Str, borrow::NbtList};
+    /// fn outlives_the_tape<'a, 'tape>(list: NbtList<'a, 'tape>) -> &'a [&'a Mutf8Str] {
+    ///     list.strings().unwrap()
+    /// }
+    /// ```
+    ///
+    /// The strings themselves are borrowed from the NBT data:
+    ///
+    /// ```
+    /// # use simdnbt::{Mutf8Str, borrow::NbtList};
+    /// fn first<'a>(list: NbtList<'a, '_>) -> Option<&'a Mutf8Str> {
+    ///     list.strings()?.first().copied()
+    /// }
+    /// ```
+    pub fn strings(&self) -> Option<&'tape [&'a Mutf8Str]> {
+        // SAFETY: the items of a StringList are written as ExtraTapeElement::string
+        unsafe { self.extra_tape_items(TapeTagKind::StringList) }
     }
     pub fn lists(&self) -> Option<NbtListList<'a, 'tape>> {
         let el = self.element();
@@ -443,49 +486,15 @@ impl<'a, 'tape> NbtList<'a, 'tape> {
             },
         })
     }
-    pub fn int_arrays(&self) -> Option<&[RawList<'_, i32>]> {
-        let el = self.element();
-        if el.kind() != TapeTagKind::IntArrayList {
-            return None;
-        }
-        let index_to_extra_tapes = el.u32() as usize;
-        // network-safe: the parser stored the extra tape's length as this index and pushed the
-        // length element there right away, so it is in bounds
-        let length_ref = &self.extra_tapes.elements[index_to_extra_tapes];
-        let length = unsafe { length_ref.length as usize };
-        let slice = unsafe {
-            std::slice::from_raw_parts(
-                self.extra_tapes
-                    .elements
-                    .as_ptr()
-                    .add(index_to_extra_tapes + 1)
-                    .cast(),
-                length,
-            )
-        };
-        Some(slice)
+    /// The int arrays in this list, if it's a list of int arrays.
+    pub fn int_arrays(&self) -> Option<&'tape [RawList<'a, i32>]> {
+        // SAFETY: the items of an IntArrayList are written as ExtraTapeElement::int_array
+        unsafe { self.extra_tape_items(TapeTagKind::IntArrayList) }
     }
-    pub fn long_arrays(&self) -> Option<&[RawList<'_, i64>]> {
-        let el = self.element();
-        if el.kind() != TapeTagKind::LongArrayList {
-            return None;
-        }
-        let index_to_extra_tapes = el.u32() as usize;
-        // network-safe: the parser stored the extra tape's length as this index and pushed the
-        // length element there right away, so it is in bounds
-        let length_ref = &self.extra_tapes.elements[index_to_extra_tapes];
-        let length = unsafe { length_ref.length as usize };
-        let slice = unsafe {
-            std::slice::from_raw_parts(
-                self.extra_tapes
-                    .elements
-                    .as_ptr()
-                    .add(index_to_extra_tapes + 1)
-                    .cast(),
-                length,
-            )
-        };
-        Some(slice)
+    /// The long arrays in this list, if it's a list of long arrays.
+    pub fn long_arrays(&self) -> Option<&'tape [RawList<'a, i64>]> {
+        // SAFETY: the items of a LongArrayList are written as ExtraTapeElement::long_array
+        unsafe { self.extra_tape_items(TapeTagKind::LongArrayList) }
     }
 
     pub fn to_owned(&self) -> crate::owned::NbtList {

@@ -24,6 +24,7 @@ azalea-registry.workspace = true
 azalea-world.workspace = true
 bevy_app.workspace = true
 bevy_ecs.workspace = true
+smallvec.workspace = true
 tracing.workspace = true
 parking_lot.workspace = true
 

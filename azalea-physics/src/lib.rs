@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![feature(trait_alias)]
 
+mod chunk_window;
 pub mod client_movement;
 pub mod clip;
 pub mod collision;
@@ -12,13 +13,14 @@ pub mod travel;
 
 use azalea_block::{BlockState, properties};
 use azalea_core::{
+    aabb::Aabb,
     math,
     position::{BlockPos, Vec3},
     tick::GameTick,
 };
 use azalea_entity::{
-    ActiveEffects, Attributes, HasClientLoaded, Jumping, LocalEntity, LookDirection, OnClimbable,
-    Physics, PlayerAbilities, Pose, Position,
+    ActiveEffects, Attributes, EntityGeometryUpdateSystems, Frozen, HasClientLoaded, Jumping,
+    LocalEntity, LookDirection, OnClimbable, Physics, PlayerAbilities, Position,
     dimensions::EntityDimensions,
     metadata::{FallFlying, Sprinting},
     move_relative,
@@ -27,35 +29,101 @@ use azalea_registry::builtin::{BlockKind, MobEffect};
 use azalea_world::{World, WorldName, Worlds};
 use bevy_app::{App, Plugin, Update};
 use bevy_ecs::prelude::*;
-use clip::box_traverse_blocks;
+use clip::for_each_box_traversed_block;
 use collision::move_colliding;
 
 use crate::{
+    chunk_window::{BlockSource, ChunkWindow},
     client_movement::ClientMovementState,
     collision::{MoveCtx, entity_collisions::update_last_bounding_box},
 };
 
 /// A Bevy [`SystemSet`] for running physics that makes entities do things.
+///
+/// It holds the [`TickPhase`]s from [`TickPhase::FluidTick`] to
+/// [`TickPhase::BlockEffects`].
 #[derive(Clone, Debug, Eq, Hash, PartialEq, SystemSet)]
 pub struct PhysicsSystems;
+
+/// The parts of a local player's `GameTick`, which run in this order (the
+/// order of a vanilla client's `LocalPlayer.tick`). A system that moves a
+/// player or reads what the move left belongs to one of them, so that the
+/// order of a tick never depends on how the scheduler sorts unrelated
+/// systems.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, SystemSet)]
+pub enum TickPhase {
+    /// `Entity.baseTick`: the fluids the player is in and their push, the
+    /// fluid at the eyes, the swimming flag.
+    FluidTick,
+    /// `LocalPlayer.aiStep`: the keys, the crouch and sprint rules, the
+    /// glide start.
+    LocalAiStep,
+    /// `LivingEntity.aiStep` up to the move: the jump.
+    LivingAiStep,
+    /// `LivingEntity.travel`: the move.
+    Travel,
+    /// `Entity.applyEffectsFromBlocks`: the blocks stepped on and moved
+    /// through.
+    BlockEffects,
+    /// `Player.updatePlayerPose`, then the dimensions and the bounding box
+    /// of the new pose ([`EntityGeometryUpdateSystems`]).
+    PoseAndGeometry,
+    /// The packets that tell the server about the move (`sendPosition` and
+    /// what `LocalPlayer.tick` sends before it).
+    SendMovement,
+    /// What ticks after the local player (attached firework rockets).
+    PostMovement,
+}
 
 pub struct PhysicsPlugin;
 impl Plugin for PhysicsPlugin {
     fn build(&self, app: &mut App) {
-        // a frozen local player doesn't move by itself
-        app.configure_sets(GameTick, PhysicsSystems.run_if(azalea_entity::not_frozen));
-        app.add_systems(
+        app.configure_sets(
             GameTick,
             (
-                fluids::update_in_water_state_and_do_fluid_pushing,
-                update_old_position,
-                ai_step,
-                travel::travel,
-                apply_effects_from_blocks,
-            )
-                .chain()
-                .in_set(PhysicsSystems)
-                .after(azalea_entity::update_in_loaded_chunk),
+                (
+                    TickPhase::FluidTick,
+                    TickPhase::LocalAiStep,
+                    TickPhase::LivingAiStep,
+                    TickPhase::Travel,
+                    TickPhase::BlockEffects,
+                )
+                    .chain()
+                    .in_set(PhysicsSystems),
+                (
+                    PhysicsSystems,
+                    TickPhase::PoseAndGeometry,
+                    TickPhase::SendMovement,
+                    TickPhase::PostMovement,
+                )
+                    .chain(),
+                PhysicsSystems.after(azalea_entity::update_in_loaded_chunk),
+                EntityGeometryUpdateSystems.in_set(TickPhase::PoseAndGeometry),
+            ),
+        )
+        // A frozen local player doesn't move by itself: each of these systems
+        // skips it (`Without<Frozen>`). The filter is per player, so the
+        // other players of a swarm keep moving.
+        .add_systems(
+            GameTick,
+            (
+                (
+                    update_old_position,
+                    fluids::update_was_underwater,
+                    fluids::update_in_water_state_and_do_fluid_pushing,
+                )
+                    .chain()
+                    // the eyes are looked at after the push and before the
+                    // swimming flag, as in `Entity.baseTick`
+                    .before(azalea_entity::update_fluid_on_eyes)
+                    .in_set(TickPhase::FluidTick),
+                fluids::update_swimming
+                    .after(azalea_entity::update_fluid_on_eyes)
+                    .in_set(TickPhase::FluidTick),
+                ai_step.in_set(TickPhase::LivingAiStep),
+                travel::travel.in_set(TickPhase::Travel),
+                apply_effects_from_blocks.in_set(TickPhase::BlockEffects),
+            ),
         )
         // we want this to happen after packets are handled but before physics
         .add_systems(
@@ -81,8 +149,10 @@ pub fn ai_step(
             &WorldName,
             &ClientMovementState,
             Option<&FallFlying>,
+            &Attributes,
+            Option<&PlayerAbilities>,
         ),
-        (With<LocalEntity>, With<HasClientLoaded>),
+        (With<LocalEntity>, With<HasClientLoaded>, Without<Frozen>),
     >,
     worlds: Res<Worlds>,
 ) {
@@ -96,6 +166,8 @@ pub fn ai_step(
         world_name,
         client_movement,
         fall_flying,
+        attributes,
+        abilities,
     ) in &mut query
     {
         let jumping = jumping == Some(&Jumping(true));
@@ -108,33 +180,41 @@ pub fn ai_step(
         let world = world_lock.as_ref().map(|l| l.read());
         ai_step_one(
             &mut physics,
-            jumping,
-            *position,
-            *look_direction,
-            *sprinting,
-            active_effects,
-            world.as_deref(),
-            client_movement.trying_to_crouch,
-            fall_flying.is_some_and(|fall_flying| **fall_flying),
+            &LivingAiStep {
+                jumping,
+                position: *position,
+                look_direction: *look_direction,
+                sprinting: *sprinting,
+                active_effects,
+                world: world.as_deref(),
+                trying_to_crouch: client_movement.trying_to_crouch,
+                fall_flying: fall_flying.is_some_and(|fall_flying| **fall_flying),
+                attributes,
+                abilities,
+            },
         );
     }
 }
 
+/// What [`ai_step_one`] reads.
+pub(crate) struct LivingAiStep<'a> {
+    pub jumping: bool,
+    pub position: Position,
+    pub look_direction: LookDirection,
+    pub sprinting: Sprinting,
+    pub active_effects: &'a ActiveEffects,
+    /// Needed only when `jumping`; without it there's no jump from the
+    /// ground (an entity whose world isn't loaded doesn't jump).
+    pub world: Option<&'a World>,
+    pub trying_to_crouch: bool,
+    pub fall_flying: bool,
+    pub attributes: &'a Attributes,
+    pub abilities: Option<&'a PlayerAbilities>,
+}
+
 /// `LivingEntity.aiStep` (and the part of `LocalPlayer.aiStep` before it) for
-/// one player. `world` is needed only when `jumping`; without it there's no
-/// jump from the ground (an entity whose world isn't loaded doesn't jump).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn ai_step_one(
-    physics: &mut Physics,
-    jumping: bool,
-    position: Position,
-    look_direction: LookDirection,
-    sprinting: Sprinting,
-    active_effects: &ActiveEffects,
-    world: Option<&World>,
-    trying_to_crouch: bool,
-    fall_flying: bool,
-) {
+/// one player.
+pub(crate) fn ai_step_one(physics: &mut Physics, env: &LivingAiStep) {
     // vanilla does movement interpolation here, doesn't really matter much
     // for a bot though
 
@@ -142,10 +222,22 @@ pub(crate) fn ai_step_one(
         physics.no_jump_delay -= 1;
     }
 
-    // LocalPlayer.aiStep does this before calling LivingEntity.aiStep, so
+    // `Player.isAffectedByFluids`: creative flight ignores the fluid
+    let flying = env.abilities.is_some_and(|a| a.flying);
+
+    // LocalPlayer.aiStep does these before calling LivingEntity.aiStep, so
     // before the small velocities are zeroed
-    if trying_to_crouch && physics.is_in_water() {
+    if env.trying_to_crouch && physics.is_in_water() && !flying {
         go_down_in_water(physics);
+    }
+    if let Some(abilities) = env.abilities
+        && abilities.flying
+    {
+        // up with the jump key and down with the sneak key
+        let direction = env.jumping as i8 - env.trying_to_crouch as i8;
+        if direction != 0 {
+            physics.velocity.y += (direction as f32 * abilities.flying_speed * 3.) as f64;
+        }
     }
 
     // 1.21.4 LivingEntity.aiStep zeroes each axis on its own, for every
@@ -160,7 +252,7 @@ pub(crate) fn ai_step_one(
         physics.velocity.z = 0.;
     }
 
-    if jumping {
+    if env.jumping && !flying {
         let fluid_height = if physics.is_in_lava() {
             physics.lava_fluid_height
         } else if physics.is_in_water() {
@@ -178,14 +270,15 @@ pub(crate) fn ai_step_one(
                 if (physics.on_ground() || in_water && fluid_height <= fluid_jump_threshold)
                     && physics.no_jump_delay == 0
                 {
-                    if let Some(world) = world {
+                    if let Some(world) = env.world {
                         jump_from_ground(
                             physics,
-                            position,
-                            look_direction,
-                            sprinting,
+                            env.position,
+                            env.look_direction,
+                            env.sprinting,
                             world,
-                            active_effects,
+                            env.active_effects,
+                            env.attributes,
                         );
                     }
                     physics.no_jump_delay = 10;
@@ -204,11 +297,17 @@ pub(crate) fn ai_step_one(
     physics.x_acceleration *= 0.98;
     physics.z_acceleration *= 0.98;
 
-    if fall_flying && physics.velocity.y > -0.5 && physics.fall_distance > 1.0 {
+    if env.fall_flying && physics.velocity.y > -0.5 && physics.fall_distance > 1.0 {
         physics.fall_distance = 1.0;
     }
-    if active_effects.get_level(MobEffect::SlowFalling).is_some()
-        || active_effects.get_level(MobEffect::Levitation).is_some()
+    if env
+        .active_effects
+        .get_level(MobEffect::SlowFalling)
+        .is_some()
+        || env
+            .active_effects
+            .get_level(MobEffect::Levitation)
+            .is_some()
     {
         physics.reset_fall_distance();
     }
@@ -236,12 +335,15 @@ pub fn apply_effects_from_blocks(
             &WorldName,
             Option<&PlayerAbilities>,
             Option<&ActiveEffects>,
+            Option<&ClientMovementState>,
         ),
-        (With<LocalEntity>, With<HasClientLoaded>),
+        (With<LocalEntity>, With<HasClientLoaded>, Without<Frozen>),
     >,
     worlds: Res<Worlds>,
 ) {
-    for (mut physics, position, dimensions, world_name, abilities, active_effects) in &mut query {
+    for (mut physics, position, dimensions, world_name, abilities, active_effects, movement) in
+        &mut query
+    {
         let flying = abilities.is_some_and(|a| a.flying);
         let Some(world_lock) = worlds.get(world_name) else {
             continue;
@@ -254,12 +356,13 @@ pub fn apply_effects_from_blocks(
             &world,
             flying,
             active_effects,
+            movement.is_some_and(|m| m.trying_to_crouch),
         );
     }
 }
 
-/// `Entity.applyEffectsFromBlocks` for one player (the blocks it moved
-/// through this tick).
+/// `Entity.applyEffectsFromBlocks` for one player: the block it stands on,
+/// then the blocks it moved through this tick.
 pub(crate) fn apply_effects_from_blocks_one(
     physics: &mut Physics,
     position: Vec3,
@@ -267,16 +370,24 @@ pub(crate) fn apply_effects_from_blocks_one(
     world: &World,
     flying: bool,
     effects: Option<&ActiveEffects>,
+    sneaking: bool,
 ) {
     // if !is_affected_by_blocks {
     //     continue
     // }
 
-    // if (this.onGround()) {
-    //     BlockPos var3 = this.getOnPosLegacy();
-    //     BlockState var4 = this.level().getBlockState(var3);
-    //     var4.getBlock().stepOn(this.level(), var3, var4, this);
-    //  }
+    if physics.on_ground() {
+        // `Block.stepOn` of the block 0.2 below the feet (`getOnPosLegacy`)
+        let stepped_on = world
+            .get_block_state(on_pos_supported(
+                world,
+                position,
+                physics.main_supporting_block_pos,
+                0.2,
+            ))
+            .unwrap_or_default();
+        step_on(BlockKind::from(stepped_on), physics, sneaking);
+    }
 
     check_inside_blocks(
         physics,
@@ -287,6 +398,20 @@ pub(crate) fn apply_effects_from_blocks_one(
         flying,
         effects,
     );
+}
+
+/// `Block.stepOn`, for the blocks whose own changes the mover's velocity.
+fn step_on(block: BlockKind, physics: &mut Physics, sneaking: bool) {
+    // `SlimeBlock.stepOn`: a slow walk on slime (not a bounce, and not while
+    // stepping carefully) is slowed more the slower it is vertically
+    if block == BlockKind::SlimeBlock {
+        let vertical_speed = physics.velocity.y.abs();
+        if vertical_speed < 0.1 && !sneaking {
+            let slowdown = 0.4 + vertical_speed * 0.2;
+            physics.velocity.x *= slowdown;
+            physics.velocity.z *= slowdown;
+        }
+    }
 }
 
 fn check_inside_blocks(
@@ -300,29 +425,73 @@ fn check_inside_blocks(
 ) {
     let bounding_box_at_target = dimensions.make_bounding_box(to).deflate_all(1.0E-5);
 
-    for traversed_block in box_traverse_blocks(from, to, &bounding_box_at_target) {
-        let traversed_block_state = world.get_block_state(traversed_block).unwrap_or_default();
+    let delta = to - from;
+    if delta.length_squared() < (0.99999_f32 * 0.99999) as f64 {
+        let window = ChunkWindow::new(
+            &world.chunks,
+            BlockPos::from(bounding_box_at_target.min),
+            BlockPos::from(bounding_box_at_target.max),
+        );
+        let blocks = window.read(&world.chunks);
+        visit_inside_blocks(
+            &blocks,
+            from,
+            to,
+            &bounding_box_at_target,
+            physics,
+            dimensions,
+            flying,
+            effects,
+        );
+    } else {
+        visit_inside_blocks(
+            world,
+            from,
+            to,
+            &bounding_box_at_target,
+            physics,
+            dimensions,
+            flying,
+            effects,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn visit_inside_blocks(
+    blocks: &dyn BlockSource,
+    from: Vec3,
+    to: Vec3,
+    bounding_box_at_target: &Aabb,
+    physics: &mut Physics,
+    dimensions: &EntityDimensions,
+    flying: bool,
+    effects: Option<&ActiveEffects>,
+) {
+    let ctx = InsideBlock {
+        blocks,
+        flying,
+        effects,
+    };
+    for_each_box_traversed_block(from, to, bounding_box_at_target, |traversed_block| {
+        let traversed_block_state = blocks.block_state(traversed_block).unwrap_or_default();
         if traversed_block_state.is_air() {
-            continue;
+            return;
         }
 
         handle_entity_inside_block(
-            &InsideBlock {
-                world,
-                flying,
-                effects,
-            },
+            &ctx,
             traversed_block_state,
             traversed_block,
             physics,
             to,
             dimensions,
         );
-    }
+    });
 }
 
 struct InsideBlock<'a> {
-    world: &'a World,
+    blocks: &'a dyn BlockSource,
     flying: bool,
     effects: Option<&'a ActiveEffects>,
 }
@@ -358,8 +527,8 @@ fn handle_entity_inside_block(
         BlockKind::PowderSnow
             if !ctx.flying
                 && BlockKind::from(
-                    ctx.world
-                        .get_block_state(BlockPos::from(position))
+                    ctx.blocks
+                        .block_state(BlockPos::from(position))
                         .unwrap_or_default(),
                 ) == BlockKind::PowderSnow =>
         {
@@ -370,10 +539,7 @@ fn handle_entity_inside_block(
             slide_on_honey(physics, position, dimensions, block_pos);
         }
         BlockKind::BubbleColumn => {
-            let block_above = ctx
-                .world
-                .get_block_state(block_pos.up(1))
-                .unwrap_or_default();
+            let block_above = ctx.blocks.block_state(block_pos.up(1)).unwrap_or_default();
             // vanilla `BlockState.isAir` (air, cave air, void air)
             let is_block_above_empty = matches!(
                 BlockKind::from(block_above),
@@ -444,8 +610,9 @@ pub fn jump_from_ground(
     sprinting: Sprinting,
     world: &World,
     active_effects: &ActiveEffects,
+    attributes: &Attributes,
 ) {
-    let base_jump = jump_power(world, position, physics);
+    let base_jump = jump_power(world, position, physics, attributes);
     let jump_power = base_jump + jump_boost_power(active_effects);
     if jump_power <= 1.0E-5 {
         return;
@@ -475,7 +642,7 @@ pub fn jump_from_ground(
 /// An old position that didn't change isn't written. A write would mark
 /// `Physics` as changed, and `update_last_bounding_box` runs for every
 /// entity with a changed `Physics`, so it would run for still entities too.
-pub fn update_old_position(mut query: Query<(&mut Physics, &Position)>) {
+pub fn update_old_position(mut query: Query<(&mut Physics, &Position), Without<Frozen>>) {
     for (mut physics, position) in &mut query {
         if physics.old_position != **position {
             physics.set_old_pos(*position);
@@ -487,6 +654,9 @@ pub fn update_old_position(mut query: Query<(&mut Physics, &Position)>) {
 /// column (`Physics::main_supporting_block_pos`; the block itself if it is a
 /// wall, a fence gate, or for `f` at most 0.5 a fence), else the feet's, at
 /// `floor(y - f)`.
+// `!(f <= 0.5)` is how vanilla writes it, and it differs from `f > 0.5` for a
+// NaN offset
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 pub fn on_pos_supported(
     world: &World,
     position: Vec3,
@@ -534,7 +704,13 @@ fn handle_relative_friction_and_calculate_movement(ctx: &mut MoveCtx, block_fric
     move_relative(
         ctx.physics,
         ctx.direction,
-        get_friction_influenced_speed(ctx.physics, ctx.attributes, block_friction, ctx.sprinting),
+        get_friction_influenced_speed(
+            ctx.physics,
+            ctx.attributes,
+            block_friction,
+            ctx.sprinting,
+            ctx.abilities,
+        ),
         Vec3::new(
             ctx.physics.x_acceleration as f64,
             ctx.physics.y_acceleration as f64,
@@ -545,25 +721,24 @@ fn handle_relative_friction_and_calculate_movement(ctx: &mut MoveCtx, block_fric
     let velocity = ctx.physics.velocity;
     ctx.physics.velocity = handle_on_climbable(
         velocity,
-        ctx.on_climbable,
+        OnClimbable(*ctx.on_climbable && !ctx.flying()),
         Position::new(*ctx.position),
         ctx.world,
-        ctx.pose,
+        ctx.sneaking(),
         ctx.physics,
     );
 
     move_colliding(ctx, ctx.physics.velocity);
 
-    // ladders
+    // ladders: vanilla asks `onClimbable()` again here, at the position
+    // after the move (a flying player or a spectator isn't on one)
     if ctx.physics.horizontal_collision || *ctx.jumping {
-        let block_at_feet: BlockKind = ctx
-            .world
-            .chunks
-            .get_block_state(BlockPos::from(Position::new(*ctx.position)))
-            .unwrap_or_default()
-            .into();
-
-        if *ctx.on_climbable || block_at_feet == BlockKind::PowderSnow && ctx.leather_boots {
+        let feet = BlockPos::from(*ctx.position);
+        if on_climbable_now(ctx)
+            || ctx.leather_boots
+                && BlockKind::from(ctx.world.get_block_state(feet).unwrap_or_default())
+                    == BlockKind::PowderSnow
+        {
             ctx.physics.velocity.y = 0.2;
         }
     }
@@ -571,12 +746,22 @@ fn handle_relative_friction_and_calculate_movement(ctx: &mut MoveCtx, block_fric
     ctx.physics.velocity
 }
 
+/// `Player.onClimbable` where the player is now, for the checks that vanilla
+/// makes after the move of a tick. A flying player isn't on a climbable (and
+/// a spectator always flies).
+pub(crate) fn on_climbable_now(ctx: &MoveCtx) -> bool {
+    !ctx.flying() && azalea_entity::on_climbable_at(ctx.world, BlockPos::from(*ctx.position))
+}
+
+/// `LivingEntity.handleOnClimbable`: on a ladder the speed is limited, and
+/// holding sneak (`isSuppressingSlidingDownLadder`) stops the slide down,
+/// except on scaffolding.
 fn handle_on_climbable(
     velocity: Vec3,
     on_climbable: OnClimbable,
     position: Position,
     world: &World,
-    pose: Option<Pose>,
+    sneaking: bool,
     physics: &mut Physics,
 ) -> Vec3 {
     if !*on_climbable {
@@ -593,7 +778,7 @@ fn handle_on_climbable(
 
     // sneaking on ladders/vines
     if y < 0.0
-        && pose == Some(Pose::Crouching)
+        && sneaking
         && BlockKind::from(
             world
                 .chunks
@@ -607,23 +792,32 @@ fn handle_on_climbable(
     Vec3 { x, y, z }
 }
 
-// private float getFrictionInfluencedSpeed(float friction) {
-//     return this.onGround ? this.getSpeed() * (0.21600002F / (friction *
-// friction * friction)) : this.flyingSpeed; }
+/// `LivingEntity.getFrictionInfluencedSpeed`: on the ground the walking
+/// speed against the block's friction, in the air `Player.getFlyingSpeed`.
 fn get_friction_influenced_speed(
     physics: &Physics,
     attributes: &Attributes,
     friction: f32,
     sprinting: Sprinting,
+    abilities: Option<&PlayerAbilities>,
 ) -> f32 {
-    // TODO: have speed & flying_speed fields in entity
     if physics.on_ground() {
         let speed = attributes.movement_speed.calculate() as f32;
         // network-safe: float division (f64 and f32 don't panic)
         speed * (0.21600002f32 / (friction * friction * friction))
+    } else if let Some(abilities) = abilities
+        && abilities.flying
+    {
+        // creative flight
+        if *sprinting {
+            abilities.flying_speed * 2.
+        } else {
+            abilities.flying_speed
+        }
+    } else if *sprinting {
+        0.025999999f32
     } else {
-        // entity.flying_speed
-        if *sprinting { 0.025999999f32 } else { 0.02 }
+        0.02
     }
 }
 
@@ -660,14 +854,15 @@ fn block_jump_factor(world: &World, position: Position, physics: &Physics) -> f3
     }
 }
 
-// protected float getJumpPower() {
-//     return 0.42F * this.getBlockJumpFactor();
-// }
-// public double getJumpBoostPower() {
-//     return this.hasEffect(MobEffects.JUMP) ? (double)(0.1F *
-// (float)(this.getEffect(MobEffects.JUMP).getAmplifier() + 1)) : 0.0D; }
-fn jump_power(world: &World, position: Position, physics: &Physics) -> f32 {
-    0.42 * block_jump_factor(world, position, physics)
+/// `LivingEntity.getJumpPower` without the Jump Boost: the `jump_strength`
+/// attribute (0.42 by default) by the block's jump factor.
+fn jump_power(
+    world: &World,
+    position: Position,
+    physics: &Physics,
+    attributes: &Attributes,
+) -> f32 {
+    attributes.jump_strength.calculate() as f32 * block_jump_factor(world, position, physics)
 }
 
 fn jump_boost_power(active_effects: &ActiveEffects) -> f32 {
@@ -703,7 +898,7 @@ mod bubble_column_tests {
             let pos = Vec3::new(2.5, feet, 2.5);
             let mut physics = Physics::new(&dims, pos);
             physics.set_old_pos(azalea_entity::Position::new(pos));
-            apply_effects_from_blocks_one(&mut physics, pos, &dims, world, false, None);
+            apply_effects_from_blocks_one(&mut physics, pos, &dims, world, false, None, false);
             physics.velocity.y
         };
         // feet at 62.5: cells 62, 63, 64 (all with a column cell above)

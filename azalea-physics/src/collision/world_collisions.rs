@@ -1,48 +1,78 @@
-use std::{
-    borrow::Cow,
-    collections::HashSet,
-    sync::{Arc, LazyLock},
-};
+use std::{borrow::Cow, ops::ControlFlow, sync::LazyLock};
 
-use azalea_block::BlockState;
+use azalea_block::{BlockState, properties};
 use azalea_core::{
     cursor3d::{Cursor3d, CursorIteration, CursorIterationType},
     math::EPSILON,
-    position::{BlockPos, ChunkBlockPos, ChunkPos, ChunkSectionBlockPos, ChunkSectionPos, Vec3},
+    position::{BlockPos, ChunkPos, ChunkSectionPos, Vec3},
 };
 use azalea_registry::builtin::BlockKind;
-use azalea_world::{Chunk, World, palette::PalettedContainer};
+use azalea_world::World;
 use bevy_ecs::entity::Entity;
-use parking_lot::RwLock;
+use smallvec::SmallVec;
 
-use super::{BLOCK_SHAPE, Shapes};
-use crate::collision::{Aabb, BlockWithShape, VoxelShape, box_shape};
+use super::{
+    BLOCK_SHAPE, Shapes,
+    large_shapes::has_large_collision_shape,
+    shape::{BoxShape, MovedCoords},
+};
+use crate::{
+    chunk_window::{BlockSource, ChunkWindow, WindowBlocks},
+    collision::{Aabb, BlockWithShape, Collider, VoxelShape, box_shape},
+};
 
 static FALLING_POWDER_SNOW_SHAPE: LazyLock<VoxelShape> =
     LazyLock::new(|| box_shape(0., 0., 0., 1., 0.9f32 as f64, 1.));
+/// `ScaffoldingBlock.UNSTABLE_SHAPE_BOTTOM`: the two-pixel floor of a bottom
+/// scaffolding.
+static UNSTABLE_SCAFFOLDING_FLOOR_SHAPE: LazyLock<VoxelShape> =
+    LazyLock::new(|| box_shape(0., 0., 0., 1., 0.125, 1.));
 
+/// How many colliders a list makes room for at its first one. A box on the
+/// ground among blocks rarely meets more.
+const COLLIDERS_RESERVE: usize = 16;
+
+/// The shapes of the blocks that collide with `aabb`, each as a shape of its
+/// own. Collision code uses [`collect_block_colliders`], which doesn't
+/// allocate one per block.
 pub fn get_block_collisions(
     world: &World,
     aabb: &Aabb,
     context: &EntityCollisionContext,
 ) -> Vec<VoxelShape> {
-    let mut state = BlockCollisionsState::new(world, aabb, context);
-    let mut block_collisions = Vec::new();
+    let mut colliders = Vec::new();
+    collect_block_colliders(world, aabb, context, &mut colliders);
+    colliders.iter().map(Collider::to_voxel_shape).collect()
+}
 
-    let initial_chunk_pos = ChunkPos::from(state.cursor.origin());
-    let initial_chunk = world.chunks.get(&initial_chunk_pos);
-    let initial_chunk = initial_chunk.as_deref().map(RwLock::read);
+/// Add the blocks that collide with `aabb` to `colliders`, in the order of
+/// vanilla's `BlockCollisions`.
+pub fn collect_block_colliders(
+    world: &World,
+    aabb: &Aabb,
+    context: &EntityCollisionContext,
+    colliders: &mut Vec<Collider>,
+) {
+    for_each_block_collider(world, aabb, context, |_, collider| {
+        if colliders.capacity() == 0 {
+            colliders.reserve(COLLIDERS_RESERVE);
+        }
+        colliders.push(collider);
+        ControlFlow::Continue(())
+    });
+}
 
-    while let Some(item) = state.cursor.next() {
-        state.compute_next(
-            item,
-            &mut block_collisions,
-            initial_chunk_pos,
-            initial_chunk.as_deref(),
-        );
-    }
-
-    block_collisions
+/// Add the blocks that collide with `aabb` to a stack-allocated [`SmallVec`].
+pub(crate) fn collect_block_colliders_into(
+    world: &World,
+    aabb: &Aabb,
+    context: &EntityCollisionContext,
+    colliders: &mut SmallVec<[Collider; 16]>,
+) {
+    for_each_block_collider(world, aabb, context, |_, collider| {
+        colliders.push(collider);
+        ControlFlow::Continue(())
+    });
 }
 
 /// Vanilla `CollisionGetter.findSupportingBlock`: of the blocks whose
@@ -54,24 +84,8 @@ pub fn find_supporting_block(
     aabb: &Aabb,
     context: &EntityCollisionContext,
 ) -> Option<BlockPos> {
-    let mut state = BlockCollisionsState::new(world, aabb, context);
-    let mut shapes = Vec::new();
-    let initial_chunk_pos = ChunkPos::from(state.cursor.origin());
-    let initial_chunk = world.chunks.get(&initial_chunk_pos);
-    let initial_chunk = initial_chunk.as_deref().map(RwLock::read);
     let mut best: Option<(BlockPos, f64)> = None;
-    while let Some(item) = state.cursor.next() {
-        let p = item.pos;
-        state.compute_next(
-            item,
-            &mut shapes,
-            initial_chunk_pos,
-            initial_chunk.as_deref(),
-        );
-        if shapes.is_empty() {
-            continue;
-        }
-        shapes.clear();
+    for_each_block_collider(world, aabb, context, |p, _| {
         // `Vec3i.distToCenterSqr`
         let (dx, dy, dz) = (
             p.x as f64 + 0.5 - position.x,
@@ -86,96 +100,119 @@ pub fn find_supporting_block(
         if replace {
             best = Some((p, d));
         }
-    }
+        ControlFlow::Continue(())
+    });
     best.map(|(p, _)| p)
 }
 
 pub fn any_block_collision(world: &World, aabb: &Aabb, context: &EntityCollisionContext) -> bool {
+    // every collider is a shape that isn't empty: a full block, a box that
+    // the entity box overlaps, or a shape with a cell in the entity box
+    for_each_block_collider(world, aabb, context, |_, _| ControlFlow::Break(()))
+}
+
+/// Walk the blocks around `aabb` as vanilla's `BlockCollisions` does, and
+/// give `visit` each block whose collision shape meets the box, with its
+/// position. The walk ends when `visit` breaks; returns whether it did.
+///
+/// The chunks of the walk are read-locked while it runs
+/// ([`crate::chunk_window`]), so `visit` must not read the world.
+fn for_each_block_collider(
+    world: &World,
+    aabb: &Aabb,
+    context: &EntityCollisionContext,
+    mut visit: impl FnMut(BlockPos, Collider) -> ControlFlow<()>,
+) -> bool {
     let mut state = BlockCollisionsState::new(world, aabb, context);
-    let mut shape = Vec::new();
-
-    let initial_chunk_pos = ChunkPos::from(state.cursor.origin());
-    let initial_chunk = world.chunks.get(&initial_chunk_pos);
-    let initial_chunk = initial_chunk.as_deref().map(RwLock::read);
-
+    let window = ChunkWindow::new(&world.chunks, state.origin, state.end);
+    let blocks = window.read(&world.chunks);
     while let Some(item) = state.cursor.next() {
-        state.compute_next(
-            item,
-            &mut shape,
-            initial_chunk_pos,
-            initial_chunk.as_deref(),
-        );
-        if shape.iter().any(|s| !s.is_empty()) {
+        let pos = item.pos;
+        if let Some(collider) = state.collider_at(item, &blocks)
+            && visit(pos, collider).is_break()
+        {
             return true;
         }
-        shape.clear();
     }
-
     false
 }
 
 pub struct BlockCollisionsState<'a> {
     pub world: &'a World,
     pub aabb: &'a Aabb,
-    pub entity_shape: Option<VoxelShape>,
     pub cursor: Cursor3d,
 
+    /// The corners of the cursor's box.
+    origin: BlockPos,
+    end: BlockPos,
+    /// `aabb` as a shape, for the blocks that aren't a full cube: made at the
+    /// first of them.
+    entity_shape: Option<BoxShape>,
     context: &'a EntityCollisionContext,
-
-    cached_sections: Vec<(ChunkSectionPos, PalettedContainer<BlockState>)>,
-    cached_block_shapes: Vec<(BlockState, &'static VoxelShape)>,
 }
 
 impl<'a> BlockCollisionsState<'a> {
-    fn compute_next(
-        &mut self,
-        item: CursorIteration,
-        block_collisions: &mut Vec<VoxelShape>,
-        initial_chunk_pos: ChunkPos,
-        initial_chunk: Option<&Chunk>,
-    ) {
+    /// The collider of the block at `item`, if its collision shape meets the
+    /// box (`BlockCollisions.computeNext` for one position of the cursor).
+    fn collider_at(&mut self, item: CursorIteration, blocks: &WindowBlocks) -> Option<Collider> {
         if item.iteration_type == CursorIterationType::Corner {
-            return;
+            return None;
         }
 
-        let item_chunk_pos = ChunkPos::from(item.pos);
-        let block_state: BlockState = if item_chunk_pos == initial_chunk_pos {
-            initial_chunk
-                .and_then(|chunk| {
-                    chunk.get_block_state(&ChunkBlockPos::from(item.pos), self.world.chunks.min_y())
-                })
-                .unwrap_or(BlockState::AIR)
-        } else {
-            self.get_block_state(item.pos)
-        };
+        let block_state = blocks.block_state(item.pos).unwrap_or(BlockState::AIR);
 
         if block_state.is_air() {
             // fast path since we can't collide with air
-            return;
+            return None;
         }
 
         // TODO: if self.only_suffocating_blocks, return if the block isn't
         // suffocating
 
-        // `PowderSnowBlock.getCollisionShape`
-        if BlockKind::from(block_state) == BlockKind::PowderSnow {
+        // A block beside the box (on a face of the cursor's box) reaches the
+        // box only if its shape is larger than its cell, and one diagonally
+        // beside it (on an edge) only if it is a moving piston, whose shape
+        // can be larger on two axes.
+        let block_kind = BlockKind::from(block_state);
+        match item.iteration_type {
+            CursorIterationType::Face if !has_large_collision_shape(block_state) => return None,
+            CursorIterationType::Edge if block_kind != BlockKind::MovingPiston => return None,
+            _ => {}
+        }
+
+        // blocks whose collision shape depends on the entity
+        // (`CollisionContext`)
+        if block_kind == BlockKind::PowderSnow {
+            // `PowderSnowBlock.getCollisionShape`
             let shape = if self.context.fall_distance > 2.5 {
                 &*FALLING_POWDER_SNOW_SHAPE
             } else if self.context.can_walk_on_powder_snow
-                && self.context.entity_bottom > item.pos.y as f64 + 1.0 - 1.0E-5f32 as f64
+                && self.context.is_above(item.pos, 1.)
+                && !self.context.descending
             {
                 &*BLOCK_SHAPE
             } else {
-                return;
+                return None;
             };
-            if !self.aabb.intersects_aabb(&Aabb {
-                min: item.pos.to_vec3_floored(),
-                max: (item.pos + 1).to_vec3_floored(),
-            }) {
-                return;
+            return self.box_shape_collider(shape, item.pos);
+        }
+        if block_kind == BlockKind::Scaffolding {
+            // `ScaffoldingBlock.getCollisionShape`: the frame for an entity
+            // standing on top that isn't sneaking down through it, the floor
+            // of an unsupported bottom scaffolding for an entity above that
+            // floor, and nothing otherwise
+            if !(self.context.is_above(item.pos, 1.) && !self.context.descending) {
+                let unstable_bottom = block_state
+                    .property::<properties::ScaffoldingDistance>()
+                    .is_some_and(|distance| distance != properties::ScaffoldingDistance::_0)
+                    && block_state
+                        .property::<properties::Bottom>()
+                        .unwrap_or_default();
+                if unstable_bottom && self.context.is_above(item.pos, 0.) {
+                    return self.box_shape_collider(&UNSTABLE_SCAFFOLDING_FLOOR_SHAPE, item.pos);
+                }
+                return None;
             }
-            block_collisions.push(shape.move_relative(item.pos.to_vec3_floored()));
-            return;
         }
 
         // if it's a full block do a faster collision check
@@ -184,25 +221,52 @@ impl<'a> BlockCollisionsState<'a> {
                 min: item.pos.to_vec3_floored(),
                 max: (item.pos + 1).to_vec3_floored(),
             }) {
-                return;
+                return None;
             }
 
-            block_collisions.push(BLOCK_SHAPE.move_relative(item.pos.to_vec3_floored()));
-            return;
+            return Some(Collider::UnitCube(item.pos));
         }
 
-        let block_shape = self.get_block_shape(block_state, item.pos);
-
-        let block_shape = block_shape.move_relative(item.pos.to_vec3_floored());
-        let entity_shape = self
-            .entity_shape
-            .get_or_insert_with(|| VoxelShape::from(self.aabb));
-        // if the entity shape and block shape don't collide, continue
-        if !Shapes::matches_anywhere(&block_shape, entity_shape, |a, b| a && b) {
-            return;
+        let delta = item.pos.to_vec3_floored();
+        match block_state.collision_shape(item.pos) {
+            Cow::Borrowed(shape) => {
+                if shape.is_empty() {
+                    return None;
+                }
+                let moved = MovedCoords::new(shape, delta);
+                // if the entity shape and block shape don't collide, continue
+                Shapes::views_match_anywhere(
+                    moved.view(shape),
+                    self.entity_shape().view(),
+                    |a, b| a && b,
+                )
+                .then_some(Collider::OffsetStatic(shape, delta))
+            }
+            // a shape with a random offset: moved to its place in the block,
+            // and from there to the block
+            Cow::Owned(shape) => {
+                let shape = shape.move_relative(delta);
+                Shapes::views_match_anywhere(shape.view(), self.entity_shape().view(), |a, b| {
+                    a && b
+                })
+                .then(|| Collider::from(shape))
+            }
         }
+    }
 
-        block_collisions.push(block_shape);
+    fn entity_shape(&mut self) -> &BoxShape {
+        self.entity_shape
+            .get_or_insert_with(|| BoxShape::new(self.aabb))
+    }
+
+    /// The collider of a one-box `shape` of the block at `pos`, if the
+    /// entity box overlaps it (the box of the shape, not the whole block
+    /// cell).
+    fn box_shape_collider(&self, shape: &'static VoxelShape, pos: BlockPos) -> Option<Collider> {
+        let delta = pos.to_vec3_floored();
+        self.aabb
+            .intersects_aabb(&shape.moved_bounds(delta))
+            .then_some(Collider::OffsetStatic(shape, delta))
     }
 
     pub fn new(world: &'a World, aabb: &'a Aabb, context: &'a EntityCollisionContext) -> Self {
@@ -231,104 +295,36 @@ impl<'a> BlockCollisionsState<'a> {
         Self {
             world,
             aabb,
-            entity_shape: None,
             cursor,
 
+            origin,
+            end,
+            entity_shape: None,
             context,
-
-            cached_sections: Vec::new(),
-            cached_block_shapes: Vec::new(),
         }
-    }
-
-    fn get_chunk(&self, block_x: i32, block_z: i32) -> Option<Arc<RwLock<Chunk>>> {
-        let chunk_x = ChunkSectionPos::block_to_section_coord(block_x);
-        let chunk_z = ChunkSectionPos::block_to_section_coord(block_z);
-        let chunk_pos = ChunkPos::new(chunk_x, chunk_z);
-
-        // TODO: minecraft caches chunk here
-        // ```
-        // int chunkX = SectionPos.blockToSectionCoord(blockX);
-        // int chunkZ = SectionPos.blockToSectionCoord(blockZ);
-        // long chunkPosLong = ChunkPos.asLong(chunkX, chunkZ);
-        // if (this.cachedBlockGetter != null && this.cachedBlockGetterPos == var5) {
-        //     return this.cachedBlockGetter;
-        // } else {
-        //    BlockGetter var7 = this.collisionGetter.getChunkForCollisions(chunkX, chunkZ);
-        //    this.cachedBlockGetter = var7;
-        //    this.cachedBlockGetterPos =
-        //    chunkPosLong;
-        //    return var7;
-        // }
-        // ```
-
-        self.world.chunks.get(&chunk_pos)
-    }
-
-    fn get_block_state(&mut self, block_pos: BlockPos) -> BlockState {
-        if block_pos.y < self.world.chunks.min_y() {
-            // below the world
-            return BlockState::AIR;
-        }
-
-        let section_pos = ChunkSectionPos::from(block_pos);
-        let section_block_pos = ChunkSectionBlockPos::from(block_pos);
-
-        for (cached_section_pos, cached_states) in &self.cached_sections {
-            if section_pos == *cached_section_pos {
-                return cached_states.get(section_block_pos);
-            }
-        }
-
-        let chunk = self.get_chunk(block_pos.x, block_pos.z);
-        let Some(chunk) = chunk else {
-            return BlockState::AIR;
-        };
-        let chunk = chunk.read();
-
-        let sections = &chunk.sections;
-        let section_index =
-            azalea_world::chunk::section_index(block_pos.y, self.world.chunks.min_y()) as usize;
-
-        let Some(section) = sections.get(section_index) else {
-            return BlockState::AIR;
-        };
-
-        self.cached_sections
-            .push((section_pos, section.states.clone()));
-
-        section.get_block_state(section_block_pos)
-    }
-
-    fn get_block_shape(
-        &mut self,
-        block_state: BlockState,
-        pos: BlockPos,
-    ) -> Cow<'static, VoxelShape> {
-        // TODO (2026-05-06): does this cache still help? i'm pretty sure
-        // getting shapes has been optimized since this cache was implemented
-        for (cached_block_state, cached_shape) in &self.cached_block_shapes {
-            if block_state == *cached_block_state {
-                return Cow::Borrowed(cached_shape);
-            }
-        }
-
-        let shape = block_state.collision_shape(pos);
-        // if it has a random offset then we can't cache them, and it'll be a
-        // Cow::Owned
-        if let Cow::Borrowed(shape) = shape {
-            self.cached_block_shapes.push((block_state, shape));
-        }
-
-        shape
     }
 }
 
+/// What a block's collision shape may depend on (vanilla's
+/// `EntityCollisionContext`).
 #[derive(Clone, Default)]
 pub struct EntityCollisionContext {
+    /// The Y of the entity's feet.
     pub entity_bottom: f64,
+    /// The entity is holding sneak (`Entity.isDescending`): it sinks through
+    /// scaffolding and powder snow.
+    pub descending: bool,
+    /// The entity wears leather boots.
     pub can_walk_on_powder_snow: bool,
     pub fall_distance: f64,
+}
+
+impl EntityCollisionContext {
+    /// Vanilla's `isAbove` for a shape that ends `top` above the floor of the
+    /// block at `pos`: whether the entity's feet are at or over that height.
+    pub fn is_above(&self, pos: BlockPos, top: f64) -> bool {
+        self.entity_bottom > pos.y as f64 + top - 1.0E-5f32 as f64
+    }
 }
 
 /// This basically gets all the chunks that an entity colliding with
@@ -341,7 +337,7 @@ pub struct EntityCollisionContext {
 pub fn for_entities_in_chunks_colliding_with(
     world: &World,
     aabb: &Aabb,
-    mut consumer: impl FnMut(ChunkPos, &HashSet<Entity>),
+    mut consumer: impl FnMut(ChunkPos, &[Entity]),
 ) {
     let min_section = ChunkSectionPos::from(aabb.min - Vec3::new(2., 4., 2.));
     let max_section = ChunkSectionPos::from(aabb.max + Vec3::new(2., 0., 2.));
@@ -401,7 +397,7 @@ mod tests {
         let mut world = World::default();
         world
             .entities_by_chunk
-            .insert(ChunkPos::new(3, -4), HashSet::from([Entity::PLACEHOLDER]));
+            .insert(ChunkPos::new(3, -4), [Entity::PLACEHOLDER].into());
         let aabb = Aabb {
             min: Vec3::new(-1e9, 0., -1e9),
             max: Vec3::new(1e9, 10., 1e9),
@@ -455,10 +451,9 @@ mod tests {
             }
         }
         for (i, &c) in chunks.iter().enumerate() {
-            world.entities_by_chunk.insert(
-                c,
-                HashSet::from([Entity::from_raw_u32(i as u32 + 1).unwrap()]),
-            );
+            world
+                .entities_by_chunk
+                .insert(c, [Entity::from_raw_u32(i as u32 + 1).unwrap()].into());
         }
         let walk_order = {
             let mut c = chunks.clone();

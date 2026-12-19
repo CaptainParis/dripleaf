@@ -71,6 +71,8 @@ pub struct Flags {
 }
 
 impl AzBuf for Flags {
+    const MIN_ENCODED_SIZE: usize = 1; // a byte of flags
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let set = FixedBitSet::<3>::azalea_read(buf)?;
         Ok(Self {

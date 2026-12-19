@@ -22,7 +22,7 @@ use azalea_protocol::packets::{
     },
 };
 use azalea_registry::builtin::{BlockKind, EntityKind};
-use azalea_world::{Chunk, WorldName, Worlds};
+use azalea_world::{Chunk, Section, WorldName, Worlds};
 use bevy_ecs::change_detection::Tick;
 
 use super::*;
@@ -42,8 +42,8 @@ struct Late(Vec<LateAction>);
 enum LateAction {
     /// Through `World::set_block_state` (counted by `block_writes`).
     SetBlock(BlockPos, BlockState),
-    /// Straight into the section's container, as a chunk replaced in place
-    /// would be: not counted by `block_writes`.
+    /// By replacing the section, as a chunk replaced in place would be: not
+    /// counted by `block_writes` or as an unowned write.
     SetBlockUncounted(BlockPos, BlockState),
     InGround(MinecraftEntityId, bool),
     RemoveInGround(MinecraftEntityId),
@@ -152,7 +152,9 @@ fn late_writer(ecs: &mut bevy_ecs::world::World) {
                 let min_y = world.chunks.min_y();
                 let section = &mut chunk.sections[((pos.y - min_y) / 16) as usize];
                 let local = ChunkSectionBlockPos::from(pos);
-                section.states.set(local, state);
+                let mut states = section.states().clone();
+                states.set(local, state);
+                *section = Section::new(section.block_count, states, section.biomes.clone());
             }
             LateAction::InGround(id, in_ground) => {
                 let e = entity_of(id);
@@ -183,10 +185,8 @@ fn late_writer(ecs: &mut bevy_ecs::world::World) {
                 let from = **ecs.get::<EntityChunkPos>(e).unwrap();
                 {
                     let mut world = shared.write();
-                    if let Some(set) = world.entities_by_chunk.get_mut(&from) {
-                        set.remove(&e);
-                    }
-                    world.entities_by_chunk.entry(to).or_default().insert(e);
+                    world.remove_entity_from_chunk(from, e);
+                    world.insert_entity_in_chunk(to, e);
                 }
                 *ecs.get_mut::<EntityChunkPos>(e).unwrap() = EntityChunkPos(to);
             }
@@ -1114,7 +1114,7 @@ fn a_block_write_recomputes_only_its_own_worlds_hit_result() {
 /// The write count itself:
 ///
 /// - a storage's chunks count in its own count,
-/// - a chunk put in place of another keeps counting there,
+/// - a chunk put in place of another is a write, and keeps counting there,
 /// - a clone of the storage shares the count,
 /// - a write to another storage, or an unowned write, moves only the unowned
 ///   part.
@@ -1145,13 +1145,15 @@ fn each_storage_counts_its_own_block_writes() {
         .write()
         .set_block_state(&ChunkBlockPos::new(1, 1, 1), stone(), -64);
     assert_eq!(one.block_writes(), one0 + 3);
-    // a chunk replacing the one in place (the same `Arc`) counts here too
+    // a chunk replacing the one in place (the same `Arc`) is a write itself
+    // (it changes blocks), and its own writes count here too
     ring_one.set(&pos, Some(Chunk::default()), &mut one);
-    one.set_block_state(TARGET, stone());
     assert_eq!(one.block_writes(), one0 + 4);
+    one.set_block_state(TARGET, stone());
+    assert_eq!(one.block_writes(), one0 + 5);
     let clone = one.clone();
     one.set_block_state(TARGET, BlockState::AIR);
-    assert_eq!(clone.block_writes(), one0 + 5, "a clone shares the count");
+    assert_eq!(clone.block_writes(), one0 + 6, "a clone shares the count");
     assert_eq!(two.block_writes(), two0);
     // unowned: a loose chunk, and a write straight to a section
     let mut loose = Chunk::default();
@@ -1159,7 +1161,7 @@ fn each_storage_counts_its_own_block_writes() {
     let _ = loose.sections[0]
         .get_and_set_block_state(ChunkSectionBlockPos { x: 1, y: 0, z: 0 }, stone());
     assert_eq!(unowned_block_writes(), unowned0 + 2);
-    assert_eq!(one.block_writes(), one0 + 5 + 2);
+    assert_eq!(one.block_writes(), one0 + 6 + 2);
     assert_eq!(two.block_writes(), two0 + 2);
 }
 

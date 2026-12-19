@@ -53,13 +53,15 @@ pub fn light_data(light: &ChunkLight) -> ClientboundLightUpdatePacketData {
 /// [`chunk_packet`] for the replay: the stored block entities when
 /// the chunk's set is known under the world's storage epoch, else entries
 /// synthesized from its block states ([`crate::degraded`]), sign-type ones
-/// from the always-kept store when they are current under the sign epoch.
+/// from the always-kept store when they are current under the sign epoch,
+/// and the kinds the bot's `shadow` store keeps from there.
 pub fn chunk_packet_at(
     pos: ChunkPos,
     chunk: &Chunk,
     min_y: i32,
     storage_epoch: u64,
     sign_epoch: u64,
+    shadow: &crate::shadow::Shadow,
 ) -> (
     ClientboundLevelChunkWithLight,
     crate::degraded::ChunkDegraded,
@@ -71,7 +73,15 @@ pub fn chunk_packet_at(
         );
     }
     let signs_current = chunk.block_entities.signs_known_at(sign_epoch);
-    let (entries, d) = crate::degraded::synthesized_block_entities(chunk, min_y, signs_current);
+    let (entries, d) =
+        crate::degraded::synthesized_block_entities(chunk, min_y, signs_current, |at, kind| {
+            let at = azalea::BlockPos::new(
+                (pos.x << 4) | i32::from(at.x),
+                at.y,
+                (pos.z << 4) | i32::from(at.z),
+            );
+            shadow.block_entity(at, kind)
+        });
     (chunk_packet_with(pos, chunk, entries), d)
 }
 
@@ -85,14 +95,21 @@ pub fn chunk_packet(pos: ChunkPos, chunk: &Chunk) -> ClientboundLevelChunkWithLi
             Some(BlockEntity {
                 packed_xz: (p.x << 4) | (p.z & 15),
                 // network-safe: a 16-bit y as the protocol carries it
-                y: p.y as u16,
+                y: p.y as i16,
                 kind: e.kind,
                 data: nbt,
             })
         })
         .collect();
-    block_entities.sort_by_key(|b| (b.y, b.packed_xz));
+    sort_block_entities(&mut block_entities);
     chunk_packet_with(pos, chunk, block_entities)
+}
+
+/// Puts a chunk's block entities in the replay's order: bottom up, then by
+/// column. The server sends them in its map's order, which means nothing to
+/// the client; a fixed one makes the same chunk encode to the same bytes.
+pub(crate) fn sort_block_entities(block_entities: &mut [BlockEntity]) {
+    block_entities.sort_by_key(|b| (b.y, b.packed_xz));
 }
 
 fn chunk_packet_with(
@@ -116,7 +133,7 @@ fn chunk_packet_with(
         z: pos.z,
         chunk_data: ClientboundLevelChunkPacketData {
             heightmaps: Heightmaps(heightmaps),
-            data: std::sync::Arc::new(data.into_boxed_slice()),
+            data: data.into(),
             block_entities,
         },
         light_data: light_data(&chunk.light),
@@ -238,22 +255,33 @@ pub fn entity_links(
     out
 }
 
-/// One player info update with every entry and every field,
-/// the own entry first.
-pub fn tab_list(entries: Vec<PlayerInfoEntry>) -> ClientboundPlayerInfoUpdate {
-    ClientboundPlayerInfoUpdate {
-        actions: ActionEnumSet {
-            add_player: true,
-            initialize_chat: true,
-            update_game_mode: true,
-            update_listed: true,
-            update_latency: true,
-            update_display_name: true,
-            update_list_order: true,
-            update_hat: true,
-        },
-        entries,
+/// Player info updates with every entry and every field, the own entry
+/// first, at most `part` entries in each (at least one): a client adds the
+/// players of several updates as it does those of one, and no packet grows
+/// with the server's player count.
+pub fn tab_list(entries: Vec<PlayerInfoEntry>, part: usize) -> Vec<ClientboundPlayerInfoUpdate> {
+    let actions = ActionEnumSet {
+        add_player: true,
+        initialize_chat: true,
+        update_game_mode: true,
+        update_listed: true,
+        update_latency: true,
+        update_display_name: true,
+        update_list_order: true,
+        update_hat: true,
+    };
+    let part = part.max(1);
+    // network-safe: `part` is at least 1
+    let mut out = Vec::with_capacity(entries.len().div_ceil(part).max(1));
+    let mut entries = entries.into_iter().peekable();
+    // an empty list is still one update
+    while out.is_empty() || entries.peek().is_some() {
+        out.push(ClientboundPlayerInfoUpdate {
+            actions: actions.clone(),
+            entries: entries.by_ref().take(part).collect(),
+        });
     }
+    out
 }
 
 #[cfg(test)]
@@ -417,6 +445,45 @@ mod tests {
         assert_eq!(add.position, azalea::Vec3::new(57.5, -58.5, 2.03125));
     }
 
+    /// The whole tab list went out as one `PlayerInfoUpdate`, however many
+    /// players the server had. It goes in parts now, in the same order (the
+    /// own entry first), each with every action.
+    #[test]
+    fn the_tab_list_is_replayed_in_parts() {
+        let entry = |n: u128| PlayerInfoEntry {
+            profile: azalea::auth::game_profile::GameProfile::new(
+                uuid::Uuid::from_u128(n),
+                format!("p{n}"),
+            ),
+            chat_session: None,
+            game_mode: azalea::core::game_type::GameMode::Survival,
+            listed: true,
+            latency: 0,
+            display_name: None,
+            list_order: 0,
+            update_hat: true,
+        };
+        let entries: Vec<_> = (0..300).map(entry).collect();
+        let parts = tab_list(entries.clone(), 128);
+        assert_eq!(
+            parts.iter().map(|p| p.entries.len()).collect::<Vec<_>>(),
+            [128, 128, 44]
+        );
+        assert!(
+            parts
+                .iter()
+                .all(|p| p.actions.add_player && p.actions.initialize_chat)
+        );
+        let again: Vec<_> = parts.into_iter().flat_map(|p| p.entries).collect();
+        assert_eq!(again, entries);
+        // a full part is not followed by an empty one
+        assert_eq!(tab_list(entries[..128].to_vec(), 128).len(), 1);
+        // no players (a bot before its own entry came): one empty update,
+        // and a part size of 0 is 1
+        assert_eq!(tab_list(Vec::new(), 128).len(), 1);
+        assert_eq!(tab_list(entries[..3].to_vec(), 0).len(), 3);
+    }
+
     #[test]
     fn degrees_pack_as_vanilla() {
         assert_eq!(pack_degrees(0.), 0);
@@ -470,14 +537,14 @@ mod tests {
         let p = chunk_packet(ChunkPos::new(4, -3), &chunk);
         // through the wire encoding
         let raw = azalea::protocol::write::serialize_packet(
-            &ClientboundGamePacket::LevelChunkWithLight(p.clone()),
+            &ClientboundGamePacket::LevelChunkWithLight(Box::new(p.clone())),
         )
         .unwrap();
         let back: ClientboundGamePacket = crate::codec::decode(&raw).unwrap();
         let ClientboundGamePacket::LevelChunkWithLight(back) = back else {
             panic!()
         };
-        assert_eq!(back, p);
+        assert_eq!(back, Box::new(p));
         assert_eq!((back.x, back.z), (4, -3));
         let again = Chunk::read_with_dimension_height(
             &mut Cursor::new(&back.chunk_data.data[..]),
@@ -504,7 +571,7 @@ mod tests {
         assert_eq!(back.chunk_data.block_entities.len(), 1);
         let be = &back.chunk_data.block_entities[0];
         assert_eq!(
-            (be.packed_xz, be.y as i16, be.kind),
+            (be.packed_xz, be.y, be.kind),
             ((1 << 4) | 2, -60, BlockEntityKind::Sign)
         );
     }

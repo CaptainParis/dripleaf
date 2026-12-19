@@ -180,7 +180,7 @@ impl LookDirection {
     /// This handles relative rotations correctly and with the default Minecraft
     /// sensitivity to avoid triggering anticheats.
     pub fn update(&mut self, new: LookDirection) {
-        self.update_with_sensitivity(new, 1.);
+        self.update_with_sensitivity(new, Self::DEFAULT_SENSITIVITY);
     }
     /// Update the `y_rot` (yaw) to the given value, in degrees.
     ///
@@ -203,11 +203,25 @@ impl LookDirection {
         });
     }
 
-    /// Update this look direction to the new value, using the given
-    /// sensitivity value.
+    /// The mouse sensitivity option of a new vanilla install, shown as 100%
+    /// in its options screen.
+    pub const DEFAULT_SENSITIVITY: f32 = 0.5;
+
+    /// Update this look direction to the new value, moving like a mouse
+    /// would with the given vanilla sensitivity option: `0.0..=1.0`, where
+    /// [`Self::DEFAULT_SENSITIVITY`] (0.5) is the default "100%" and 1.0 is
+    /// "200%".
     ///
-    /// Consider using [`Self::update`] instead, which uses 1.0 as the
-    /// sensitivity (equivalent to 100% sensitivity in Minecraft).
+    /// A vanilla client turns in whole mouse pixels. One pixel is
+    /// `(sensitivity * 0.6 + 0.2)³ * 8 * 0.15` degrees (`MouseHandler` and
+    /// `Entity.turn`), and anticheats check that rotations are multiples of
+    /// it. The pitch is clamped to ±90° afterwards, like `Entity.turn` does.
+    ///
+    /// With a sensitivity that gives no usable step (not finite, or a step
+    /// of zero or less), the new direction is taken as it is.
+    ///
+    /// Consider using [`Self::update`] instead, which uses the default
+    /// sensitivity.
     pub fn update_with_sensitivity(&mut self, new: LookDirection, sensitivity: f32) {
         let mut delta_y_rot = new.y_rot.rem_euclid(360.) - self.y_rot.rem_euclid(360.);
         let delta_x_rot = new.x_rot - self.x_rot;
@@ -218,14 +232,27 @@ impl LookDirection {
             delta_y_rot += 360.;
         }
 
-        let sensitivity = sensitivity * 0.15;
-        // network-safe: f32 division
-        let delta_y_rot = (delta_y_rot / sensitivity).round() * sensitivity;
-        // network-safe: f32 division
-        let delta_x_rot = (delta_x_rot / sensitivity).round() * sensitivity;
+        // MouseHandler.turnPlayer, in doubles from the float constants
+        let base = sensitivity as f64 * 0.6f32 as f64 + 0.2f32 as f64;
+        let per_pixel = base * base * base * 8.0;
+        // Entity.turn: the turn of one pixel
+        let step = per_pixel as f32 * 0.15;
+
+        let (delta_y_rot, delta_x_rot) = if step.is_finite() && step > 0. {
+            // the whole number of pixels closest to the turn, turned the way
+            // vanilla turns them
+            let quantize = |delta: f32| {
+                // network-safe: f32 division, and `step` is positive
+                let pixels = (delta / step).round() as f64;
+                (pixels * per_pixel) as f32 * 0.15
+            };
+            (quantize(delta_y_rot), quantize(delta_x_rot))
+        } else {
+            (delta_y_rot, delta_x_rot)
+        };
 
         self.y_rot += delta_y_rot;
-        self.x_rot += delta_x_rot;
+        self.x_rot = (self.x_rot + delta_x_rot).clamp(-90., 90.);
     }
 
     /// Returns this look with each non-finite component replaced by the one
@@ -429,6 +456,18 @@ impl Attributes {
             entity_interaction_range: AttributeInstance::ranged(3.0, 0.0, 64.0),
             step_height: AttributeInstance::ranged(0.6, 0.0, 10.0),
             block_break_speed: AttributeInstance::ranged(1.0, 0.0, 1024.0),
+            submerged_mining_speed: AttributeInstance::ranged(0.2, 0.0, 20.0),
+            gravity: AttributeInstance::ranged(0.08, -1.0, 1.0),
+            jump_strength: AttributeInstance::ranged(0.42f32 as f64, 0.0, 32.0),
+            scale: AttributeInstance::ranged(1.0, 0.0625, 16.0),
+            safe_fall_distance: AttributeInstance::ranged(3.0, -1024.0, 1024.0),
+            // the player's base (`Player.createAttributes`); the attribute's
+            // own default is 2
+            attack_damage: AttributeInstance::ranged(1.0, 0.0, 2048.0),
+            attack_knockback: AttributeInstance::ranged(0.0, 0.0, 5.0),
+            max_health: AttributeInstance::ranged(20.0, 1.0, 1024.0),
+            max_absorption: AttributeInstance::ranged(0.0, 0.0, 2048.0),
+            luck: AttributeInstance::ranged(0.0, -1024.0, 1024.0),
         }
     }
 }
@@ -461,3 +500,81 @@ pub struct PlayerAbilities {
 #[cfg_attr(feature = "bevy_ecs", derive(bevy_ecs::component::Component))]
 #[derive(Clone, Copy, Debug, Deref, DerefMut, PartialEq)]
 pub struct FluidOnEyes(FluidKind);
+
+#[cfg(test)]
+mod look_direction_tests {
+    use super::LookDirection;
+
+    /// `MouseHandler.turnPlayer` and `Entity.turn` for a number of mouse
+    /// pixels: doubles from the float constants, then a float by 0.15.
+    fn vanilla_turn(pixels: f64, sensitivity: f64) -> f32 {
+        let base = sensitivity * 0.6f32 as f64 + 0.2f32 as f64;
+        (pixels * (base * base * base * 8.0)) as f32 * 0.15
+    }
+
+    /// The default sensitivity turns in whole mouse pixels of vanilla's
+    /// "100%": 0.15° each, as the float math gives it.
+    #[test]
+    fn the_default_step_is_vanillas() {
+        assert_eq!(vanilla_turn(1., 0.5), 0.15000002);
+        let mut look = LookDirection::default();
+        look.update(LookDirection::new(10.07, -3.31));
+        assert_eq!(look.y_rot(), vanilla_turn(67., 0.5));
+        assert_eq!(look.x_rot(), vanilla_turn(-22., 0.5));
+    }
+
+    /// The step grows with the cube of the option, as in
+    /// `MouseHandler.turnPlayer`: `(s * 0.6 + 0.2)³ * 8 * 0.15`.
+    #[test]
+    fn the_step_is_cubic_in_the_sensitivity() {
+        let step = |sensitivity: f32| {
+            let mut look = LookDirection::default();
+            // a turn of less than one pixel and more than half of one
+            let target = (sensitivity * 0.6 + 0.2).powi(3) * 1.2 * 0.9;
+            look.update_with_sensitivity(LookDirection::new(target, 0.), sensitivity);
+            look.y_rot()
+        };
+        assert!((step(1.0) - 0.6144).abs() < 1e-6, "{}", step(1.0));
+        assert!((step(0.0) - 0.0096).abs() < 1e-7, "{}", step(0.0));
+        assert_eq!(step(1.0), vanilla_turn(1., 1.0));
+        assert_eq!(step(0.0), vanilla_turn(1., 0.0));
+        assert_eq!(
+            step(LookDirection::DEFAULT_SENSITIVITY),
+            vanilla_turn(1., 0.5)
+        );
+    }
+
+    #[test]
+    fn the_pitch_is_clamped() {
+        let mut look = LookDirection::new(0., 89.9);
+        look.update(LookDirection {
+            y_rot: 0.,
+            x_rot: 95.,
+        });
+        assert_eq!(look.x_rot(), 90.);
+        look.update(LookDirection {
+            y_rot: 0.,
+            x_rot: -200.,
+        });
+        assert_eq!(look.x_rot(), -90.);
+    }
+
+    /// A sensitivity that gives no usable step doesn't divide by it.
+    #[test]
+    fn an_unusable_sensitivity_takes_the_new_direction_as_it_is() {
+        for sensitivity in [f32::NAN, f32::INFINITY, -1., -1. / 3.] {
+            let mut look = LookDirection::default();
+            look.update_with_sensitivity(LookDirection::new(10.07, -3.31), sensitivity);
+            assert_eq!(look.y_rot(), 10.07, "{sensitivity}");
+            assert_eq!(look.x_rot(), -3.31, "{sensitivity}");
+        }
+    }
+
+    /// The yaw takes the short way around.
+    #[test]
+    fn the_yaw_wraps() {
+        let mut look = LookDirection::new(350., 0.);
+        look.update_y_rot(10.);
+        assert!((look.y_rot() - 370.).abs() < 0.1, "{}", look.y_rot());
+    }
+}

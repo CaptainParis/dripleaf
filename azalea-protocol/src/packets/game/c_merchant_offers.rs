@@ -108,6 +108,8 @@ impl TypedDataComponent {
     }
 }
 impl AzBuf for TypedDataComponent {
+    const MIN_ENCODED_SIZE: usize = 1; // the VarInt kind
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let kind = DataComponentKind::azalea_read(buf)?;
         let value = DataComponentUnion::azalea_read_as(kind, buf)?;

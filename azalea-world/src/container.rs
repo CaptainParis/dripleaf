@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     fmt::{self, Display},
     sync::{Arc, Weak},
 };
@@ -8,12 +7,11 @@ use azalea_core::registry_holder::RegistryHolder;
 use azalea_registry::identifier::Identifier;
 use bevy_ecs::{component::Component, resource::Resource};
 use derive_more::{Deref, DerefMut};
-use nohash_hasher::IntMap;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use tracing::{debug, error};
 
-use crate::{ChunkStorage, World};
+use crate::{ChunkStorage, World, chunk::storage::is_oversized};
 
 /// A container of [`World`] instances.
 ///
@@ -49,9 +47,15 @@ impl Worlds {
     }
 
     /// Forget the worlds no client holds anymore; returns how many.
+    ///
+    /// The map doesn't keep the capacity of the most worlds it ever held
+    /// (a proxy network can name a world per player or per game).
     pub fn prune(&mut self) -> usize {
         let before = self.map.len();
         self.map.retain(|_, w| w.strong_count() > 0);
+        if is_oversized(self.map.capacity(), self.map.len()) {
+            self.map.shrink_to_fit();
+        }
         before - self.map.len()
     }
 
@@ -62,13 +66,16 @@ impl Worlds {
 
     /// Add an empty world to the container (unless it already exists) and
     /// returns a strong reference to the world.
+    ///
+    /// A new world shares `default_registries` (they are not copied). A
+    /// world that already exists keeps its own.
     #[must_use = "the world will be immediately forgotten if unused"]
     pub fn get_or_insert(
         &mut self,
         name: WorldName,
         height: u32,
         min_y: i32,
-        default_registries: &RegistryHolder,
+        default_registries: &Arc<RegistryHolder>,
     ) -> Arc<RwLock<World>> {
         match self.map.get(&name).and_then(|world| world.upgrade()) {
             Some(existing_lock) => {
@@ -91,13 +98,10 @@ impl Worlds {
                 // worlds no client holds anymore go, so the map stays bounded
                 // by the worlds in use
                 self.prune();
-                let world = Arc::new(RwLock::new(World {
-                    chunks: ChunkStorage::new(height, min_y),
-                    entities_by_chunk: HashMap::new(),
-                    entity_by_id: IntMap::default(),
-                    registries: default_registries.clone(),
-                    replay: Default::default(),
-                }));
+                let world = Arc::new(RwLock::new(World::new(
+                    ChunkStorage::new(height, min_y),
+                    Arc::clone(default_registries),
+                )));
                 debug!("Added new world {name:?}");
                 self.map.insert(name, Arc::downgrade(&world));
                 world
@@ -141,7 +145,7 @@ mod tests {
     #[test]
     fn worlds_without_holders_are_pruned() {
         let mut worlds = Worlds::new();
-        let r = RegistryHolder::default();
+        let r = Arc::new(RegistryHolder::default());
         let mut held = Vec::new();
         for name in [
             "minecraft:overworld",
@@ -162,5 +166,41 @@ mod tests {
         assert_eq!(worlds.live_count(), 0);
         assert_eq!(worlds.prune(), 1);
         assert!(worlds.map.is_empty());
+    }
+
+    /// A network that names a world per player or per game leaves the map
+    /// no larger than the worlds in use need.
+    #[test]
+    fn pruning_gives_back_the_capacity_of_forgotten_worlds() {
+        let mut worlds = Worlds::new();
+        let r = Arc::new(RegistryHolder::default());
+        let held: Vec<_> = (0..2000)
+            .map(|i| {
+                let name = WorldName::new(&format!("game:arena_{i}"));
+                worlds.get_or_insert(name, 384, -64, &r)
+            })
+            .collect();
+        let crowded = worlds.map.capacity();
+        assert!(crowded >= 2000);
+        drop(held);
+        assert_eq!(worlds.prune(), 2000);
+        assert!(worlds.map.capacity() <= 64, "{}", worlds.map.capacity());
+    }
+
+    /// A new world shares the registries it is given: they are large, and
+    /// the same for every world of a server.
+    #[test]
+    fn a_new_world_shares_the_registries() {
+        let mut worlds = Worlds::new();
+        let r = Arc::new(RegistryHolder::default());
+        let overworld = worlds.get_or_insert(WorldName::new("minecraft:overworld"), 384, -64, &r);
+        let nether = worlds.get_or_insert(WorldName::new("minecraft:the_nether"), 256, 0, &r);
+        assert!(Arc::ptr_eq(&overworld.read().registries, &r));
+        assert!(Arc::ptr_eq(&nether.read().registries, &r));
+        // an existing world keeps its own
+        let other = Arc::new(RegistryHolder::default());
+        let again = worlds.get_or_insert(WorldName::new("minecraft:overworld"), 384, -64, &other);
+        assert!(Arc::ptr_eq(&again, &overworld));
+        assert!(Arc::ptr_eq(&again.read().registries, &r));
     }
 }

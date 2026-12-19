@@ -68,7 +68,8 @@ impl PaletteKind {
     ) -> Result<Palette<S>, BufReadError> {
         // vanilla reads palette entries with byIdOrThrow
         fn entry<S: PalletedContainerKind>(id: u32) -> Result<S, BufReadError> {
-            S::try_from(id).map_err(|_| BufReadError::Custom(format!("Invalid palette entry {id}")))
+            S::try_from(id)
+                .map_err(|_| BufReadError::Custom(format!("Invalid palette entry {id}").into()))
         }
         fn collection<S: PalletedContainerKind>(
             buf: &mut Cursor<&[u8]>,

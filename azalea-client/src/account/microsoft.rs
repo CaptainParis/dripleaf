@@ -180,7 +180,9 @@ impl MicrosoftWithAccessTokenAccount {
         client_id: Option<&str>,
         scope: Option<&str>,
     ) -> Result<Self, azalea_auth::AuthError> {
-        let client = reqwest::Client::new();
+        // the shared client: it has a connect timeout, and every account of
+        // a swarm reuses its connections
+        let client = azalea_auth::http::default_client();
 
         let mut msa = msa.clone();
 

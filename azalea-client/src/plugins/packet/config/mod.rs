@@ -1,6 +1,6 @@
 mod events;
 
-use std::io::Cursor;
+use std::{io::Cursor, sync::Arc};
 
 use azalea_core::decode_errors::{DecodeErrorKind, record_decode_error};
 use azalea_entity::LocalEntity;
@@ -61,26 +61,48 @@ pub fn process_packet(ecs: &mut World, player: Entity, packet: &ClientboundConfi
     );
 }
 
+/// Marker: the registries in the client's [`WorldHolder`] are still those of
+/// the game session that a `StartConfiguration` ended.
+///
+/// A 1.21.4 client builds its registries from what the configuration sends
+/// (`RegistryDataCollector.collectGameRegistries`) and keeps the old ones
+/// only if it sends none. So the first `RegistryData` of the configuration
+/// starts from empty registries and removes the marker, and the registries
+/// of a server left behind don't pile up under those of the next one.
+#[derive(Clone, Component, Copy, Debug, Default)]
+pub struct CarriedRegistries;
+
 pub struct ConfigPacketHandler<'a> {
     pub ecs: &'a mut World,
     pub player: Entity,
 }
 impl ConfigPacketHandler<'_> {
     pub fn registry_data(&mut self, p: &ClientboundRegistryData) {
-        as_system::<Query<&WorldHolder>>(self.ecs, |mut query| {
-            let Ok(world_holder) = query.get_mut(self.player) else {
-                warn!("Got registry data packet but our player has no WorldHolder");
-                // decode error hook: our own player's components are missing
-                record_decode_error(DecodeErrorKind::HandlerState);
-                return;
-            };
-            let mut world = world_holder.shared.write();
+        as_system::<(Commands, Query<(&WorldHolder, Has<CarriedRegistries>)>)>(
+            self.ecs,
+            |(mut commands, mut query)| {
+                let Ok((world_holder, carried)) = query.get_mut(self.player) else {
+                    warn!("Got registry data packet but our player has no WorldHolder");
+                    // decode error hook: our own player's components are
+                    // missing
+                    record_decode_error(DecodeErrorKind::HandlerState);
+                    return;
+                };
+                let mut world = world_holder.shared.write();
 
-            // add the new registry data
-            world
-                .registries
-                .append(p.registry_id.clone(), p.entries.clone());
-        });
+                if carried {
+                    // the first registry of this configuration: what the
+                    // game session before it left is replaced whole
+                    world.registries = Arc::default();
+                    commands.entity(self.player).remove::<CarriedRegistries>();
+                }
+
+                // add the new registry data. Until the play Login the world
+                // is this client's own, so nothing is copied here unless a
+                // world of the session before still shares the registries.
+                Arc::make_mut(&mut world.registries).append(&p.registry_id, &p.entries);
+            },
+        );
     }
 
     pub fn custom_payload(&mut self, p: &ClientboundCustomPayload) {
@@ -121,7 +143,9 @@ impl ConfigPacketHandler<'_> {
                 // Game state
                 commands
                     .entity(self.player)
-                    .remove::<InConfigState>()
+                    // registries the configuration didn't replace are the
+                    // new session's too
+                    .remove::<(InConfigState, CarriedRegistries)>()
                     .insert((
                         crate::JoinedClientBundle::default(),
                         // localentity should already be added, but in case the

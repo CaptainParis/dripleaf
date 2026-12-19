@@ -1,19 +1,16 @@
 // How entity updates are processed (to avoid issues with shared worlds)
-// - each bot contains a map of { entity id: updates received }
+// - each bot contains a map of { entity id: updates received }, where an entity
+//   it has no entry for counts as 0
 // - the shared world also contains a canonical "true" updates received for each
-//   entity
-// - when a client loads an entity, its "updates received" is set to the same as
-//   the global "updates received"
-// - when the shared world sees an entity for the first time, the "updates
-//   received" is set to 1.
-// - clients can force the shared "updates received" to 0 to make it so certain
-//   entities (i.e. other bots in our swarm) don't get confused and updated by
-//   other bots
-// - when a client gets an update to an entity, we check if our "updates
-//   received" is the same as the shared world's "updates received": if it is,
-//   then process the update and increment the client's and shared world's
-//   "updates received" if not, then we simply increment our local "updates
-//   received" and do nothing else
+//   entity, which is 0 (no component) until its first update is applied
+// - when a client gets an update to an entity, it always increments its own
+//   "updates received". If its count before that was the same as the shared
+//   world's, this is the first client to get the update: it processes it and
+//   sets the shared world's "updates received" to its new count. Otherwise
+//   another client already processed this update, and nothing else happens.
+// - a client whose count is behind the shared one (it loaded the entity later
+//   than the others) catches up one update at a time and takes over once the
+//   clients ahead of it stopped updating the entity
 
 use std::sync::Arc;
 
@@ -24,8 +21,6 @@ use bevy_ecs::prelude::*;
 use derive_more::{Deref, DerefMut};
 use parking_lot::RwLock;
 use tracing::{debug, warn};
-
-use crate::packet::as_system;
 
 /// An [`EntityCommand`] that applies a "relative update" to an entity, which
 /// means this update won't be run multiple times by different clients in the
@@ -90,9 +85,7 @@ pub fn should_apply_entity_update(
     entity: Entity,
     mut entity_update_query: EntityUpdateQuery,
 ) -> bool {
-    let partial_entity_infos = &mut partial_world.entity_infos;
-
-    if Some(entity) == partial_entity_infos.owner_entity {
+    if Some(entity) == partial_world.entity_infos.owner_entity {
         // if the entity owns this partial world, it's always allowed to update
         // itself
         return true;
@@ -112,67 +105,93 @@ pub fn should_apply_entity_update(
         return false;
     }
 
-    let slot = partial_entity_infos
-        .updates_received
-        .get_mut(minecraft_entity_id);
-    let this_client_updates_received = slot.as_deref().copied();
-
-    let can_update = if let Some(updates_received) = &updates_received {
-        this_client_updates_received.unwrap_or(1) == ***updates_received
-    } else {
-        // no UpdatesReceived means the entity was just spawned
-        true
+    // an entity without UpdatesReceived hasn't had an update applied yet
+    let shared_updates_received = updates_received.as_deref().map_or(0, |u| **u);
+    let Some(new_updates_received) =
+        count_update(partial_world, *minecraft_entity_id, shared_updates_received)
+    else {
+        return false;
     };
-    if can_update {
-        let new_updates_received = this_client_updates_received.unwrap_or(0) + 1;
-        match slot {
-            Some(slot) => *slot = new_updates_received,
-            None => {
-                partial_entity_infos
-                    .updates_received
-                    .insert(*minecraft_entity_id, new_updates_received);
-            }
-        }
 
-        // every caller runs this once per system run and applies its commands
-        // before the next one, so writing in place now gives the same value at
-        // every later read as the insert command did
-        match updates_received {
-            Some(mut updates_received) => **updates_received = new_updates_received,
-            None => {
-                commands
-                    .entity(entity)
-                    .insert(UpdatesReceived(new_updates_received));
-            }
+    // every caller runs this once per system run and applies its commands
+    // before the next one, so writing in place now gives the same value at
+    // every later read as the insert command did
+    match updates_received {
+        Some(mut updates_received) => **updates_received = new_updates_received,
+        None => {
+            commands
+                .entity(entity)
+                .insert(UpdatesReceived(new_updates_received));
         }
-
-        return true;
     }
-    false
+    true
+}
+
+/// Count an update that the client of `partial_world` got for the entity
+/// `id`, of which the shared world has applied `shared_updates_received`.
+///
+/// Returns the shared world's new count if this client is the first to get
+/// the update and has to apply it, and `None` if another client did already.
+fn count_update(
+    partial_world: &mut PartialWorld,
+    id: MinecraftEntityId,
+    shared_updates_received: u32,
+) -> Option<u32> {
+    // this client counts every update it gets, applied or not: a count that
+    // only moved on applied updates would never meet the shared one again
+    // after the first update another client got to first
+    let slot = partial_world
+        .entity_infos
+        .updates_received
+        .entry(id)
+        .or_insert(0);
+    let seen_before = *slot;
+    let new_updates_received = seen_before.wrapping_add(1);
+    *slot = new_updates_received;
+
+    // otherwise another client of this world already applied this update
+    (seen_before == shared_updates_received).then_some(new_updates_received)
 }
 
 impl EntityCommand for RelativeEntityUpdate {
     type Out = ();
 
+    /// The same rule as [`should_apply_entity_update`], read from the entity
+    /// itself: a command has the world to itself, so it needs no system
+    /// state to look one entity up.
     fn apply(self, mut entity_mut: EntityWorldMut) {
-        let partial_world = self.partial_world.clone();
-        let mut should_update = false;
         let entity = entity_mut.id();
-
-        entity_mut.world_scope(|ecs| {
-            as_system::<(Commands, EntityUpdateQuery)>(ecs, |(mut commands, query)| {
-                should_update = should_apply_entity_update(
-                    &mut commands,
-                    &mut partial_world.write(),
-                    entity,
-                    query,
-                );
-            });
-        });
-
-        if should_update {
-            (self.update)(&mut entity_mut);
+        let mut partial_world = self.partial_world.write();
+        // the entity that owns this partial world is always allowed to
+        // update itself
+        if Some(entity) != partial_world.entity_infos.owner_entity {
+            let Some(&minecraft_entity_id) = entity_mut.get::<MinecraftEntityId>() else {
+                debug!("got a RelativeEntityUpdate for an entity without an id {entity:?}");
+                return;
+            };
+            if entity_mut.contains::<LocalEntity>() {
+                // a client tried to update another client, which isn't allowed
+                return;
+            }
+            let shared_updates_received = entity_mut.get::<UpdatesReceived>().map_or(0, |u| **u);
+            let Some(new_updates_received) = count_update(
+                &mut partial_world,
+                minecraft_entity_id,
+                shared_updates_received,
+            ) else {
+                return;
+            };
+            match entity_mut.get_mut::<UpdatesReceived>() {
+                Some(mut updates_received) => **updates_received = new_updates_received,
+                None => {
+                    entity_mut.insert(UpdatesReceived(new_updates_received));
+                }
+            }
         }
+        // the update may read the world itself
+        drop(partial_world);
+
+        (self.update)(&mut entity_mut);
     }
 }
 

@@ -42,19 +42,22 @@ impl AzBufVar for i32 {
     }
 
     fn azalea_write_var(&self, buf: &mut impl Write) -> io::Result<()> {
-        let mut value = *self;
-        if value == 0 {
-            buf.write_all(&[0])?;
-        }
-        while value != 0 {
-            let mut byte = (value & 0b0111_1111) as u8;
-            value = (value >> 7) & (i32::MAX >> 6);
-            if value != 0 {
-                byte |= 0b1000_0000;
+        // encoded on the stack and written at once: a write per byte is a
+        // call per byte for a writer that isn't a `Vec`
+        let mut bytes = [0; 5];
+        let mut len = 0;
+        let mut value = *self as u32;
+        for byte in &mut bytes {
+            *byte = (value & 0b0111_1111) as u8;
+            value >>= 7;
+            len += 1;
+            if value == 0 {
+                break;
             }
-            buf.write_all(&[byte])?;
+            *byte |= 0b1000_0000;
         }
-        Ok(())
+        // `len` is at most 5: the loop runs once per byte of `bytes`
+        buf.write_all(bytes.get(..len).unwrap_or(&bytes))
     }
 }
 
@@ -73,19 +76,21 @@ impl AzBufVar for i64 {
     }
 
     fn azalea_write_var(&self, buf: &mut impl Write) -> io::Result<()> {
-        let mut value = *self;
-        if value == 0 {
-            buf.write_all(&[0])?;
-        }
-        while value != 0 {
-            let mut byte = (value & 0b0111_1111) as u8;
-            value = (value >> 7) & (i64::MAX >> 6);
-            if value != 0 {
-                byte |= 0b1000_0000;
+        // see the VarInt above
+        let mut bytes = [0; 10];
+        let mut len = 0;
+        let mut value = *self as u64;
+        for byte in &mut bytes {
+            *byte = (value & 0b0111_1111) as u8;
+            value >>= 7;
+            len += 1;
+            if value == 0 {
+                break;
             }
-            buf.write_all(&[byte])?;
+            *byte |= 0b1000_0000;
         }
-        Ok(())
+        // `len` is at most 10: the loop runs once per byte of `bytes`
+        buf.write_all(bytes.get(..len).unwrap_or(&bytes))
     }
 }
 

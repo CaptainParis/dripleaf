@@ -323,7 +323,6 @@ async fn read_task(
     config: ReaderConfig,
 ) {
     let mut index: u64 = 0;
-    let mut chunk = vec![0u8; READ_CHUNK];
     // the socket ended while the reader was paused for the cipher: reported
     // once the plaintext before it is forwarded
     let mut ended: Option<ReadPacketError> = None;
@@ -399,7 +398,7 @@ async fn read_task(
 
             if pause {
                 trace!("reader: paused for the cipher");
-                match wait_for_cipher(&mut conn, &mut control, &mut chunk, config).await {
+                match wait_for_cipher(&mut conn, &mut control, config).await {
                     Paused::Cipher(cipher) => install_cipher(&mut conn, cipher),
                     Paused::CipherThenEnded(cipher, e) => {
                         install_cipher(&mut conn, cipher);
@@ -442,7 +441,12 @@ async fn read_task(
             install_cipher(&mut conn, *c);
         }
 
-        let n = match conn.read_stream.read(&mut chunk).await {
+        let buf = conn.buffer.get_mut();
+        if buf.capacity() - buf.len() < READ_CHUNK {
+            buf.reserve(READ_CHUNK);
+        }
+        let start = buf.len();
+        let n = match conn.read_stream.read_buf(buf).await {
             Ok(0) => {
                 stop(ReadPacketError::ConnectionClosed);
                 return;
@@ -453,12 +457,12 @@ async fn read_task(
                 return;
             }
         };
-        // network-safe: n is at most the chunk's length
-        let bytes = &mut chunk[..n];
-        if let Some(cipher) = &mut conn.dec_cipher {
+        if n > 0
+            && let Some(cipher) = &mut conn.dec_cipher
+            && let Some(bytes) = buf.get_mut(start..)
+        {
             azalea_crypto::decrypt_packet(cipher, bytes);
         }
-        conn.buffer.get_mut().extend_from_slice(bytes);
     }
 }
 
@@ -479,7 +483,6 @@ enum Paused {
 async fn wait_for_cipher(
     conn: &mut RawReadConnection,
     control: &mut mpsc::UnboundedReceiver<ReaderControl>,
-    chunk: &mut [u8],
     config: ReaderConfig,
 ) -> Paused {
     let deadline = tokio::time::Instant::now() + config.cipher_wait_cap;
@@ -492,7 +495,13 @@ async fn wait_for_cipher(
         let ev = future::or(
             async { Ev::Control(control.recv().await) },
             future::or(
-                async { Ev::Read(conn.read_stream.read(chunk).await) },
+                async {
+                    let buf = conn.buffer.get_mut();
+                    if buf.capacity() - buf.len() < READ_CHUNK {
+                        buf.reserve(READ_CHUNK);
+                    }
+                    Ev::Read(conn.read_stream.read_buf(buf).await)
+                },
                 async {
                     tokio::time::sleep_until(deadline).await;
                     Ev::TimedOut
@@ -506,9 +515,7 @@ async fn wait_for_cipher(
             Ev::Read(Ok(0)) => {
                 return ended_or_cipher(control, ReadPacketError::ConnectionClosed);
             }
-            Ev::Read(Ok(n)) => {
-                // network-safe: n is at most the chunk's length
-                conn.buffer.get_mut().extend_from_slice(&chunk[..n]);
+            Ev::Read(Ok(_n)) => {
                 if conn.buffer.get_ref().len() > PAUSED_BUFFER_CAP {
                     return Paused::Overflow;
                 }
@@ -534,16 +541,10 @@ fn ended_or_cipher(
     }
 }
 
-fn install_cipher(conn: &mut RawReadConnection, mut cipher: Aes128CfbDec) {
+fn install_cipher(conn: &mut RawReadConnection, cipher: Aes128CfbDec) {
     // bytes buffered after the Hello frame were read before the cipher, but
-    // the server sent them after it got our key
-    let start = (conn.buffer.position() as usize).min(conn.buffer.get_ref().len());
-    // network-safe: start is at most the length (min above)
-    let rest = &mut conn.buffer.get_mut()[start..];
-    if !rest.is_empty() {
-        azalea_crypto::decrypt_packet(&mut cipher, rest);
-    }
-    conn.dec_cipher = Some(cipher);
+    // the server sent them after it got our key: set_cipher decrypts them
+    conn.set_cipher(cipher);
 }
 
 #[cfg(test)]
@@ -571,10 +572,10 @@ mod tests {
 
     #[test]
     fn chat_ids_match_the_protocol() {
-        let chat = ClientboundGamePacket::SystemChat(game::ClientboundSystemChat {
+        let chat = ClientboundGamePacket::SystemChat(Box::new(game::ClientboundSystemChat {
             content: Default::default(),
             overlay: false,
-        });
+        }));
         assert_eq!(chat.id(), CHAT_IDS[2]);
         let raw = serialize_packet(&chat).unwrap();
         let mut state = ConnectionProtocol::Game;
@@ -651,7 +652,7 @@ mod tests {
     fn wire(raws: &[&[u8]], threshold: Option<u32>) -> Vec<u8> {
         let mut out = Vec::new();
         for r in raws {
-            out.extend(encode_to_network_packet(r, threshold, &mut None));
+            out.extend(encode_to_network_packet(r, threshold, &mut None).unwrap());
         }
         out
     }

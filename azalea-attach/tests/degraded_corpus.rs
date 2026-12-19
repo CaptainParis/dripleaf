@@ -52,7 +52,7 @@ fn the_degraded_encoder_matches_the_servers_block_entities() {
         for be in &p.chunk_data.block_entities {
             let pos = ChunkBlockPos {
                 x: be.packed_xz >> 4,
-                y: i32::from(be.y as i16),
+                y: i32::from(be.y),
                 z: be.packed_xz & 15,
             };
             let state = chunk.get_block_state(&pos, -64).unwrap();
@@ -76,7 +76,7 @@ fn the_degraded_encoder_matches_the_servers_block_entities() {
             }
             seen += 1;
         }
-        let (synth, d) = degraded::synthesized_block_entities(&chunk, -64, true);
+        let (synth, d) = degraded::synthesized_block_entities(&chunk, -64, true, |_, _| None);
         let key = |b: &azalea::protocol::packets::game::c_level_chunk_with_light::BlockEntity| {
             (b.y, b.packed_xz, b.kind)
         };

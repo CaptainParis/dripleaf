@@ -10,6 +10,8 @@ use azalea_world::{World, WorldName, Worlds};
 use bevy_ecs::prelude::*;
 use derive_more::{Deref, DerefMut};
 use nohash_hasher::IntMap;
+use parking_lot::{ArcRwLockWriteGuard, RawRwLock};
+use rustc_hash::FxHashMap;
 use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
@@ -44,6 +46,19 @@ impl EntityUuidIndex {
         // network-safe: HashMap::remove by key, not an index
         self.entity_by_uuid.remove(uuid)
     }
+
+    /// Remove `uuid` only while it still points to `entity`, and return
+    /// whether it did. A despawning entity must not take the entry of a new
+    /// entity that got its UUID in the meantime (a player that left and
+    /// joined again, or one that kept its UUID across a dimension change).
+    pub fn remove_if_points_to(&mut self, uuid: &Uuid, entity: Entity) -> bool {
+        if self.entity_by_uuid.get(uuid) != Some(&entity) {
+            return false;
+        }
+        // network-safe: HashMap::remove by key, not an index
+        self.entity_by_uuid.remove(uuid);
+        true
+    }
 }
 
 /// An index of Minecraft entity IDs to Azalea ECS entities.
@@ -57,7 +72,7 @@ impl EntityUuidIndex {
 pub struct EntityIdIndex {
     /// An index of entities by their MinecraftEntityId
     entity_by_id: IntMap<MinecraftEntityId, Entity>,
-    id_by_entity: HashMap<Entity, MinecraftEntityId>,
+    id_by_entity: FxHashMap<Entity, MinecraftEntityId>,
     /// Ids the client's entity cap dropped, most recent last (at most
     /// [`CAPPED_IDS`]): later packets about them aren't unknown entities.
     capped: std::collections::VecDeque<(MinecraftEntityId, u64)>,
@@ -67,6 +82,10 @@ pub struct EntityIdIndex {
 
 /// How many entity-cap-dropped ids an index remembers.
 pub const CAPPED_IDS: usize = 4096;
+
+/// The capacity an [`EntityIdIndex`] may keep through
+/// [`EntityIdIndex::retain_only`]. A larger map is replaced by a new one.
+const KEPT_INDEX_CAPACITY: usize = 64;
 
 impl EntityIdIndex {
     pub fn get_by_minecraft_entity(&self, id: MinecraftEntityId) -> Option<Entity> {
@@ -93,6 +112,35 @@ impl EntityIdIndex {
     /// Every (id, entity) the client knows.
     pub fn iter(&self) -> impl Iterator<Item = (MinecraftEntityId, Entity)> + '_ {
         self.entity_by_id.iter().map(|(id, e)| (*id, *e))
+    }
+
+    /// Forget every entity but `own` (the client's own player), and the ids
+    /// the entity cap dropped.
+    ///
+    /// For a client that leaves its world (a `Respawn`): the ids belong to
+    /// the world that is left, and the next world gives them to other
+    /// entities. An entity that another client still holds is never
+    /// despawned on this client's account, so nothing else would take its
+    /// entry out. The maps don't keep the capacity of a crowded world.
+    pub fn retain_only(&mut self, own: Entity) {
+        let own_id = self.id_by_entity.get(&own).copied();
+        if self.entity_by_id.capacity() > KEPT_INDEX_CAPACITY {
+            self.entity_by_id = IntMap::default();
+        } else {
+            self.entity_by_id.clear();
+        }
+        if self.id_by_entity.capacity() > KEPT_INDEX_CAPACITY {
+            self.id_by_entity = FxHashMap::default();
+        } else {
+            self.id_by_entity.clear();
+        }
+        if let Some(own_id) = own_id {
+            self.entity_by_id.insert(own_id, own);
+            self.id_by_entity.insert(own, own_id);
+        }
+        // `capped_seq` goes on: it only has to differ between two drops
+        self.capped = Default::default();
+        self.capped_gens = IntMap::default();
     }
 
     /// Remember that the entity cap dropped `id` (bounded, oldest first out).
@@ -198,6 +246,34 @@ impl Debug for EntityUuidIndex {
 #[derive(Component, Debug, Deref, DerefMut)]
 pub struct EntityChunkPos(pub ChunkPos);
 
+/// The write lock of the world that the entities of one system run are
+/// filed in.
+///
+/// It keeps the lock of the last world asked for. The entities of a run are
+/// in one world, or a few with the entities of each mostly in a row, so a
+/// run takes a lock per world and not one per entity.
+///
+/// Don't keep it across runs, and take no other lock while it is alive: it
+/// holds its world's write lock.
+#[derive(Default)]
+struct WorldWrites {
+    /// The last world asked for: its name and its write guard, or `None` if
+    /// there is no such world.
+    world: Option<(WorldName, Option<ArcRwLockWriteGuard<RawRwLock, World>>)>,
+}
+
+impl WorldWrites {
+    /// The world `name`, locked, or `None` if no client holds it.
+    fn select(&mut self, worlds: &Worlds, name: &WorldName) -> Option<&mut World> {
+        if self.world.as_ref().is_none_or(|(n, _)| n != name) {
+            // the old guard is dropped before the next lock is taken
+            self.world = None;
+            self.world = Some((name.clone(), worlds.get(name).map(|w| w.write_arc())));
+        }
+        self.world.as_mut()?.1.as_deref_mut()
+    }
+}
+
 /// Update the chunk position indexes in [`World::entities_by_chunk`].
 ///
 /// [`World::entities_by_chunk`]: azalea_world::World::entities_by_chunk
@@ -205,35 +281,23 @@ pub fn update_entity_chunk_positions(
     mut query: Query<(Entity, &Position, &WorldName, &mut EntityChunkPos), Changed<Position>>,
     worlds: Res<Worlds>,
 ) {
+    let mut writes = WorldWrites::default();
     for (entity, pos, world_name, mut entity_chunk_pos) in query.iter_mut() {
         let old_chunk = **entity_chunk_pos;
         let new_chunk = ChunkPos::from(*pos);
         if old_chunk != new_chunk {
             **entity_chunk_pos = new_chunk;
 
-            if old_chunk != new_chunk {
-                let Some(world_lock) = worlds.get(world_name) else {
-                    continue;
-                };
-                let mut world = world_lock.write();
+            let Some(world) = writes.select(&worlds, world_name) else {
+                continue;
+            };
 
-                // move the entity from the old chunk to the new one; a chunk
-                // with no entities left has no entry (the index stays bounded
-                // by the chunks that have entities)
-                if let Some(entities) = world.entities_by_chunk.get_mut(&old_chunk) {
-                    entities.remove(&entity);
-                    if entities.is_empty() {
-                        // network-safe: HashMap::remove by key, not an index
-                        world.entities_by_chunk.remove(&old_chunk);
-                    }
-                }
-                world
-                    .entities_by_chunk
-                    .entry(new_chunk)
-                    .or_default()
-                    .insert(entity);
-                trace!("Entity {entity:?} moved from {old_chunk:?} to {new_chunk:?}");
-            }
+            // move the entity from the old chunk to the new one; a chunk
+            // with no entities left has no entry (the index stays bounded
+            // by the chunks that have entities)
+            world.remove_entity_from_chunk(old_chunk, entity);
+            world.insert_entity_in_chunk(new_chunk, entity);
+            trace!("Entity {entity:?} moved from {old_chunk:?} to {new_chunk:?}");
         }
     }
 }
@@ -243,19 +307,28 @@ pub fn insert_entity_chunk_position(
     query: Query<(Entity, &Position, &WorldName), Added<EntityChunkPos>>,
     worlds: Res<Worlds>,
 ) {
+    let mut writes = WorldWrites::default();
     for (entity, pos, world_name) in query.iter() {
-        let Some(world_lock) = worlds.get(world_name) else {
+        let Some(world) = writes.select(&worlds, world_name) else {
             // entity must've been despawned already
             continue;
         };
-        let mut world = world_lock.write();
 
-        let chunk = ChunkPos::from(*pos);
-        world
-            .entities_by_chunk
-            .entry(chunk)
-            .or_default()
-            .insert(entity);
+        world.insert_entity_in_chunk(ChunkPos::from(*pos), entity);
+    }
+}
+
+/// Take a despawning `entity` out of the UUID index. An entry that a newer
+/// entity with the same UUID took over stays (and isn't worth a warning);
+/// a missing entry is.
+fn remove_from_uuid_index(index: &mut EntityUuidIndex, uuid: &Uuid, entity: Entity) {
+    if index.remove_if_points_to(uuid, entity) {
+        return;
+    }
+    if index.contains_key(uuid) {
+        debug!("The uuid index entry of despawned entity {entity:?} belongs to a newer entity.");
+    } else {
+        warn!("Tried to remove entity {entity:?} from the uuid index but it was not there.");
     }
 }
 
@@ -271,6 +344,7 @@ pub fn remove_despawned_entities_from_indexes(
             &EntityUuid,
             &MinecraftEntityId,
             &Position,
+            Option<&EntityChunkPos>,
             &WorldName,
             &LoadedBy,
         ),
@@ -278,17 +352,12 @@ pub fn remove_despawned_entities_from_indexes(
     >,
     mut entity_id_index_query: Query<&mut EntityIdIndex>,
 ) {
-    for (entity, uuid, minecraft_id, position, world_name, loaded_by) in &query {
+    for (entity, uuid, minecraft_id, position, entity_chunk_pos, world_name, loaded_by) in &query {
         let Some(world_lock) = worlds.get(world_name) else {
             // the world isn't even loaded by us, so we can safely delete the
             // entity
             debug!("Despawned entity {entity:?} because it's in a world that isn't loaded anymore");
-            // network-safe: HashMap::remove by key, not an index
-            if entity_uuid_index.entity_by_uuid.remove(uuid).is_none() {
-                warn!(
-                    "Tried to remove entity {entity:?} from the uuid index but it was not there."
-                );
-            }
+            remove_from_uuid_index(&mut entity_uuid_index, uuid, entity);
             // and from every client's EntityIdIndex (the world's own index
             // went with it)
             for mut entity_id_index in entity_id_index_query.iter_mut() {
@@ -306,63 +375,32 @@ pub fn remove_despawned_entities_from_indexes(
 
         let mut world = world_lock.write();
 
-        // remove the entity from the chunk index
-        let chunk = ChunkPos::from(position);
-        match world.entities_by_chunk.get_mut(&chunk) {
-            Some(entities_in_chunk) => {
-                if entities_in_chunk.remove(&entity) {
-                    // remove the chunk if there's no entities in it anymore
-                    if entities_in_chunk.is_empty() {
-                        world.entities_by_chunk.remove(&chunk);
-                    }
-                } else {
-                    // search all the other chunks for it :(
-                    let mut found_in_other_chunks = HashSet::new();
-                    for (other_chunk, entities_in_other_chunk) in &mut world.entities_by_chunk {
-                        if entities_in_other_chunk.remove(&entity) {
-                            found_in_other_chunks.insert(*other_chunk);
-                        }
-                    }
-                    // no set left empty by the search
-                    world.entities_by_chunk.retain(|_, s| !s.is_empty());
-                    if found_in_other_chunks.is_empty() {
-                        warn!(
-                            "Tried to remove entity {entity:?} from chunk {chunk:?} but the entity was not there or in any other chunks."
-                        );
-                    } else {
-                        warn!(
-                            "Tried to remove entity {entity:?} from chunk {chunk:?} but the entity was not there. Found in and removed from other chunk(s): {found_in_other_chunks:?}"
-                        );
-                    }
-                }
-            }
-            _ => {
-                let mut found_in_other_chunks = HashSet::new();
-                for (other_chunk, entities_in_other_chunk) in &mut world.entities_by_chunk {
-                    if entities_in_other_chunk.remove(&entity) {
-                        found_in_other_chunks.insert(*other_chunk);
-                    }
-                }
-                // no set left empty by the search
-                world.entities_by_chunk.retain(|_, s| !s.is_empty());
-                if found_in_other_chunks.is_empty() {
-                    warn!(
-                        "Tried to remove entity {entity:?} from chunk {chunk:?} but the chunk was not found and the entity wasn't in any other chunks."
-                    );
-                } else {
-                    warn!(
-                        "Tried to remove entity {entity:?} from chunk {chunk:?} but the chunk was not found. Entity found in and removed from other chunk(s): {found_in_other_chunks:?}"
-                    );
-                }
+        // remove the entity from the chunk index. It is filed under its
+        // `EntityChunkPos`, which follows `Position` only once
+        // `update_entity_chunk_positions` has run: an entity that crossed a
+        // chunk border in this same update is still under its old chunk.
+        let chunk = entity_chunk_pos.map_or_else(|| ChunkPos::from(position), |c| **c);
+        if !world.remove_entity_from_chunk(chunk, entity) {
+            let found_in_other_chunks = remove_from_every_chunk(&mut world, entity);
+            if found_in_other_chunks.is_empty() {
+                warn!(
+                    "Tried to remove entity {entity:?} from chunk {chunk:?} but the entity was not there or in any other chunks."
+                );
+            } else {
+                warn!(
+                    "Tried to remove entity {entity:?} from chunk {chunk:?} but the entity was not there. Found in and removed from other chunk(s): {found_in_other_chunks:?}"
+                );
             }
         }
+
         // remove it from the uuid index
-        // network-safe: HashMap::remove by key, not an index
-        if entity_uuid_index.entity_by_uuid.remove(uuid).is_none() {
-            warn!("Tried to remove entity {entity:?} from the uuid index but it was not there.");
-        }
-        // network-safe: HashMap::remove by key, not an index
-        if world.entity_by_id.remove(minecraft_id).is_none() {
+        remove_from_uuid_index(&mut entity_uuid_index, uuid, entity);
+        // and from the world's id index, unless the id was given to another
+        // entity since
+        if world.entity_by_id.get(minecraft_id) == Some(&entity) {
+            // network-safe: HashMap::remove by key, not an index
+            world.entity_by_id.remove(minecraft_id);
+        } else {
             debug!(
                 "Tried to remove entity {entity:?} from the per-world entity id index but it was not there. This may be expected if you're in a shared world."
             );
@@ -376,6 +414,47 @@ pub fn remove_despawned_entities_from_indexes(
         // and now remove the entity from the ecs
         commands.entity(entity).despawn();
         debug!("Despawned entity {entity:?} because it was not loaded by anything.");
+    }
+}
+
+/// Take `entity` out of whichever chunks list it (it should have been in one
+/// we knew). Returns those chunks.
+fn remove_from_every_chunk(world: &mut World, entity: Entity) -> HashSet<ChunkPos> {
+    let mut found = HashSet::new();
+    for (chunk, entities_in_chunk) in &mut world.entities_by_chunk {
+        if entities_in_chunk.remove(&entity) {
+            found.insert(*chunk);
+        }
+    }
+    // no set left empty by the search
+    world.entities_by_chunk.retain(|_, s| !s.is_empty());
+    found
+}
+
+/// Take a local player out of the indexes of a world it leaves: the chunk
+/// index, where it is filed under `chunk` (its [`EntityChunkPos`]), and the
+/// id index, if `id` still points to it.
+///
+/// A local player is never despawned, so
+/// [`remove_despawned_entities_from_indexes`] doesn't do this for it. Without
+/// it, a world that other clients keep alive lists the player in the chunk
+/// where it left, for as long as the world lives.
+pub fn remove_local_entity_from_world(
+    world: &mut World,
+    entity: Entity,
+    chunk: Option<ChunkPos>,
+    id: Option<MinecraftEntityId>,
+) {
+    if !chunk.is_some_and(|chunk| world.remove_entity_from_chunk(chunk, entity)) {
+        // not where it should be (or no chunk is known): look everywhere,
+        // which is rare enough to pay for
+        remove_from_every_chunk(world, entity);
+    }
+    if let Some(id) = id
+        && world.entity_by_id.get(&id) == Some(&entity)
+    {
+        // network-safe: HashMap::remove by key, not an index
+        world.entity_by_id.remove(&id);
     }
 }
 
@@ -480,5 +559,276 @@ mod tests {
         assert_eq!(index.remove_by_ecs_entity(a), Some(MinecraftEntityId(3)));
         assert!(index.is_empty());
         assert_consistent(&index);
+    }
+
+    /// A client that leaves its world keeps its own id (a respawn keeps
+    /// it) and nothing of the entities it knew there.
+    #[test]
+    fn retain_only_keeps_the_own_entry() {
+        let [own, cow, pig] = entities();
+        let mut index = EntityIdIndex::default();
+        index.insert(MinecraftEntityId(1), own);
+        index.insert(MinecraftEntityId(2), cow);
+        index.insert(MinecraftEntityId(3), pig);
+        index.mark_capped(MinecraftEntityId(9));
+
+        index.retain_only(own);
+
+        assert_eq!(index.len(), 1);
+        assert_eq!(
+            index.get_by_minecraft_entity(MinecraftEntityId(1)),
+            Some(own)
+        );
+        assert_eq!(index.get_by_ecs_entity(own), Some(MinecraftEntityId(1)));
+        assert!(!index.contains_ecs_entity(cow));
+        assert!(!index.contains_minecraft_entity(MinecraftEntityId(3)));
+        assert!(!index.was_capped(MinecraftEntityId(9)));
+        assert!(index.capped.is_empty());
+        assert_consistent(&index);
+
+        // without an entry of its own, nothing is left
+        let mut index = EntityIdIndex::default();
+        index.insert(MinecraftEntityId(2), cow);
+        index.retain_only(own);
+        assert!(index.is_empty());
+        assert_consistent(&index);
+    }
+
+    /// The index of a crowded world doesn't keep its capacity.
+    #[test]
+    fn retain_only_gives_back_the_capacity_of_a_crowd() {
+        let mut ecs = bevy_ecs::world::World::new();
+        let own = ecs.spawn_empty().id();
+        let mut index = EntityIdIndex::default();
+        index.insert(MinecraftEntityId(0), own);
+        for id in 1..5000 {
+            index.insert(MinecraftEntityId(id), ecs.spawn_empty().id());
+            index.mark_capped(MinecraftEntityId(10_000 + id));
+        }
+        assert!(index.entity_by_id.capacity() >= 5000);
+
+        index.retain_only(own);
+
+        assert_eq!(index.len(), 1);
+        assert!(index.entity_by_id.capacity() <= KEPT_INDEX_CAPACITY);
+        assert!(index.id_by_entity.capacity() <= KEPT_INDEX_CAPACITY);
+        assert_eq!(index.capped.capacity(), 0);
+        assert_eq!(index.capped_gens.capacity(), 0);
+    }
+
+    /// A local player that leaves a world is in neither of its indexes
+    /// afterwards, wherever it was filed.
+    #[test]
+    fn a_local_entity_leaves_both_world_indexes() {
+        let [player, other] = entities();
+        let filed_under = ChunkPos::new(3, -2);
+        let id = MinecraftEntityId(5);
+        let world_with_player = || {
+            let mut world = World::default();
+            world.insert_entity_in_chunk(filed_under, player);
+            world.insert_entity_in_chunk(filed_under, other);
+            world.entity_by_id.insert(id, player);
+            world
+        };
+        let chunk_entries = |world: &World| {
+            world
+                .entities_by_chunk
+                .iter()
+                .map(|(chunk, entities)| (*chunk, entities.to_vec()))
+                .collect::<Vec<_>>()
+        };
+
+        let mut world = world_with_player();
+        remove_local_entity_from_world(&mut world, player, Some(filed_under), Some(id));
+        assert_eq!(chunk_entries(&world), [(filed_under, vec![other])]);
+        assert!(world.entity_by_id.is_empty());
+
+        // filed under another chunk than the one given, or none given
+        for chunk in [Some(ChunkPos::new(0, 0)), None] {
+            let mut world = world_with_player();
+            remove_local_entity_from_world(&mut world, player, chunk, Some(id));
+            assert_eq!(chunk_entries(&world), [(filed_under, vec![other])]);
+        }
+
+        // an id that another entity has by now stays
+        let mut world = world_with_player();
+        world.entity_by_id.insert(id, other);
+        remove_local_entity_from_world(&mut world, player, Some(filed_under), Some(id));
+        assert_eq!(world.entity_by_id.get(&id), Some(&other));
+    }
+
+    /// A world with one entity at `position`, filed in the chunk index under
+    /// `filed_under`, loaded by nobody.
+    fn world_with_unloaded_entity(
+        position: azalea_core::position::Vec3,
+        filed_under: ChunkPos,
+    ) -> (
+        bevy_ecs::world::World,
+        std::sync::Arc<parking_lot::RwLock<World>>,
+        Entity,
+    ) {
+        let mut ecs = bevy_ecs::world::World::new();
+        let name = WorldName::new("minecraft:overworld");
+        let mut worlds = Worlds::default();
+        let world = worlds.get_or_insert(name.clone(), 384, -64, &Default::default());
+        ecs.insert_resource(worlds);
+        ecs.init_resource::<EntityUuidIndex>();
+
+        let uuid = Uuid::from_u128(7);
+        let entity = ecs
+            .spawn((
+                EntityUuid::new(uuid),
+                MinecraftEntityId(7),
+                Position::new(position),
+                EntityChunkPos(filed_under),
+                name,
+                LoadedBy::default(),
+            ))
+            .id();
+        ecs.resource_mut::<EntityUuidIndex>().insert(uuid, entity);
+        {
+            let mut world = world.write();
+            world.entity_by_id.insert(MinecraftEntityId(7), entity);
+            world.insert_entity_in_chunk(filed_under, entity);
+        }
+        (ecs, world, entity)
+    }
+
+    /// Entities of two worlds, and of one that no client holds, are filed
+    /// and moved in their own world's index, whatever order they come in.
+    #[test]
+    fn entities_are_filed_in_the_index_of_their_own_world() {
+        use azalea_core::position::Vec3;
+
+        let mut ecs = bevy_ecs::world::World::new();
+        let names = ["minecraft:overworld", "minecraft:the_nether"].map(WorldName::new);
+        let mut worlds = Worlds::default();
+        let held = names
+            .clone()
+            .map(|name| worlds.get_or_insert(name, 384, -64, &Default::default()));
+        ecs.insert_resource(worlds);
+        let gone = WorldName::new("minecraft:gone");
+
+        // spawned in turns, so that a run changes worlds between neighbours
+        let at = Vec3::new(0.5, 64., 0.5);
+        let spawn = |ecs: &mut bevy_ecs::world::World, name: &WorldName| {
+            let chunk = EntityChunkPos(ChunkPos::from(at));
+            ecs.spawn((Position::new(at), chunk, name.clone())).id()
+        };
+        let mut entities = Vec::new();
+        for _ in 0..3 {
+            for name in [&names[0], &gone, &names[1]] {
+                entities.push((spawn(&mut ecs, name), name.clone()));
+            }
+        }
+        let mut schedule = Schedule::default();
+        schedule.add_systems((insert_entity_chunk_position, update_entity_chunk_positions).chain());
+        schedule.run(&mut ecs);
+
+        let filed = |world: &parking_lot::RwLock<World>, chunk: ChunkPos| {
+            let world = world.read();
+            let mut filed = world
+                .entities_by_chunk
+                .get(&chunk)
+                .map(|entities| entities.to_vec())
+                .unwrap_or_default();
+            filed.sort();
+            filed
+        };
+        let of = |name: &WorldName| {
+            let mut of: Vec<Entity> = entities
+                .iter()
+                .filter(|(_, n)| n == name)
+                .map(|(e, _)| *e)
+                .collect();
+            of.sort();
+            of
+        };
+        let origin = ChunkPos::new(0, 0);
+        for (world, name) in held.iter().zip(&names) {
+            assert_eq!(filed(world, origin), of(name));
+        }
+
+        // every entity crosses into the next chunk
+        for (entity, _) in &entities {
+            ecs.get_mut::<Position>(*entity).unwrap().x += 16.;
+        }
+        schedule.run(&mut ecs);
+        let east = ChunkPos::new(1, 0);
+        for (world, name) in held.iter().zip(&names) {
+            assert_eq!(filed(world, east), of(name));
+            assert!(filed(world, origin).is_empty());
+            assert!(!world.read().entities_by_chunk.contains_key(&origin));
+        }
+        // an entity of a world nobody holds still knows its chunk
+        for (entity, _) in &entities {
+            assert_eq!(**ecs.get::<EntityChunkPos>(*entity).unwrap(), east);
+        }
+    }
+
+    fn despawn_unloaded(ecs: &mut bevy_ecs::world::World) {
+        let mut schedule = Schedule::default();
+        schedule.add_systems(remove_despawned_entities_from_indexes);
+        schedule.run(ecs);
+    }
+
+    /// An entity that crossed a chunk border in the update it despawns in is
+    /// still filed under its old chunk (`EntityChunkPos`), not under the
+    /// chunk of its position.
+    #[test]
+    fn a_despawn_looks_in_the_chunk_the_entity_is_filed_under() {
+        let filed_under = ChunkPos::new(0, 0);
+        let (mut ecs, world, entity) = world_with_unloaded_entity(
+            azalea_core::position::Vec3::new(16.5, 64., 0.5),
+            filed_under,
+        );
+        // another entity stays in that chunk, so its entry stays
+        let other = ecs.spawn_empty().id();
+        world.write().insert_entity_in_chunk(filed_under, other);
+
+        despawn_unloaded(&mut ecs);
+
+        assert!(ecs.get_entity(entity).is_err());
+        let world = world.read();
+        assert_eq!(
+            world.entities_by_chunk.get(&filed_under),
+            Some(&[other].into())
+        );
+        assert!(!world.entity_by_id.contains_key(&MinecraftEntityId(7)));
+        assert!(
+            !ecs.resource::<EntityUuidIndex>()
+                .contains_key(&Uuid::from_u128(7))
+        );
+    }
+
+    /// The uuid and the id of a despawning entity may already belong to a
+    /// new entity (a player that came back, an entity that kept its id
+    /// across a dimension change). Its entries aren't the old entity's to
+    /// remove.
+    #[test]
+    fn a_despawn_leaves_the_entries_of_its_successor() {
+        let chunk = ChunkPos::new(0, 0);
+        let (mut ecs, world, entity) =
+            world_with_unloaded_entity(azalea_core::position::Vec3::new(0.5, 64., 0.5), chunk);
+        let successor = ecs.spawn_empty().id();
+        ecs.resource_mut::<EntityUuidIndex>()
+            .insert(Uuid::from_u128(7), successor);
+        world
+            .write()
+            .entity_by_id
+            .insert(MinecraftEntityId(7), successor);
+
+        despawn_unloaded(&mut ecs);
+
+        assert!(ecs.get_entity(entity).is_err());
+        assert_eq!(
+            ecs.resource::<EntityUuidIndex>().get(&Uuid::from_u128(7)),
+            Some(successor)
+        );
+        assert_eq!(
+            world.read().entity_by_id.get(&MinecraftEntityId(7)),
+            Some(&successor)
+        );
+        assert!(world.read().entities_by_chunk.is_empty());
     }
 }

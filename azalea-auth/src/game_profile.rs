@@ -18,7 +18,9 @@ pub struct GameProfile {
     pub uuid: Uuid,
     /// The username of the player.
     ///
-    /// Limited to 16 bytes.
+    /// Limited to 16 UTF-16 code units when read from the network, as
+    /// vanilla's `ByteBufCodecs.GAME_PROFILE` (`stringUtf8(16)`).
+    #[limit(16)]
     pub name: String,
     /// The properties of the player, including their in-game skin and cape.
     ///
@@ -52,6 +54,8 @@ pub struct GameProfileProperties {
     pub map: IndexMap<String, ProfilePropertyValue>,
 }
 impl AzBuf for GameProfileProperties {
+    const MIN_ENCODED_SIZE: usize = 1; // the VarInt count
+
     fn azalea_read(buf: &mut io::Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let mut properties = IndexMap::new();
         // ByteBufCodecs.readCount(buf, 16)
@@ -71,7 +75,12 @@ impl AzBuf for GameProfileProperties {
         Ok(GameProfileProperties { map: properties })
     }
     fn azalea_write(&self, buf: &mut impl Write) -> io::Result<()> {
-        (self.map.len() as u64).azalea_write_var(buf)?;
+        // a VarInt count, as vanilla's `ByteBufCodecs.collection`
+        u32::try_from(self.map.len())
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "too many profile properties")
+            })?
+            .azalea_write_var(buf)?;
         for (key, value) in &self.map {
             key.azalea_write(buf)?;
             value.azalea_write(buf)?;
@@ -86,6 +95,8 @@ pub struct ProfilePropertyValue {
     pub signature: Option<String>,
 }
 impl AzBuf for ProfilePropertyValue {
+    const MIN_ENCODED_SIZE: usize = 2; // a string's VarInt length, and a presence byte
+
     fn azalea_read(buf: &mut io::Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let value = String::azalea_read_limited(buf, 32767)?;
         let signature = Option::<String>::azalea_read_limited(buf, 1024)?;
@@ -177,7 +188,54 @@ impl Serialize for GameProfile {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use super::*;
+
+    fn profile_named(name: &str) -> GameProfile {
+        let mut map = IndexMap::new();
+        map.insert(
+            "textures".to_owned(),
+            ProfilePropertyValue {
+                value: "dGV4dHVyZXM=".to_owned(),
+                signature: Some("c2ln".to_owned()),
+            },
+        );
+        GameProfile {
+            uuid: Uuid::from_u128(0x1234),
+            name: name.to_owned(),
+            properties: Arc::new(GameProfileProperties { map }),
+        }
+    }
+
+    fn encode(profile: &GameProfile) -> Vec<u8> {
+        let mut buf = Vec::new();
+        profile.azalea_write(&mut buf).unwrap();
+        buf
+    }
+
+    #[test]
+    fn game_profile_round_trips_with_a_var_int_property_count() {
+        let profile = profile_named("Notch");
+        let buf = encode(&profile);
+        // uuid (16), name (1 + 5), then the property count as one VarInt byte
+        assert_eq!(buf[16 + 6], 1);
+        assert_eq!(
+            GameProfile::azalea_read(&mut Cursor::new(&buf[..])).unwrap(),
+            profile
+        );
+    }
+
+    #[test]
+    fn game_profile_name_is_limited_to_16_like_vanilla() {
+        let longest = profile_named("a234567890123456");
+        assert_eq!(
+            GameProfile::azalea_read(&mut Cursor::new(&encode(&longest)[..])).unwrap(),
+            longest
+        );
+        let too_long = encode(&profile_named("a2345678901234567"));
+        assert!(GameProfile::azalea_read(&mut Cursor::new(&too_long[..])).is_err());
+    }
 
     #[test]
     fn test_deserialize_game_profile() {

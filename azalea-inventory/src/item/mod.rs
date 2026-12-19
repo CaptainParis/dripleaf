@@ -1,9 +1,10 @@
-use azalea_registry::builtin::{DataComponentKind, ItemKind};
+use azalea_registry::builtin::ItemKind;
 
 use crate::{
     ItemStack, ItemStackData, components::MaxStackSize, default_components::get_default_component,
 };
 
+pub mod bundle;
 pub mod consume_effect;
 
 pub trait MaxStackSizeExt {
@@ -31,17 +32,12 @@ impl MaxStackSizeExt for ItemKind {
 
 impl MaxStackSizeExt for ItemStackData {
     fn max_stack_size(&self) -> i32 {
-        if let Some(component) = self.component_patch.get::<MaxStackSize>() {
-            return component.count;
+        match self.component_patch.get_entry::<MaxStackSize>() {
+            Some(Some(component)) => component.count,
+            // removed by the patch: vanilla's getOrDefault(MAX_STACK_SIZE, 1)
+            Some(None) => 1,
+            None => self.kind.max_stack_size(),
         }
-        if self
-            .component_patch
-            .iter()
-            .any(|(kind, value)| kind == DataComponentKind::MaxStackSize && value.is_none())
-        {
-            return 1;
-        }
-        self.kind.max_stack_size()
     }
 }
 

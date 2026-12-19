@@ -90,6 +90,28 @@ impl Client {
             })
     }
 
+    /// Read one component of our client entity.
+    ///
+    /// This takes the ECS read lock, which [`Self::query_self`] can't (its
+    /// query may mutate, so it takes the write lock): the getters of
+    /// different bots and threads don't wait for each other. The lock is
+    /// released before this returns.
+    ///
+    /// # Errors
+    ///
+    /// The same error as [`Self::query_self`] with `&T`, if the client
+    /// doesn't have the component.
+    pub(crate) fn read_self<T: Component, R>(&self, f: impl FnOnce(&T) -> R) -> AzaleaResult<R> {
+        let ecs = self.ecs.read();
+        ecs.get::<T>(self.entity)
+            .map(f)
+            .ok_or_else(|| MissingComponentError {
+                entity_description: "Player",
+                entity: self.entity,
+                component: any::type_name::<&T>(),
+            })
+    }
+
     #[doc(hidden)]
     #[deprecated = "replaced with `Self::query_self`."]
     pub fn try_query_self<D: QueryData, R>(
@@ -216,12 +238,7 @@ impl Client {
         &self,
         predicate: impl EntityPredicate<Q, F>,
     ) -> AzaleaResult<Option<Entity>> {
-        let (world_name, position) = {
-            let world_name = self.component::<WorldName>()?;
-            let position = self.component::<Position>()?;
-
-            (world_name.clone(), **position)
-        };
+        let (world_name, position) = self.world_name_and_position()?;
 
         Ok(predicate.find_nearest(self.ecs.clone(), &world_name, position))
     }
@@ -250,14 +267,14 @@ impl Client {
         self.nearest_entities_by::<(), F>(|_| true)
     }
 
-    /// Returns an array of [`EntityRef`]s for all nearby player entities
-    /// (including this bot), sorted by nearest first.
+    /// Returns an array of [`EntityRef`]s for all nearby player entities,
+    /// sorted by nearest first.
+    ///
+    /// This does not include this bot, or any other bot in the ECS (such as
+    /// the other bots of a swarm), since those are [`LocalEntity`]s.
     ///
     /// This is a shortcut for calling [`Self::nearest_entities`] with the
-    /// filter `With<metadata::Player>`.
-    ///
-    /// If you're in a swarm, this includes all players that are visible by at
-    /// least one client.
+    /// filter `(With<metadata::Player>, Without<LocalEntity>)`.
     pub fn nearby_players(&self) -> AzaleaResult<Box<[EntityRef]>> {
         self.nearest_entities::<(With<metadata::Player>, Without<LocalEntity>)>()
     }
@@ -281,14 +298,31 @@ impl Client {
         &self,
         predicate: impl EntityPredicate<Q, F>,
     ) -> AzaleaResult<Box<[Entity]>> {
-        let (world_name, position) = {
-            let world_name = self.component::<WorldName>()?;
-            let position = self.component::<Position>()?;
-
-            (world_name.clone(), **position)
-        };
+        let (world_name, position) = self.world_name_and_position()?;
 
         Ok(predicate.find_all_sorted(self.ecs.clone(), &world_name, position))
+    }
+
+    /// The client's world and position, read under one ECS lock.
+    ///
+    /// Two [`Self::component`] guards held at once are two read locks on one
+    /// thread. That deadlocks as soon as a writer (the ECS runner, every
+    /// frame) asks for the lock between them: the second read waits for the
+    /// writer, and the writer waits for the first read.
+    fn world_name_and_position(&self) -> AzaleaResult<(WorldName, Vec3)> {
+        let ecs = self.ecs.read();
+        let missing = |component| MissingComponentError {
+            entity_description: "Player",
+            entity: self.entity,
+            component,
+        };
+        let world_name = ecs
+            .get::<WorldName>(self.entity)
+            .ok_or_else(|| missing(any::type_name::<WorldName>()))?;
+        let position = ecs
+            .get::<Position>(self.entity)
+            .ok_or_else(|| missing(any::type_name::<Position>()))?;
+        Ok((world_name.clone(), **position))
     }
 
     /// Get a component from an entity.
@@ -398,13 +432,16 @@ where
         world_name: &WorldName,
         nearest_to: Vec3,
     ) -> Box<[Entity]> {
-        let mut ecs = ecs_lock.write();
-        let mut query = ecs.query_filtered::<(Entity, &WorldName, &Position, Q), Filter>();
-        let mut entities = query
-            .iter(&ecs)
-            .filter(|(_, e_world_name, _, q)| *e_world_name == world_name && (self)(*q))
-            .map(|(e, _, position, _)| (e, Vec3::from(position)))
-            .collect::<Vec<(Entity, Vec3)>>();
+        let mut entities = {
+            let mut ecs = ecs_lock.write();
+            let mut query = ecs.query_filtered::<(Entity, &WorldName, &Position, Q), Filter>();
+            query
+                .iter(&ecs)
+                .filter(|(_, e_world_name, _, q)| *e_world_name == world_name && (self)(*q))
+                .map(|(e, _, position, _)| (e, Vec3::from(position)))
+                .collect::<Vec<(Entity, Vec3)>>()
+            // the lock is released here: sorting needs only the copies
+        };
 
         entities.sort_by_cached_key(|(_, position)| {
             // to_bits is fine here as long as the number is positive
@@ -415,5 +452,134 @@ where
             .into_iter()
             .map(|(e, _)| e)
             .collect::<Box<[Entity]>>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        thread,
+        time::Duration,
+    };
+
+    use super::*;
+
+    /// Two read guards held at once on one thread deadlock when a writer
+    /// asks for the lock between them.
+    ///
+    /// The writer thread here asks for the lock again as soon as it has
+    /// released it, so for the whole test a writer is either holding the lock
+    /// or queued for it. The nearest-entity lookups finish under that only if
+    /// they never hold two guards at once.
+    #[test]
+    fn nearest_entity_lookups_hold_one_lock_at_a_time() {
+        let mut world = World::new();
+        let world_name = WorldName::new("minecraft:overworld");
+        let bot = world
+            .spawn((
+                world_name.clone(),
+                Position::new(Vec3::new(0., 64., 0.)),
+                LocalEntity,
+            ))
+            .id();
+        let near = world
+            .spawn((world_name.clone(), Position::new(Vec3::new(1., 64., 0.))))
+            .id();
+        let far = world
+            .spawn((world_name, Position::new(Vec3::new(9., 64., 0.))))
+            .id();
+        let ecs = Arc::new(RwLock::new(world));
+        let client = Client::new(bot, ecs.clone());
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (ecs, stop) = (ecs.clone(), stop.clone());
+            thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let guard = ecs.write();
+                    thread::sleep(Duration::from_micros(50));
+                    drop(guard);
+                }
+            })
+        };
+
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::spawn(move || {
+            for _ in 0..500 {
+                let nearest = client
+                    .nearest_entity_id_by::<(), Without<LocalEntity>>(|_: ()| true)
+                    .unwrap();
+                assert_eq!(nearest, Some(near));
+                let all = client
+                    .nearest_entity_ids_by::<(), Without<LocalEntity>>(|_: ()| true)
+                    .unwrap();
+                assert_eq!(&*all, &[near, far]);
+            }
+            let _ = done_tx.send(());
+        });
+        let finished = done_rx.recv_timeout(Duration::from_secs(60));
+        stop.store(true, Ordering::Relaxed);
+        finished.expect("deadlock: a second read lock was taken while a writer was queued");
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn a_client_without_a_world_is_a_missing_component_not_a_panic() {
+        let mut world = World::new();
+        let bot = world.spawn(LocalEntity).id();
+        let client = Client::new(bot, Arc::new(RwLock::new(world)));
+        let err = client
+            .nearest_entity_id_by::<(), ()>(|_: ()| true)
+            .unwrap_err();
+        assert_eq!(err.entity_description, "Player");
+        assert!(err.component.ends_with("WorldName"), "{}", err.component);
+    }
+
+    /// The getters that only read take the read lock: they answer while
+    /// another reader holds the ECS, which a getter that asks for the write
+    /// lock can't.
+    #[test]
+    fn read_only_getters_answer_under_another_readers_lock() {
+        use azalea_core::entity_id::MinecraftEntityId;
+        use azalea_entity::indexing::EntityIdIndex;
+
+        let mut world = World::new();
+        let bot = world.spawn(LocalEntity).id();
+        let cow = world.spawn_empty().id();
+        let mut index = EntityIdIndex::default();
+        index.insert(MinecraftEntityId(7), cow);
+        world
+            .entity_mut(bot)
+            .insert((WorldName::new("minecraft:overworld"), index));
+        let ecs = Arc::new(RwLock::new(world));
+        let client = Client::new(bot, ecs.clone());
+
+        let reader = ecs.read();
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let answers = (
+                client.logged_in(),
+                client.crouching(),
+                client.entity_id_by_minecraft_id(MinecraftEntityId(7)),
+                client
+                    .read_self::<Position, _>(|_| ())
+                    .map_err(|e| e.component),
+            );
+            let _ = done_tx.send(answers);
+        });
+        let answers = done_rx.recv_timeout(Duration::from_secs(30));
+        drop(reader);
+        let (logged_in, crouching, by_id, missing) =
+            answers.expect("a read-only getter waited for the write lock");
+        assert!(logged_in);
+        assert!(!crouching, "no movement state reads as not crouching");
+        assert_eq!(by_id.unwrap(), Some(cow));
+        // the error names the component as `query_self::<&T, _>` does
+        assert_eq!(missing.unwrap_err(), any::type_name::<&Position>());
     }
 }

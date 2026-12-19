@@ -22,7 +22,7 @@ use azalea_world::{
     Chunk, World,
     chunk::{
         block_entities::{BLOCK_ENTITY_NBT_CAP, is_sign_kind},
-        light::{LightDataError, LightLayer},
+        light::{LayerUpdate, LightDataError},
     },
 };
 use bevy_app::{App, Plugin, Update};
@@ -31,6 +31,7 @@ use parking_lot::RwLock;
 use tracing::{error, trace, warn};
 
 use crate::{
+    ClientInformation,
     attach_hooks::{AutoReplies, reply_allowed},
     bad_packet::UnknownChunks,
     inventory::InventorySystems,
@@ -56,9 +57,50 @@ impl Plugin for ChunksPlugin {
                 .before(InventorySystems)
                 .before(perform_respawn),
         )
+        .add_systems(
+            Update,
+            resize_chunk_storage_for_view_distance.before(handle_receive_chunk_event),
+        )
         .add_message::<ReceiveChunkEvent>()
         .add_message::<ChunkBatchStartEvent>()
         .add_message::<ChunkBatchFinishedEvent>();
+    }
+}
+
+/// Make the ring of chunks that a client keeps as large as `view_distance`
+/// needs (1.21.4 `ClientChunkCache.updateViewRadius`). The chunks outside of
+/// the new ring are dropped.
+pub fn resize_chunk_storage(world_holder: &WorldHolder, view_distance: u32) {
+    let chunk_radius = azalea_world::chunk::calculate_chunk_storage_range(view_distance);
+    // the shared world first, as everywhere that takes both locks
+    let mut world = world_holder.shared.write();
+    let mut partial_world = world_holder.partial.write();
+    partial_world
+        .chunks
+        .update_view_radius(chunk_radius, &mut world.chunks);
+}
+
+/// The ring of chunks is made for the view distance in
+/// [`ClientInformation`] when the client enters a world. When the view
+/// distance changes later (`Client::set_client_information`), the server
+/// sends chunks for the new one, and a ring that was made for a smaller
+/// one would drop them.
+pub fn resize_chunk_storage_for_view_distance(
+    mut commands: Commands,
+    query: Query<(Entity, &ClientInformation, &WorldHolder), Changed<ClientInformation>>,
+) {
+    for (entity, client_information, world_holder) in &query {
+        let wanted = azalea_world::chunk::calculate_chunk_storage_range(
+            client_information.view_distance.into(),
+        );
+        if world_holder.partial.read().chunks.chunk_radius() == wanted {
+            continue;
+        }
+        resize_chunk_storage(world_holder, client_information.view_distance.into());
+        // attach hook: the counts follow the chunks that the new ring dropped
+        commands.queue(move |ecs: &mut bevy_ecs::world::World| {
+            crate::attach_hooks::reconcile_one(ecs, entity)
+        });
     }
 }
 
@@ -113,47 +155,79 @@ pub fn handle_receive_chunk_event(
         // sent again: known
         crate::bad_packet::chunk_known(unknown.as_mut().map(|u| u.reborrow()), &pos);
 
-        let mut world = local_player.shared.write();
-        let mut partial_world = local_player.partial.write();
-
-        // The ring can't hold a chunk out of its range, so it is refused and
-        // counted. The hard cap per client is the ring's capacity.
-        if !partial_world.chunks.in_range(&pos) {
-            warn!(
-                "Refused chunk {pos:?} out of the chunk ring (centre {:?}, radius {})",
-                partial_world.chunks.view_center(),
-                partial_world.chunks.chunk_radius()
-            );
-            // decode error hook: a chunk past the per-client cap
-            record_decode_error(DecodeErrorKind::ChunkCap);
-            continue;
-        }
+        // Check range and reuse under brief read locks so we never hold
+        // World::write() across section/light/block-entity parsing.
+        let (in_range, this_client_has_chunk, shared_chunk, chunk_meta) = {
+            let world = local_player.shared.read();
+            let partial_world = local_player.partial.read();
+            if !partial_world.chunks.in_range(&pos) {
+                warn!(
+                    "Refused chunk {pos:?} out of the chunk ring (centre {:?}, radius {})",
+                    partial_world.chunks.view_center(),
+                    partial_world.chunks.chunk_radius()
+                );
+                // decode error hook: a chunk past the per-client cap
+                record_decode_error(DecodeErrorKind::ChunkCap);
+                continue;
+            }
+            let shared_chunk = world.chunks.get(&pos);
+            let this_client_has_chunk = partial_world.chunks.limited_get(&pos).is_some();
+            let biome_registry_size = world
+                .registries
+                .extra
+                .get(&*BIOME_REGISTRY_ID)
+                .map(|r| r.map.len());
+            (
+                true,
+                this_client_has_chunk,
+                shared_chunk,
+                (
+                    world.chunks.height(),
+                    world.chunks.min_y(),
+                    biome_registry_size,
+                    world.replay,
+                ),
+            )
+        };
+        let _ = in_range;
+        let (chunk_height, min_y, biome_registry_size, initial_counts) = chunk_meta;
 
         // OPTIMIZATION: if we already know about the chunk from the shared
         // world (and not ourselves), then we don't need to parse it
         // again. This is only used when we have a shared world, since
         // we check that the chunk isn't currently owned by this client.
-        let shared_chunk = world.chunks.get(&pos);
-        let this_client_has_chunk = partial_world.chunks.limited_get(&pos).is_some();
-
         if !this_client_has_chunk && let Some(shared_chunk) = shared_chunk {
             trace!("Skipping parsing chunk {pos:?} because we already know about it");
             // A chunk that another client parsed while the world had no
             // storage client gets this packet's block entities, without a
             // section parse. Sign-type entries are filled the same way when
-            // the world keeps signs.
-            let counts = world.replay;
-            if counts.storage_clients > 0 || counts.sign_keepers > 0 {
+            // the world keeps signs, and so is the light when it keeps light.
+            if initial_counts.any_keeper() {
                 let mut chunk = shared_chunk.write();
                 let entries = &event.packet.chunk_data.block_entities;
-                if counts.storage_clients > 0 {
-                    if !chunk.block_entities.known_at(counts.storage_epoch) {
-                        store_block_entities(&mut chunk, entries, counts);
+                if initial_counts.storage_clients > 0 {
+                    if !chunk.block_entities.known_at(initial_counts.storage_epoch) {
+                        store_block_entities(&mut chunk, entries, initial_counts);
                     }
-                } else if !chunk.block_entities.signs_known_at(counts.sign_epoch) {
-                    store_sign_block_entities(&mut chunk, entries, counts.sign_epoch);
+                } else if initial_counts.sign_keepers > 0
+                    && !chunk
+                        .block_entities
+                        .signs_known_at(initial_counts.sign_epoch)
+                {
+                    store_sign_block_entities(&mut chunk, entries, initial_counts.sign_epoch);
+                }
+                if initial_counts.light_keepers > 0
+                    && !chunk.light.known_at(initial_counts.light_epoch)
+                {
+                    store_light(
+                        &mut chunk,
+                        &event.packet.light_data,
+                        initial_counts.light_epoch,
+                    );
                 }
             }
+            let mut world = local_player.shared.write();
+            let mut partial_world = local_player.partial.write();
             partial_world
                 .chunks
                 .limited_set_and_prune(&pos, Some(shared_chunk), &mut world.chunks);
@@ -161,64 +235,65 @@ pub fn handle_receive_chunk_event(
         }
 
         let heightmaps = &event.packet.chunk_data.heightmaps;
+        let parsed = Chunk::read_with_dimension(
+            &mut Cursor::new(&event.packet.chunk_data.data),
+            chunk_height,
+            min_y,
+            heightmaps,
+            biome_registry_size,
+        );
 
-        // the biome registry sizes globally paletted biome storage
-        let biome_registry_size = world
-            .registries
-            .extra
-            .get(&*BIOME_REGISTRY_ID)
-            .map(|r| r.map.len());
-        if let Err(e) = partial_world
-            .chunks
-            .replace_with_packet_data_and_biome_registry_size(
-                &pos,
-                &mut Cursor::new(&event.packet.chunk_data.data),
-                heightmaps,
-                &mut world.chunks,
-                biome_registry_size,
-            )
-        {
-            error!(
-                "Couldn't set chunk data: {e}. World height: {}",
-                world.chunks.height()
-            );
-            // decode error hook: chunks that fail to parse are unknown
-            // (treated as unloaded, bad packet policy)
-            record_decode_error(DecodeErrorKind::Chunk);
-            record_decode_error(DecodeErrorKind::ChunkUnknown);
-            partial_world
-                .chunks
-                .limited_set_and_prune(&pos, None, &mut world.chunks);
-            match unknown {
-                Some(mut u) => {
-                    u.chunks.insert(pos);
+        let mut parsed_chunk = match parsed {
+            Ok(c) => c,
+            Err(e) => {
+                error!("Couldn't set chunk data: {e}. World height: {chunk_height}");
+                // decode error hook: chunks that fail to parse are unknown
+                // (treated as unloaded, bad packet policy)
+                record_decode_error(DecodeErrorKind::Chunk);
+                record_decode_error(DecodeErrorKind::ChunkUnknown);
+                let mut world = local_player.shared.write();
+                let mut partial_world = local_player.partial.write();
+                partial_world
+                    .chunks
+                    .limited_set_and_prune(&pos, None, &mut world.chunks);
+                match unknown {
+                    Some(mut u) => {
+                        u.chunks.insert(pos);
+                    }
+                    None => {
+                        commands.entity(event.entity).insert(UnknownChunks {
+                            chunks: [pos].into(),
+                            ..Default::default()
+                        });
+                    }
                 }
-                None => {
-                    commands.entity(event.entity).insert(UnknownChunks {
-                        chunks: [pos].into(),
-                        ..Default::default()
-                    });
-                }
+                continue;
             }
-            continue;
-        }
-        // The world decides what is stored, not the client that parses. A
-        // re-parse replaces the whole chunk, so it rebuilds the entries for
-        // the clients that keep them.
-        let counts = world.replay;
-        // the chunk's light, as received (the new chunk starts with none)
-        if let Some(chunk) = partial_world.chunks.limited_get(&pos) {
-            let mut chunk = chunk.write();
-            apply_light(&mut chunk, &event.packet.light_data);
+        };
+
+        // Populate light and block entities into the newly parsed chunk before
+        // taking the shared world write lock.
+        if initial_counts.any_keeper() {
+            if initial_counts.light_keepers > 0 {
+                store_light(
+                    &mut parsed_chunk,
+                    &event.packet.light_data,
+                    initial_counts.light_epoch,
+                );
+            }
             let entries = &event.packet.chunk_data.block_entities;
-            if counts.storage_clients > 0 {
-                // the chunk's block entities, replaced as a set
-                store_block_entities(&mut chunk, entries, counts);
-            } else if counts.sign_keepers > 0 {
-                // only the sign-type ones
-                store_sign_block_entities(&mut chunk, entries, counts.sign_epoch);
+            if initial_counts.storage_clients > 0 {
+                store_block_entities(&mut parsed_chunk, entries, initial_counts);
+            } else if initial_counts.sign_keepers > 0 {
+                store_sign_block_entities(&mut parsed_chunk, entries, initial_counts.sign_epoch);
             }
         }
+
+        let mut world = local_player.shared.write();
+        let mut partial_world = local_player.partial.write();
+        partial_world
+            .chunks
+            .set(&pos, Some(parsed_chunk), &mut world.chunks);
     }
 }
 
@@ -268,8 +343,7 @@ fn store_one(
 ) {
     let pos = azalea_core::position::ChunkBlockPos {
         x: be.packed_xz >> 4,
-        // the protocol's y is a signed short
-        y: i32::from(be.y as i16),
+        y: i32::from(be.y),
         z: be.packed_xz & 15,
     };
     let mut nbt = Vec::new();
@@ -283,28 +357,38 @@ fn store_one(
     }
 }
 
+/// Replace the chunk's light with a chunk packet's. It is marked known
+/// under `light_epoch`, the world's light epoch.
+///
+/// Callers store light only in a world that has light keepers
+/// ([`ReplayCounts::light_keepers`](azalea_world::ReplayCounts::light_keepers)).
+pub fn store_light(chunk: &mut Chunk, data: &ClientboundLightUpdatePacketData, light_epoch: u64) {
+    chunk.light.clear();
+    apply_light(chunk, data);
+    chunk.light.set_known(light_epoch);
+}
+
 /// Store a light packet's data in its chunk, both layers, as vanilla's
 /// `applyLightData` reads it. Arrays that aren't 2048 bytes (vanilla would
-/// fail the packet) leave their sections unchanged and are counted.
+/// fail the packet) leave their sections unchanged and are counted, once for
+/// the packet.
 pub fn apply_light(chunk: &mut Chunk, data: &ClientboundLightUpdatePacketData) {
-    let sky = chunk.light.apply(
-        LightLayer::Sky,
-        &data.sky_y_mask,
-        &data.empty_sky_y_mask,
-        &data.sky_updates,
+    let result = chunk.light.apply_both(
+        LayerUpdate {
+            mask: &data.sky_y_mask,
+            empty: &data.empty_sky_y_mask,
+            arrays: &data.sky_updates,
+        },
+        LayerUpdate {
+            mask: &data.block_y_mask,
+            empty: &data.empty_block_y_mask,
+            arrays: &data.block_updates,
+        },
     );
-    let block = chunk.light.apply(
-        LightLayer::Block,
-        &data.block_y_mask,
-        &data.empty_block_y_mask,
-        &data.block_updates,
-    );
-    for r in [sky, block] {
-        if let Err(LightDataError { bad_sections }) = r {
-            warn!("{bad_sections} light sections without a 2048 byte array; left unchanged");
-            // decode error hook: light data we couldn't store
-            record_decode_error(DecodeErrorKind::Chunk);
-        }
+    if let Err(LightDataError { bad_sections }) = result {
+        warn!("{bad_sections} light sections without a 2048 byte array; left unchanged");
+        // decode error hook: light data we couldn't store
+        record_decode_error(DecodeErrorKind::Chunk);
     }
 }
 

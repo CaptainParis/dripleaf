@@ -719,6 +719,8 @@ impl From<u64> for ChunkPos {
     }
 }
 impl AzBuf for ChunkPos {
+    const MIN_ENCODED_SIZE: usize = 8; // a long
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let long = u64::azalea_read(buf)?;
         Ok(ChunkPos::from(long))
@@ -736,9 +738,11 @@ impl Hash for ChunkPos {
         u64::from(*self).hash(state);
     }
 }
-/// `nohash_hasher` lets us have IntMap<ChunkPos, _> which is significantly
-/// faster than a normal HashMap
-impl nohash_hasher::IsEnabled for ChunkPos {}
+// `ChunkPos` is deliberately not `nohash_hasher::IsEnabled`. Its hash is `x`
+// in the low half and `z` in the high half, and a hash table takes the
+// bucket from the low bits and its tag from the top seven: used as its own
+// hash, every chunk with the same `x` lands in one bucket and nearby `z`
+// share the tag, so a lookup walks the column. Use an `FxHashMap`.
 
 /// The coordinates of a chunk section in the world.
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
@@ -779,14 +783,14 @@ impl Hash for ChunkBlockPos {
 impl From<ChunkBlockPos> for u64 {
     #[inline]
     fn from(pos: ChunkBlockPos) -> Self {
-        // convert to u64
-        let mut val: u64 = 0;
-        // first 32 bits are y
-        val |= pos.y as u64;
+        // the low 32 bits are y. It goes through u32 first: `y as u64` would
+        // sign-extend a negative y over the z and x bits, and every negative
+        // y of a column would collide.
+        let mut val = u64::from(pos.y as u32);
         // next 8 bits are z
-        val |= (pos.z as u64) << 32;
+        val |= u64::from(pos.z) << 32;
         // last 8 bits are x
-        val |= (pos.x as u64) << 40;
+        val |= u64::from(pos.x) << 40;
         val
     }
 }
@@ -1128,6 +1132,8 @@ const Z_OFFSET: u64 = PACKED_Y_LENGTH;
 const X_OFFSET: u64 = PACKED_Y_LENGTH + PACKED_Z_LENGTH;
 
 impl AzBuf for BlockPos {
+    const MIN_ENCODED_SIZE: usize = 8; // a long
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let val = i64::azalea_read(buf)?;
         let x = (val << (64 - X_OFFSET - PACKED_X_LENGTH) >> (64 - PACKED_X_LENGTH)) as i32;
@@ -1145,6 +1151,8 @@ impl AzBuf for BlockPos {
 }
 
 impl AzBuf for GlobalPos {
+    const MIN_ENCODED_SIZE: usize = Identifier::MIN_ENCODED_SIZE + BlockPos::MIN_ENCODED_SIZE;
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         Ok(GlobalPos {
             dimension: Identifier::azalea_read(buf)?,
@@ -1160,6 +1168,8 @@ impl AzBuf for GlobalPos {
 }
 
 impl AzBuf for ChunkSectionPos {
+    const MIN_ENCODED_SIZE: usize = 8; // a long
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let long = i64::azalea_read(buf)?;
         Ok(ChunkSectionPos {
@@ -1407,5 +1417,28 @@ mod tests {
         ChunkPos::new(-9, 3).azalea_write(&mut buf).unwrap();
         let chunk_pos = ChunkPos::azalea_read(&mut Cursor::new(&buf[..])).unwrap();
         assert_eq!(chunk_pos, ChunkPos::new(-9, 3));
+    }
+
+    /// A negative y used to sign-extend over the x and z bits, so every
+    /// negative y of a chunk hashed (through `nohash_hasher`) to the same few
+    /// values whatever x and z were.
+    #[test]
+    fn chunk_block_pos_as_u64_keeps_x_and_z_for_a_negative_y() {
+        assert_eq!(u64::from(ChunkBlockPos::new(0, 5, 0)), 5);
+        assert_eq!(
+            u64::from(ChunkBlockPos::new(3, -1, 7)),
+            0xFFFF_FFFF | (7 << 32) | (3 << 40)
+        );
+        let mut seen = std::collections::HashSet::new();
+        for x in 0..16 {
+            for z in 0..16 {
+                for y in [-64, -63, -1, 0, 1, 319] {
+                    assert!(
+                        seen.insert(u64::from(ChunkBlockPos::new(x, y, z))),
+                        "({x}, {y}, {z}) collides"
+                    );
+                }
+            }
+        }
     }
 }

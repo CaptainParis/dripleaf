@@ -3224,8 +3224,8 @@ impl Default for PlayerMetadataBundle {
             score: Score(0),
             player_mode_customisation: PlayerModeCustomisation(0),
             player_main_hand: PlayerMainHand(Default::default()),
-            shoulder_left: ShoulderLeft(Box::new(simdnbt::owned::NbtCompound::default())),
-            shoulder_right: ShoulderRight(Box::new(simdnbt::owned::NbtCompound::default())),
+            shoulder_left: ShoulderLeft(Box::default()),
+            shoulder_right: ShoulderRight(Box::default()),
         }
     }
 }

@@ -45,6 +45,12 @@ pub const MAX_COOKIES: usize = 256;
 
 /// A component that holds arbitrary data sent by the server, that our client
 /// temporarily stores and persists across transfers.
+///
+/// It's added with the first cookie that the server stores, in whichever
+/// state that is, and stays through configuration and the game (1.21.4 keeps
+/// the cookies in `ClientCommonPacketListenerImpl.serverCookies`, which every
+/// state's listener hands to the next). It's removed when the connection
+/// ends.
 #[derive(Component, Default)]
 pub struct ServerCookies {
     pub map: HashMap<Identifier, Vec<u8>>,
@@ -103,9 +109,14 @@ pub fn handle_request_cookie(
 }
 pub fn handle_store_cookie(
     store_cookie: On<StoreCookieEvent>,
-    mut query: Query<&mut ServerCookies>,
+    mut commands: Commands,
+    mut query: Query<Option<&mut ServerCookies>>,
 ) {
-    if let Ok(mut server_cookies) = query.get_mut(store_cookie.entity) {
+    let Ok(server_cookies) = query.get_mut(store_cookie.entity) else {
+        warn!("got StoreCookieEvent for an entity that doesn't exist");
+        return;
+    };
+    if let Some(mut server_cookies) = server_cookies {
         // a new key past the cap is dropped, a stored one still updates
         if server_cookies.map.len() >= MAX_COOKIES
             && !server_cookies.map.contains_key(&store_cookie.key)
@@ -120,7 +131,10 @@ pub fn handle_store_cookie(
             .map
             .insert(store_cookie.key.clone(), store_cookie.payload.clone());
     } else {
-        warn!("got StoreCookieEvent for a client without ServerCookies")
+        // the first cookie of this connection
+        commands.entity(store_cookie.entity).insert(ServerCookies {
+            map: HashMap::from([(store_cookie.key.clone(), store_cookie.payload.clone())]),
+        });
     }
 }
 

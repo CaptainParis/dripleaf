@@ -9,6 +9,7 @@ use aes::{
     cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit, inout::InOutBuf},
 };
 use rand::{TryRng, rngs::SysRng};
+use rsa::{Pkcs1v15Encrypt, RsaPublicKey, pkcs8::DecodePublicKey, traits::PublicKeyParts};
 use sha1::{Digest, Sha1};
 
 fn generate_secret_key() -> [u8; 16] {
@@ -42,7 +43,46 @@ pub struct EncryptResult {
     pub encrypted_challenge: Vec<u8>,
 }
 
+/// The smallest server RSA modulus [`encrypt`] accepts, in bits. This is
+/// Java's own minimum for RSA keys; vanilla servers use 1024 bits.
+pub const MIN_RSA_MODULUS_BITS: usize = 512;
+
+/// The largest server RSA modulus [`encrypt`] accepts, in bits.
+///
+/// The key comes from the server before it is authenticated, and the cost of
+/// the encryption grows with the square of its size, so without a bound a
+/// server could make a login burn CPU for a key of megabytes.
+pub const MAX_RSA_MODULUS_BITS: usize = 8192;
+
+/// Decodes the server's X.509 (`SubjectPublicKeyInfo`) DER public key and
+/// checks its size.
+///
+/// The decoder itself turns down an even modulus and a public exponent that
+/// is less than 2 or more than 33 bits (`RsaPublicKey::MAX_PUB_EXPONENT`), so
+/// the exponent can't be used to make the encryption slow either.
+fn decode_server_public_key(der: &[u8]) -> Result<RsaPublicKey, String> {
+    let key = RsaPublicKey::from_public_key_der(der)
+        .map_err(|e| format!("invalid server RSA public key: {e}"))?;
+    let bits = key.n().bits_vartime() as usize;
+    if !(MIN_RSA_MODULUS_BITS..=MAX_RSA_MODULUS_BITS).contains(&bits) {
+        return Err(format!(
+            "server RSA public key is {bits} bits, only \
+            {MIN_RSA_MODULUS_BITS} to {MAX_RSA_MODULUS_BITS} bits are accepted"
+        ));
+    }
+    Ok(key)
+}
+
+/// Makes a random shared secret and encrypts it and the server's `challenge`
+/// with the server's public key (RSA, PKCS#1 v1.5 padding), as the answer to
+/// an encryption request.
+///
+/// `public_key` is the DER key from the server's packet. A key that doesn't
+/// decode, or whose modulus is outside of [`MIN_RSA_MODULUS_BITS`] to
+/// [`MAX_RSA_MODULUS_BITS`], is an error.
 pub fn encrypt(public_key: &[u8], challenge: &[u8]) -> Result<EncryptResult, String> {
+    let public_key = decode_server_public_key(public_key)?;
+
     // On receipt of a Encryption Request from the server, the client will
     // generate a random 16-byte shared secret, to be used with the AES/CFB8
     // stream cipher.
@@ -52,8 +92,13 @@ pub fn encrypt(public_key: &[u8], challenge: &[u8]) -> Result<EncryptResult, Str
 
     // this.keybytes = Crypt.encryptUsingKey(publicKey, secretKey.getEncoded());
     // this.challenge = Crypt.encryptUsingKey(publicKey, arrby);
-    let encrypted_public_key: Vec<u8> = rsa_public_encrypt_pkcs1::encrypt(public_key, &secret_key)?;
-    let encrypted_challenge: Vec<u8> = rsa_public_encrypt_pkcs1::encrypt(public_key, challenge)?;
+    let rsa_encrypt = |data: &[u8]| {
+        public_key
+            .encrypt(&mut rand::rng(), Pkcs1v15Encrypt, data)
+            .map_err(|e| format!("RSA encryption failed: {e}"))
+    };
+    let encrypted_public_key = rsa_encrypt(&secret_key)?;
+    let encrypted_challenge = rsa_encrypt(challenge)?;
 
     Ok(EncryptResult {
         secret_key,
@@ -86,6 +131,113 @@ pub fn decrypt_packet(cipher: &mut Aes128CfbDec, packet: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn der(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        match content.len() {
+            len @ 0..0x80 => out.push(len as u8),
+            len => {
+                let be = len.to_be_bytes();
+                let be = &be[be.iter().position(|&b| b != 0).unwrap()..];
+                out.push(0x80 | be.len() as u8);
+                out.extend_from_slice(be);
+            }
+        }
+        out.extend_from_slice(content);
+        out
+    }
+
+    /// A DER `SubjectPublicKeyInfo` for an RSA key with a (made up, odd)
+    /// modulus of exactly `bits` bits and the big-endian exponent `e`.
+    fn public_key_der(bits: usize, e: &[u8]) -> Vec<u8> {
+        assert_eq!(bits % 8, 0);
+        // a leading zero byte keeps the integer positive
+        let mut n = vec![0xff; bits / 8 + 1];
+        n[0] = 0;
+        let key = der(0x30, &[der(0x02, &n), der(0x02, e)].concat());
+        let rsa_encryption = [
+            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
+        ];
+        let bit_string = [&[0u8][..], &key].concat();
+        der(
+            0x30,
+            &[der(0x30, &rsa_encryption), der(0x03, &bit_string)].concat(),
+        )
+    }
+
+    const F4: &[u8] = &[1, 0, 1];
+
+    #[test]
+    fn encrypt_round_trips_with_a_vanilla_sized_key() {
+        use rsa::{RsaPrivateKey, pkcs8::EncodePublicKey};
+
+        let private = RsaPrivateKey::new(&mut rand::rng(), 1024).unwrap();
+        let public_der = private.to_public_key().to_public_key_der().unwrap();
+        let challenge = [1, 2, 3, 4];
+        let result = encrypt(public_der.as_bytes(), &challenge).unwrap();
+        // a full block each, as Java's RSA cipher makes
+        assert_eq!(result.encrypted_public_key.len(), 128);
+        assert_eq!(result.encrypted_challenge.len(), 128);
+        assert_eq!(
+            private
+                .decrypt(Pkcs1v15Encrypt, &result.encrypted_public_key)
+                .unwrap(),
+            result.secret_key
+        );
+        assert_eq!(
+            private
+                .decrypt(Pkcs1v15Encrypt, &result.encrypted_challenge)
+                .unwrap(),
+            challenge
+        );
+    }
+
+    #[test]
+    fn encrypt_accepts_keys_within_the_size_bounds() {
+        for bits in [MIN_RSA_MODULUS_BITS, 1024, MAX_RSA_MODULUS_BITS] {
+            let key = decode_server_public_key(&public_key_der(bits, F4)).unwrap();
+            assert_eq!(key.n().bits_vartime() as usize, bits);
+            encrypt(&public_key_der(bits, F4), &[0; 4]).unwrap();
+        }
+    }
+
+    #[test]
+    fn encrypt_rejects_an_oversized_key() {
+        // a megabyte key must be turned down without doing any RSA maths
+        for bits in [MAX_RSA_MODULUS_BITS + 8, 16384, 8 << 20] {
+            let started = std::time::Instant::now();
+            assert!(encrypt(&public_key_der(bits, F4), &[0; 4]).is_err());
+            assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        }
+    }
+
+    #[test]
+    fn encrypt_rejects_an_undersized_key() {
+        for bits in [8, 64, MIN_RSA_MODULUS_BITS - 8] {
+            assert!(encrypt(&public_key_der(bits, F4), &[0; 4]).is_err());
+        }
+    }
+
+    #[test]
+    fn encrypt_rejects_a_huge_public_exponent() {
+        // an exponent as long as the modulus would make m^e mod n slow
+        let e = [0xff; 127];
+        assert!(encrypt(&public_key_der(1024, &e), &[0; 4]).is_err());
+        assert!(encrypt(&public_key_der(1024, &[1]), &[0; 4]).is_err());
+    }
+
+    #[test]
+    fn encrypt_rejects_garbage_keys_without_panicking() {
+        let valid = public_key_der(1024, F4);
+        assert!(encrypt(&[], &[0; 4]).is_err());
+        assert!(encrypt(&[1], &[0; 4]).is_err());
+        assert!(encrypt(&[0x30, 0x00], &[0; 4]).is_err());
+        for len in 0..valid.len() {
+            assert!(encrypt(&valid[..len], &[0; 4]).is_err());
+        }
+        // a challenge that doesn't fit in the key is an error too
+        assert!(encrypt(&valid, &[0; 128]).is_err());
+    }
 
     #[test]
     fn test_generate_secret_key() {

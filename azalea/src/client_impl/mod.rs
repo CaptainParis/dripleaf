@@ -168,6 +168,19 @@ impl Client {
     /// [`Client::set_client_information`]. To watch for events like packets
     /// sent by the server, use the `rx` variable this function returns.
     ///
+    /// The client's ECS runs on a task of the current [`LocalSet`], so this
+    /// must be called from inside one (or from a `LocalRuntime`), otherwise it
+    /// panics. [`ClientBuilder`] does that for you.
+    ///
+    /// The ECS keeps running until [`Client::exit`] is called. The returned
+    /// handle can't tell you when that happens (the `AppExit` is dropped), and
+    /// [`Client::disconnect`] only leaves the server. If you need to wait for
+    /// the exit, build the client with [`StartClientOpts::new_with_appexit_rx`]
+    /// and [`Client::start_client`] instead.
+    ///
+    /// [`LocalSet`]: tokio::task::LocalSet
+    /// [`ClientBuilder`]: crate::ClientBuilder
+    ///
     /// # Examples
     ///
     /// ```rust,no_run
@@ -175,11 +188,15 @@ impl Client {
     ///
     /// #[tokio::main]
     /// async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    ///     let account = Account::offline("bot");
-    ///     let (client, rx) = Client::join(account, "localhost").await?;
-    ///     client.chat("Hello, world!");
-    ///     client.disconnect();
-    ///     Ok(())
+    ///     tokio::task::LocalSet::new()
+    ///         .run_until(async {
+    ///             let account = Account::offline("bot");
+    ///             let (client, rx) = Client::join(account, "localhost").await?;
+    ///             client.chat("Hello, world!");
+    ///             client.exit();
+    ///             Ok(())
+    ///         })
+    ///         .await
     /// }
     /// ```
     pub async fn join(
@@ -214,13 +231,27 @@ impl Client {
     /// connect was refused or reset at once and the app exited and cleared
     /// its world, or the entity was despawned. Then no events are attached
     /// and nothing arrives on `event_sender`.
-    pub async fn start_client(
+    pub async fn start_client(opts: StartClientOpts) -> Self {
+        Self::start_client_with(opts, |_, _| {}).await
+    }
+
+    /// [`Self::start_client`], with `on_join` called for the client's entity
+    /// before its event sender is attached, under the same ECS lock.
+    ///
+    /// A swarm adds the bot's state there. With a second lock for it, the
+    /// ECS could run a frame in between and send the bot's first events
+    /// while its entity had no state yet.
+    ///
+    /// `on_join` is called even if the entity is gone already (see
+    /// [`Self::start_client`]).
+    pub(crate) async fn start_client_with(
         StartClientOpts {
             ecs_lock,
             account,
             connect_opts,
             event_sender,
         }: StartClientOpts,
+        on_join: impl FnOnce(&mut bevy_ecs::world::World, Entity),
     ) -> Self {
         // send a StartJoinServerEvent
 
@@ -237,8 +268,12 @@ impl Client {
             "start_join_callback should not be dropped before sending a message, this is a bug in Azalea",
         );
 
-        if let Some(event_sender) = event_sender {
-            insert_local_player_events(&mut ecs_lock.write(), entity, event_sender);
+        {
+            let mut ecs = ecs_lock.write();
+            on_join(&mut ecs, entity);
+            if let Some(event_sender) = event_sender {
+                insert_local_player_events(&mut ecs, entity, event_sender);
+            }
         }
 
         Client::new(entity, ecs_lock)
@@ -247,9 +282,10 @@ impl Client {
     /// Write a packet directly to the server.
     pub fn write_packet(&self, packet: impl Packet<ServerboundGamePacket>) {
         let packet = packet.into_variant();
+        // `World::trigger` runs the observers at once. `commands()` would only
+        // queue the trigger until something flushes the world.
         self.ecs
             .write()
-            .commands()
             .trigger(SendGamePacketEvent::new(self.entity, packet));
     }
 
@@ -371,7 +407,7 @@ impl Client {
     /// Returns whether we have a received the login packet yet.
     pub fn logged_in(&self) -> bool {
         // the login packet tells us the world name
-        self.query_self::<&WorldName, _>(|_| {}).is_ok()
+        self.read_self::<WorldName, _>(|_| {}).is_ok()
     }
 
     /// Returns the client as an [`EntityRef`], allowing you to treat it as any
@@ -488,7 +524,7 @@ impl Client {
     ///
     /// Also see [`Self::entity_by_uuid`] and [`Self::entity_id_by_uuid`].
     pub fn entity_id_by_minecraft_id(&self, id: MinecraftEntityId) -> AzaleaResult<Option<Entity>> {
-        self.query_self::<&EntityIdIndex, _>(|entity_id_index| {
+        self.read_self::<EntityIdIndex, _>(|entity_id_index| {
             entity_id_index.get_by_minecraft_entity(id)
         })
     }
@@ -664,6 +700,70 @@ mod start_client_tests {
             ecs_lock.read().get_entity(client.entity).is_err(),
             "the entity is gone"
         );
+    }
+
+    /// The swarm's hook runs before the event sender is on the entity, and
+    /// both are there once the lock is released: no frame of the ECS sees a
+    /// bot that sends events but has no state.
+    #[test]
+    fn on_join_runs_before_the_events_are_attached_under_one_lock() {
+        #[derive(bevy_ecs::component::Component)]
+        struct St;
+
+        let mut world = bevy_ecs::world::World::new();
+        world.init_resource::<Messages<StartJoinServerEvent>>();
+        let ecs_lock = Arc::new(RwLock::new(world));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let address = azalea_protocol::address::ResolvedAddr {
+            server: "localhost:25565".try_into().unwrap(),
+            socket: "127.0.0.1:1".parse().unwrap(),
+        };
+        let mut fut = pin!(Client::start_client_with(
+            StartClientOpts {
+                ecs_lock: ecs_lock.clone(),
+                account: Account::offline("Joining"),
+                connect_opts: azalea_client::join::ConnectOpts {
+                    address,
+                    server_proxy: None,
+                    sessionserver_proxy: None,
+                },
+                event_sender: Some(tx),
+            },
+            |world, entity| {
+                assert!(
+                    world.get::<LocalPlayerEvents>(entity).is_none(),
+                    "the hook runs first"
+                );
+                world.entity_mut(entity).insert(St);
+            }
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        let entity = {
+            let mut w = ecs_lock.write();
+            let ev: Vec<_> = w
+                .resource_mut::<Messages<StartJoinServerEvent>>()
+                .drain()
+                .collect();
+            let e = w.spawn_empty().id();
+            ev[0]
+                .start_join_callback_tx
+                .as_ref()
+                .unwrap()
+                .send(e)
+                .unwrap();
+            e
+        };
+        {
+            let w = ecs_lock.read();
+            assert!(w.get::<St>(entity).is_none() && w.get::<LocalPlayerEvents>(entity).is_none());
+        }
+        let Poll::Ready(client) = fut.as_mut().poll(&mut cx) else {
+            panic!("start_client_with still pending after its callback");
+        };
+        assert_eq!(client.entity, entity);
+        let w = ecs_lock.read();
+        assert!(w.get::<St>(entity).is_some() && w.get::<LocalPlayerEvents>(entity).is_some());
     }
 
     #[test]

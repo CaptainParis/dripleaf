@@ -15,7 +15,7 @@ use crate::{
     registry_holder::{components::impl_from_effect_nbt_tag, get_in_compound},
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ValueEffect {
     Set { value: LevelBasedValue },
     Add { value: LevelBasedValue },
@@ -54,7 +54,7 @@ impl simdnbt::Deserialize for ValueEffect {
 }
 impl_from_effect_nbt_tag!(ValueEffect);
 
-#[derive(Clone, Debug, simdnbt::Deserialize)]
+#[derive(Clone, Debug, simdnbt::Deserialize, PartialEq)]
 pub struct AttributeEffect {
     pub id: Identifier,
     pub attribute: Attribute,
@@ -63,7 +63,7 @@ pub struct AttributeEffect {
 }
 impl_from_effect_nbt_tag!(AttributeEffect);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum LevelBasedValue {
     Constant(f32),
     Linear {

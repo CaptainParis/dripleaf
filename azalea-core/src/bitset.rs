@@ -214,14 +214,18 @@ impl<const N: usize> FixedBitSet<N> {
         BYTESIZE::<N>
     }
 
-    /// Get the bit at the given index.
+    /// Get the bit at the given index. An index of `N` or more reads as
+    /// clear.
     #[inline]
     #[must_use]
     pub fn index(&self, index: usize) -> bool {
-        // past the end: clear
-        self.data
-            .get(index / 8)
-            .is_some_and(|byte| byte & (1u8 << (index % 8)) != 0)
+        // `N` bits take whole bytes, and a set read from the network can have
+        // the spare bits of its last byte set: they are not part of the set
+        index < N
+            && self
+                .data
+                .get(index / 8)
+                .is_some_and(|byte| byte & (1u8 << (index % 8)) != 0)
     }
 
     /// Set the bit at the given index to true.
@@ -239,6 +243,8 @@ impl<const N: usize> FixedBitSet<N> {
 }
 
 impl<const N: usize> AzBuf for FixedBitSet<N> {
+    const MIN_ENCODED_SIZE: usize = BYTESIZE::<N>; // every byte of `data`
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let mut data = [0; _];
         for item in data.iter_mut() {
@@ -296,14 +302,16 @@ impl<const N: usize> FastFixedBitSet<N> {
         LONGSIZE::<N>
     }
 
-    /// Get the bit at the given index.
+    /// Get the bit at the given index. An index of `N` or more reads as
+    /// clear.
     #[inline]
     #[must_use]
     pub fn index(&self, index: usize) -> bool {
-        // past the end: clear
-        self.data
-            .get(index / 64)
-            .is_some_and(|word| word & (1u64 << (index % 64)) != 0)
+        index < N
+            && self
+                .data
+                .get(index / 64)
+                .is_some_and(|word| word & (1u64 << (index % 64)) != 0)
     }
 
     /// Set the bit at the given index to true.
@@ -340,6 +348,34 @@ mod tests {
         assert!(!bitset.index(0));
         assert!(bitset.index(1));
         assert!(!bitset.index(2));
+    }
+
+    /// A `FixedBitSet<N>` takes whole bytes, so one read from the network
+    /// can have bits past `N` set. They are not part of the set.
+    #[test]
+    fn fixed_bitset_index_ignores_the_spare_bits_of_the_last_byte() {
+        let set = FixedBitSet::<3>::azalea_read(&mut Cursor::new(&[0xFF][..])).unwrap();
+        assert!(set.index(0) && set.index(1) && set.index(2));
+        for i in 3..16 {
+            assert!(!set.index(i), "bit {i} is past the set's 3 bits");
+        }
+        let set = FixedBitSet::<10>::new_with_data([0xFF, 0xFF]);
+        assert!(set.index(9));
+        assert!(!set.index(10));
+        assert!(!set.index(15));
+        assert!(!set.index(usize::MAX));
+        // every bit of the set still reads
+        let mut set = FixedBitSet::<20>::new();
+        set.set(19);
+        assert!(set.index(19));
+        assert!(!set.index(18));
+
+        let mut fast = FastFixedBitSet::<70>::new();
+        fast.set(69);
+        assert!(fast.index(69));
+        assert!(!fast.index(70));
+        assert!(!fast.index(127));
+        assert!(!fast.index(usize::MAX));
     }
 
     #[test]

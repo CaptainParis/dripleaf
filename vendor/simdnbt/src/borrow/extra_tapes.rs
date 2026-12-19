@@ -14,6 +14,10 @@ impl Debug for ExtraTapes<'_> {
 }
 
 // (note that this is a union, not a struct)
+//
+// repr(C) puts every field at offset 0. NbtList reads runs of these elements as slices of the
+// field's type, which the default representation doesn't guarantee to be valid.
+#[repr(C)]
 pub union ExtraTapeElement<'a> {
     /// An indicator for how long the following list is. This is what we point
     /// to from `TapeTagValue`.

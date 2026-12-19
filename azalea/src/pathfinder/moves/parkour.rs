@@ -30,6 +30,9 @@ fn parkour_forward_1_move(ctx: &mut MovesCtx, pos: RelBlockPos) {
         if !ctx.world.is_passable(pos + gap_offset) {
             continue;
         }
+        if is_gap_fenced(ctx, pos + gap_offset) {
+            continue;
+        }
 
         let ascend: i32 = if ctx.world.is_standable(pos + offset.up(1)) {
             // ascend
@@ -92,6 +95,12 @@ fn parkour_forward_2_move(ctx: &mut MovesCtx, pos: RelBlockPos) {
         } else if ctx.world.is_standable(pos + offset) {
             0
         } else if ctx.world.is_standable(pos + offset.down(1)) {
+            // The bot comes in at the height it jumped from, so the block
+            // over the landing's head has to be open too. (Landing level or
+            // higher, that block is one of those it stands in.)
+            if !ctx.world.is_block_passable((pos + offset).up(1)) {
+                continue;
+            }
             // we mostly don't really wait for falling during parkour except
             // here
             cost += FALL_N_BLOCKS_COST[2] / 2.;
@@ -106,6 +115,9 @@ fn parkour_forward_2_move(ctx: &mut MovesCtx, pos: RelBlockPos) {
                 continue 'dir;
             }
             if !ctx.world.is_block_passable((pos + offset).up(2)) {
+                continue 'dir;
+            }
+            if is_gap_fenced(ctx, pos + offset) {
                 continue 'dir;
             }
         }
@@ -158,6 +170,9 @@ fn parkour_forward_3_move(ctx: &mut MovesCtx, pos: RelBlockPos) {
             if !ctx.world.is_block_passable((pos + offset).up(2)) {
                 continue 'dir;
             }
+            if is_gap_fenced(ctx, pos + offset) {
+                continue 'dir;
+            }
         }
         // make sure there's not a block above us
         if !ctx.world.is_block_passable(pos.up(2)) {
@@ -181,6 +196,13 @@ fn parkour_forward_3_move(ctx: &mut MovesCtx, pos: RelBlockPos) {
             cost,
         })
     }
+}
+
+/// Whether the block under the gap at `gap` sticks up into it: a fence or a
+/// wall is a block and a half high, so the bot would run or land against it.
+/// (It isn't a block to stand on, so it used to pass for a gap to jump.)
+fn is_gap_fenced(ctx: &MovesCtx, gap: RelBlockPos) -> bool {
+    ctx.world.is_block_taller_than_full(gap.down(1))
 }
 
 fn execute_parkour_move(mut ctx: ExecuteCtx) {

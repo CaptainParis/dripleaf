@@ -7,7 +7,6 @@ use azalea_block::{
 use azalea_core::{
     entity_id::MinecraftEntityId,
     position::{BlockPos, ChunkPos, Vec3},
-    registry_holder::RegistryHolder,
     tick::GameTick,
 };
 use azalea_entity::{EntityBundle, EntityPlugin, HasClientLoaded, LocalEntity, Physics, Position};
@@ -31,7 +30,7 @@ pub fn insert_overworld(app: &mut App) -> Arc<RwLock<World>> {
         WorldName::new("minecraft:overworld"),
         384,
         -64,
-        &RegistryHolder::default(),
+        &Default::default(),
     )
 }
 
@@ -260,7 +259,7 @@ fn test_weird_wall_collision() {
         WorldName::new("minecraft:overworld"),
         384,
         -64,
-        &RegistryHolder::default(),
+        &Default::default(),
     );
     let mut partial_world = PartialWorld::default();
 
@@ -320,7 +319,7 @@ fn test_negative_coordinates_weird_wall_collision() {
         WorldName::new("minecraft:overworld"),
         384,
         -64,
-        &RegistryHolder::default(),
+        &Default::default(),
     );
     let mut partial_world = PartialWorld::default();
 
@@ -384,7 +383,7 @@ fn spawn_and_unload_world() {
         WorldName::new("minecraft:overworld"),
         384,
         -64,
-        &RegistryHolder::default(),
+        &Default::default(),
     );
     let mut partial_world = PartialWorld::default();
 

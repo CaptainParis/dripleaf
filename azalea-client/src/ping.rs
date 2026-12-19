@@ -86,14 +86,93 @@ pub async fn ping_server_with_connection(
     // send the empty status request packet
     conn.write(ServerboundStatusRequest {}).await?;
 
-    let packet = conn.read().await?;
-
+    // Each iteration reads a new packet. Matching again on one packet read
+    // before the loop would spin forever on a stray pong.
     loop {
-        match packet {
+        match conn.read().await? {
             ClientboundStatusPacket::StatusResponse(p) => return Ok(p),
             ClientboundStatusPacket::PongResponse(_) => {
                 // we should never get this packet since we didn't send a ping
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{io::Cursor, sync::mpsc, time::Duration};
+
+    use azalea_buf::AzBuf;
+    use azalea_protocol::packets::{
+        handshake::ServerboundHandshakePacket,
+        status::{ServerboundStatusPacket, c_pong_response::ClientboundPongResponse},
+    };
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    const STATUS_JSON: &str = r#"{"description":"hi","players":{"max":20,"online":3},"version":{"name":"1.21.4","protocol":769}}"#;
+
+    /// A server that answers the status request with a pong first. The ping
+    /// used to match on that one packet forever (a busy loop that never read
+    /// the response).
+    #[test]
+    fn a_stray_pong_before_the_response_is_skipped() {
+        let (done_tx, done_rx) = mpsc::channel();
+        // on its own thread: a regression spins without yielding, which a
+        // timeout on the same runtime could not interrupt
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let res = rt.block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server = tokio::spawn(async move {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut conn: Connection<
+                        ServerboundHandshakePacket,
+                        ClientboundHandshakePacket,
+                    > = Connection::wrap(stream);
+                    let ServerboundHandshakePacket::Intention(intention) =
+                        conn.read().await.unwrap();
+                    assert_eq!(intention.intention, ClientIntention::Status);
+                    let mut conn = conn.status();
+                    let ServerboundStatusPacket::StatusRequest(_) = conn.read().await.unwrap()
+                    else {
+                        panic!("want a status request");
+                    };
+                    conn.write(ClientboundPongResponse { time: 1 })
+                        .await
+                        .unwrap();
+                    // the packet's body is the JSON as one string
+                    let mut body = Vec::new();
+                    STATUS_JSON.to_owned().azalea_write(&mut body).unwrap();
+                    let response =
+                        ClientboundStatusResponse::azalea_read(&mut Cursor::new(&body)).unwrap();
+                    conn.write(response).await.unwrap();
+                    // keep the socket open until the client has read both
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+                let conn = Connection::new(&addr).await.unwrap();
+                let res = ping_server_with_connection(
+                    ServerAddr {
+                        host: "localhost".into(),
+                        port: addr.port(),
+                    },
+                    conn,
+                )
+                .await;
+                server.abort();
+                res
+            });
+            let _ = done_tx.send(res);
+        });
+        let response = done_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the ping never returned (it spins on the pong)")
+            .expect("the ping failed");
+        assert_eq!(response.description.to_string(), "hi");
     }
 }

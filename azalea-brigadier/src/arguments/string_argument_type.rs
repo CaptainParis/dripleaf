@@ -53,9 +53,5 @@ pub fn greedy_string() -> impl ArgumentType {
     StringArgument::GreedyPhrase
 }
 pub fn get_string<S, R>(context: &CommandContext<S, R>, name: &str) -> Option<String> {
-    context
-        .argument(name)
-        .unwrap()
-        .downcast_ref::<String>()
-        .cloned()
+    context.argument(name)?.downcast_ref::<String>().cloned()
 }

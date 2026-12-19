@@ -3,7 +3,7 @@ use quote::quote;
 use syn::Ident;
 
 use crate::{
-    parse_macro::{DeclareMenus, Menu},
+    parse_macro::{DeclareMenus, Field, Menu},
     utils::{to_pascal_case, to_snake_case},
 };
 
@@ -160,6 +160,15 @@ pub fn generate(input: &DeclareMenus) -> TokenStream {
                 }
             }
 
+            /// Iterate over the slots of the menu, including the player's inventory, without
+            /// cloning them.
+            ///
+            /// The slots come in the order of their protocol indexes, like in [`Menu::slots`].
+            pub fn slots_iter(&self) -> impl Iterator<Item = &ItemStack> {
+                // every index below `len` is a slot
+                (0..self.len()).filter_map(|i| self.slot(i))
+            }
+
             /// Return the contents of the menu, not including the player's inventory.
             ///
             /// If you want to include the player's inventory, use [`Menu::slots`] instead.
@@ -178,30 +187,55 @@ pub fn generate(input: &DeclareMenus) -> TokenStream {
             /// Get the range of slot indexes that contain the player's inventory.
             ///
             /// This may be different for each menu.
+            ///
+            /// A menu without the player's inventory ([`Menu::Lectern`], see
+            /// [`Self::has_player_inventory`]) gives an empty range, so does
+            /// [`Self::hotbar_slots_range`] and
+            /// [`Self::player_slots_without_hotbar_range`]. The start of that
+            /// empty range isn't a slot of the menu.
             pub fn player_slots_range(&self) -> RangeInclusive<usize> {
                 match self {
                     #player_slots_range_match_variants
                 }
             }
 
+            /// Whether this menu shows the player's inventory (the 36 slots
+            /// of [`Self::player_slots_range`]).
+            ///
+            /// It's false for [`Menu::Lectern`] only: 1.21.4's `LecternMenu`
+            /// has the book slot and nothing else.
+            pub fn has_player_inventory(&self) -> bool {
+                !self.player_slots_range().is_empty()
+            }
+
             /// Get the range of slot indexes that contain the player's hotbar.
             ///
-            /// This may be different for each menu.
+            /// This may be different for each menu, and it's empty if the
+            /// menu [has no player inventory](Self::has_player_inventory).
             ///
             /// ```
             /// # let inventory = azalea_inventory::Menu::Player(azalea_inventory::Player::default());
             /// let hotbar_items = &inventory.slots()[inventory.hotbar_slots_range()];
             /// ```
             pub fn hotbar_slots_range(&self) -> RangeInclusive<usize> {
+                let player = self.player_slots_range();
+                if player.is_empty() {
+                    return player;
+                }
                 // hotbar is always last 9 slots in the player's inventory
-                ((*self.player_slots_range().end() - 8)..=*self.player_slots_range().end())
+                (*player.end() - 8)..=*player.end()
             }
 
             /// Get the range of slot indexes that contain the player's inventory, not including the hotbar.
             ///
-            /// This may be different for each menu.
+            /// This may be different for each menu, and it's empty if the
+            /// menu [has no player inventory](Self::has_player_inventory).
             pub fn player_slots_without_hotbar_range(&self) -> RangeInclusive<usize> {
-                (*self.player_slots_range().start()..=*self.player_slots_range().end() - 9)
+                let player = self.player_slots_range();
+                if player.is_empty() {
+                    return player;
+                }
+                *player.start()..=*player.end() - 9
             }
 
             /// Returns whether the given index would be in the player's hotbar.
@@ -289,6 +323,10 @@ pub fn generate_match_variant_for_kind(menu: &Menu) -> TokenStream {
             let field_name = &field.name;
             menu_field_names.extend(quote! { #field_name: Default::default(), })
         }
+        for field in &menu.data_fields {
+            let field_name = &field.name;
+            menu_field_names.extend(quote! { #field_name: Default::default(), })
+        }
         quote! { { #menu_field_names } }
     };
 
@@ -337,14 +375,14 @@ pub fn generate_match_variant_for_contents(menu: &Menu) -> TokenStream {
         length += field.length;
     }
 
-    generate_matcher(
+    generate_matcher_binding(
         menu,
         &quote! {
             let mut items = Vec::with_capacity(#length);
             #instructions
             items
         },
-        true,
+        |field| field.name != "player",
     )
 }
 
@@ -388,6 +426,17 @@ pub fn generate_match_variant_for_player_slots_range(menu: &Menu) -> TokenStream
         "Player" => {
             quote! {
                 Menu::Player(Player { .. }) => Player::INVENTORY_SLOTS,
+            }
+        }
+        _ if menu.player_field().is_none() => {
+            // an empty range just past the menu's slots, so slicing
+            // `slots()` with it gives an empty slice. not written as a range
+            // literal, since `1..=0` is a (denied) clippy lint
+            let menu_name = &menu.name;
+            let length = menu.fields.iter().map(|f| f.length).sum::<usize>().max(1);
+            let end = length - 1;
+            quote! {
+                Menu::#menu_name { .. } => RangeInclusive::new(#length, #end),
             }
         }
         _ => {
@@ -440,17 +489,30 @@ fn generate_menu_consts(menu: &Menu) -> TokenStream {
 }
 
 pub fn generate_matcher(menu: &Menu, match_arms: &TokenStream, needs_fields: bool) -> TokenStream {
+    generate_matcher_binding(menu, match_arms, |_| needs_fields)
+}
+
+/// A match arm for the menu that binds the slot fields that `binds` picks.
+fn generate_matcher_binding(
+    menu: &Menu,
+    match_arms: &TokenStream,
+    binds: impl Fn(&Field) -> bool,
+) -> TokenStream {
     let menu_name = &menu.name;
-    let menu_field_names = if needs_fields {
-        let mut menu_field_names = quote! {};
-        for field in &menu.fields {
+    let mut menu_field_names = quote! {};
+    let mut rest = !menu.data_fields.is_empty();
+    for field in &menu.fields {
+        if binds(field) {
             let field_name = &field.name;
             menu_field_names.extend(quote! { #field_name, })
+        } else {
+            rest = true;
         }
-        menu_field_names
-    } else {
-        quote! { .. }
-    };
+    }
+    if rest {
+        // the fields that aren't used (or aren't slots)
+        menu_field_names.extend(quote! { .. })
+    }
 
     let matcher = if menu.name == "Player" {
         quote! { (Player { #menu_field_names }) }

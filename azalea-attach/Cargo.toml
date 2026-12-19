@@ -12,7 +12,7 @@ repository.workspace = true
 fault-injection = []
 
 [dependencies]
-azalea = { path = "../azalea", version = "0.16.0", default-features = false, features = ["packet-event"] }
+azalea = { path = "../azalea", version = "0.16.0", default-features = false }
 azalea-auth.workspace = true
 azalea-crypto.workspace = true
 azalea-buf.workspace = true
@@ -33,7 +33,7 @@ uuid.workspace = true
 # its own fault switches in its own tests
 azalea-attach = { path = ".", features = ["fault-injection"] }
 # Azalea's simulation (test_utils needs the log feature)
-azalea-client = { workspace = true, features = ["log", "packet-event"] }
+azalea-client = { workspace = true, features = ["log"] }
 azalea-core.workspace = true
 azalea-entity.workspace = true
 azalea-registry.workspace = true

@@ -45,7 +45,7 @@ fn pump(d: Duration) {
 }
 
 fn frame<P: ProtocolPacket + std::fmt::Debug>(p: P) -> Vec<u8> {
-    encode_to_network_packet(&serialize_packet(&p).unwrap(), None, &mut None)
+    encode_to_network_packet(&serialize_packet(&p).unwrap(), None, &mut None).unwrap()
 }
 
 /// Read serverbound frames for `within`, decoding each in the state the
@@ -351,20 +351,24 @@ fn the_key_goes_out_plain_then_both_directions_are_encrypted() {
         .unwrap(),
         None,
         &mut None,
-    );
-    bytes.extend(encode_to_network_packet(
-        &serialize_packet(&ClientboundLoginPacket::LoginFinished(
-            ClientboundLoginFinished {
-                game_profile: azalea_auth::game_profile::GameProfile::new(
-                    Default::default(),
-                    "bot".into(),
-                ),
-            },
-        ))
+    )
+    .unwrap();
+    bytes.extend(
+        encode_to_network_packet(
+            &serialize_packet(&ClientboundLoginPacket::LoginFinished(
+                ClientboundLoginFinished {
+                    game_profile: azalea_auth::game_profile::GameProfile::new(
+                        Default::default(),
+                        "bot".into(),
+                    ),
+                },
+            ))
+            .unwrap(),
+            Some(256),
+            &mut None,
+        )
         .unwrap(),
-        Some(256),
-        &mut None,
-    ));
+    );
     azalea_crypto::encrypt_packet(&mut enc, &mut bytes);
     simulation.rt.block_on(async {
         server.write_all(&bytes).await.unwrap();
@@ -412,20 +416,24 @@ fn a_negative_compression_threshold_leaves_compression_off() {
         .unwrap(),
         None,
         &mut None,
-    );
-    bytes.extend(encode_to_network_packet(
-        &serialize_packet(&ClientboundLoginPacket::LoginFinished(
-            ClientboundLoginFinished {
-                game_profile: azalea_auth::game_profile::GameProfile::new(
-                    Default::default(),
-                    "bot".into(),
-                ),
-            },
-        ))
+    )
+    .unwrap();
+    bytes.extend(
+        encode_to_network_packet(
+            &serialize_packet(&ClientboundLoginPacket::LoginFinished(
+                ClientboundLoginFinished {
+                    game_profile: azalea_auth::game_profile::GameProfile::new(
+                        Default::default(),
+                        "bot".into(),
+                    ),
+                },
+            ))
+            .unwrap(),
+            None,
+            &mut None,
+        )
         .unwrap(),
-        None,
-        &mut None,
-    ));
+    );
     simulation.rt.block_on(async {
         server.write_all(&bytes).await.unwrap();
     });

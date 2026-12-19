@@ -100,6 +100,8 @@ impl GameMode {
 }
 
 impl AzBuf for GameMode {
+    const MIN_ENCODED_SIZE: usize = 1; // a VarInt
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let id = u32::azalea_read_var(buf)?;
         let id = id.try_into().unwrap_or_else(|_| {
@@ -134,6 +136,8 @@ impl From<OptionalGameType> for Option<GameMode> {
 }
 
 impl AzBuf for OptionalGameType {
+    const MIN_ENCODED_SIZE: usize = 1; // a byte
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let id = i8::azalea_read(buf)?;
         GameMode::from_optional_id(id).ok_or(BufReadError::UnexpectedEnumVariant { id: id as i32 })

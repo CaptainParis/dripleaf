@@ -36,23 +36,18 @@ impl Identifier {
         Self::from_owned(resource_string.into())
     }
 
-    fn from_owned(mut resource_string: String) -> Identifier {
-        let colon_index = resource_string.find(':');
-        let colon_index = if let Some(colon_index) = colon_index {
-            if colon_index == 0 {
-                resource_string = resource_string.split_off(1);
-                None
-            } else {
-                NonZeroUsize::new(colon_index)
-            }
+    fn from_owned(resource_string: String) -> Identifier {
+        let (namespace, path) = split(&resource_string);
+        // with a namespace, `inner` is the whole string and this is its colon
+        let colon_index = namespace.and_then(|namespace| NonZeroUsize::new(namespace.len()));
+        let inner = if namespace.is_none() && path.len() < resource_string.len() {
+            // the leading colon of an empty namespace isn't kept
+            Box::from(path)
         } else {
-            None
+            resource_string.into_boxed_str()
         };
 
-        Self {
-            colon_index,
-            inner: resource_string.into_boxed_str(),
-        }
+        Self { colon_index, inner }
     }
 
     pub fn namespace(&self) -> &str {
@@ -70,6 +65,31 @@ impl Identifier {
         }
     }
 }
+/// Splits a string into the namespace that it names, if it names one, and
+/// its path.
+///
+/// Only the first colon separates the two. A string that starts with a colon
+/// names no namespace, and the rest of it is the path.
+fn split(resource_string: &str) -> (Option<&str>, &str) {
+    match resource_string.split_once(':') {
+        Some(("", path)) => (None, path),
+        Some((namespace, path)) => (Some(namespace), path),
+        None => (None, resource_string),
+    }
+}
+
+/// The path of the identifier that a string spells, if that identifier is in
+/// the default namespace (`minecraft`).
+///
+/// This is `Identifier::new(resource_string)`, a check of its namespace and
+/// its `path()`, without the allocation.
+pub(crate) fn path_in_default_namespace(resource_string: &str) -> Option<&str> {
+    let (namespace, path) = split(resource_string);
+    namespace
+        .is_none_or(|namespace| namespace == DEFAULT_NAMESPACE)
+        .then_some(path)
+}
+
 impl PartialEq for Identifier {
     fn eq(&self, other: &Self) -> bool {
         self.namespace() == other.namespace() && self.path() == other.path()
@@ -113,6 +133,8 @@ impl From<&str> for Identifier {
 }
 
 impl AzBuf for Identifier {
+    const MIN_ENCODED_SIZE: usize = 1; // a string's VarInt length
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let location_string = String::azalea_read(buf)?;
         Ok(Identifier::from_owned(location_string))
@@ -148,7 +170,14 @@ impl Serialize for Identifier {
     where
         S: Serializer,
     {
-        serializer.serialize_str(&self.to_string())
+        if self.colon_index.is_some() {
+            // `inner` is the whole identifier
+            serializer.serialize_str(&self.inner)
+        } else {
+            // the namespace has to be put in front, which a serializer can do
+            // without a `String` in between
+            serializer.collect_str(self)
+        }
     }
 }
 
@@ -178,7 +207,13 @@ impl FromNbtTag for Identifier {
 
 impl ToNbtTag for Identifier {
     fn to_nbt_tag(self) -> NbtTag {
-        NbtTag::String(self.to_string().into())
+        let string = if self.colon_index.is_some() {
+            // `inner` is the whole identifier, so there's nothing to format
+            String::from(self.inner)
+        } else {
+            self.to_string()
+        };
+        NbtTag::String(string.into())
     }
 }
 
@@ -209,6 +244,65 @@ mod tests {
         let r = Identifier::new("azalea:");
         assert_eq!(r.namespace(), "azalea");
         assert_eq!(r.path(), "");
+    }
+
+    /// `split` is what `Identifier::new` and the registry names that are
+    /// parsed without an `Identifier` both read a string with.
+    #[test]
+    fn split_namespace_and_path() {
+        assert_eq!(split("abcdef:ghijkl"), (Some("abcdef"), "ghijkl"));
+        assert_eq!(split("azalea"), (None, "azalea"));
+        assert_eq!(split(":azalea"), (None, "azalea"));
+        assert_eq!(split("azalea:"), (Some("azalea"), ""));
+        assert_eq!(split("a:b:c"), (Some("a"), "b:c"));
+        assert_eq!(split("::a"), (None, ":a"));
+        assert_eq!(split(":a:b"), (None, "a:b"));
+        assert_eq!(split(":"), (None, ""));
+        assert_eq!(split(""), (None, ""));
+    }
+    #[test]
+    fn path_in_default_namespace_is_the_path_of_the_identifier() {
+        for string in [
+            "stone",
+            "minecraft:stone",
+            ":stone",
+            "other:stone",
+            "minecraft:minecraft:stone",
+            "minecraft::stone",
+            "::stone",
+            ":other:stone",
+            "minecraft:",
+            "stone:",
+            ":",
+            "",
+            "Minecraft:stone",
+            "minecraftt:stone",
+            "minecraf:stone",
+        ] {
+            let ident = Identifier::new(string);
+            let expected = (ident.namespace() == "minecraft").then(|| ident.path());
+            assert_eq!(path_in_default_namespace(string), expected, "{string:?}");
+        }
+        assert_eq!(
+            path_in_default_namespace(":other:stone"),
+            Some("other:stone")
+        );
+        assert_eq!(path_in_default_namespace("other:stone"), None);
+    }
+    /// A leading colon isn't stored, and the identifier compares and prints
+    /// like the same one with its namespace spelled out.
+    #[test]
+    fn colon_start_is_the_default_namespace() {
+        let r = Identifier::new(":a:b");
+        assert_eq!(r.namespace(), "minecraft");
+        assert_eq!(r.path(), "a:b");
+        assert_eq!(r.to_string(), "minecraft:a:b");
+        assert_eq!(&*r.inner, "a:b");
+        assert_eq!(
+            Identifier::new(":azalea"),
+            Identifier::new("minecraft:azalea")
+        );
+        assert_eq!(Identifier::new(":"), Identifier::new(""));
     }
 
     #[test]

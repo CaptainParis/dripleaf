@@ -52,6 +52,8 @@ fn state(pos: Vec3, velocity: Vec3, on_ground: bool) -> PhysState {
         pose: Pose::Standing,
         dimensions,
         fall_flying: false,
+        swimming: false,
+        fluid_on_eyes: Default::default(),
         on_climbable: false,
         attributes: Attributes::new(EntityKind::Player),
         movement: ClientMovementState::default(),
@@ -320,6 +322,7 @@ fn honey_halves_the_jump() {
         azalea_entity::metadata::Sprinting(false),
         &feet_honey,
         &azalea_entity::ActiveEffects::default(),
+        &Attributes::new(EntityKind::Player),
     );
     assert_eq!(physics.velocity.y, (0.42f32 * 0.5f32) as f64);
 }

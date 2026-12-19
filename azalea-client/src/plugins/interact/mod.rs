@@ -1,4 +1,5 @@
 pub mod pick;
+pub mod swing;
 
 use std::{
     collections::HashMap,
@@ -17,13 +18,14 @@ use azalea_core::{
     tick::GameTick,
 };
 use azalea_entity::{
-    Attributes, LocalEntity, LookDirection, PlayerAbilities, Position,
+    Attributes, EntityKindComponent, Frozen, LocalEntity, LookDirection, PlayerAbilities, Position,
     attributes::{
         creative_block_interaction_range_modifier, creative_entity_interaction_range_modifier,
     },
     clamp_look_direction,
     indexing::EntityIdIndex,
     inventory::Inventory,
+    metadata::ItemFrameItem,
 };
 use azalea_inventory::{ItemStack, ItemStackData};
 use azalea_physics::{
@@ -44,12 +46,15 @@ use tracing::warn;
 use super::mining::Mining;
 use crate::{
     attack::handle_attack_event,
-    interact::pick::{
-        HitResultComponent, HitResultOnInputs, PickTick, PickWorldGen, mark_pick_tick,
-        track_pick_world, update_hit_result_component,
+    interact::{
+        pick::{
+            HitResultComponent, HitResultOnInputs, PickTick, PickWorldGen, mark_pick_tick,
+            track_pick_world, update_hit_result_component,
+        },
+        swing::Clicker,
     },
     inventory::InventorySystems,
-    local_player::PermissionLevel,
+    local_player::{PermissionLevel, WorldHolder},
     movement::MoveEventsSystems,
     packet::game::SendGamePacketEvent,
     respawn::perform_respawn,
@@ -77,12 +82,14 @@ impl Plugin for InteractPlugin {
                 Update,
                 (
                     update_attributes_for_gamemode,
-                    // attach hook: a frozen player uses nothing
-                    handle_start_use_item_event.run_if(azalea_entity::not_frozen),
+                    handle_start_use_item_event,
                     update_hit_result_component
                         .run_if(not(resource_exists::<HitResultOnInputs>))
                         .after(clamp_look_direction)
-                        .after(update_last_bounding_box),
+                        .after(update_last_bounding_box)
+                        // the pick sees the blocks that this frame's packets
+                        // set (the order used to be left to the scheduler)
+                        .after(crate::block_update::handle_block_update_event),
                 )
                     .after(InventorySystems)
                     .after(MoveEventsSystems)
@@ -92,9 +99,7 @@ impl Plugin for InteractPlugin {
             )
             .add_systems(
                 GameTick,
-                handle_start_use_item_queued
-                    .before(PhysicsSystems)
-                    .run_if(azalea_entity::not_frozen),
+                handle_start_use_item_queued.before(PhysicsSystems),
             )
             .add_observer(handle_entity_interact)
             .add_observer(handle_swing_arm_trigger);
@@ -181,6 +186,33 @@ impl BlockStatePredictionHandler {
         self.seq.set_at_least(seq);
     }
 
+    /// Start over, as the handler of a new level does (1.21.4 makes one with
+    /// every `ClientLevel`, so with every change of dimension): no prediction
+    /// is pending, and the sequence is back at 0. The counter is the same one,
+    /// so a [`SequenceCounter`] that was handed out follows.
+    pub fn reset(&mut self) {
+        self.server_state.clear();
+        self.seq.0.store(0, Ordering::Release);
+    }
+
+    /// Forget the pending predictions and keep the sequence, for a respawn
+    /// into the same dimension.
+    ///
+    /// 1.21.4 keeps the level then, and its handler with it. Here the
+    /// client's chunks are dropped on every respawn, so a state kept from
+    /// before it would be written over a chunk that the server sent again
+    /// after it, when the ack arrives. The sequence goes on as vanilla's
+    /// does: the server sees no difference.
+    pub fn clear_predictions(&mut self) {
+        // a new map: the capacity of a busy session's predictions goes too
+        self.server_state = HashMap::new();
+    }
+
+    /// How many predictions wait for the server's ack.
+    pub fn pending_predictions(&self) -> usize {
+        self.server_state.len()
+    }
+
     /// Should be called right before the client updates a block with its
     /// prediction.
     ///
@@ -260,8 +292,13 @@ pub struct StartUseItemEvent {
 pub fn handle_start_use_item_event(
     mut commands: Commands,
     mut events: MessageReader<StartUseItemEvent>,
+    frozen: Query<(), With<Frozen>>,
 ) {
     for event in events.read() {
+        // attach hook: a frozen player uses nothing
+        if frozen.contains(event.entity) {
+            continue;
+        }
         commands.entity(event.entity).insert(StartUseItemQueued {
             hand: event.hand,
             force_block: event.force_block,
@@ -289,17 +326,30 @@ pub struct StartUseItemQueued {
 #[allow(clippy::type_complexity)]
 pub fn handle_start_use_item_queued(
     mut commands: Commands,
-    query: Query<(
-        Entity,
-        &StartUseItemQueued,
-        &mut BlockStatePredictionHandler,
-        &HitResultComponent,
-        &LookDirection,
-        Option<&Mining>,
-    )>,
+    // attach hook: a frozen player uses nothing (per player: the rest of a
+    // swarm does)
+    query: Query<
+        (
+            Entity,
+            &StartUseItemQueued,
+            &mut BlockStatePredictionHandler,
+            &HitResultComponent,
+            &LookDirection,
+            Option<&Mining>,
+            (&WorldHolder, &GameMode, &Inventory, &ClientMovementState),
+        ),
+        Without<Frozen>,
+    >,
 ) {
-    for (entity, start_use_item, mut prediction_handler, hit_result, look_direction, mining) in
-        query
+    for (
+        entity,
+        start_use_item,
+        mut prediction_handler,
+        hit_result,
+        look_direction,
+        mining,
+        (world_holder, &game_mode, inventory, movement_state),
+    ) in query
     {
         commands.entity(entity).remove::<StartUseItemQueued>();
 
@@ -354,10 +404,18 @@ pub fn handle_start_use_item_queued(
                             seq,
                         },
                     ));
-                    // TODO: depending on the result of useItemOn, this might
-                    // also need to send a SwingArmEvent.
-                    // basically, this TODO is for simulating block
-                    // interactions/placements on the client-side.
+                    // the click isn't simulated here (no block is placed
+                    // or opened on this side), but the swing that a vanilla
+                    // client sends after a successful one is predicted
+                    let clicker = Clicker::new(
+                        game_mode,
+                        movement_state.trying_to_crouch,
+                        start_use_item.hand,
+                        inventory,
+                    );
+                    if swing::use_item_on_swings(&world_holder.shared.read(), r, &clicker) {
+                        send_swing(&mut commands, entity, start_use_item.hand);
+                    }
                 }
             }
             HitResult::Entity(r) => {
@@ -365,6 +423,7 @@ pub fn handle_start_use_item_queued(
                     client: entity,
                     target: r.entity,
                     location: Some(r.location),
+                    hand: start_use_item.hand,
                 });
             }
         }
@@ -386,15 +445,29 @@ pub struct EntityInteractEvent {
     /// we're not looking at the entity, then it'll arbitrary send the target's
     /// exact position.
     pub location: Option<Vec3>,
+    /// The hand that clicks. A vanilla client tries the main hand first, and
+    /// the off hand only if the main hand's click did nothing.
+    pub hand: InteractionHand,
 }
 
 pub fn handle_entity_interact(
     trigger: On<EntityInteractEvent>,
     mut commands: Commands,
-    client_query: Query<(&ClientMovementState, &EntityIdIndex, &HitResultComponent)>,
-    target_query: Query<&Position>,
+    client_query: Query<(
+        &ClientMovementState,
+        &EntityIdIndex,
+        &HitResultComponent,
+        &GameMode,
+        &Inventory,
+    )>,
+    target_query: Query<(
+        &Position,
+        Option<&EntityKindComponent>,
+        Option<&ItemFrameItem>,
+    )>,
 ) {
-    let Some((physics_state, entity_id_index, hit_result)) = client_query.get(trigger.client).ok()
+    let Some((physics_state, entity_id_index, hit_result, &game_mode, inventory)) =
+        client_query.get(trigger.client).ok()
     else {
         warn!(
             "tried to interact with an entity but the client didn't have the required components"
@@ -409,7 +482,7 @@ pub fn handle_entity_interact(
         return;
     };
 
-    let Ok(target_position) = target_query.get(trigger.target) else {
+    let Ok((target_position, target_kind, frame_item)) = target_query.get(trigger.target) else {
         warn!("tried to interact with an entity without the entity having a position");
         return;
     };
@@ -430,7 +503,7 @@ pub fn handle_entity_interact(
     };
 
     let using_secondary_action = physics_state.trying_to_crouch;
-    let hand = InteractionHand::MainHand;
+    let hand = trigger.hand;
 
     // 1.21.4 Minecraft.startUseItem calls MultiPlayerGameMode.interactAt, which
     // sends the hit location relative to the entity...
@@ -460,6 +533,15 @@ pub fn handle_entity_interact(
                 using_secondary_action,
             },
         ));
+    }
+
+    // the entity's answer isn't simulated, but the swing after a successful
+    // one is predicted
+    let clicker = Clicker::new(game_mode, using_secondary_action, hand, inventory);
+    if let Some(kind) = target_kind
+        && swing::entity_interact_swings(**kind, frame_item.map(|item| &item.0), &clicker)
+    {
+        send_swing(&mut commands, trigger.client, hand);
     }
 }
 
@@ -523,12 +605,11 @@ pub struct SwingArmEvent {
     pub entity: Entity,
 }
 pub fn handle_swing_arm_trigger(swing_arm: On<SwingArmEvent>, mut commands: Commands) {
-    commands.trigger(SendGamePacketEvent::new(
-        swing_arm.entity,
-        ServerboundSwing {
-            hand: InteractionHand::MainHand,
-        },
-    ));
+    send_swing(&mut commands, swing_arm.entity, InteractionHand::MainHand);
+}
+
+fn send_swing(commands: &mut Commands, entity: Entity, hand: InteractionHand) {
+    commands.trigger(SendGamePacketEvent::new(entity, ServerboundSwing { hand }));
 }
 
 #[allow(clippy::type_complexity)]

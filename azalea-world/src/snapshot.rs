@@ -15,12 +15,12 @@ use std::sync::{
 use azalea_block::BlockState;
 use azalea_core::position::{BlockPos, ChunkBiomePos, ChunkBlockPos, ChunkPos};
 use azalea_registry::data::Biome;
-use nohash_hasher::IntMap;
 use parking_lot::RwLock;
+use rustc_hash::FxHashMap;
 
 use crate::{
     Chunk, ChunkStorage, World,
-    chunk::{WorldBlockWrites, storage::ChunkStorageTrait, unowned_block_writes},
+    chunk::{WorldBlockWrites, storage::ChunkStorageTrait, unowned_block_writes, y_in_world},
 };
 
 /// The chunk storage of a [`World::snapshot`]. It owns its chunks through
@@ -35,7 +35,8 @@ use crate::{
 pub struct SnapshotChunkStorage {
     min_y: i32,
     height: u32,
-    map: IntMap<ChunkPos, Arc<RwLock<Chunk>>>,
+    // hashed, not an `IntMap`: see `WeakChunkStorage::map`
+    map: FxHashMap<ChunkPos, Arc<RwLock<Chunk>>>,
     writes: WorldBlockWrites,
     /// The copied square of columns (both corners included).
     square: (ChunkPos, ChunkPos),
@@ -49,7 +50,7 @@ impl SnapshotChunkStorage {
         Self {
             min_y,
             height,
-            map: IntMap::default(),
+            map: FxHashMap::default(),
             writes: WorldBlockWrites::new(),
             square: (min, max),
             read_outside: Arc::new(AtomicBool::new(false)),
@@ -57,9 +58,14 @@ impl SnapshotChunkStorage {
     }
 
     fn in_square(&self, pos: &ChunkPos) -> bool {
-        let (min, max) = self.square;
-        (min.x..=max.x).contains(&pos.x) && (min.z..=max.z).contains(&pos.z)
+        square_contains(self.square, pos)
     }
+}
+
+/// Whether `pos` is in the square of columns from `min` to `max` (both
+/// included).
+fn square_contains((min, max): (ChunkPos, ChunkPos), pos: &ChunkPos) -> bool {
+    (min.x..=max.x).contains(&pos.x) && (min.z..=max.z).contains(&pos.z)
 }
 
 impl ChunkStorageTrait for SnapshotChunkStorage {
@@ -78,6 +84,8 @@ impl ChunkStorageTrait for SnapshotChunkStorage {
     }
     fn upsert(&mut self, pos: ChunkPos, mut chunk: Chunk) -> Arc<RwLock<Chunk>> {
         chunk.count_block_writes_in(self.writes.clone());
+        // a new or replaced chunk changes blocks too
+        self.writes.increment();
         let arc = Arc::new(RwLock::new(chunk));
         self.map.insert(pos, arc.clone());
         arc
@@ -112,7 +120,7 @@ impl ChunkStorageTrait for SnapshotChunkStorage {
             .get_block_state(&ChunkBlockPos::from(pos), self.min_y)
     }
     fn set_block_state(&self, pos: BlockPos, state: BlockState) -> Option<BlockState> {
-        if pos.y < self.min_y || pos.y >= self.min_y + self.height as i32 {
+        if !y_in_world(pos.y, self.min_y, self.height) {
             return None;
         }
         if !self.in_square(&ChunkPos::from(pos)) {
@@ -140,6 +148,13 @@ impl ChunkStorageTrait for SnapshotChunkStorage {
 /// heightmaps, light or block entities: physics reads none of them).
 fn copy_sections(chunk: &Chunk) -> Chunk {
     Chunk::from_sections(chunk.sections.clone())
+}
+
+/// Copy the column at `pos` of `from` into `to`, if it's loaded.
+fn copy_column(from: &ChunkStorage, to: &mut SnapshotChunkStorage, pos: ChunkPos) {
+    if let Some(chunk) = from.get(&pos) {
+        let _ = to.upsert(pos, copy_sections(&chunk.read()));
+    }
 }
 
 /// A [`World::snapshot`]: the copy, and whether a reader of it read a
@@ -171,18 +186,28 @@ impl World {
     /// and sets [`Snapshot::read_outside`].
     pub fn snapshot(&self, center: BlockPos, chunk_radius: u32) -> Snapshot {
         let c = ChunkPos::from(center);
-        let r = chunk_radius as i32;
+        // a radius past i32 is every column (`as i32` made it negative, and
+        // the square empty)
+        let r = i32::try_from(chunk_radius).unwrap_or(i32::MAX);
         let min = ChunkPos::new(c.x.saturating_sub(r), c.z.saturating_sub(r));
         let max = ChunkPos::new(c.x.saturating_add(r), c.z.saturating_add(r));
         let mut storage =
             SnapshotChunkStorage::new(self.chunks.height(), self.chunks.min_y(), min, max);
-        for x in min.x..=max.x {
-            for z in min.z..=max.z {
-                let pos = ChunkPos::new(x, z);
-                let Some(chunk) = self.chunks.get(&pos) else {
-                    continue;
-                };
-                let _ = storage.upsert(pos, copy_sections(&chunk.read()));
+        // Walk the square, or the loaded columns when there are fewer of
+        // them: the square of a huge radius has up to 2^64 columns.
+        let columns = (u64::from(max.x.abs_diff(min.x)) + 1)
+            .saturating_mul(u64::from(max.z.abs_diff(min.z)) + 1);
+        if columns <= self.chunks.len() as u64 {
+            for x in min.x..=max.x {
+                for z in min.z..=max.z {
+                    copy_column(&self.chunks, &mut storage, ChunkPos::new(x, z));
+                }
+            }
+        } else {
+            for pos in self.chunks.chunks() {
+                if square_contains((min, max), pos) {
+                    copy_column(&self.chunks, &mut storage, *pos);
+                }
             }
         }
         let read_outside = storage.read_outside.clone();
@@ -254,6 +279,45 @@ mod tests {
             None
         );
         assert!(!edge.read_outside());
+    }
+
+    /// `chunk_radius as i32` was negative for a radius past `i32::MAX`,
+    /// which made the square empty. And a square that large can't be walked
+    /// column by column.
+    #[test]
+    fn a_huge_radius_copies_every_loaded_column() {
+        let (world, _partial) = live();
+        let pos = BlockPos::new(-20, 64, 20);
+        world.set_block_state(pos, stone());
+        for radius in [u32::MAX, i32::MAX as u32 + 1, i32::MAX as u32, 1 << 20] {
+            let snap = world.snapshot(BlockPos::new(3, 70, -5), radius);
+            assert_eq!(snap.world.chunks.len(), 25, "radius {radius}");
+            assert_eq!(snap.world.get_block_state(pos), Some(stone()));
+            assert!(!snap.read_outside());
+        }
+        // a small square in a world with more columns than it has
+        let snap = world.snapshot(BlockPos::new(3, 70, -5), 1);
+        assert_eq!(snap.world.chunks.len(), 9);
+        // radius 0 is the center's column
+        let snap = world.snapshot(pos, 0);
+        assert_eq!(snap.world.chunks.len(), 1);
+        assert_eq!(snap.world.get_block_state(pos), Some(stone()));
+    }
+
+    /// A column put in a storage changes blocks, so it moves the count a
+    /// reader compares to know whether any block changed.
+    #[test]
+    fn upsert_moves_the_block_write_count() {
+        let mut storage =
+            SnapshotChunkStorage::new(384, -64, ChunkPos::new(-1, -1), ChunkPos::new(1, 1));
+        let before = storage.block_writes();
+        let _ = storage.upsert(ChunkPos::new(0, 0), Chunk::default());
+        // the count includes the process's unowned writes, which other
+        // tests move: it only ever grows
+        let after_first = storage.block_writes();
+        assert!(after_first > before);
+        let _ = storage.upsert(ChunkPos::new(0, 0), Chunk::default());
+        assert!(storage.block_writes() > after_first);
     }
 
     #[test]

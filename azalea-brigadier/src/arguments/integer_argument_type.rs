@@ -10,9 +10,5 @@ pub fn integer() -> impl ArgumentType {
     )
 }
 pub fn get_integer<S, R>(context: &CommandContext<S, R>, name: &str) -> Option<i32> {
-    context
-        .argument(name)
-        .unwrap()
-        .downcast_ref::<i32>()
-        .copied()
+    context.argument(name)?.downcast_ref::<i32>().copied()
 }

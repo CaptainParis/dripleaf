@@ -26,6 +26,8 @@ pub enum Operation {
 }
 
 impl AzBuf for Operation {
+    const MIN_ENCODED_SIZE: usize = 1; // the VarInt id
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let operation_id = u32::azalea_read_var(buf)?;
         Ok(match operation_id {
@@ -114,6 +116,8 @@ pub struct Properties {
 }
 
 impl AzBuf for Properties {
+    const MIN_ENCODED_SIZE: usize = 1; // a byte of flags
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let set = FixedBitSet::<3>::azalea_read(buf)?;
         Ok(Self {

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use proc_macro2::TokenStream;
+use proc_macro2::{Literal, TokenStream};
 use quote::quote;
 use syn::{Ident, Lit, LitInt};
 
@@ -15,6 +15,7 @@ pub fn generate_properties_code(
     last_state_id: BlockStateIntegerRepr,
 ) -> TokenStream {
     let mut properties_code = quote! {};
+    let mut for_each_property_inner = quote! {};
     for property in properties {
         generate_property_code(
             property,
@@ -22,7 +23,30 @@ pub fn generate_properties_code(
             last_state_id,
             &mut properties_code,
         );
+
+        let type_name = get_property_type_name(&property.data);
+        let type_name_str = type_name.to_string();
+        let to_static_str = match &property.data {
+            PropertyData::Enum { .. } => quote! { |v| v.to_static_str() },
+            PropertyData::Bool { .. } => quote! { |v| #type_name(v).to_static_str() },
+        };
+        for_each_property_inner.extend(quote! {
+            f(#type_name_str, #type_name::try_from_block_state(block_state).map(#to_static_str));
+        });
     }
+
+    properties_code.extend(quote! {
+        /// Calls `f` with the type name of every property and the value it
+        /// has in the given block state, so tests can check every getter
+        /// without listing the properties by hand.
+        #[cfg(test)]
+        pub(crate) fn for_each_property(
+            block_state: BlockState,
+            mut f: impl FnMut(&'static str, Option<&'static str>),
+        ) {
+            #for_each_property_inner
+        }
+    });
 
     properties_code
 }
@@ -110,7 +134,8 @@ fn generate_property_code(
         .get(&property_struct_name.to_string())
         .expect("Property values not found for property");
 
-    let try_from_block_state = generate_try_from_block_state(property_values, last_state_id);
+    let try_from_block_state =
+        generate_try_from_block_state(&property_struct_name, property_values, last_state_id);
 
     let value_tokens = match get_property_kind(property_values) {
         PropertyKind::Enum => quote! { Self },
@@ -154,6 +179,7 @@ fn generate_property_code(
 // generates a match statement or lookup table that's able to convert the
 // `block_state` variable to an Option<property value kind>
 pub fn generate_try_from_block_state(
+    property_struct_name: &Ident,
     property_values: &[PropertyVariantData],
     last_state_id: BlockStateIntegerRepr,
 ) -> proc_macro2::TokenStream {
@@ -164,47 +190,77 @@ pub fn generate_try_from_block_state(
 
     let property_kind = get_property_kind(property_values);
 
-    let mut try_from_block_state;
     // do a simpler lookup if there's few block states
     if some_block_states_count > 2048 {
-        // create a lookup table - 0 indicates None
-        let table_size = last_state_id as usize + 1;
-        let mut table = vec![0; table_size];
+        // create a lookup table with an entry for every block state. An
+        // entry is an index into the values that can be returned: 0
+        // indicates None, and the variants follow. The entries are packed
+        // into as few bits as they fit in, as most of these properties have
+        // two or three variants.
+        let entry_count = property_values
+            .iter()
+            .map(|variant| variant.index + 2)
+            .max()
+            .unwrap();
+        let bits_per_entry: usize = match entry_count {
+            0..=4 => 2,
+            5..=16 => 4,
+            17..=256 => 8,
+            _ => panic!("{property_struct_name} has too many variants for its lookup table"),
+        };
+        let entries_per_byte = 8 / bits_per_entry;
+
+        let mut table = vec![0u8; (last_state_id as usize + 1).div_ceil(entries_per_byte)];
+        // there's a value for every entry that fits in the bits, so that
+        // getting the value of an entry needs no bounds check
+        let mut values = vec![quote! { None }; 1 << bits_per_entry];
         for PropertyVariantData {
             block_state_ids,
+            ident,
             index: variant_index,
             ..
         } in property_values
         {
+            // add 1 since we're offsetting for None
+            let entry = variant_index + 1;
+            values[entry] = match property_kind {
+                PropertyKind::Enum => quote! { Some(#property_struct_name::#ident) },
+                PropertyKind::Bool => quote! { Some(#ident) },
+            };
+            let entry = u8::try_from(entry).unwrap();
             for &block_state_id in block_state_ids {
-                // add 1 since we're offsetting for zero
-                table[block_state_id as usize] = variant_index + 1;
+                let block_state_id = block_state_id as usize;
+                table[block_state_id / entries_per_byte] |=
+                    entry << (block_state_id % entries_per_byte * bits_per_entry);
             }
         }
 
-        let mut table_inner = quote! {};
-        for entry in table {
-            // this makes it not put the "usize" after the number like 0usize
-            let literal_int = syn::Lit::Int(syn::LitInt::new(
-                &entry.to_string(),
-                proc_macro2::Span::call_site(),
-            ));
-            table_inner.extend(quote! { #literal_int, });
-        }
-
-        try_from_block_state = quote! {
-            static TABLE: &[BlockStateIntegerRepr; #table_size] = &[#table_inner];
-            let res = TABLE[block_state.id() as usize];
-            if res == 0 { return None };
+        let value_type = match property_kind {
+            PropertyKind::Enum => quote! { #property_struct_name },
+            PropertyKind::Bool => quote! { bool },
         };
-        try_from_block_state.extend(match property_kind {
-            PropertyKind::Enum => {
-                quote! { Some(Self::from(res - 1)) }
+        let value_count = values.len();
+        let table_size = table.len();
+        // a byte string is a single token, instead of one for every byte
+        let table = Literal::byte_string(&table);
+
+        let entry = if entries_per_byte == 1 {
+            quote! { TABLE[id] as usize }
+        } else {
+            let entries_per_byte = Literal::usize_unsuffixed(entries_per_byte);
+            let bits_per_entry = Literal::usize_unsuffixed(bits_per_entry);
+            let entry_mask = Literal::usize_unsuffixed(value_count - 1);
+            quote! {
+                (TABLE[id / #entries_per_byte] as usize >> (id % #entries_per_byte * #bits_per_entry))
+                    & #entry_mask
             }
-            PropertyKind::Bool => {
-                quote! { Some(res != 2) }
-            }
-        })
+        };
+        quote! {
+            static VALUES: [Option<#value_type>; #value_count] = [#(#values),*];
+            static TABLE: &[u8; #table_size] = #table;
+            let id = block_state.id() as usize;
+            VALUES[#entry]
+        }
     } else {
         // ```
         // match state_id {
@@ -233,15 +289,13 @@ pub fn generate_try_from_block_state(
             });
         }
 
-        try_from_block_state = quote! {
+        quote! {
             match block_state.id() {
                 #enum_inner_generated
                 _ => None
             }
-        };
+        }
     }
-
-    try_from_block_state
 }
 
 pub fn get_property_kind(property_values: &[PropertyVariantData]) -> PropertyKind {

@@ -606,7 +606,7 @@ pub fn make_basic_empty_chunk(
         z: pos.z,
         chunk_data: ClientboundLevelChunkPacketData {
             heightmaps: Default::default(),
-            data: Arc::new(chunk_bytes.into()),
+            data: chunk_bytes.into(),
             block_entities: vec![],
         },
         light_data: ClientboundLightUpdatePacketData::default(),

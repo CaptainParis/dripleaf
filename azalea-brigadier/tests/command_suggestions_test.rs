@@ -444,3 +444,54 @@ fn get_completion_suggestions_execute_simulation_partial() {
         ]
     );
 }
+
+/// A cursor past the end of the input, or inside a multi-byte character, used
+/// to panic when the input was cut at it.
+#[test]
+fn get_completion_suggestions_with_a_cursor_off_a_character_boundary() {
+    let mut subject = CommandDispatcher::<()>::new();
+    subject.register(literal("été"));
+    subject.register(literal("bar"));
+
+    // "é" is two bytes, so 1 is inside it and moves down to 0. A cursor past
+    // the end is the end.
+    for (cursor, expected) in [
+        (1, vec!["bar", "été"]),
+        (2, vec!["été"]),
+        (100, vec!["été"]),
+    ] {
+        let result = CommandDispatcher::get_completion_suggestions_with_cursor(
+            subject.parse("ét".into(), ()),
+            cursor,
+        );
+        let texts = result.list().iter().map(|s| s.text()).collect::<Vec<_>>();
+        assert_eq!(texts, expected, "cursor {cursor}");
+    }
+}
+
+/// Lowercasing can change the byte length of what is before the start of the
+/// suggestions, and the lowercase input used to be cut at an offset into the
+/// original one. `K` (the Kelvin sign, 3 bytes) becomes `k`, and `İ` (2 bytes)
+/// becomes `i̇` (3 bytes).
+#[test]
+fn get_completion_suggestions_after_text_whose_lowercase_has_another_length() {
+    let mut subject = CommandDispatcher::<()>::new();
+    subject.register(literal("foo"));
+    subject.register(literal("bar"));
+    subject.register(literal("baz"));
+
+    for prefix in ["\u{212a}", "\u{130}", "\u{130}\u{212a}\u{212a}"] {
+        let offset = prefix.len();
+        let input = format!("{prefix}B");
+        let result = CommandDispatcher::get_completion_suggestions(
+            subject.parse(input_with_offset(&input, offset), ()),
+        );
+        let range = StringRange::between(offset, offset + 1);
+        assert_eq!(result.range(), range, "{prefix:?}");
+        assert_eq!(
+            result.list(),
+            vec![Suggestion::new(range, "bar"), Suggestion::new(range, "baz")],
+            "{prefix:?}"
+        );
+    }
+}

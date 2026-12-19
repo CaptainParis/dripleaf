@@ -6,7 +6,7 @@ use azalea_core::{data_registry::ResolvableDataRegistry, registry_holder::value:
 use azalea_entity::{Attributes, inventory::Inventory};
 use azalea_inventory::{
     ItemStack,
-    components::{self, AttributeModifier, EquipmentSlot},
+    components::{self, AttributeModifier, EquipmentSlot, EquipmentSlotGroup},
 };
 use azalea_registry::identifier::Identifier;
 use bevy_ecs::{
@@ -14,7 +14,7 @@ use bevy_ecs::{
     entity::Entity,
     event::EntityEvent,
     observer::On,
-    query::With,
+    query::{Changed, Or, With, Without},
     system::{Commands, Query},
 };
 use tracing::{debug, error, warn};
@@ -29,11 +29,24 @@ pub struct LastEquipmentItems {
     pub map: HashMap<EquipmentSlot, ItemStack>,
 }
 
+/// The entities whose equipment may differ from their
+/// [`LastEquipmentItems`]: the inventory or the remembered items changed, or
+/// nothing is remembered yet (at first, and after a respawn or a disconnect
+/// took the component away).
+pub type EquipmentMayHaveChanged = (
+    With<Attributes>,
+    Or<(
+        Changed<Inventory>,
+        Changed<LastEquipmentItems>,
+        Without<LastEquipmentItems>,
+    )>,
+);
+
 pub fn collect_equipment_changes(
     mut commands: Commands,
-    mut query: Query<(Entity, &Inventory, Option<&LastEquipmentItems>), With<Attributes>>,
+    query: Query<(Entity, &Inventory, Option<&LastEquipmentItems>), EquipmentMayHaveChanged>,
 ) {
-    for (entity, inventory, last_equipment_items) in &mut query {
+    for (entity, inventory, last_equipment_items) in &query {
         let last_equipment_items = if let Some(e) = last_equipment_items {
             e
         } else {
@@ -153,7 +166,10 @@ fn collect_attribute_modifiers_from_item(
         .get_component::<components::AttributeModifiers>()
         .unwrap_or_default();
     for modifier in &attribute_modifiers.modifiers {
-        modifiers.push((modifier.kind, modifier.modifier.clone()));
+        // a sword's damage counts in the main hand, not on the head
+        if modifier.slot.matches(slot) {
+            modifiers.push((modifier.kind, modifier.modifier.clone()));
+        }
     }
 
     // now handle enchants
@@ -170,10 +186,16 @@ fn collect_attribute_modifiers_from_item(
                 continue;
             };
 
+            // `Enchantment.matchingSlot`: an enchantment works only in the
+            // slots of its definition (Efficiency in the main hand)
+            if !enchant_definition.slots().any(|group| {
+                EquipmentSlotGroup::from_name(group).is_some_and(|group| group.matches(slot))
+            }) {
+                continue;
+            }
+
             let effects = enchant_definition.get::<AttributeEffect>();
             for effect in effects.unwrap_or_default() {
-                // TODO: check if the effect definition allows the slot
-
                 let modifier = AttributeModifier {
                     id: Identifier::new(format!("{}/{slot}", effect.id)),
                     amount: effect.amount.calculate(level) as f64,

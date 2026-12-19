@@ -143,11 +143,8 @@ fn reset_if_consumed(buffer: &mut Cursor<Vec<u8>>) {
         // don't keep leaking memory
         buffer.get_mut().clear();
 
-        // we just cap the capacity to 64KB instead of resetting it to save some
-        // allocations.
-        // and the reason we bother capping it at all is to avoid wasting memory
-        // if we get a big packet once and then never again.
-        buffer.get_mut().shrink_to(1024 * 64);
+        // cap idle capacity at 16 KiB to bound per-connection memory in swarms
+        buffer.get_mut().shrink_to(16 * 1024);
 
         buffer.set_position(0);
     }
@@ -164,8 +161,8 @@ fn compact(buffer: &mut Cursor<Vec<u8>>, start: usize) {
         v.drain(..start);
         // Also give back the capacity a big frame left behind, as when the
         // buffer empties. Reads that keep ending mid-frame never empty it.
-        if v.capacity() > (64 << 10).max(4 * v.len()) {
-            v.shrink_to((64 << 10).max(v.len()));
+        if v.capacity() > (16 << 10).max(4 * v.len()) {
+            v.shrink_to((16 << 10).max(v.len()));
         }
         buffer.set_position(0);
     }
@@ -176,6 +173,44 @@ fn frame_splitter(
 ) -> Result<Option<Range<usize>>, FrameSplitterError> {
     // https://tokio.rs/tokio/tutorial/framing
     parse_frame(buffer)
+}
+
+/// Read the body of one packet with `read`, the way every state's
+/// [`ProtocolPacket::read`] does for each of its packets.
+///
+/// A decode error becomes a [`ReadPacketError::Parse`] that names the
+/// packet. In debug builds, bytes left over after the packet are a
+/// [`ReadPacketError::LeftoverData`].
+///
+/// This is one function called from every match arm of the generated
+/// `read`, and not code expanded into each arm: expanded, each packet's
+/// temporaries got their own stack slots in unoptimized builds, and the
+/// frame of `read` grew with the number of packets in the state.
+#[doc(hidden)]
+pub fn read_packet_body<S>(
+    buf: &mut Cursor<&[u8]>,
+    packet_id: u32,
+    packet_name: &'static str,
+    read: fn(&mut Cursor<&[u8]>) -> Result<S, BufReadError>,
+) -> Result<S, Box<ReadPacketError>> {
+    let data = read(buf).map_err(|source| ReadPacketError::Parse {
+        source,
+        packet_id,
+        backtrace: Box::new(Backtrace::capture()),
+        packet_name: packet_name.to_owned(),
+    })?;
+    #[cfg(debug_assertions)]
+    {
+        let mut leftover = Vec::new();
+        let _ = io::Read::read_to_end(buf, &mut leftover);
+        if !leftover.is_empty() {
+            return Err(Box::new(ReadPacketError::LeftoverData {
+                packet_name: packet_name.to_owned(),
+                data: leftover,
+            }));
+        }
+    }
+    Ok(data)
 }
 
 pub fn deserialize_packet<P: ProtocolPacket + Debug>(

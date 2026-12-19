@@ -60,13 +60,15 @@ pub fn create_fn_azalea_write(data: &Data) -> proc_macro2::TokenStream {
                         }
                     }
                     None => {
-                        if first {
-                            first = false;
-                        } else {
+                        if !first {
                             variant_discrim += 1;
                         }
                     }
                 }
+                // cleared after every variant, explicit discriminant or not:
+                // in `A = 5, B` the id of B is 6 (as the reader has it), not
+                // 5 again
+                first = false;
 
                 let variant_name = &variant.ident;
 
@@ -192,7 +194,7 @@ fn make_write_call(
     // do a different buf.write_* for each field depending on the type
     // if it's a string, use buf.write_string
     match field_type {
-        syn::Type::Path(_) | syn::Type::Array(_) => {
+        syn::Type::Path(_) | syn::Type::Array(_) | syn::Type::Tuple(_) => {
             if f.attrs.iter().any(|attr| attr.path().is_ident("var")) {
                 quote! {
                     azalea_buf::AzBufVar::azalea_write_var(#ident_dot_field, buf)?;

@@ -8,7 +8,30 @@ pub struct SuggestionsBuilder {
     input: Arc<str>,
     input_lowercase: Arc<str>,
     start: usize,
+    /// Where `start` is in `input_lowercase`. Lowercasing can change the byte
+    /// length of a character (`İ` grows, `K` (the Kelvin sign) shrinks), so
+    /// this is not always `start`.
+    start_lowercase: usize,
     result: HashSet<Suggestion>,
+}
+
+/// The byte offset in `input.to_lowercase()` that `start` in `input` maps to.
+///
+/// `start` is clamped to the length of `input` and to a character boundary.
+fn lowercase_offset(input: &str, start: usize) -> usize {
+    let start = input.floor_char_boundary(start);
+    // network-safe: `start` is a char boundary at or below the length
+    let before = &input[..start];
+    if before.is_ascii() {
+        return start;
+    }
+    // `str::to_lowercase` maps each character on its own. The exception is a
+    // final sigma, and both of its lowercase forms have the same length.
+    before
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(char::len_utf8)
+        .sum()
 }
 
 impl SuggestionsBuilder {
@@ -16,18 +39,16 @@ impl SuggestionsBuilder {
         Self::new_with_lowercase(input, input.to_lowercase().as_str(), start)
     }
 
+    /// Like [`Self::new`], for a caller that already has the lowercase input
+    /// (`input.to_lowercase()`) and makes many builders from it.
     pub fn new_with_lowercase(input: &str, input_lowercase: &str, start: usize) -> Self {
-        Self {
-            start,
-            input: Arc::from(input),
-            input_lowercase: Arc::from(input_lowercase),
-            result: HashSet::new(),
-        }
+        Self::from_arcs(Arc::from(input), Arc::from(input_lowercase), start)
     }
 
     fn from_arcs(input: Arc<str>, input_lowercase: Arc<str>, start: usize) -> Self {
         Self {
             start,
+            start_lowercase: lowercase_offset(&input, start),
             input,
             input_lowercase,
             result: HashSet::new(),
@@ -44,12 +65,20 @@ impl SuggestionsBuilder {
         self.start
     }
 
+    /// The input from `start` on. This is empty if `start` is past the end of
+    /// the input or inside a character.
     pub fn remaining(&self) -> &str {
-        &self.input[self.start..]
+        self.input.get(self.start..).unwrap_or_default()
     }
 
+    /// [`Self::remaining`], lowercased.
     pub fn remaining_lowercase(&self) -> &str {
-        &self.input_lowercase[self.start..]
+        // `start` is an offset into `input`. Slicing the lowercase input with
+        // it panics, or gives the wrong text, when lowercasing changed the
+        // length of what comes before it.
+        self.input_lowercase
+            .get(self.start_lowercase..)
+            .unwrap_or_default()
     }
 
     pub fn build(&self) -> Suggestions {

@@ -17,7 +17,7 @@ use bevy_app::{App, Plugin, Update};
 use bevy_ecs::{component::Component, prelude::MessageReader, system::Commands};
 use derive_more::Deref;
 
-use crate::{Client, client_impl::error::AzaleaResult};
+use crate::{Client, client_impl::error::AzaleaResult, tick_broadcast::recv_missed};
 
 pub struct ContainerPlugin;
 impl Plugin for ContainerPlugin {
@@ -82,7 +82,9 @@ impl Client {
             if !block.is_collision_shape_empty() {
                 break;
             }
-            let _ = ticks.recv().await;
+            if recv_missed(&mut ticks).await.is_none() {
+                break;
+            }
         }
 
         self.ecs
@@ -106,13 +108,17 @@ impl Client {
     ) -> AzaleaResult<Option<ContainerHandle>> {
         let mut ticks = self.get_tick_broadcaster();
         let mut elapsed_ticks = 0;
-        while ticks.recv().await.is_ok() {
+        // declared before the read guard below, so it drops after it: its
+        // drop takes the write lock
+        let _waiting = ClearWaiting(self);
+        while let Some(passed) = recv_missed(&mut ticks).await {
             let ecs = self.ecs.read();
             if ecs.get::<WaitingForInventoryOpen>(self.entity).is_none() {
                 break;
             }
 
-            elapsed_ticks += 1;
+            // a lagged receiver missed ticks that did pass
+            elapsed_ticks += passed;
             if let Some(timeout_ticks) = timeout_ticks
                 && elapsed_ticks >= timeout_ticks
             {
@@ -348,18 +354,134 @@ impl ContainerHandle {
     }
 }
 
+/// Marks a client that sent a container open and waits for the server's
+/// answer. Removed when the container's contents arrive, or when the wait
+/// ends (timeout, or its future dropped).
 #[derive(Component, Debug)]
 pub struct WaitingForInventoryOpen;
+
+/// Removes [`WaitingForInventoryOpen`] when dropped, so a wait that times out
+/// or is cancelled doesn't leave the marker for the next open to misread.
+struct ClearWaiting<'a>(&'a Client);
+impl Drop for ClearWaiting<'_> {
+    fn drop(&mut self) {
+        // the entity is gone if the client was removed
+        if let Ok(mut entity) = self.0.ecs.write().get_entity_mut(self.0.entity) {
+            entity.remove::<WaitingForInventoryOpen>();
+        }
+    }
+}
 
 pub fn handle_menu_opened_event(
     mut commands: Commands,
     mut events: MessageReader<ReceiveGamePacketEvent>,
 ) {
     for event in events.read() {
-        if let ClientboundGamePacket::ContainerSetContent { .. } = event.packet.as_ref() {
+        // id 0 is the player's own inventory, which the server also sends
+        // content for. It isn't the container that was opened.
+        if let ClientboundGamePacket::ContainerSetContent(packet) = event.packet.as_ref()
+            && packet.container_id != 0
+        {
             commands
                 .entity(event.entity)
                 .remove::<WaitingForInventoryOpen>();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Arc, time::Duration};
+
+    use azalea_protocol::packets::game::ClientboundContainerSetContent;
+    use bevy_ecs::{message::Messages, world::World};
+    use parking_lot::RwLock;
+    use tokio::sync::broadcast;
+
+    use super::*;
+    use crate::tick_broadcast::TickBroadcast;
+
+    fn waiting_client() -> (Client, broadcast::Sender<()>) {
+        let mut world = World::new();
+        let ticks = broadcast::channel(64).0;
+        world.insert_resource(TickBroadcast(ticks.clone()));
+        let entity = world
+            .spawn((Inventory::default(), WaitingForInventoryOpen))
+            .id();
+        (Client::new(entity, Arc::new(RwLock::new(world))), ticks)
+    }
+
+    fn is_waiting(client: &Client) -> bool {
+        client
+            .ecs
+            .read()
+            .get::<WaitingForInventoryOpen>(client.entity)
+            .is_some()
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_wait_clears_the_marker_and_counts_lagged_ticks() {
+        let (client, ticks) = waiting_client();
+        let send = async {
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            // more than the capacity: the receiver lags, but those ticks
+            // passed, so the timeout of 100 is over
+            for _ in 0..300 {
+                ticks.send(()).unwrap();
+            }
+        };
+        let (opened, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(client.wait_for_container_open(Some(100)), send)
+        })
+        .await
+        .expect("the timeout counts missed ticks");
+        assert!(opened.unwrap().is_none());
+        assert!(!is_waiting(&client));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_wait_clears_the_marker() {
+        let (client, _ticks) = waiting_client();
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(20),
+            client.wait_for_container_open(None),
+        )
+        .await;
+        assert!(timed_out.is_err());
+        assert!(!is_waiting(&client));
+    }
+
+    #[test]
+    fn only_a_real_container_ends_the_wait() {
+        let mut app = App::new();
+        app.add_message::<ReceiveGamePacketEvent>()
+            .add_systems(Update, handle_menu_opened_event);
+        let entity = app.world_mut().spawn(WaitingForInventoryOpen).id();
+        let content = |container_id| ReceiveGamePacketEvent {
+            entity,
+            packet: Arc::new(ClientboundGamePacket::ContainerSetContent(
+                ClientboundContainerSetContent {
+                    container_id,
+                    state_id: 0,
+                    items: vec![],
+                    carried_item: ItemStack::Empty,
+                },
+            )),
+        };
+
+        // the player inventory is sent too, and isn't an open container
+        app.world_mut()
+            .resource_mut::<Messages<ReceiveGamePacketEvent>>()
+            .write(content(0));
+        app.update();
+        assert!(app.world().get::<WaitingForInventoryOpen>(entity).is_some());
+
+        app.world_mut()
+            .resource_mut::<Messages<ReceiveGamePacketEvent>>()
+            .write(content(3));
+        app.update();
+        assert!(app.world().get::<WaitingForInventoryOpen>(entity).is_none());
     }
 }

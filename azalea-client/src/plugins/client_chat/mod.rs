@@ -206,10 +206,10 @@ impl ChatPacket {
 
                 false
             }
-            _ => match self.message() {
-                FormattedText::Text(_) => false,
-                FormattedText::Translatable(t) => t.key == "commands.message.display.incoming",
-            },
+            _ => matches!(
+                self.message(),
+                FormattedText::Translatable(t) if t.key == "commands.message.display.incoming"
+            ),
         }
     }
 }

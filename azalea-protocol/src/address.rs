@@ -1,6 +1,6 @@
 use std::{
     fmt::{self, Debug, Display},
-    net::SocketAddr,
+    net::{Ipv6Addr, SocketAddr},
     str::FromStr,
 };
 
@@ -39,6 +39,10 @@ impl ResolvableAddr for &ResolvedAddr {
 
 /// A host and port. It's possible that the port doesn't resolve to anything.
 ///
+/// The host is a domain name or an IP address. An IPv6 address is stored
+/// without brackets (`::1`), and written with them (`[::1]:25565`) by
+/// [`Display`].
+///
 /// # Examples
 ///
 /// `ServerAddr` implements TryFrom<&str>, so you can use it like this:
@@ -48,12 +52,23 @@ impl ResolvableAddr for &ResolvedAddr {
 /// let addr = ServerAddr::try_from("localhost:25565").unwrap();
 /// assert_eq!(addr.host, "localhost");
 /// assert_eq!(addr.port, 25565);
+///
+/// // IPv6 addresses work with or without brackets (the brackets are needed
+/// // to give a port)
+/// let addr = ServerAddr::try_from("[2001:db8::1]:25566").unwrap();
+/// assert_eq!(addr.host, "2001:db8::1");
+/// assert_eq!(addr.port, 25566);
+/// assert_eq!(addr.to_string(), "[2001:db8::1]:25566");
+/// assert_eq!(ServerAddr::try_from("::1").unwrap().port, 25565);
 /// ```
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct ServerAddr {
     pub host: String,
     pub port: u16,
 }
+
+/// The port of a server address that doesn't give one.
+pub const DEFAULT_PORT: u16 = 25565;
 
 /// An empty error type that's used when we fail to convert a type to a
 /// `ServerAddr`.
@@ -63,29 +78,61 @@ pub struct ServerAddr {
 #[derive(Debug)]
 pub struct ServerAddrParseError;
 
-impl TryFrom<&str> for ServerAddr {
-    type Error = ServerAddrParseError;
+impl FromStr for ServerAddr {
+    type Err = ServerAddrParseError;
 
     /// Convert a Minecraft server address (`host:port`, the port is optional)
-    /// to a `ServerAddress`
-    fn try_from(string: &str) -> Result<Self, Self::Error> {
+    /// to a `ServerAddress`.
+    ///
+    /// An IPv6 address can be given bare (`::1`, with the default port) or in
+    /// brackets (`[::1]` or `[::1]:25565`), as in vanilla's server address
+    /// field.
+    fn from_str(string: &str) -> Result<Self, Self::Err> {
         if string.is_empty() {
             return Err(ServerAddrParseError);
         }
-        let (host, port) = match string.split_once(':') {
-            Some((host, port)) => {
-                if host.is_empty() || port.contains(':') {
-                    return Err(ServerAddrParseError);
-                }
-                (host, port)
+        let (host, port) = if let Some(bracketed) = string.strip_prefix('[') {
+            // [ipv6] or [ipv6]:port
+            let (host, rest) = bracketed.split_once(']').ok_or(ServerAddrParseError)?;
+            if Ipv6Addr::from_str(host).is_err() {
+                return Err(ServerAddrParseError);
             }
-            None => (string, "25565"),
+            let port = match rest.strip_prefix(':') {
+                Some(port) => Some(port),
+                None if rest.is_empty() => None,
+                None => return Err(ServerAddrParseError),
+            };
+            (host, port)
+        } else if Ipv6Addr::from_str(string).is_ok() {
+            // a bare IPv6 address: its colons aren't a port separator
+            (string, None)
+        } else {
+            match string.split_once(':') {
+                Some((host, port)) => {
+                    if host.is_empty() || port.contains(':') {
+                        return Err(ServerAddrParseError);
+                    }
+                    (host, Some(port))
+                }
+                None => (string, None),
+            }
         };
-        let port = u16::from_str(port).ok().ok_or(ServerAddrParseError)?;
+        let port = match port {
+            Some(port) => u16::from_str(port).ok().ok_or(ServerAddrParseError)?,
+            None => DEFAULT_PORT,
+        };
         Ok(ServerAddr {
             host: host.to_owned(),
             port,
         })
+    }
+}
+impl TryFrom<&str> for ServerAddr {
+    type Error = ServerAddrParseError;
+
+    /// Same as [`ServerAddr::from_str`].
+    fn try_from(string: &str) -> Result<Self, Self::Error> {
+        string.parse()
     }
 }
 impl TryFrom<String> for ServerAddr {
@@ -111,8 +158,14 @@ impl From<SocketAddr> for ServerAddr {
 }
 
 impl Display for ServerAddr {
+    /// Writes `host:port`, with the host in brackets if it's an IPv6 address
+    /// (so that the result parses back to the same address).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}", self.host, self.port)
+        if self.host.contains(':') {
+            write!(f, "[{}]:{}", self.host, self.port)
+        } else {
+            write!(f, "{}:{}", self.host, self.port)
+        }
     }
 }
 
@@ -164,6 +217,8 @@ impl ResolvedAddr {
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
+
     use super::ServerAddr;
 
     #[test]
@@ -173,5 +228,89 @@ mod tests {
         assert!(ServerAddr::try_from("").is_err());
         assert_eq!(ServerAddr::try_from("localhost").unwrap().port, 25565);
         assert_eq!(ServerAddr::try_from("localhost:1234").unwrap().port, 1234);
+    }
+
+    fn parsed(string: &str) -> (String, u16) {
+        let addr = ServerAddr::try_from(string).unwrap();
+        (addr.host, addr.port)
+    }
+
+    #[test]
+    fn parses_ipv6_addresses() {
+        assert_eq!(parsed("[::1]:25566"), ("::1".to_owned(), 25566));
+        assert_eq!(parsed("[::1]"), ("::1".to_owned(), 25565));
+        assert_eq!(parsed("::1"), ("::1".to_owned(), 25565));
+        assert_eq!(
+            parsed("2001:db8::8a2e:370:7334"),
+            ("2001:db8::8a2e:370:7334".to_owned(), 25565)
+        );
+        assert_eq!(
+            parsed("[2001:db8::8a2e:370:7334]:1"),
+            ("2001:db8::8a2e:370:7334".to_owned(), 1)
+        );
+        // IPv4 and names are unchanged
+        assert_eq!(parsed("127.0.0.1:1234"), ("127.0.0.1".to_owned(), 1234));
+        assert_eq!(parsed("example.com"), ("example.com".to_owned(), 25565));
+    }
+
+    #[test]
+    fn from_str_and_try_from_agree() {
+        for string in [
+            "localhost",
+            "[::1]:25566",
+            "example.com:1",
+            "",
+            ":1",
+            "[::1",
+        ] {
+            assert_eq!(
+                string.parse::<ServerAddr>().ok(),
+                ServerAddr::try_from(string).ok(),
+                "{string}"
+            );
+            assert_eq!(
+                ServerAddr::try_from(string.to_owned()).ok(),
+                ServerAddr::try_from(string).ok(),
+                "{string}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_ipv6_addresses() {
+        for string in [
+            "[::1",
+            "[::1]25565",
+            "[::1]:",
+            "[::1]:65536",
+            "[::1]:1:2",
+            "[]",
+            "[localhost]:25565",
+            "[127.0.0.1]:25565",
+            "::1]:25565",
+            "1:2:3",
+        ] {
+            assert!(ServerAddr::try_from(string).is_err(), "{string}");
+        }
+    }
+
+    #[test]
+    fn display_brackets_ipv6_and_round_trips() {
+        for (string, displayed) in [
+            ("::1", "[::1]:25565"),
+            ("[2001:db8::1]:1234", "[2001:db8::1]:1234"),
+            ("localhost", "localhost:25565"),
+            ("127.0.0.1:1", "127.0.0.1:1"),
+        ] {
+            let addr = ServerAddr::try_from(string).unwrap();
+            assert_eq!(addr.to_string(), displayed);
+            assert_eq!(ServerAddr::try_from(displayed).unwrap(), addr);
+        }
+
+        // a SocketAddr converts to the same thing its string parses to
+        let socket: SocketAddr = "[2001:db8::1]:1234".parse().unwrap();
+        let addr = ServerAddr::from(socket);
+        assert_eq!(addr.host, "2001:db8::1");
+        assert_eq!(addr.to_string(), socket.to_string());
     }
 }

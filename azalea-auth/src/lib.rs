@@ -8,6 +8,8 @@ pub mod cache;
 pub mod certs;
 pub mod endpoints;
 #[cfg(feature = "online-mode")]
+pub mod http;
+#[cfg(feature = "online-mode")]
 pub mod sessionserver;
 #[cfg(feature = "online-mode")]
 pub mod sisu;

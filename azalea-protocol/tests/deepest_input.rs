@@ -23,14 +23,21 @@ use azalea_protocol::{
 use azalea_registry::builtin::{DataComponentKind, ItemKind};
 
 const BOT_STACK: usize = 16 * 1024 * 1024;
+/// The stack of a thread that didn't ask for a size, a Tokio worker for
+/// example.
+const DEFAULT_STACK: usize = 2 * 1024 * 1024;
 
-fn on_bot_thread(f: impl FnOnce() + Send + 'static) {
+fn on_thread_with_stack(stack_size: usize, f: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
-        .stack_size(BOT_STACK)
+        .stack_size(stack_size)
         .spawn(f)
         .unwrap()
         .join()
         .unwrap();
+}
+
+fn on_bot_thread(f: impl FnOnce() + Send + 'static) {
+    on_thread_with_stack(BOT_STACK, f);
 }
 
 fn varint(n: i32) -> Vec<u8> {
@@ -187,6 +194,43 @@ fn deepest_nbt_on_a_bot_thread() {
         packet.extend(deepest_nbt());
         exercise(&packet);
     });
+}
+
+/// Owned NBT is read without recursion, so the deepest network NBT is decoded
+/// and dropped on a default stack too, and on a quarter of one. Reading it
+/// recursively took more than 1.5 MiB in a debug build.
+#[test]
+fn deepest_nbt_on_a_default_thread() {
+    for stack_size in [DEFAULT_STACK, DEFAULT_STACK / 4] {
+        on_thread_with_stack(stack_size, || {
+            let mut packet = head(
+                ClientboundBlockEntityData {
+                    pos: Default::default(),
+                    block_entity_type: azalea_registry::builtin::BlockEntityKind::Chest,
+                    tag: simdnbt::owned::Nbt::None,
+                }
+                .into_variant(),
+                1,
+            );
+            packet.extend(deepest_nbt());
+            let packet =
+                deserialize_packet::<ClientboundGamePacket>(&mut Cursor::new(&packet)).unwrap();
+            let ClientboundGamePacket::BlockEntityData(packet) = packet else {
+                panic!("not block_entity_data");
+            };
+
+            let simdnbt::owned::Nbt::Some(root) = &packet.tag else {
+                panic!("no tag");
+            };
+            let mut compound: &simdnbt::owned::NbtCompound = root;
+            let mut depth = 1;
+            while let Some(inner) = compound.compound("a") {
+                compound = inner;
+                depth += 1;
+            }
+            assert_eq!(depth, 512);
+        });
+    }
 }
 
 /// 512 item stacks, each but the last holding the next in a container. The

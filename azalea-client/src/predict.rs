@@ -3,11 +3,14 @@
 
 use azalea_core::{aabb::Aabb, entity_id::MinecraftEntityId, game_type::GameMode};
 use azalea_entity::{
-    ActiveEffects, Attributes, Crouching, Frozen, HasClientLoaded, Jumping, LocalEntity,
-    LookDirection, OnClimbable, Physics, PlayerAbilities, Pose, Position,
+    ActiveEffects, Attributes, Crouching, FluidOnEyes, Frozen, HasClientLoaded, Jumping,
+    LocalEntity, LookDirection, OnClimbable, Physics, PlayerAbilities, Pose, Position,
     dimensions::EntityDimensions,
     inventory::Inventory,
-    metadata::{AttachedToTarget, FallFlying, FireworkRocket, SleepingPos, Sprinting, Swimming},
+    metadata::{
+        AbstractLivingUsingItem, AttachedToTarget, FallFlying, FireworkRocket, SleepingPos,
+        Sprinting, Swimming,
+    },
 };
 use azalea_physics::{
     client_movement::ClientMovementState,
@@ -15,7 +18,7 @@ use azalea_physics::{
     predict::{OwnedEnv, PhysState},
 };
 use azalea_world::{WorldName, Worlds};
-use bevy_ecs::{entity::Entity, query::With, world::World};
+use bevy_ecs::{entity::Entity, world::World};
 
 use crate::{local_player::Hunger, movement::LastSentInput};
 
@@ -27,16 +30,12 @@ use crate::{local_player::Hunger, movement::LastSentInput};
 /// - the player has not loaded yet (`HasClientLoaded`),
 /// - it has no `ActiveEffects` (the physics systems need them),
 /// - its world is not in `Worlds`,
-/// - or it is frozen (the `not_frozen` condition on the movement systems).
+/// - or it is frozen (the movement systems skip a [`Frozen`] player).
 pub fn capture(ecs: &World, entity: Entity) -> Option<(PhysState, OwnedEnv)> {
     let e = ecs.get_entity(entity).ok()?;
-    if !e.contains::<LocalEntity>() || !e.contains::<HasClientLoaded>() {
-        return None;
-    }
-    let frozen = ecs
-        .try_query_filtered::<(), (With<LocalEntity>, With<Frozen>)>()
-        .is_some_and(|mut q| q.iter(ecs).next().is_some());
-    if frozen {
+    // only this player's own freeze counts: another frozen player of the
+    // swarm doesn't stop it
+    if !e.contains::<LocalEntity>() || !e.contains::<HasClientLoaded>() || e.contains::<Frozen>() {
         return None;
     }
     let state = PhysState {
@@ -49,6 +48,8 @@ pub fn capture(ecs: &World, entity: Entity) -> Option<(PhysState, OwnedEnv)> {
         pose: *e.get::<Pose>()?,
         dimensions: e.get::<EntityDimensions>()?.clone(),
         fall_flying: **e.get::<FallFlying>()?,
+        swimming: e.get::<Swimming>().is_some_and(|s| **s),
+        fluid_on_eyes: **e.get::<FluidOnEyes>()?,
         on_climbable: **e.get::<OnClimbable>()?,
         attributes: e.get::<Attributes>()?.clone(),
         movement: e.get::<ClientMovementState>()?.clone(),
@@ -87,7 +88,7 @@ pub fn capture(ecs: &World, entity: Entity) -> Option<(PhysState, OwnedEnv)> {
         enough_food_to_sprint: e.get::<Hunger>().is_none_or(Hunger::is_enough_to_sprint),
         game_mode: e.get::<GameMode>().copied().unwrap_or_default(),
         sleeping: e.get::<SleepingPos>().is_some_and(|s| s.is_some()),
-        swimming: e.get::<Swimming>().is_some_and(|s| **s),
+        using_item: e.get::<AbstractLivingUsingItem>().is_some_and(|u| **u),
         ultrawarm: ultrawarm.unwrap_or_default(),
         rockets,
     };

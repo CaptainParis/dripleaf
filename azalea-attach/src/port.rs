@@ -20,8 +20,24 @@ use uuid::Uuid;
 
 use crate::codec::FrameCodec;
 
-/// An immediate detach (a detach request without a phase): any phase.
-pub const ANY_PHASE: AttachPhase = AttachPhase::Any;
+/// When an armed detach is carried out.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ArmedPhase {
+    /// At the attach's next proxy run, whatever its phase.
+    Now,
+    /// When the attach is in this phase.
+    At(AttachPhase),
+}
+
+impl ArmedPhase {
+    /// Whether a detach armed so is due while the attach is in `phase`.
+    pub fn due_in(self, phase: AttachPhase) -> bool {
+        match self {
+            Self::Now => true,
+            Self::At(p) => p == phase,
+        }
+    }
+}
 
 /// Where the attach is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,8 +53,6 @@ pub enum AttachPhase {
     /// From H until the client's confirm.
     Handover,
     Human,
-    /// Only for an armed detach: whatever the phase.
-    Any,
 }
 
 impl AttachPhase {
@@ -53,6 +67,54 @@ impl AttachPhase {
             "Human" => Self::Human,
             _ => return None,
         })
+    }
+}
+
+/// Why a client was let go. `Display` is the text the client and the
+/// operator's logs show.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DetachReason {
+    /// The owner asked ([`crate::AttachHandle::detach`]); the phase it
+    /// landed in.
+    Requested(AttachPhase),
+    /// The client's account was taken off the allow list.
+    AllowListRemoved,
+    /// The bot's session ended.
+    SessionEnded,
+    /// The bot's entity was replaced under the attach.
+    EntityChanged,
+    /// The client waited this many seconds for a bot that never got to play.
+    NeverTaken { secs: u64 },
+    /// The proxy panicked and fell back.
+    ProxyPanic,
+    /// A fault of the client, the server or the bot's world during the
+    /// attach, with its description.
+    Other(String),
+}
+
+impl std::fmt::Display for DetachReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Requested(phase) => write!(f, "detach requested at {phase:?}"),
+            Self::AllowListRemoved => f.write_str("removed from the allow list"),
+            Self::SessionEnded => f.write_str("session ended"),
+            Self::EntityChanged => f.write_str("the bot's entity changed"),
+            Self::NeverTaken { secs } => write!(f, "bot still not in play after {secs} s"),
+            Self::ProxyPanic => f.write_str("proxy panic"),
+            Self::Other(text) => f.write_str(text),
+        }
+    }
+}
+
+impl From<String> for DetachReason {
+    fn from(text: String) -> Self {
+        Self::Other(text)
+    }
+}
+
+impl From<&str> for DetachReason {
+    fn from(text: &str) -> Self {
+        Self::Other(text.to_owned())
     }
 }
 
@@ -132,7 +194,7 @@ struct Slot {
 
 #[derive(Clone, Copy)]
 struct Armed {
-    phase: AttachPhase,
+    phase: ArmedPhase,
     at: std::time::Instant,
     /// The [`Slot::seq`] of the attach it is for.
     seq: u64,
@@ -141,7 +203,7 @@ struct Armed {
 impl Slot {
     /// The armed detach's phase, if it is for the attach in the slot and
     /// hasn't expired (else it is dropped).
-    fn armed(&mut self) -> Option<AttachPhase> {
+    fn armed(&mut self) -> Option<ArmedPhase> {
         let a = self.armed?;
         let ours = self.attached.is_some() && self.seq == a.seq;
         if !ours || a.at.elapsed() >= ARM_TTL {
@@ -174,6 +236,8 @@ pub struct Intervention {
     pub uuid: Uuid,
     pub name: String,
     pub reason: String,
+    /// For a detach, the reason as a value (`reason` is its text).
+    pub detach: Option<DetachReason>,
     /// The attach phase when it happened (for a detach: where it landed).
     pub phase: AttachPhase,
     /// Unix milliseconds.
@@ -221,6 +285,10 @@ pub struct AttachPort {
 
 /// Alerts a port keeps until the owner takes them (older ones go first).
 pub const ALERTS_KEPT: usize = 64;
+
+/// System notices a port keeps for the attached client (older ones go
+/// first).
+pub const NOTICES_KEPT: usize = 64;
 
 /// Interventions a port keeps until the owner takes them (older ones go
 /// first).
@@ -316,6 +384,18 @@ impl Registry {
                 })
             })
             .clone()
+    }
+
+    /// Forget `port`, if it is still the one registered under its account
+    /// (a handle keeps working; only the lookup goes).
+    pub fn remove(&self, port: &Arc<AttachPort>) {
+        let mut ports = self.ports.lock();
+        if ports
+            .get(&port.account)
+            .is_some_and(|p| Arc::ptr_eq(p, port))
+        {
+            ports.remove(&port.account);
+        }
     }
 
     /// The port of `account`, if one was made.
@@ -492,25 +572,38 @@ impl AttachPort {
             ));
         }
         let c = &self.registry;
-        let n = c.attached.load(Ordering::SeqCst);
-        if n >= c.max_attached.load(Ordering::SeqCst) {
+        // The cap is claimed in one atomic step: ports each hold their own
+        // slot lock, so a load followed by an add would let two accounts
+        // both pass at `max - 1`.
+        let max = c.max_attached.load(Ordering::SeqCst);
+        if let Err(n) = c
+            .attached
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < max).then_some(n + 1)
+            })
+        {
             return Err(format!(
                 "Proxy busy ({n} clients attached in this process)."
             ));
         }
-        if !(c.margin_ok)() {
-            return Err("Proxy memory margin too small; try later.".into());
-        }
-        if s.joinable == Joinable::No || s.profile.is_none() {
+        let refusal = if !(c.margin_ok)() {
+            Some("Proxy memory margin too small; try later.".to_owned())
+        } else if s.joinable == Joinable::No || s.profile.is_none() {
             let next = s
                 .next_attempt_s
                 .map_or_else(|| "none".to_owned(), |n| n.to_string());
-            return Err(format!(
+            Some(format!(
                 "{} is not in a session (state {}, next attempt in {next} s).",
                 s.name, s.state
-            ));
+            ))
+        } else {
+            None
+        };
+        if let Some(text) = refusal {
+            // give the claimed slot back
+            c.attached.fetch_sub(1, Ordering::SeqCst);
+            return Err(text);
         }
-        c.attached.fetch_add(1, Ordering::SeqCst);
         c.taken.fetch_add(1, Ordering::SeqCst);
         slot.seq += 1;
         slot.attached = Some(AttachInfo {
@@ -649,6 +742,22 @@ impl AttachPort {
         None
     }
 
+    /// Take the link of a client that waits for the bot app while a detach
+    /// is armed for it (now, or at [`AttachPhase::Config`], where a waiting
+    /// client is): the slot is freed. Called by the owner, since no proxy
+    /// runs for a link nobody took.
+    pub fn take_waiting_if_armed(&self) -> Option<ClientLink> {
+        let mut slot = self.slot.lock();
+        slot.waiting.as_ref()?;
+        if !slot.armed().is_some_and(|a| a.due_in(AttachPhase::Config)) {
+            return None;
+        }
+        let link = slot.waiting.take().map(|(l, _)| l);
+        self.link_waiting.store(false, Ordering::Release);
+        self.free_attach(&mut slot);
+        link
+    }
+
     /// Arm a detach for `phase` (a detach request at a phase), or
     /// detach now (`None`: applied at the next proxy run).
     ///
@@ -663,7 +772,7 @@ impl AttachPort {
             return false;
         }
         slot.armed = Some(Armed {
-            phase: phase.unwrap_or(ANY_PHASE),
+            phase: phase.map_or(ArmedPhase::Now, ArmedPhase::At),
             at: std::time::Instant::now(),
             seq: slot.seq,
         });
@@ -672,7 +781,7 @@ impl AttachPort {
 
     /// The armed detach, if it is for the attach in the slot and hasn't
     /// expired (else it is dropped).
-    pub fn armed(&self) -> Option<AttachPhase> {
+    pub fn armed(&self) -> Option<ArmedPhase> {
         self.slot.lock().armed()
     }
 
@@ -721,7 +830,11 @@ impl AttachPort {
     /// A system message for the attached client, if one is attached.
     pub fn notice(&self, text: String) {
         if self.attached().is_some() {
-            self.notices.lock().push(text);
+            let mut n = self.notices.lock();
+            if n.len() >= NOTICES_KEPT {
+                n.remove(0);
+            }
+            n.push(text);
         }
     }
 
@@ -812,7 +925,7 @@ impl AttachPort {
         }
     }
 
-    pub fn armed_for(&self, generation: u64) -> Option<AttachPhase> {
+    pub fn armed_for(&self, generation: u64) -> Option<ArmedPhase> {
         let mut slot = self.slot.lock();
         if self.generation.load(Ordering::Acquire) != generation {
             return None;
@@ -918,7 +1031,7 @@ mod tests {
         p.admit(Uuid::from_u128(1), "a").unwrap().deliver(l1);
         let app = p.generation();
         assert!(p.arm_detach(None));
-        assert_eq!(p.armed_for(app), Some(ANY_PHASE));
+        assert_eq!(p.armed_for(app), Some(ArmedPhase::Now));
         // the attach ends for its own reason, before the proxy took the arm
         p.release_for(app);
         assert_eq!(p.armed_for(app), None, "freed with its attach");
@@ -933,6 +1046,90 @@ mod tests {
         let (l3, _k3) = link(3);
         p.admit(Uuid::from_u128(3), "c").unwrap().deliver(l3);
         assert_eq!(p.armed_for(app), None);
+    }
+
+    /// The cap on attached clients is claimed atomically: accounts have a
+    /// slot lock each, so a check-then-add let several pass at `max - 1`.
+    #[test]
+    fn concurrent_admissions_never_pass_the_cap() {
+        const PORTS: usize = 16;
+        for _ in 0..20 {
+            let r = Registry::new(1, || true);
+            let ports: Vec<_> = (0..PORTS).map(|i| r.port(&format!("A{i}"))).collect();
+            for p in &ports {
+                joinable(p);
+            }
+            let barrier = std::sync::Barrier::new(PORTS);
+            let won = std::thread::scope(|sc| {
+                let hs: Vec<_> = ports
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let barrier = &barrier;
+                        sc.spawn(move || {
+                            barrier.wait();
+                            p.admit(Uuid::from_u128(i as u128), "p").ok()
+                        })
+                    })
+                    .collect();
+                hs.into_iter()
+                    .filter_map(|h| h.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(won.len(), 1);
+            assert_eq!(r.attached(), 1);
+            drop(won);
+            assert_eq!(r.attached(), 0, "the reservation frees its slot");
+        }
+    }
+
+    /// A refused admission (not in a session) gives its claimed count back.
+    #[test]
+    fn a_refused_admission_leaves_the_count_alone() {
+        let r = Registry::new(1, || true);
+        let p = r.port("A");
+        assert!(p.admit(Uuid::from_u128(1), "p").is_err());
+        assert_eq!(r.attached(), 0);
+        joinable(&p);
+        assert!(p.admit(Uuid::from_u128(1), "p").is_ok());
+    }
+
+    /// A client waiting for the bot app is let go once a detach is armed:
+    /// no proxy runs for it, so the owner takes the link.
+    #[test]
+    fn an_armed_detach_takes_a_waiting_link() {
+        let r = Registry::new(1, || true);
+        let p = r.port("A");
+        joinable(&p);
+        let (l, _k) = link(1);
+        p.admit(Uuid::from_u128(1), "p").unwrap().deliver(l);
+        assert!(p.take_waiting_if_armed().is_none(), "nothing armed");
+        // armed for a later phase: not due while waiting
+        assert!(p.arm_detach(Some(AttachPhase::Human)));
+        assert!(p.take_waiting_if_armed().is_none());
+        assert!(p.arm_detach(None));
+        assert!(p.take_waiting_if_armed().is_some());
+        assert!(!p.link_waiting());
+        assert!(p.attached().is_none(), "slot freed");
+        assert_eq!(r.attached(), 0);
+        assert_eq!(p.armed(), None);
+    }
+
+    #[test]
+    fn notices_are_bounded() {
+        let r = Registry::new(1, || true);
+        let p = r.port("A");
+        joinable(&p);
+        p.notice("dropped: nobody attached".into());
+        assert!(p.take_notices().is_empty());
+        let (l, _k) = link(1);
+        p.admit(Uuid::from_u128(1), "p").unwrap().deliver(l);
+        for i in 0..NOTICES_KEPT + 5 {
+            p.notice(format!("n{i}"));
+        }
+        let got = p.take_notices();
+        assert_eq!(got.len(), NOTICES_KEPT);
+        assert_eq!(got[0], "n5");
     }
 
     #[test]
@@ -1004,7 +1201,10 @@ mod tests {
         p.arm_detach(Some(AttachPhase::Human));
         assert_eq!(p.armed_for(old_app), None);
         p.disarm_for(old_app);
-        assert_eq!(p.armed_for(new_app), Some(AttachPhase::Human));
+        assert_eq!(
+            p.armed_for(new_app),
+            Some(ArmedPhase::At(AttachPhase::Human))
+        );
         assert_eq!(r.attached(), 1);
         assert!(p.take_link_for(new_app).is_some());
         p.release_for(new_app);

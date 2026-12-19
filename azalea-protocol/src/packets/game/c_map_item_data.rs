@@ -29,6 +29,8 @@ pub struct MapDecoration {
 pub struct OptionalMapPatch(pub Option<MapPatch>);
 
 impl AzBuf for OptionalMapPatch {
+    const MIN_ENCODED_SIZE: usize = 1; // the first byte
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, azalea_buf::BufReadError> {
         let pos = buf.position();
         Ok(Self(if u8::azalea_read(buf)? == 0 {

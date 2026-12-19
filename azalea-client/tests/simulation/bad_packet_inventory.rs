@@ -73,7 +73,7 @@ fn clicks(sent: &SentPackets) -> Vec<azalea_protocol::packets::game::Serverbound
     let mut out = Vec::new();
     while let Some(p) = sent.next() {
         if let ServerboundGamePacket::ContainerClick(c) = p {
-            out.push(c);
+            out.push(*c);
         }
     }
     out
@@ -289,7 +289,7 @@ fn sent_closes(
     while let Some(p) = sent.next() {
         match p {
             ServerboundGamePacket::ContainerClose(c) => closes.push(c.container_id),
-            ServerboundGamePacket::ContainerClick(c) => clicks.push(c),
+            ServerboundGamePacket::ContainerClick(c) => clicks.push(*c),
             _ => {}
         }
     }

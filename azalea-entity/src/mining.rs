@@ -1,4 +1,4 @@
-use azalea_block::{BlockBehavior, BlockTrait};
+use azalea_block::{BlockBehavior, BlockTrait, fluid_state::FluidKind};
 use azalea_inventory::{ItemStack, components::Tool};
 use azalea_registry::builtin::{BlockKind, MobEffect};
 
@@ -79,7 +79,7 @@ fn has_correct_tool_for_drops(
 fn destroy_speed(
     block: BlockKind,
     tool: Option<&Tool>,
-    _fluid_on_eyes: &FluidOnEyes,
+    fluid_on_eyes: &FluidOnEyes,
     physics: &Physics,
     attributes: &Attributes,
     active_effects: &ActiveEffects,
@@ -107,13 +107,10 @@ fn destroy_speed(
 
     speed *= attributes.block_break_speed.calculate() as f32;
 
-    // TODO
-    // if **fluid_on_eyes == FluidKind::Water
-    //     && enchantments::get_enchant_level(registry::Enchantment::AquaAffinity,
-    // player_inventory)         == 0
-    // {
-    //     base_destroy_speed /= 5.;
-    // }
+    // 0.2 by default; Aqua Affinity adds to the attribute
+    if **fluid_on_eyes == FluidKind::Water {
+        speed *= attributes.submerged_mining_speed.calculate() as f32;
+    }
 
     if !physics.on_ground {
         speed /= 5.;
@@ -132,4 +129,41 @@ fn base_destroy_speed(block: BlockKind, tool: Option<&Tool>) -> f32 {
         }
     }
     tool.default_mining_speed
+}
+
+#[cfg(test)]
+mod tests {
+    use azalea_registry::builtin::EntityKind;
+
+    use super::*;
+    use crate::{Pose, dimensions::calculate_dimensions};
+
+    fn speed(fluid_on_eyes: FluidKind, attributes: &Attributes) -> f32 {
+        let dimensions = calculate_dimensions(EntityKind::Player, Pose::Standing);
+        let mut physics = Physics::new(&dimensions, Default::default());
+        physics.set_on_ground(true);
+        destroy_speed(
+            BlockKind::Stone,
+            None,
+            &FluidOnEyes(fluid_on_eyes),
+            &physics,
+            attributes,
+            &ActiveEffects::default(),
+        )
+    }
+
+    /// `Player.getDestroySpeed`: with the eyes in water the speed is
+    /// multiplied by the `submerged_mining_speed` attribute (0.2 without
+    /// Aqua Affinity).
+    #[test]
+    fn mining_with_the_eyes_in_water_uses_the_submerged_speed() {
+        let mut attributes = Attributes::new(EntityKind::Player);
+        assert_eq!(speed(FluidKind::Empty, &attributes), 1.);
+        assert_eq!(speed(FluidKind::Water, &attributes), 0.2);
+        assert_eq!(speed(FluidKind::Lava, &attributes), 1.);
+
+        // Aqua Affinity
+        attributes.submerged_mining_speed.base = 1.;
+        assert_eq!(speed(FluidKind::Water, &attributes), 1.);
+    }
 }

@@ -135,6 +135,8 @@ pub enum LpVec3 {
 }
 
 impl AzBuf for LpVec3 {
+    const MIN_ENCODED_SIZE: usize = 1; // the first byte
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let a = u8::azalea_read(buf)?;
         if a == 0 {

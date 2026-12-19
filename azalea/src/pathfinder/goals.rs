@@ -193,7 +193,7 @@ impl<T: Goal> Goal for OrGoals<T> {
         self.0
             .iter()
             .map(|goal| goal.heuristic(n))
-            .min_by(|a, b| a.partial_cmp(b).unwrap())
+            .min_by(f32::total_cmp)
             .unwrap_or(f32::INFINITY)
     }
     fn success(&self, n: BlockPos) -> bool {
@@ -221,7 +221,7 @@ impl<T: Goal> Goal for AndGoals<T> {
         self.0
             .iter()
             .map(|goal| goal.heuristic(n))
-            .max_by(|a, b| a.partial_cmp(b).unwrap())
+            .max_by(f32::total_cmp)
             .unwrap_or(f32::INFINITY)
     }
     fn success(&self, n: BlockPos) -> bool {
@@ -296,5 +296,105 @@ impl Debug for ReachBlockPosGoal {
             .field("distance", &self.distance)
             .field("max_check_distance", &self.max_check_distance)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pathfinder::astar::{self, Edge, Movement, PathfinderTimeout};
+
+    /// A goal with one heuristic for every node.
+    #[derive(Debug)]
+    struct Fixed(f32);
+    impl Goal for Fixed {
+        fn heuristic(&self, _: BlockPos) -> f32 {
+            self.0
+        }
+        fn success(&self, _: BlockPos) -> bool {
+            false
+        }
+    }
+
+    /// The lowest and the highest heuristic were found with a comparison
+    /// that panics on a NaN.
+    #[test]
+    fn a_goal_without_a_heuristic_does_not_panic_the_goals_around_it() {
+        let origin = BlockPos::default();
+        let goals = || vec![Fixed(3.), Fixed(f32::NAN), Fixed(-1.), Fixed(7.)];
+        assert_eq!(OrGoals(goals()).heuristic(origin), -1.);
+        // a NaN orders above every number
+        assert!(AndGoals(goals()).heuristic(origin).is_nan());
+        assert_eq!(
+            AndGoals(vec![Fixed(3.), Fixed(-1.), Fixed(7.)]).heuristic(origin),
+            7.
+        );
+        assert_eq!(
+            OrGoals(Vec::<Fixed>::new()).heuristic(origin),
+            f32::INFINITY
+        );
+        assert_eq!(
+            AndGoals(Vec::<Fixed>::new()).heuristic(origin),
+            f32::INFINITY
+        );
+    }
+
+    /// A search along the x axis, one block a move.
+    fn search_along_x(goal: &dyn Goal) -> astar::Path<BlockPos, ()> {
+        astar::a_star(
+            BlockPos::default(),
+            |pos| goal.heuristic(pos),
+            |pos: BlockPos| {
+                [-1, 1]
+                    .into_iter()
+                    .map(|x| Edge {
+                        movement: Movement {
+                            target: BlockPos::new(pos.x + x, 0, 0),
+                            data: (),
+                        },
+                        cost: 1.,
+                    })
+                    .collect()
+            },
+            |pos| goal.success(pos),
+            PathfinderTimeout::Nodes(10_000),
+            PathfinderTimeout::Nodes(10_000),
+        )
+    }
+
+    /// A goal that is 8 blocks east, with a NaN for a heuristic on every
+    /// other node.
+    #[derive(Debug)]
+    struct Unsure;
+    impl Goal for Unsure {
+        fn heuristic(&self, pos: BlockPos) -> f32 {
+            if pos.x % 2 == 0 {
+                (8 - pos.x).abs() as f32
+            } else {
+                f32::NAN
+            }
+        }
+        fn success(&self, pos: BlockPos) -> bool {
+            pos.x == 8
+        }
+    }
+
+    /// Scores that are negative (the heuristic of an [`InverseGoal`]) or NaN
+    /// go through the search's heap, which took the bits of a score for its
+    /// order.
+    #[test]
+    #[allow(deprecated)]
+    fn a_search_with_negative_or_nan_heuristics_ends() {
+        let away = InverseGoal(RadiusGoal::new(Vec3::new(0.5, 0., 0.5), 5.));
+        let path = search_along_x(&away);
+        assert!(!path.is_partial);
+        let end = path.movements.last().unwrap().target;
+        assert!(away.success(end), "{end:?}");
+        assert!(end.x.abs() >= 5);
+
+        let path = search_along_x(&Unsure);
+        assert!(!path.is_partial);
+        assert_eq!(path.movements.len(), 8);
+        assert_eq!(path.movements.last().unwrap().target.x, 8);
     }
 }

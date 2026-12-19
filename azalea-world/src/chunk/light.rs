@@ -1,15 +1,19 @@
 //! Light data kept per chunk, as the server sent it.
 //!
 //! Azalea's physics doesn't use light. It's kept so a proxy can replay a chunk
-//! to an attached client exactly as received. Each chunk has one entry per
-//! light section for sky light and for block light. There is one light
-//! section per world section, plus one below and one above, as in vanilla's
+//! to an attached client exactly as received, and only in a world that has a
+//! client asking for it (`light_keepers` in
+//! [`ReplayCounts`](crate::ReplayCounts)). Each chunk has one entry per light
+//! section for sky light and for block light. There is one light section per
+//! world section, plus one below and one above, as in vanilla's
 //! `LevelLightEngine::getLightSectionCount`.
 //!
 //! A section sent all 0 or all 15 is stored without its bytes. That is common
 //! for sky light above the terrain and for empty sections. Any other section
 //! is stored as one LZ4 block, or raw if that isn't smaller. It reads back as
-//! the 2048 bytes received. The data lives and is dropped with its chunk.
+//! the 2048 bytes received. A chunk's blocks lie end to end in one
+//! allocation, next to a table of one `u16` per light section. A chunk
+//! without light has neither. The data lives and is dropped with its chunk.
 
 use azalea_core::{
     bitset::BitSet,
@@ -38,26 +42,20 @@ pub enum LightSection {
     Data,
 }
 
-/// How a section is stored. `Lz4` and `Raw` have an entry in the chunk's
-/// data table, in the order of the kinds.
+/// How a section is stored. `Lz4` and `Raw` have bytes in the chunk's data.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[repr(u8)]
 enum Stored {
     Missing,
     Empty,
     Zero,
     Full,
-    /// One LZ4 block that was checked to unpack to the received bytes.
+    /// One LZ4 block, shorter than the received bytes.
     Lz4,
     /// The received bytes (2048 of them).
     Raw,
 }
 
 impl Stored {
-    fn has_entry(self) -> bool {
-        matches!(self, Stored::Lz4 | Stored::Raw)
-    }
-
     fn public(self) -> LightSection {
         match self {
             Stored::Missing => LightSection::Missing,
@@ -69,6 +67,65 @@ impl Stored {
     }
 }
 
+/// One light section's entry in a chunk's table: how the section is stored
+/// and, if it has bytes in the chunk's data, how many.
+///
+/// - 0: never sent
+/// - 1 to 2047: an LZ4 block of that many bytes
+/// - 2048: the received bytes
+/// - the three highest values: sent empty, sent all 0, sent all 0xFF
+///
+/// The length says which of the two stored forms it is, since a block is
+/// only kept if it is shorter than the bytes.
+#[derive(Clone, Copy, Default, Eq, Hash, PartialEq)]
+struct Slot(u16);
+
+impl Slot {
+    const MISSING: Self = Self(0);
+    const RAW: Self = Self(LIGHT_SECTION_BYTES as u16);
+    const EMPTY: Self = Self(u16::MAX);
+    const ZERO: Self = Self(u16::MAX - 1);
+    const FULL: Self = Self(u16::MAX - 2);
+
+    /// The slot of an LZ4 block of `len` bytes. `None` for a block that is
+    /// empty or not shorter than the bytes it packs.
+    fn lz4(len: usize) -> Option<Self> {
+        let len = u16::try_from(len).ok()?;
+        (len > Self::MISSING.0 && len < Self::RAW.0).then_some(Self(len))
+    }
+
+    fn stored(self) -> Stored {
+        match self {
+            Self::MISSING => Stored::Missing,
+            Self::EMPTY => Stored::Empty,
+            Self::ZERO => Stored::Zero,
+            Self::FULL => Stored::Full,
+            Self::RAW => Stored::Raw,
+            Self(len) if len < Self::RAW.0 => Stored::Lz4,
+            // no slot is made with another value
+            _ => Stored::Missing,
+        }
+    }
+
+    /// The bytes this section has in the chunk's data.
+    fn len(self) -> usize {
+        if self.0 <= Self::RAW.0 {
+            usize::from(self.0)
+        } else {
+            0
+        }
+    }
+}
+
+impl std::fmt::Debug for Slot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.stored() {
+            Stored::Lz4 => write!(f, "Lz4({})", self.len()),
+            other => other.fmt(f),
+        }
+    }
+}
+
 /// Which light layer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LightLayer {
@@ -76,17 +133,35 @@ pub enum LightLayer {
     Block,
 }
 
+/// One layer of a light packet, as [`ChunkLight::apply`] takes it: its mask,
+/// its empty mask and the arrays of the sections in its mask.
+#[derive(Clone, Copy, Debug)]
+pub struct LayerUpdate<'a> {
+    pub mask: &'a BitSet,
+    pub empty: &'a BitSet,
+    pub arrays: &'a [Box<[u8]>],
+}
+
 /// A chunk's light, both layers.
 ///
-/// The number of `Lz4` and `Raw` kinds equals `data.len()`, and every `Raw`
-/// entry is 2048 bytes. If that were ever broken, readers wouldn't panic: a
-/// missing or bad entry reads as an unpack failure.
+/// The lengths in `table` add up to `data.len()`. If that were ever broken,
+/// readers wouldn't panic: a section whose bytes aren't there reads as an
+/// unpack failure.
 #[derive(Clone, Default)]
 pub struct ChunkLight {
-    /// One per light section: sky sections, then block sections.
-    kinds: Box<[Stored]>,
-    /// The bytes of every `Lz4` and `Raw` section, in the order of `kinds`.
-    data: Box<[Box<[u8]>]>,
+    /// Light sections per layer.
+    sections: u32,
+    /// Whether a chunk packet's light was stored, under `epoch`.
+    known: bool,
+    /// The world's light epoch the sections were stored under.
+    epoch: u64,
+    /// One per light section: sky sections, then block sections. Empty until
+    /// a section is stored, so a chunk nobody keeps light for allocates
+    /// nothing.
+    table: Box<[Slot]>,
+    /// The bytes of every `Lz4` and `Raw` section end to end, in the order
+    /// of `table`.
+    data: Box<[u8]>,
 }
 
 /// The light data of one packet couldn't all be used.
@@ -97,9 +172,9 @@ pub struct LightDataError {
     pub bad_sections: usize,
 }
 
-/// The new contents of a section: its index in `kinds`, how it is stored,
-/// and its table entry.
-type Update = (usize, Stored, Option<Box<[u8]>>);
+/// The new contents of a section: its index in the table and its slot. The
+/// bytes of the updates of one packet lie end to end in one buffer.
+type Update = (usize, Slot);
 
 /// What reading one stored section gave.
 enum Read {
@@ -107,10 +182,11 @@ enum Read {
     Bytes,
     /// Nothing to read: never sent, or sent empty.
     Nothing,
-    /// A stored section whose entry is missing or doesn't unpack.
+    /// A stored section whose bytes are missing or don't unpack.
     Failed,
 }
 
+#[cfg(any(test, debug_assertions))]
 fn forced_pack_mismatch() -> bool {
     #[cfg(test)]
     {
@@ -122,51 +198,74 @@ fn forced_pack_mismatch() -> bool {
     }
 }
 
-/// Pack one data section.
+/// Whether `block` is there and unpacks to `bytes`.
 ///
-/// Gives an LZ4 block if it is smaller than the bytes and unpacks to them,
-/// or the bytes themselves. The flag is true if packing or the check failed,
-/// which the caller counts.
-fn pack(bytes: &[u8; LIGHT_SECTION_BYTES]) -> (Stored, Box<[u8]>, bool) {
-    let raw = |fallback| (Stored::Raw, Box::<[u8]>::from(bytes.as_slice()), fallback);
-    let mut buf = [0u8; PACK_BUFFER];
-    let Ok(n) = lz4_flex::block::compress_into(bytes, &mut buf) else {
-        return raw(true);
+/// The round trip is only run in tests and debug builds. lz4_flex's safe
+/// encoder and decoder are tested against each other upstream, and in a
+/// release build the check would cost about as much as the packing.
+fn unpacks_to(block: Option<&[u8]>, bytes: &[u8; LIGHT_SECTION_BYTES]) -> bool {
+    let Some(block) = block else {
+        return false;
     };
-    let Some(packed) = buf.get(..n) else {
-        return raw(true);
-    };
-    if n >= LIGHT_SECTION_BYTES {
-        // incompressible, so keep the received bytes
-        return raw(false);
+    #[cfg(any(test, debug_assertions))]
+    {
+        let mut check = [0u8; LIGHT_SECTION_BYTES];
+        let unpacked = lz4_flex::block::decompress_into(block, &mut check);
+        matches!(unpacked, Ok(LIGHT_SECTION_BYTES)) && check == *bytes && !forced_pack_mismatch()
     }
-    let mut check = [0u8; LIGHT_SECTION_BYTES];
-    let unpacked = lz4_flex::block::decompress_into(packed, &mut check);
-    if !matches!(unpacked, Ok(LIGHT_SECTION_BYTES)) || check != *bytes || forced_pack_mismatch() {
-        return raw(true);
+    #[cfg(not(any(test, debug_assertions)))]
+    {
+        let _ = (block, bytes);
+        true
     }
-    (Stored::Lz4, Box::from(packed), false)
 }
 
-/// How one received array is stored, or `None` if it isn't 2048 bytes.
-fn classify(bytes: &[u8]) -> Option<(Stored, Option<Box<[u8]>>)> {
+/// Pack one data section onto the end of `out`.
+///
+/// Appends an LZ4 block if it is shorter than the bytes, or else the bytes
+/// themselves. The flag is true if packing or its check failed, which the
+/// caller counts.
+fn pack(bytes: &[u8; LIGHT_SECTION_BYTES], out: &mut Vec<u8>) -> (Slot, bool) {
+    let start = out.len();
+    // packed in place, so a section costs no buffer of its own
+    out.resize(start + PACK_BUFFER, 0);
+    let packed = out
+        .get_mut(start..)
+        .and_then(|buf| lz4_flex::block::compress_into(bytes, buf).ok());
+    if let Some(n) = packed
+        && let Some(slot) = Slot::lz4(n)
+        && unpacks_to(out.get(start..start + n), bytes)
+    {
+        out.truncate(start + n);
+        return (slot, false);
+    }
+    out.truncate(start);
+    out.extend_from_slice(bytes);
+    // bytes that don't pack smaller are kept as they are, which is no failure
+    let incompressible = packed.is_some_and(|n| n >= LIGHT_SECTION_BYTES);
+    (Slot::RAW, !incompressible)
+}
+
+/// How one received array is stored, or `None` if it isn't 2048 bytes. The
+/// bytes of a data section are appended to `packed`.
+fn classify(bytes: &[u8], packed: &mut Vec<u8>) -> Option<Slot> {
     let arr: &[u8; LIGHT_SECTION_BYTES] = bytes.try_into().ok()?;
     Some(if arr.iter().all(|b| *b == 0) {
-        (Stored::Zero, None)
+        Slot::ZERO
     } else if arr.iter().all(|b| *b == 0xFF) {
-        (Stored::Full, None)
+        Slot::FULL
     } else {
-        let (kind, data, fallback) = pack(arr);
+        let (slot, fallback) = pack(arr, packed);
         if fallback {
             record_decode_error(DecodeErrorKind::LightPackFallback);
         }
-        (kind, Some(data))
+        slot
     })
 }
 
 /// Read one stored section into `out`.
-fn unpack(kind: Stored, entry: Option<&[u8]>, out: &mut [u8; LIGHT_SECTION_BYTES]) -> Read {
-    match kind {
+fn unpack(slot: Slot, entry: Option<&[u8]>, out: &mut [u8; LIGHT_SECTION_BYTES]) -> Read {
+    match slot.stored() {
         Stored::Missing | Stored::Empty => Read::Nothing,
         Stored::Zero => {
             out.fill(0);
@@ -194,11 +293,11 @@ fn unpack(kind: Stored, entry: Option<&[u8]>, out: &mut [u8; LIGHT_SECTION_BYTES
 /// [`ChunkLight::sections_with_bytes`].
 struct Sections<'a> {
     light: &'a ChunkLight,
-    /// The next section's index in `kinds`, and the end of the layer.
+    /// The next section's index in the table, and the end of the layer.
     pos: usize,
     end: usize,
-    /// The next entry in `data`.
-    entry: usize,
+    /// Where the next section's bytes start in `data`.
+    at: usize,
     /// Record a failed read as a decode error.
     count: bool,
 }
@@ -210,18 +309,15 @@ impl Iterator for Sections<'_> {
         if self.pos >= self.end {
             return None;
         }
-        let kind = *self.light.kinds.get(self.pos)?;
+        let slot = self.light.slot(self.pos);
         self.pos += 1;
-        let entry = if kind.has_entry() {
-            self.entry += 1;
-            self.light.data.get(self.entry - 1).map(|e| &**e)
-        } else {
-            None
-        };
+        let entry = self.light.entry(slot, self.at);
+        self.at += slot.len();
+        let kind = slot.stored().public();
         let mut out = [0u8; LIGHT_SECTION_BYTES];
-        Some(match unpack(kind, entry, &mut out) {
-            Read::Bytes => (kind.public(), Some(out)),
-            Read::Nothing => (kind.public(), None),
+        Some(match unpack(slot, entry, &mut out) {
+            Read::Bytes => (kind, Some(out)),
+            Read::Nothing => (kind, None),
             Read::Failed => {
                 if self.count {
                     record_decode_error(DecodeErrorKind::LightUnpackFailure);
@@ -234,21 +330,20 @@ impl Iterator for Sections<'_> {
 
 impl ChunkLight {
     /// Light for a chunk of `world_sections` sections (`world_sections + 2`
-    /// light sections per layer), nothing sent yet.
+    /// light sections per layer), nothing sent yet. This doesn't allocate.
     pub fn new(world_sections: usize) -> Self {
-        let n = world_sections + 2;
         Self {
-            kinds: vec![Stored::Missing; 2 * n].into(),
-            data: Box::default(),
+            sections: u32::try_from(world_sections.saturating_add(2)).unwrap_or(u32::MAX),
+            ..Default::default()
         }
     }
 
     /// Light sections per layer.
     pub fn sections(&self) -> usize {
-        self.kinds.len() / 2
+        self.sections as usize
     }
 
-    /// The index in `kinds` of a layer's first section.
+    /// The index in the table of a layer's first section.
     fn offset(&self, layer: LightLayer) -> usize {
         match layer {
             LightLayer::Sky => 0,
@@ -256,44 +351,41 @@ impl ChunkLight {
         }
     }
 
-    /// The kind and data entry of section `k` of a layer (`None` past the
-    /// end).
-    fn stored(&self, layer: LightLayer, k: usize) -> Option<(Stored, Option<&[u8]>)> {
+    /// The slot at `pos` in the table. A table that was never allocated reads
+    /// as all `Missing`.
+    fn slot(&self, pos: usize) -> Slot {
+        self.table.get(pos).copied().unwrap_or_default()
+    }
+
+    /// The bytes of a section whose slot is `slot` and whose bytes start at
+    /// `at` in `data`. `None` if it has none, or they aren't there.
+    fn entry(&self, slot: Slot, at: usize) -> Option<&[u8]> {
+        if slot.len() == 0 {
+            return None;
+        }
+        self.data.get(at..at + slot.len())
+    }
+
+    /// The slot and bytes of section `k` of a layer (`None` past the end).
+    fn stored(&self, layer: LightLayer, k: usize) -> Option<(Slot, Option<&[u8]>)> {
         if k >= self.sections() {
             return None;
         }
         let pos = self.offset(layer) + k;
-        let kind = *self.kinds.get(pos)?;
-        let entry = if kind.has_entry() {
-            let rank = self
-                .kinds
-                .iter()
-                .take(pos)
-                .filter(|s| s.has_entry())
-                .count();
-            self.data.get(rank).map(|e| &**e)
-        } else {
-            None
-        };
-        Some((kind, entry))
+        let slot = self.slot(pos);
+        let at = self.table.iter().take(pos).map(|s| s.len()).sum();
+        Some((slot, self.entry(slot, at)))
     }
 
-    /// The kind of section `k` of a layer.
+    /// The kind of section `k` of a layer, or `Missing` past the end.
     ///
-    /// Gives `Missing` past the end, and for a stored section that can't be
-    /// unpacked. Unlike [`Self::bytes`], this doesn't count the failure.
+    /// This reads the table only. A section stored with bytes is `Data`
+    /// without a check that they unpack; [`Self::bytes`] makes that check.
     pub fn kind(&self, layer: LightLayer, k: usize) -> LightSection {
-        let Some((kind, entry)) = self.stored(layer, k) else {
+        if k >= self.sections() {
             return LightSection::Missing;
-        };
-        if !kind.has_entry() {
-            return kind.public();
         }
-        let mut out = [0u8; LIGHT_SECTION_BYTES];
-        match unpack(kind, entry, &mut out) {
-            Read::Bytes => kind.public(),
-            Read::Nothing | Read::Failed => LightSection::Missing,
-        }
+        self.slot(self.offset(layer) + k).stored().public()
     }
 
     /// The bytes of section `k` as the server sent them.
@@ -317,10 +409,10 @@ impl ChunkLight {
         k: usize,
         out: &mut [u8; LIGHT_SECTION_BYTES],
     ) -> bool {
-        let Some((kind, entry)) = self.stored(layer, k) else {
+        let Some((slot, entry)) = self.stored(layer, k) else {
             return false;
         };
-        match unpack(kind, entry, out) {
+        match unpack(slot, entry, out) {
             Read::Bytes => true,
             Read::Nothing => false,
             Read::Failed => {
@@ -332,17 +424,11 @@ impl ChunkLight {
 
     fn walk(&self, layer: LightLayer, count: bool) -> Sections<'_> {
         let pos = self.offset(layer);
-        let entry = self
-            .kinds
-            .iter()
-            .take(pos)
-            .filter(|s| s.has_entry())
-            .count();
         Sections {
             light: self,
             pos,
             end: pos + self.sections(),
-            entry,
+            at: self.table.iter().take(pos).map(|s| s.len()).sum(),
             count,
         }
     }
@@ -406,27 +492,51 @@ impl ChunkLight {
         empty: &BitSet,
         arrays: &[Box<[u8]>],
     ) -> Result<(), LightDataError> {
+        let update = LayerUpdate {
+            mask,
+            empty,
+            arrays,
+        };
+        self.apply_layers(&[(layer, update)])
+    }
+
+    /// [`Self::apply`] for both layers of one light packet. The chunk's data
+    /// is written once for the two, not once for each.
+    pub fn apply_both(
+        &mut self,
+        sky: LayerUpdate<'_>,
+        block: LayerUpdate<'_>,
+    ) -> Result<(), LightDataError> {
+        self.apply_layers(&[(LightLayer::Sky, sky), (LightLayer::Block, block)])
+    }
+
+    /// Apply the layers of one packet. They are given in table order, sky
+    /// before block.
+    fn apply_layers(
+        &mut self,
+        layers: &[(LightLayer, LayerUpdate<'_>)],
+    ) -> Result<(), LightDataError> {
         let n = self.sections();
-        let offset = self.offset(layer);
-        if !(0..n).any(|k| mask.index(k) || empty.index(k)) {
-            return Ok(());
-        }
-        // the new contents of the named sections, by index in `kinds`
+        // the new slots of the named sections in table order, and their bytes
         let mut updates: Vec<Update> = Vec::new();
-        let mut arrays = arrays.iter();
+        let mut packed = Vec::new();
         let mut bad = 0;
-        for k in 0..n {
-            if mask.index(k) {
-                match arrays.next().and_then(|a| classify(a)) {
-                    Some((kind, data)) => updates.push((offset + k, kind, data)),
-                    None => bad += 1,
+        for (layer, update) in layers {
+            let offset = self.offset(*layer);
+            let mut arrays = update.arrays.iter();
+            for k in 0..n {
+                if update.mask.index(k) {
+                    match arrays.next().and_then(|a| classify(a, &mut packed)) {
+                        Some(slot) => updates.push((offset + k, slot)),
+                        None => bad += 1,
+                    }
+                } else if update.empty.index(k) {
+                    updates.push((offset + k, Slot::EMPTY));
                 }
-            } else if empty.index(k) {
-                updates.push((offset + k, Stored::Empty, None));
             }
         }
-        if !self.update_in_place(&mut updates) {
-            self.rebuild(updates);
+        if !updates.is_empty() {
+            self.store(&updates, &packed);
         }
         if bad == 0 {
             Ok(())
@@ -435,99 +545,141 @@ impl ChunkLight {
         }
     }
 
-    /// Apply the updates without a new table. This works only if no section
-    /// gains or loses a table entry. Otherwise it changes nothing and returns
-    /// false.
-    fn update_in_place(&mut self, updates: &mut [Update]) -> bool {
-        let entries = self.kinds.iter().filter(|s| s.has_entry()).count();
-        if entries != self.data.len()
-            || updates.iter().any(|(pos, kind, data)| {
-                self.kinds.get(*pos).map(|s| s.has_entry()) != Some(kind.has_entry())
-                    || kind.has_entry() != data.is_some()
-            })
-        {
-            return false;
+    /// Put the updates' slots in the table and their bytes, which lie end to
+    /// end in `packed`, in the data.
+    fn store(&mut self, updates: &[Update], packed: &[u8]) {
+        if self.table.is_empty() {
+            self.table = vec![Slot::MISSING; 2 * self.sections()].into();
         }
-        let mut rank = 0;
-        let mut updates = updates.iter_mut().peekable();
-        for (pos, s) in self.kinds.iter_mut().enumerate() {
-            if let Some((_, kind, data)) = updates.next_if(|(p, ..)| *p == pos) {
-                *s = *kind;
-                if let (Some(slot), Some(data)) = (self.data.get_mut(rank), data.take()) {
-                    *slot = data;
-                }
-            }
-            if s.has_entry() {
-                rank += 1;
-            }
+        let same_lengths = updates
+            .iter()
+            .all(|(pos, slot)| self.slot(*pos).len() == slot.len());
+        if same_lengths {
+            self.write_in_place(updates, packed);
+        } else {
+            self.rebuild(updates, packed);
         }
-        true
     }
 
-    /// Apply the updates with a new table of the exact size. The entries of
-    /// other sections are moved to it as they are.
-    fn rebuild(&mut self, updates: Vec<Update>) {
-        let mut updates = updates.into_iter().peekable();
-        let mut old = std::mem::take(&mut self.data).into_vec().into_iter();
-        // the new kinds first, for the table's exact size
-        let mut new: Vec<(Stored, Option<Box<[u8]>>)> = Vec::with_capacity(self.kinds.len());
-        for (pos, s) in self.kinds.iter().enumerate() {
-            let kept = if s.has_entry() { old.next() } else { None };
-            match updates.next_if(|(p, ..)| *p == pos) {
-                Some((_, kind, data)) => new.push((kind, data)),
-                // the table has no entry for this section, so from now on
-                // it reads as never sent
-                None if s.has_entry() && kept.is_none() => new.push((Stored::Missing, None)),
-                None => new.push((*s, kept)),
-            }
-        }
-        let count = new.iter().filter(|(kind, _)| kind.has_entry()).count();
-        let mut data = Vec::with_capacity(count);
-        for ((kind, entry), s) in new.into_iter().zip(self.kinds.iter_mut()) {
-            match entry {
-                Some(e) if kind.has_entry() => {
-                    data.push(e);
-                    *s = kind;
+    /// Apply updates that keep the length of every section they name. The
+    /// bytes of the other sections stay where they are, and nothing is
+    /// allocated.
+    fn write_in_place(&mut self, updates: &[Update], packed: &[u8]) {
+        let mut updates = updates.iter().peekable();
+        // where the section's bytes start in `data`, and its update's in
+        // `packed`
+        let (mut at, mut from) = (0, 0);
+        for (pos, slot) in self.table.iter_mut().enumerate() {
+            let len = slot.len();
+            if let Some((_, new)) = updates.next_if(|(p, _)| *p == pos) {
+                *slot = *new;
+                if let (Some(to), Some(bytes)) = (
+                    self.data.get_mut(at..at + len),
+                    packed.get(from..from + len),
+                ) {
+                    // network-safe: both slices were taken with length `len`
+                    to.copy_from_slice(bytes);
                 }
-                _ if kind.has_entry() => *s = Stored::Missing,
-                _ => *s = kind,
+                from += len;
+            }
+            at += len;
+        }
+    }
+
+    /// Apply the updates with new data of the exact size. The bytes of the
+    /// other sections are copied to it as they are, without unpacking.
+    fn rebuild(&mut self, updates: &[Update], packed: &[u8]) {
+        let replaced: usize = updates.iter().map(|(pos, _)| self.slot(*pos).len()).sum();
+        let old = std::mem::take(&mut self.data);
+        let mut data = Vec::with_capacity(old.len().saturating_sub(replaced) + packed.len());
+        let mut updates = updates.iter().peekable();
+        let (mut at, mut from) = (0, 0);
+        for (pos, slot) in self.table.iter_mut().enumerate() {
+            let old_len = slot.len();
+            let (source, start, len) = match updates.next_if(|(p, _)| *p == pos) {
+                Some((_, new)) => {
+                    *slot = *new;
+                    let start = from;
+                    from += new.len();
+                    (packed, start, new.len())
+                }
+                None => (&*old, at, old_len),
+            };
+            at += old_len;
+            if len == 0 {
+                continue;
+            }
+            match source.get(start..start + len) {
+                Some(bytes) => data.extend_from_slice(bytes),
+                // its bytes aren't there, so from now on it reads as never
+                // sent
+                None => *slot = Slot::MISSING,
             }
         }
         self.data = data.into_boxed_slice();
     }
 
-    /// The heap bytes this light requested from the allocator: the kinds, the
-    /// data table and every stored entry. An entry that can't be unpacked
-    /// counts too.
+    /// Whether a chunk packet's light is stored under `epoch`, the world's
+    /// current light epoch. Only then is it whole and up to date, because no
+    /// update can have been missed while no client kept light.
+    pub fn known_at(&self, epoch: u64) -> bool {
+        self.known && self.epoch == epoch
+    }
+
+    /// Mark the light as a chunk packet's, stored under `epoch`.
+    pub fn set_known(&mut self, epoch: u64) {
+        self.known = true;
+        self.epoch = epoch;
+    }
+
+    /// Call before a light update under `epoch`. Light of another epoch may
+    /// have missed updates, so it is dropped first. The light is stamped with
+    /// `epoch` but not marked known, since an update doesn't make a chunk's
+    /// whole light.
+    pub fn reset_to(&mut self, epoch: u64) {
+        if self.epoch != epoch {
+            self.clear();
+            self.epoch = epoch;
+        }
+    }
+
+    /// Drop every section and its memory. The light is no longer known.
+    pub fn clear(&mut self) {
+        self.table = Box::default();
+        self.data = Box::default();
+        self.known = false;
+    }
+
+    /// The heap bytes this light requested from the allocator: the table and
+    /// the data. Bytes that can't be unpacked count too.
     pub fn heap_bytes(&self) -> usize {
-        self.kinds.len() * size_of::<Stored>()
-            + self.data.len() * size_of::<Box<[u8]>>()
-            + self.data.iter().map(|e| e.len()).sum::<usize>()
+        self.table.len() * size_of::<Slot>() + self.data.len()
     }
 
     /// The number of sections stored with bytes, which are neither all 0 nor
     /// all 15. A section that can't be unpacked counts too.
     pub fn data_sections(&self) -> usize {
-        self.kinds.iter().filter(|s| s.has_entry()).count()
+        self.table.iter().filter(|s| s.len() > 0).count()
     }
 
-    /// The most heap bytes one chunk's light can hold: about 105 KiB for 24
+    /// The most heap bytes one chunk's light can hold: about 104 KiB for 24
     /// world sections. That is when every section of both layers has data
     /// that doesn't compress, so it's kept raw.
     pub fn worst_case_bytes(world_sections: usize) -> usize {
         let n = world_sections + 2;
-        2 * n * (size_of::<Stored>() + size_of::<Box<[u8]>>() + LIGHT_SECTION_BYTES)
+        2 * n * (size_of::<Slot>() + LIGHT_SECTION_BYTES)
     }
 
     /// How many bytes [`Self::apply`] stores for one data array: the length
     /// of its LZ4 block, or 2048 if it's kept raw.
     pub fn stored_len(bytes: &[u8; LIGHT_SECTION_BYTES]) -> usize {
-        pack(bytes).1.len()
+        pack(bytes, &mut Vec::new()).0.len()
     }
 }
 
 impl PartialEq for ChunkLight {
-    /// Compares the kinds and bytes of the sections, not how they are stored.
+    /// Compares the kinds and bytes of the sections, not how they are stored
+    /// or under which epoch.
     fn eq(&self, other: &Self) -> bool {
         self.sections() == other.sections()
             && [LightLayer::Sky, LightLayer::Block]
@@ -539,14 +691,13 @@ impl PartialEq for ChunkLight {
 impl Eq for ChunkLight {}
 
 impl std::fmt::Debug for ChunkLight {
-    /// The stored kinds and entry lengths, without unpacking.
+    /// The table and the size of the data, without unpacking.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ChunkLight")
-            .field("kinds", &self.kinds)
-            .field(
-                "stored",
-                &self.data.iter().map(|e| e.len()).collect::<Vec<_>>(),
-            )
+            .field("sections", &self.sections)
+            .field("known", &self.known_at(self.epoch).then_some(self.epoch))
+            .field("table", &self.table)
+            .field("data_bytes", &self.data.len())
             .finish()
     }
 }
@@ -617,19 +768,31 @@ mod tests {
 
     fn invariant(l: &ChunkLight) {
         assert_eq!(
-            l.data_sections(),
+            l.table.iter().map(|s| s.len()).sum::<usize>(),
             l.data.len(),
-            "one table entry per stored section"
+            "the table's lengths add up to the data"
         );
-        let mut rank = 0;
-        for s in l.kinds.iter() {
-            if *s == Stored::Raw {
-                assert_eq!(l.data[rank].len(), LIGHT_SECTION_BYTES);
-            }
-            if s.has_entry() {
-                rank += 1;
-            }
-        }
+        assert!(
+            l.table.is_empty() || l.table.len() == 2 * l.sections(),
+            "no table, or one slot per section of both layers"
+        );
+    }
+
+    /// How section `k` of a layer is stored.
+    fn stored_as(l: &ChunkLight, layer: LightLayer, k: usize) -> Stored {
+        l.slot(l.offset(layer) + k).stored()
+    }
+
+    /// How every section is stored, sky then block.
+    fn all_stored(l: &ChunkLight) -> Vec<Stored> {
+        (0..2 * l.sections())
+            .map(|pos| l.slot(pos).stored())
+            .collect()
+    }
+
+    /// The bytes of section `k` of a layer in the data, as stored.
+    fn entry(l: &ChunkLight, layer: LightLayer, k: usize) -> &[u8] {
+        l.stored(layer, k).unwrap().1.unwrap()
     }
 
     #[test]
@@ -655,10 +818,11 @@ mod tests {
         assert_eq!(l.bytes(Sky, 1).unwrap(), [0xFF; LIGHT_SECTION_BYTES]);
         let p = ChunkLight::stored_len(fixed(&mixed));
         assert!(p < LIGHT_SECTION_BYTES);
-        assert_eq!(l.heap_bytes(), 52 + 16 + p);
+        // a u16 for each of the 52 sections, and the one block
+        assert_eq!(l.heap_bytes(), 104 + p);
         assert_eq!(
             l.heap_bytes(),
-            52 + 16 + 26,
+            104 + 26,
             "lz4_flex packs this array to another length now: harmless, but look at the \
              compression ratio of real light"
         );
@@ -699,7 +863,7 @@ mod tests {
     }
 
     #[test]
-    fn worst_case_is_about_105_kib() {
+    fn worst_case_is_about_104_kib() {
         let mut l = ChunkLight::new(24);
         let all: Vec<usize> = (0..26).collect();
         let arrays: Vec<Box<[u8]>> = (0..26).map(noise).collect();
@@ -707,7 +871,7 @@ mod tests {
         l.apply(Block, &mask(&all), &BitSet::new(0), &arrays)
             .unwrap();
         assert_eq!(l.heap_bytes(), ChunkLight::worst_case_bytes(24));
-        assert!(l.heap_bytes() <= 107_418);
+        assert_eq!(l.heap_bytes(), 52 * (2 + LIGHT_SECTION_BYTES));
         assert_eq!(l.data_sections(), 52);
     }
 
@@ -742,7 +906,7 @@ mod tests {
             let walked: Vec<_> = l.sections_with_bytes(layer).collect();
             for (k, (a, kind, stored)) in cases.iter().enumerate() {
                 assert_eq!(l.kind(layer, k), *kind, "{k}");
-                assert_eq!(l.kinds[l.offset(layer) + k], *stored, "{k}");
+                assert_eq!(stored_as(&l, layer, k), *stored, "{k}");
                 assert_eq!(&l.bytes(layer, k).unwrap()[..], &a[..], "{k}");
                 let mut out = [0x55; LIGHT_SECTION_BYTES];
                 assert!(l.bytes_into(layer, k, &mut out));
@@ -904,11 +1068,11 @@ mod tests {
                 // fewer arrays than mask bits, as many, more
                 let count = (named as i64 + r.below(5) as i64 - 2).max(0) as usize;
                 let arrays: Vec<Box<[u8]>> = (0..count).map(|_| random_array(&mut r)).collect();
-                let before: Vec<Stored> = l.kinds.to_vec();
+                let before = all_stored(&l);
                 let got = l.apply(layer, &mask, &empty, &arrays);
                 let bad = old_apply(&mut model[li], &mask, &empty, &arrays);
                 assert_eq!(got.map_err(|e| e.bad_sections).err().unwrap_or(0), bad);
-                for (pos, (b, a)) in before.iter().zip(l.kinds.iter()).enumerate() {
+                for (pos, (b, a)) in before.iter().zip(&all_stored(&l)).enumerate() {
                     let k = pos % n.max(1);
                     let in_layer = (pos >= n) as usize == li;
                     if in_layer && (mask.index(k) || empty.index(k)) && (a != b || mask.index(k)) {
@@ -945,8 +1109,9 @@ mod tests {
         }
     }
 
-    /// An update doesn't move the entries of other sections. The in-place
-    /// path keeps the table, and an update without sections changes nothing.
+    /// An update copies the bytes of other sections as they are stored. One
+    /// that changes no length is written in place, and one that names no
+    /// section changes nothing.
     #[test]
     fn untouched_entries_are_not_repacked() {
         let mut l = ChunkLight::new(24);
@@ -959,38 +1124,139 @@ mod tests {
         .unwrap();
         l.apply(Block, &mask(&[1]), &BitSet::new(0), &[gradient(2)])
             .unwrap();
-        let ptrs = |l: &ChunkLight| l.data.iter().map(|e| e.as_ptr()).collect::<Vec<_>>();
-        let before = ptrs(&l);
-        // new entry before the block one: rebuilt, old boxes moved
+        let before = [entry(&l, Sky, 2), entry(&l, Sky, 5), entry(&l, Block, 1)].map(Vec::from);
+        // a new entry before the block one: new data, the old bytes copied
         l.apply(Sky, &mask(&[7]), &BitSet::new(0), &[gradient(4)])
             .unwrap();
-        let after = ptrs(&l);
-        assert_eq!(after.len(), 4);
+        assert_eq!(l.data_sections(), 4);
+        let after = [entry(&l, Sky, 2), entry(&l, Sky, 5), entry(&l, Block, 1)].map(Vec::from);
+        assert_eq!(after, before);
         assert_eq!(
-            (after[0], after[1], after[3]),
-            (before[0], before[1], before[2])
+            l.data.len(),
+            before.iter().map(Vec::len).sum::<usize>() + entry(&l, Sky, 7).len()
         );
-        // in place: section 7 stays data, the table itself is kept
-        let table = l.data.as_ptr();
-        l.apply(Sky, &mask(&[7]), &BitSet::new(0), &[noise(3)])
+        // in place: section 5 stays raw, so the data isn't allocated again
+        let data = l.data.as_ptr();
+        l.apply(Sky, &mask(&[5]), &mask(&[20]), &[noise(3)])
             .unwrap();
-        assert_eq!(l.data.as_ptr(), table);
-        assert_eq!(ptrs(&l)[0], after[0]);
-        assert_eq!(&l.bytes(Sky, 7).unwrap()[..], &noise(3)[..]);
+        assert_eq!(l.data.as_ptr(), data);
+        assert_eq!(&l.bytes(Sky, 5).unwrap()[..], &noise(3)[..]);
+        assert_eq!(l.kind(Sky, 20), LightSection::Empty);
+        assert_eq!(entry(&l, Sky, 2), &before[0][..]);
+        assert_eq!(entry(&l, Block, 1), &before[2][..]);
         // names nothing (bits past the end only): nothing changes
-        let kinds = l.kinds.as_ptr();
+        let table = l.table.as_ptr();
         let mut far = BitSet::new(64);
         far.set(40);
         l.apply(Sky, &far, &far, &[gradient(5)]).unwrap();
-        assert_eq!((l.kinds.as_ptr(), l.data.as_ptr()), (kinds, table));
+        assert_eq!((l.table.as_ptr(), l.data.as_ptr()), (table, data));
         invariant(&l);
+    }
+
+    /// A chunk allocates nothing for light until a section is stored, and
+    /// nothing again once it is cleared.
+    #[test]
+    fn light_that_was_never_sent_allocates_nothing() {
+        let mut l = ChunkLight::new(24);
+        assert_eq!(l.heap_bytes(), 0);
+        assert_eq!(l.sections(), 26);
+        assert_eq!(l.kind(Sky, 3), LightSection::Missing);
+        assert_eq!(l.bytes(Block, 25), None);
+        assert_eq!(l.sections_with_bytes(Sky).count(), 26);
+        assert_eq!(
+            l.packet_layer(Block),
+            (BitSet::new(0), BitSet::new(0), vec![])
+        );
+        // a packet that names no section of the chunk stores nothing
+        l.apply(Sky, &BitSet::new(0), &BitSet::new(0), &[]).unwrap();
+        assert_eq!(l.heap_bytes(), 0);
+        // the same light with a table compares equal
+        let mut with_table = ChunkLight::new(24);
+        with_table
+            .apply(Sky, &mask(&[1]), &BitSet::new(0), &[arr(0)])
+            .unwrap();
+        assert_ne!(l, with_table);
+        l.apply(Sky, &mask(&[1]), &BitSet::new(0), &[arr(0)])
+            .unwrap();
+        assert_eq!(l.heap_bytes(), 104);
+        assert_eq!(l, with_table);
+        l.clear();
+        assert_eq!(l.heap_bytes(), 0);
+        assert_eq!(l, ChunkLight::new(24));
+        assert_eq!(l.sections(), 26);
+    }
+
+    /// Both layers of a packet at once give what one layer after the other
+    /// gives, with the bad sections of both counted.
+    #[test]
+    fn both_layers_at_once_match_one_after_the_other() {
+        let mut r = Rng(0xb074_u64);
+        for round in 0..200 {
+            let n = [26usize, 18, 2][round % 3];
+            let mut both = ChunkLight::new(n - 2);
+            let mut each = ChunkLight::new(n - 2);
+            for _ in 0..6 {
+                let mut layer = || {
+                    let mask = random_bits(&mut r, n, 300);
+                    let empty = random_bits(&mut r, n, 150);
+                    let named = (0..mask.len()).filter(|&k| mask.index(k)).count();
+                    let count = (named as i64 + r.below(3) as i64 - 1).max(0) as usize;
+                    let arrays: Vec<Box<[u8]>> = (0..count).map(|_| random_array(&mut r)).collect();
+                    (mask, empty, arrays)
+                };
+                let (sky, block) = (layer(), layer());
+                fn update(l: &(BitSet, BitSet, Vec<Box<[u8]>>)) -> LayerUpdate<'_> {
+                    LayerUpdate {
+                        mask: &l.0,
+                        empty: &l.1,
+                        arrays: &l.2,
+                    }
+                }
+                let got = both.apply_both(update(&sky), update(&block));
+                let bad = [(Sky, &sky), (Block, &block)]
+                    .into_iter()
+                    .map(|(layer, l)| each.apply(layer, &l.0, &l.1, &l.2))
+                    .map(|r| r.map_err(|e| e.bad_sections).err().unwrap_or(0))
+                    .sum::<usize>();
+                assert_eq!(got.map_err(|e| e.bad_sections).err().unwrap_or(0), bad);
+                invariant(&both);
+                assert_eq!(both, each);
+                assert_eq!(all_stored(&both), all_stored(&each));
+                assert_eq!(both.data, each.data);
+            }
+        }
+    }
+
+    /// Light is known only under the epoch it was stored under, and light of
+    /// another epoch goes before an update is applied to it.
+    #[test]
+    fn light_of_another_epoch_is_dropped_before_an_update() {
+        let mut l = ChunkLight::new(24);
+        assert!(!l.known_at(0), "new light is not known, also under epoch 0");
+        l.apply(Sky, &mask(&[1]), &BitSet::new(0), &[gradient(1)])
+            .unwrap();
+        l.set_known(3);
+        assert!(l.known_at(3) && !l.known_at(4));
+        // an update under the same epoch keeps what is there
+        l.reset_to(3);
+        assert!(l.known_at(3));
+        assert_eq!(l.kind(Sky, 1), LightSection::Data);
+        // under the next one, the old light may have missed updates
+        l.reset_to(4);
+        assert_eq!(l.heap_bytes(), 0);
+        assert!(!l.known_at(4), "one update doesn't make a chunk's light");
+        l.apply(Sky, &mask(&[2]), &BitSet::new(0), &[gradient(2)])
+            .unwrap();
+        l.reset_to(4);
+        assert_eq!(l.kind(Sky, 2), LightSection::Data);
+        assert_eq!(l.kind(Sky, 1), LightSection::Missing);
     }
 
     /// Heap bytes are exact.
     #[test]
     fn heap_bytes_are_exact() {
         let mut l = ChunkLight::new(24);
-        assert_eq!(l.heap_bytes(), 52);
+        assert_eq!(l.heap_bytes(), 0);
         let g = gradient(6);
         l.apply(Sky, &mask(&[1, 2]), &BitSet::new(0), &[g.clone(), noise(4)])
             .unwrap();
@@ -1000,7 +1266,7 @@ mod tests {
             ChunkLight::stored_len(fixed(&noise(4))),
             LIGHT_SECTION_BYTES
         );
-        assert_eq!(l.heap_bytes(), 52 + 2 * 16 + p + LIGHT_SECTION_BYTES);
+        assert_eq!(l.heap_bytes(), 104 + p + LIGHT_SECTION_BYTES);
     }
 
     /// A section whose check fails after packing is kept raw, with the same
@@ -1021,37 +1287,45 @@ mod tests {
         .unwrap();
         FORCE_PACK_MISMATCH.with(|f| f.set(false));
         let after = decode_errors();
-        assert_eq!(l.kinds[26 + 4], Stored::Raw);
+        assert_eq!(stored_as(&l, Block, 4), Stored::Raw);
         assert_eq!(&l.bytes(Block, 4).unwrap()[..], &g[..]);
         assert_eq!(after.light_pack_fallback - before.light_pack_fallback, 1);
         assert_eq!(after.light_unpack_failure, before.light_unpack_failure);
     }
 
-    /// A stored section that can't be unpacked doesn't panic and reads as
-    /// never sent. Only the reads that count failures count it, and the
+    /// A stored section that can't be unpacked doesn't panic and reads
+    /// without bytes. Only the reads that count failures count it, and the
     /// encoded packet stays well formed.
     #[test]
     fn a_broken_block_reads_as_missing_and_is_counted() {
         let _g = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
         // (case, the broken section, the sections still sent)
-        for (case, broken, sent) in [("truncated", 3, [1, 6]), ("entry removed", 6, [1, 3])] {
+        for (case, broken, sent) in [("bad block", 3, [1, 6]), ("data cut short", 6, [1, 3])] {
             let mut l = ChunkLight::new(24);
             let arrays = [gradient(1), gradient(2), noise(5)];
             l.apply(Sky, &mask(&[1, 3, 6]), &mask(&[4]), &arrays)
                 .unwrap();
-            assert_eq!((l.kinds[3], l.kinds[6]), (Stored::Lz4, Stored::Raw));
+            assert_eq!(
+                (stored_as(&l, Sky, 3), stored_as(&l, Sky, 6)),
+                (Stored::Lz4, Stored::Raw)
+            );
             if broken == 3 {
-                let e = &mut l.data[1];
-                *e = e[..e.len() / 2].into();
+                // a block of length bytes that never end
+                let (at, len) = (l.slot(1).len(), l.slot(3).len());
+                l.data[at..at + len].fill(0xFF);
             } else {
-                // make the table one entry short
+                // the last section's bytes end past the data
                 let mut d = l.data.to_vec();
                 d.pop();
                 l.data = d.into();
             }
             let count = || decode_errors().light_unpack_failure;
             let c0 = count();
-            assert_eq!(l.kind(Sky, broken), LightSection::Missing, "{case}");
+            assert_eq!(
+                l.kind(Sky, broken),
+                LightSection::Data,
+                "{case}: kind reads the table only"
+            );
             let walked: Vec<_> = l.sections_with_bytes(Sky).collect();
             assert_eq!(walked[broken], (LightSection::Missing, None), "{case}");
             let _ = l == l.clone();
@@ -1080,10 +1354,13 @@ mod tests {
             for (k, p) in set.iter().zip(&packed) {
                 assert_eq!(&p[..], &l.bytes(Sky, *k).unwrap()[..]);
             }
-            // a later update over the broken table doesn't panic either
+            // a later update over the broken data doesn't panic either, and
+            // leaves the lengths right again
             l.apply(Sky, &mask(&[2]), &BitSet::new(0), &[gradient(9)])
                 .unwrap();
             invariant(&l);
+            assert_eq!(&l.bytes(Sky, 2).unwrap()[..], &gradient(9)[..]);
+            assert_eq!(&l.bytes(Sky, 1).unwrap()[..], &arrays[0][..], "{case}");
         }
     }
 

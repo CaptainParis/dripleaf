@@ -64,15 +64,22 @@ pub fn legacy_color_code_to_text_component(legacy_color_code: &str) -> TextCompo
             };
             if formatting_code == '#' {
                 chars.next();
-                let hex: String = chars.by_ref().take(6).collect();
+                // `§#RRGGBB` is a color only with exactly six hex digits after
+                // it. Otherwise `#` is an unknown code, which is dropped like
+                // any other, and what follows it is text.
+                let Some(color) = take_hex_color(&mut chars) else {
+                    continue;
+                };
                 if !cur_component.text.is_empty() {
                     components.push(TextComponent {
                         text: std::mem::take(&mut cur_component.text),
                         base: cur_component.base.clone(),
                     });
                 }
-                cur_component.base.style.color =
-                    u32::from_str_radix(&hex, 16).ok().map(TextColor::from_rgb);
+                // like any legacy color, it turns the decorations off
+                let style = cur_component.base.style_mut();
+                style.reset_legacy_decorations();
+                style.color = Some(color);
             } else if let Some(formatter) = ChatFormatting::from_code(formatting_code) {
                 chars.next();
                 if !cur_component.text.is_empty() || formatter == ChatFormatting::Reset {
@@ -81,7 +88,10 @@ pub fn legacy_color_code_to_text_component(legacy_color_code: &str) -> TextCompo
                         base: cur_component.base.clone(),
                     });
                 };
-                cur_component.base.style.apply_formatting(&formatter);
+                cur_component
+                    .base
+                    .style_mut()
+                    .apply_legacy_formatting(&formatter);
             } else {
                 chars.next();
             }
@@ -99,6 +109,18 @@ pub fn legacy_color_code_to_text_component(legacy_color_code: &str) -> TextCompo
     }
 
     final_component
+}
+
+/// Takes the six hex digits of a `§#RRGGBB` color off `chars`. If the next six
+/// characters are not all hex digits, this takes nothing and returns `None`.
+fn take_hex_color(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<TextColor> {
+    let mut digits = chars.clone();
+    let mut value = 0;
+    for _ in 0..6 {
+        value = value * 16 + digits.next()?.to_digit(16)?;
+    }
+    *chars = digits;
+    Some(TextColor::from_rgb(value))
 }
 
 impl TextComponent {
@@ -119,7 +141,7 @@ impl TextComponent {
         FormattedText::Text(self)
     }
     pub fn with_style(mut self, style: Style) -> Self {
-        *self.base.style = style;
+        self.base.set_style(style);
         self
     }
 }
@@ -140,6 +162,10 @@ impl Display for TextComponent {
                         s.fmt(f)?;
                     }
                 }
+                FormattedText::Keybind(_)
+                | FormattedText::Score(_)
+                | FormattedText::Selector(_)
+                | FormattedText::Nbt(_) => sibling.fmt(f)?,
             }
         }
         Ok(())
@@ -156,6 +182,14 @@ impl From<TextComponent> for FormattedText {
 mod tests {
     use super::*;
     use crate::style::Ansi;
+
+    /// The opening tag of the span of text in a legacy color. The color code
+    /// turned the decorations off.
+    fn plain_span(color: &str) -> String {
+        format!(
+            "<span style=\"color:{color};font-weight:normal;font-style:normal;text-decoration:none;\">"
+        )
+    }
 
     #[test]
     fn test_hypixel_motd_ansi() {
@@ -186,9 +220,9 @@ mod tests {
             format!(
                 "{GREEN}Hypixel Network  {END_SPAN}{RED}[1.8-1.18]<br>{END_SPAN}{BOLD_AQUA}HAPPY HOLIDAYS{END_SPAN}",
                 END_SPAN = "</span>",
-                GREEN = "<span style=\"color:#55FF55;\">",
-                RED = "<span style=\"color:#FF5555;\">",
-                BOLD_AQUA = "<span style=\"color:#55FFFF;font-weight:bold;\">",
+                GREEN = plain_span("#55FF55"),
+                RED = plain_span("#FF5555"),
+                BOLD_AQUA = "<span style=\"color:#55FFFF;font-weight:bold;font-style:normal;text-decoration:none;\">",
             )
         );
     }
@@ -202,8 +236,8 @@ mod tests {
             format!(
                 "{GREEN}&lt;b&gt;&amp;<br>{END_SPAN}{AQUA}&lt;/b&gt;{END_SPAN}",
                 END_SPAN = "</span>",
-                GREEN = "<span style=\"color:#55FF55;\">",
-                AQUA = "<span style=\"color:#55FFFF;\">",
+                GREEN = plain_span("#55FF55"),
+                AQUA = plain_span("#55FFFF"),
             )
         );
     }
@@ -245,7 +279,121 @@ mod tests {
         let component = TextComponent::new("Hello §aworld".to_owned()).get();
         assert_eq!(
             serde_json::to_string(&component).unwrap(),
-            "{\"text\":\"\",\"extra\":[\"Hello \",{\"text\":\"world\",\"color\":\"#55FF55\"}]}"
+            "{\"text\":\"\",\"extra\":[\"Hello \",{\"text\":\"world\",\"color\":\"#55FF55\",\"bold\":false,\"italic\":false,\"underlined\":false,\"strikethrough\":false,\"obfuscated\":false}]}"
+        );
+    }
+
+    /// A legacy color code turns the decorations off, like vanilla
+    /// `Style.applyLegacyFormat`. `§l§cx` used to be bold.
+    #[test]
+    fn legacy_color_code_resets_decorations() {
+        let red = Ansi::rgb(ChatFormatting::Red.color().unwrap());
+        let reset = Ansi::RESET;
+        let bold = Ansi::BOLD;
+
+        let component = TextComponent::new("§l§n§cx").get();
+        assert_eq!(component.to_ansi(), format!("{red}x{reset}"));
+
+        // a decoration after the color stays
+        let component = TextComponent::new("§c§lx").get();
+        assert_eq!(component.to_ansi(), format!("{bold}{red}x{reset}"));
+
+        // the color of the second part also ends the bold of the first
+        let component = TextComponent::new("§c§la§cb").get();
+        assert_eq!(
+            component.to_ansi(),
+            format!("{bold}{red}a{reset}{red}b{reset}")
+        );
+
+        // a `§#RRGGBB` color resets them like any other color
+        let component = TextComponent::new("§l§#ff0000x").get();
+        assert_eq!(
+            component.to_ansi(),
+            format!("{}x{reset}", Ansi::rgb(0xff0000))
+        );
+    }
+
+    /// The decorations are turned off, not unset, so they are also off under
+    /// a parent that has them on.
+    #[test]
+    fn legacy_color_code_resets_the_decorations_of_a_parent() {
+        use serde::Deserialize;
+
+        let component = FormattedText::deserialize(&serde_json::json!({
+            "text": "a§cb",
+            "bold": true,
+        }))
+        .unwrap();
+        assert_eq!(
+            component.to_ansi(),
+            format!(
+                "{BOLD}{WHITE}a{RESET}{RED}b{RESET}",
+                BOLD = Ansi::BOLD,
+                WHITE = Ansi::rgb(ChatFormatting::White.color().unwrap()),
+                RED = Ansi::rgb(ChatFormatting::Red.color().unwrap()),
+                RESET = Ansi::RESET,
+            )
+        );
+    }
+
+    /// Vanilla `ChatFormatting.getByCode` lowercases the code.
+    #[test]
+    fn legacy_codes_are_case_insensitive() {
+        let component = TextComponent::new("§Cred §Lbold§R plain").get();
+        assert_eq!(component.to_string(), "red bold plain");
+        assert_eq!(
+            component.to_ansi(),
+            format!(
+                "{RED}red {BOLD}bold{RESET}{WHITE} plain{RESET}",
+                RED = Ansi::rgb(ChatFormatting::Red.color().unwrap()),
+                BOLD = Ansi::BOLD,
+                WHITE = Ansi::rgb(ChatFormatting::White.color().unwrap()),
+                RESET = Ansi::RESET,
+            )
+        );
+    }
+
+    /// `§#` is a color only with exactly six hex digits. It used to take the
+    /// next six characters whatever they were, and to take fewer at the end
+    /// of the text or a sign as a digit.
+    #[test]
+    fn legacy_hex_color_must_be_six_hex_digits() {
+        for (text, plain) in [
+            ("§#12345Gtext", "12345Gtext"),
+            ("§#+12345text", "+12345text"),
+            ("§#ff", "ff"),
+            ("§#fftext", "fftext"),
+            ("§#ｆｆ0000text", "ｆｆ0000text"),
+            ("§#", ""),
+        ] {
+            let component = TextComponent::new(text).get();
+            assert_eq!(component.to_string(), plain, "{text:?}");
+            assert_eq!(
+                component.to_ansi(),
+                if plain.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "{WHITE}{plain}{RESET}",
+                        WHITE = Ansi::rgb(ChatFormatting::White.color().unwrap()),
+                        RESET = Ansi::RESET,
+                    )
+                },
+                "{text:?} has no color of its own"
+            );
+        }
+
+        let component = TextComponent::new("a§#00fF7fb§#000000c").get();
+        assert_eq!(component.to_string(), "abc");
+        assert_eq!(
+            component.to_ansi(),
+            format!(
+                "{WHITE}a{GREEN}b{BLACK}c{RESET}",
+                WHITE = Ansi::rgb(ChatFormatting::White.color().unwrap()),
+                GREEN = Ansi::rgb(0x00ff7f),
+                BLACK = Ansi::rgb(0),
+                RESET = Ansi::RESET,
+            )
         );
     }
 }

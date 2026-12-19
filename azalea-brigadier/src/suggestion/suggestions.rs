@@ -78,6 +78,8 @@ impl Suggestions {
 
 #[cfg(feature = "azalea-buf")]
 impl AzBuf for Suggestions {
+    const MIN_ENCODED_SIZE: usize = 2; // the two VarInts of the range (and then a list)
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         #[derive(AzBuf)]
         struct StandaloneSuggestion {
@@ -85,9 +87,22 @@ impl AzBuf for Suggestions {
             pub tooltip: Option<FormattedText>,
         }
 
-        let start = u32::azalea_read_var(buf)? as usize;
-        let length = u32::azalea_read_var(buf)? as usize;
-        let range = StringRange::between(start, start + length);
+        // Vanilla reads two VarInts and adds them as ints. A negative one, or
+        // a sum past `i32::MAX`, is not a range in any input. The sum is
+        // checked so that it can't overflow (also not `usize` on a 32-bit
+        // target).
+        let start = i32::azalea_read_var(buf)?;
+        let length = i32::azalea_read_var(buf)?;
+        let invalid =
+            || BufReadError::Custom(format!("invalid suggestions range {start}+{length}").into());
+        let end = start.checked_add(length).ok_or_else(invalid)?;
+        let (Ok(start), Ok(end)) = (usize::try_from(start), usize::try_from(end)) else {
+            return Err(invalid());
+        };
+        if end < start {
+            return Err(invalid());
+        }
+        let range = StringRange::between(start, end);
 
         // the range of a Suggestion depends on the Suggestions containing it,
         // so we can't just `impl AzBuf for Suggestion`
@@ -120,5 +135,56 @@ impl AzBuf for Suggestions {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "azalea-buf"))]
+mod tests {
+    use super::*;
+
+    fn read(start: i32, length: i32) -> Result<Suggestions, BufReadError> {
+        let mut buf = Vec::new();
+        start.azalea_write_var(&mut buf).unwrap();
+        length.azalea_write_var(&mut buf).unwrap();
+        // no suggestions
+        0u32.azalea_write_var(&mut buf).unwrap();
+        Suggestions::azalea_read(&mut Cursor::new(&buf[..]))
+    }
+
+    #[test]
+    fn read_range() {
+        assert_eq!(read(3, 4).unwrap().range(), StringRange::between(3, 7));
+        assert_eq!(read(0, 0).unwrap().range(), StringRange::at(0));
+        assert_eq!(
+            read(i32::MAX, 0).unwrap().range(),
+            StringRange::at(i32::MAX as usize)
+        );
+    }
+
+    /// `start + length` used to be added unchecked.
+    #[test]
+    fn read_range_that_overflows_or_is_negative_is_an_error() {
+        assert!(read(i32::MAX, 1).is_err());
+        assert!(read(1, i32::MAX).is_err());
+        assert!(read(i32::MAX, i32::MAX).is_err());
+        assert!(read(-1, 2).is_err());
+        assert!(read(5, -2).is_err());
+        assert!(read(i32::MIN, i32::MIN).is_err());
+    }
+
+    #[test]
+    fn round_trip() {
+        let range = StringRange::between(2, 5);
+        let suggestions = Suggestions::new(
+            range,
+            vec![
+                Suggestion::new(range, "bar"),
+                Suggestion::new_with_tooltip(range, "foo", "tip".to_owned()),
+            ],
+        );
+        let mut buf = Vec::new();
+        suggestions.azalea_write(&mut buf).unwrap();
+        let back = Suggestions::azalea_read(&mut Cursor::new(&buf[..])).unwrap();
+        assert_eq!(back, suggestions);
     }
 }

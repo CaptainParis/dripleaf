@@ -31,6 +31,16 @@ pub fn descend_forward_1_move(ctx: &mut MovesCtx, pos: RelBlockPos) {
         if fall_distance == 0 || fall_distance > 3 || gap_fall_distance < fall_distance {
             continue;
         }
+        // The bot falls over the gap. If the gap ends at the height of the
+        // landing, the bot can come down on it, so that has to be ground
+        // too (and not lava or a cactus, which also end a fall distance).
+        if gap_fall_distance == fall_distance
+            && !ctx
+                .world
+                .is_block_standable(gap_horizontal_position.down(fall_distance as i32 + 1))
+        {
+            continue;
+        }
 
         let new_position = new_horizontal_position.down(fall_distance as i32);
 

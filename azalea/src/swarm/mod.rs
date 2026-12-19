@@ -15,7 +15,6 @@ use std::sync::{
 use azalea_client::{account::Account, client_chat::ChatPacket, join::ConnectOpts};
 use azalea_entity::LocalEntity;
 use azalea_protocol::address::ResolvedAddr;
-use azalea_world::Worlds;
 use bevy_app::{AppExit, PluginGroup, PluginGroupBuilder};
 use bevy_ecs::prelude::*;
 pub use builder::SwarmBuilder;
@@ -25,7 +24,7 @@ pub use builder::SwarmBuilder;
 pub const ECS_RUNNER_PANICKED: u8 = 101;
 use futures::future::BoxFuture;
 use parking_lot::RwLock;
-use tokio::{sync::mpsc, task};
+use tokio::sync::mpsc;
 use tracing::{debug, error, warn};
 
 use crate::{Client, JoinOpts, client_impl::StartClientOpts};
@@ -51,8 +50,6 @@ pub struct Swarm {
     // the address is public and mutable so plugins can change it
     pub address: Arc<RwLock<ResolvedAddr>>,
 
-    pub worlds: Arc<RwLock<Worlds>>,
-
     /// This is used internally to make the client handler function work.
     pub(crate) bots_tx: mpsc::UnboundedSender<(Option<crate::Event>, Client)>,
     /// This is used internally to make the swarm handler function work.
@@ -64,6 +61,10 @@ pub struct Swarm {
 #[non_exhaustive]
 pub enum SwarmEvent {
     /// All the bots in the swarm have successfully joined the server.
+    ///
+    /// This is fired once: when every bot that the [`SwarmBuilder`] was given
+    /// is in the world. A swarm that was built without accounts fires it when
+    /// the bots that were added to it so far are all in the world.
     Login,
     /// The swarm was created.
     ///
@@ -149,9 +150,9 @@ impl Swarm {
     ///
     /// You can remove it later by calling [`Client::disconnect`].
     ///
-    /// # Errors
-    ///
-    /// Returns an error if the server's address could not be resolved.
+    /// This returns once the bot is in the ECS, before it has connected. A
+    /// connection that fails is reported by the bot's events (and retried,
+    /// with [`AutoReconnectPlugin`](crate::auto_reconnect::AutoReconnectPlugin)).
     pub async fn add<S: Component + Clone>(&self, account: &Account, state: S) -> Client {
         self.add_with_opts(account, state, &JoinOpts::default())
             .await
@@ -161,9 +162,8 @@ impl Swarm {
     /// This is useful if you want bots in the same swarm to connect to
     /// different addresses. Usually you'll just want [`Self::add`] though.
     ///
-    /// # Errors
-    ///
-    /// Returns an error if the server's address could not be resolved.
+    /// Like [`Self::add`], this returns once the bot is in the ECS. It can
+    /// be called from any task of the runtime, inside a `LocalSet` or not.
     pub async fn add_with_opts<S: Component + Clone>(
         &self,
         account: &Account,
@@ -187,26 +187,33 @@ impl Swarm {
 
         let (tx, rx) = mpsc::unbounded_channel();
 
-        let client = Client::start_client(StartClientOpts {
-            ecs_lock: self.ecs.clone(),
-            account: account.clone(),
-            connect_opts: ConnectOpts {
-                address,
-                server_proxy,
-                sessionserver_proxy,
+        // The state is added before the bot's event sender, under the same
+        // lock. A frame of the ECS between the two would send the bot's first
+        // events while it had no state.
+        let client = Client::start_client_with(
+            StartClientOpts {
+                ecs_lock: self.ecs.clone(),
+                account: account.clone(),
+                connect_opts: ConnectOpts {
+                    address,
+                    server_proxy,
+                    sessionserver_proxy,
+                },
+                event_sender: Some(tx),
             },
-            event_sender: Some(tx),
-        })
+            |ecs, entity| {
+                insert_state(ecs, entity, state);
+            },
+        )
         .await;
-        // add the state to the client
-        insert_state(&mut self.ecs.write(), client.entity, state);
 
         let cloned_bot = client.clone();
         let swarm_tx = self.swarm_tx.clone();
         let bots_tx = self.bots_tx.clone();
 
         let join_opts = join_opts.clone();
-        task::spawn_local(Self::event_copying_task(
+        // not `spawn_local`: this must work outside of a `LocalSet` too
+        tokio::spawn(Self::event_copying_task(
             rx, swarm_tx, bots_tx, cloned_bot, join_opts,
         ));
 
@@ -388,6 +395,31 @@ fn insert_state<S: Component>(world: &mut World, entity: Entity, state: S) -> bo
 }
 
 #[cfg(test)]
+impl Swarm {
+    /// A swarm over an empty ECS, with the receivers that
+    /// [`SwarmBuilder::start`] would keep for its handler tasks.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn for_tests() -> (
+        Self,
+        mpsc::UnboundedReceiver<SwarmEvent>,
+        mpsc::UnboundedReceiver<(Option<crate::Event>, Client)>,
+    ) {
+        let (bots_tx, bots_rx) = mpsc::unbounded_channel();
+        let (swarm_tx, swarm_rx) = mpsc::unbounded_channel();
+        let swarm = Swarm {
+            ecs: Arc::new(RwLock::new(World::new())),
+            address: Arc::new(RwLock::new(ResolvedAddr {
+                server: "localhost:25565".try_into().unwrap(),
+                socket: "127.0.0.1:1".parse().unwrap(),
+            })),
+            bots_tx,
+            swarm_tx,
+        };
+        (swarm, swarm_rx, bots_rx)
+    }
+}
+
+#[cfg(test)]
 mod insert_state_tests {
     use super::*;
 
@@ -403,5 +435,49 @@ mod insert_state_tests {
         let gone = world.spawn_empty().id();
         world.despawn(gone);
         assert!(!insert_state(&mut world, gone, St));
+    }
+}
+
+#[cfg(test)]
+mod add_tests {
+    use azalea_client::join::StartJoinServerEvent;
+    use bevy_ecs::message::Messages;
+
+    use super::*;
+
+    /// `add_with_opts` used `spawn_local`, which panics outside of a
+    /// `LocalSet`. A plain `#[tokio::test]` has none.
+    #[tokio::test]
+    async fn add_works_outside_a_local_set() {
+        #[derive(Clone, Component)]
+        struct St;
+
+        let (swarm, _swarm_rx, _bots_rx) = Swarm::for_tests();
+        swarm
+            .ecs
+            .write()
+            .init_resource::<Messages<StartJoinServerEvent>>();
+        let account = Account::offline("Bot");
+
+        // answers the join like the ECS would
+        let ecs = swarm.ecs.clone();
+        let answer = async move {
+            loop {
+                let events = ecs
+                    .write()
+                    .resource_mut::<Messages<StartJoinServerEvent>>()
+                    .drain()
+                    .collect::<Vec<_>>();
+                if let Some(event) = events.into_iter().next() {
+                    let entity = ecs.write().spawn_empty().id();
+                    let _ = event.start_join_callback_tx.unwrap().send(entity);
+                    return entity;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        let (client, entity) = tokio::join!(swarm.add(&account, St), answer);
+        assert_eq!(client.entity, entity);
+        assert!(swarm.ecs.read().get::<St>(entity).is_some());
     }
 }

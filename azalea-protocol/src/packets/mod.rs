@@ -56,6 +56,12 @@ where
     fn write(&self, buf: &mut impl Write) -> io::Result<()>;
 }
 
+/// A packet that goes into the enum of its protocol state.
+///
+/// Use this to make the enum's value. A variant of a large packet holds it
+/// in a `Box` (see the `box` marks in `packets/game/mod.rs`), which
+/// `into_variant` takes care of. A match on such a variant binds the `Box`,
+/// which derefs to the packet.
 pub trait Packet<Protocol> {
     fn into_variant(self) -> Protocol;
 }
@@ -90,6 +96,8 @@ impl From<ClientIntention> for ConnectionProtocol {
 }
 
 impl AzBuf for ClientIntention {
+    const MIN_ENCODED_SIZE: usize = 1; // a VarInt
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let id = i32::azalea_read_var(buf)?;
         id.try_into()

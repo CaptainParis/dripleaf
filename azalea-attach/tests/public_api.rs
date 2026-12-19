@@ -73,7 +73,7 @@ fn send(
         for f in frames {
             let raw = serialize_packet(f).unwrap();
             server
-                .write_all(&encode_to_network_packet(&raw, None, &mut None))
+                .write_all(&encode_to_network_packet(&raw, None, &mut None).unwrap())
                 .await
                 .unwrap();
         }
@@ -356,7 +356,7 @@ fn attach_through_the_listener_then_detach_by_the_handle() {
     assert!(r.handle.attached().is_none());
     let ev = r.events();
     assert!(
-        matches!(&ev[..], [AttachEvent::Detached { uuid, reason, .. }] if *uuid == pilot && reason.contains("detach requested")),
+        matches!(&ev[..], [AttachEvent::Detached { uuid, reason, .. }] if *uuid == pilot && reason.to_string().contains("detach requested")),
         "{ev:?}"
     );
     assert!(!r.handle.detach());
@@ -392,7 +392,7 @@ fn a_pilot_taken_off_the_list_is_detached() {
     let ev = r.events();
     assert!(
         ev.iter().any(
-            |e| matches!(e, AttachEvent::Detached { reason, .. } if reason.contains("allow list"))
+            |e| matches!(e, AttachEvent::Detached { reason, .. } if reason.to_string().contains("allow list"))
         ),
         "{ev:?}"
     );
@@ -410,7 +410,7 @@ fn has_joined_must_be_https_unless_loopback() {
     assert!(with("http://[::1]:8080/hasJoined").is_ok());
     assert!(with("http://localhost:8080/hasJoined").is_ok());
     let e = with("http://sessions.example/hasJoined").unwrap_err();
-    assert!(e.contains("https"), "{e}");
+    assert!(e.to_string().contains("https"), "{e}");
     assert!(
         with("http://10.0.0.5/hasJoined").is_err(),
         "private is not loopback"
@@ -463,7 +463,7 @@ fn an_expired_waiting_client_is_reported_detached() {
     let seen = std::mem::take(&mut app.world_mut().resource_mut::<Seen>().0);
     assert!(
         matches!(&seen[..], [AttachEvent::Detached { uuid, reason, .. }]
-            if *uuid == pilot && reason.contains("not in play")),
+            if *uuid == pilot && reason.to_string().contains("not in play")),
         "{seen:?}"
     );
     // the client was told
@@ -499,7 +499,7 @@ fn a_refresh_view_distance_not_under_the_bots_raises_an_alert() {
 fn unsafe_settings_are_refused() {
     let public: std::net::SocketAddr = "8.8.8.8:25565".parse().unwrap();
     let e = AttachPlugin::new(public).check().unwrap_err();
-    assert!(e.contains("not loopback or private"), "{e}");
+    assert!(e.to_string().contains("not loopback or private"), "{e}");
     assert!(
         AttachPlugin::new(public)
             .allow_public_bind(true)
@@ -515,13 +515,13 @@ fn unsafe_settings_are_refused() {
         .client_auth(ClientAuth::Offline)
         .check()
         .unwrap_err();
-    assert!(e.contains("offline needs a loopback"), "{e}");
+    assert!(e.to_string().contains("offline needs a loopback"), "{e}");
     let e = AttachPlugin::new(public)
         .allow_public_bind(true)
         .client_auth(ClientAuth::Offline)
         .check()
         .unwrap_err();
-    assert!(e.contains("offline needs a loopback"), "{e}");
+    assert!(e.to_string().contains("offline needs a loopback"), "{e}");
     let e = AttachPlugin::new(loopback())
         .refresh(RefreshSettings {
             view_distance: 1,
@@ -529,7 +529,7 @@ fn unsafe_settings_are_refused() {
         })
         .check()
         .unwrap_err();
-    assert!(e.contains("at least 2"), "{e}");
+    assert!(e.to_string().contains("at least 2"), "{e}");
 }
 
 #[test]
@@ -537,6 +537,18 @@ fn unsafe_settings_are_refused() {
 fn building_with_unsafe_settings_panics() {
     let mut app = azalea::app::App::new();
     app.add_plugins(AttachPlugin::new("0.0.0.0:0".parse().unwrap()));
+}
+
+/// `build` runs the plugin's whole check. It used to run only the config's
+/// part, so a plain-http `hasJoined` URL to another host (which lets anyone
+/// on the path answer who a client is) started anyway.
+#[test]
+#[should_panic(expected = "must be https")]
+fn building_with_a_plain_http_has_joined_url_panics() {
+    let mut app = azalea::app::App::new();
+    app.add_plugins(
+        AttachPlugin::new(loopback()).has_joined_url("http://sessions.example/hasJoined"),
+    );
 }
 
 /// The listener goes with the app.

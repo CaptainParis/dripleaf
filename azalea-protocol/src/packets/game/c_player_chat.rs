@@ -28,7 +28,9 @@ pub struct ClientboundPlayerChat {
     pub sender: Uuid,
     #[var]
     pub index: u32,
-    pub signature: Option<MessageSignature>,
+    /// Boxed, since a signature is 256 bytes and most servers' chat is
+    /// unsigned.
+    pub signature: Option<Box<MessageSignature>>,
     pub body: PackedSignedMessageBody,
     pub unsigned_content: Option<FormattedText>,
     pub filter_mask: FilterMask,
@@ -47,6 +49,9 @@ pub struct PackedSignedMessageBody {
 
 #[derive(AzBuf, Clone, Debug, PartialEq)]
 pub struct PackedLastSeenMessages {
+    /// At most 20 entries, as vanilla's `LastSeenMessages.Packed` reads
+    /// them.
+    #[limit(20)]
     pub entries: Vec<PackedMessageSignature>,
 }
 
@@ -179,6 +184,8 @@ impl ChatTypeBound {
 }
 
 impl AzBuf for PackedMessageSignature {
+    const MIN_ENCODED_SIZE: usize = 1; // the VarInt id
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let id = u32::azalea_read_var(buf)?;
         if id == 0 {
@@ -196,9 +203,54 @@ impl AzBuf for PackedMessageSignature {
                 full_signature.azalea_write(buf)?;
             }
             PackedMessageSignature::Id(id) => {
-                (id + 1).azalea_write_var(buf)?;
+                id.checked_add(1)
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("message id {id} can't be written as id + 1"),
+                        )
+                    })?
+                    .azalea_write_var(buf)?;
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn last_seen(entries: u32) -> Vec<u8> {
+        let mut buf = Vec::new();
+        entries.azalea_write_var(&mut buf).unwrap();
+        for id in 0..entries {
+            PackedMessageSignature::Id(id)
+                .azalea_write(&mut buf)
+                .unwrap();
+        }
+        buf
+    }
+
+    /// Vanilla reads at most 20 last seen messages.
+    #[test]
+    fn last_seen_messages_are_limited_to_20() {
+        let most = last_seen(20);
+        let read = PackedLastSeenMessages::azalea_read(&mut Cursor::new(&most[..])).unwrap();
+        assert_eq!(read.entries.len(), 20);
+        assert_eq!(read.entries[19], PackedMessageSignature::Id(19));
+
+        let too_many = last_seen(21);
+        assert!(PackedLastSeenMessages::azalea_read(&mut Cursor::new(&too_many[..])).is_err());
+    }
+
+    #[test]
+    fn message_id_write_fails_instead_of_overflowing() {
+        let mut buf = Vec::new();
+        let error = PackedMessageSignature::Id(u32::MAX)
+            .azalea_write(&mut buf)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(buf.is_empty());
     }
 }

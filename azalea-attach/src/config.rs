@@ -42,6 +42,63 @@ pub const DEFAULT_REFRESH_VIEW_DISTANCE: u8 = 2;
 pub const DEFAULT_REFRESH_MIN_INTERVAL_S: u64 = 60;
 pub const DEFAULT_REFRESH_MAX_PER_10MIN: u32 = 3;
 
+/// Why attach settings are refused. `Display` is the operator-facing text.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum AttachConfigError {
+    /// A public bind without `allow_public_bind`.
+    PublicBind { bind: SocketAddr },
+    /// Offline client auth on a bind that isn't loopback.
+    OfflineNotLoopback { bind: SocketAddr },
+    /// The refresh's view distance is under 2.
+    RefreshViewDistanceTooLow { view_distance: u8 },
+    /// The refresh's view distance isn't under the bot's own.
+    RefreshViewDistanceNotUnderBot { view_distance: u8, bot: u8 },
+    /// The `hasJoined` URL doesn't parse.
+    HasJoinedUrlInvalid { url: String, error: String },
+    /// Plain http to a host that isn't loopback.
+    HasJoinedUrlInsecure { url: String },
+    /// A scheme other than https (or http to loopback).
+    HasJoinedUrlScheme { url: String, scheme: String },
+}
+
+impl std::fmt::Display for AttachConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PublicBind { bind } => write!(
+                f,
+                "attach bind {bind} is not loopback or private (set allow_public_bind to bind it anyway)"
+            ),
+            Self::OfflineNotLoopback { bind } => {
+                write!(
+                    f,
+                    "attach client_auth offline needs a loopback bind, not {bind}"
+                )
+            }
+            Self::RefreshViewDistanceTooLow { view_distance } => write!(
+                f,
+                "attach refresh view distance {view_distance} must be at least 2"
+            ),
+            Self::RefreshViewDistanceNotUnderBot { view_distance, bot } => write!(
+                f,
+                "attach refresh view distance {view_distance} must be at least 2 and under the bot's view distance {bot}"
+            ),
+            Self::HasJoinedUrlInvalid { url, error } => {
+                write!(f, "hasJoined URL {url:?}: {error}")
+            }
+            Self::HasJoinedUrlInsecure { url } => write!(
+                f,
+                "hasJoined URL {url:?} must be https (plain http only to a loopback host)"
+            ),
+            Self::HasJoinedUrlScheme { url, scheme } => {
+                write!(f, "hasJoined URL {url:?}: scheme {scheme} is not https")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AttachConfigError {}
+
 /// One bot's attach settings.
 #[derive(Clone, Debug)]
 pub struct AttachConfig {
@@ -79,42 +136,38 @@ impl Default for AttachConfig {
 
 impl AttachConfig {
     /// The startup checks: an error refuses to start.
-    pub fn check(&self) -> Result<(), String> {
+    pub fn check(&self) -> Result<(), AttachConfigError> {
         let addr = self.bind;
         let ip = addr.ip();
         if !self.allow_public_bind && !private(ip) {
-            return Err(format!(
-                "attach bind {addr} is not loopback or private (set allow_public_bind to bind it anyway)"
-            ));
+            return Err(AttachConfigError::PublicBind { bind: addr });
         }
         if self.client_auth == ClientAuth::Offline && !ip.is_loopback() {
-            return Err(format!(
-                "attach client_auth offline needs a loopback bind, not {addr}"
-            ));
+            return Err(AttachConfigError::OfflineNotLoopback { bind: addr });
         }
         if self.refresh == RefreshMode::On && self.refresh_view_distance < 2 {
             // servers clamp lower values to 2, so the refresh's count rule
             // and its restore check would judge by a square the bot never
             // holds
-            return Err(format!(
-                "attach refresh view distance {} must be at least 2",
-                self.refresh_view_distance
-            ));
+            return Err(AttachConfigError::RefreshViewDistanceTooLow {
+                view_distance: self.refresh_view_distance,
+            });
         }
         Ok(())
     }
 
     /// The refresh's view distance against the bot's own: under it (else
     /// every refresh is `minimal`). Not looked at with the refresh off.
-    pub fn check_refresh(&self, view_distance: u8) -> Result<(), String> {
+    pub fn check_refresh(&self, view_distance: u8) -> Result<(), AttachConfigError> {
         if self.refresh == RefreshMode::Off {
             return Ok(());
         }
         let v = self.refresh_view_distance;
         if v < 2 || v >= view_distance {
-            return Err(format!(
-                "attach refresh view distance {v} must be at least 2 and under the bot's view distance {view_distance}"
-            ));
+            return Err(AttachConfigError::RefreshViewDistanceNotUnderBot {
+                view_distance: v,
+                bot: view_distance,
+            });
         }
         Ok(())
     }
@@ -170,7 +223,10 @@ mod tests {
         assert!(with(6).check_refresh(7).is_ok());
         for bad in [0, 1, 7, 9] {
             let e = with(bad).check_refresh(7).unwrap_err();
-            assert!(e.starts_with("attach refresh view distance"), "{e}");
+            assert!(
+                e.to_string().starts_with("attach refresh view distance"),
+                "{e}"
+            );
         }
         assert!(with(1).check().is_err());
         let off = AttachConfig {
@@ -218,7 +274,12 @@ mod tests {
     #[test]
     fn public_bind_needs_the_flag() {
         let c = with_bind("0.0.0.0:25565");
-        assert!(c.check().unwrap_err().contains("not loopback or private"));
+        assert!(
+            c.check()
+                .unwrap_err()
+                .to_string()
+                .contains("not loopback or private")
+        );
         let c = AttachConfig {
             allow_public_bind: true,
             ..c
@@ -232,13 +293,23 @@ mod tests {
             client_auth: ClientAuth::Offline,
             ..with_bind("192.168.1.5:25565")
         };
-        assert!(c.check().unwrap_err().contains("offline needs a loopback"));
+        assert!(
+            c.check()
+                .unwrap_err()
+                .to_string()
+                .contains("offline needs a loopback")
+        );
         // even with public binds allowed
         let c = AttachConfig {
             allow_public_bind: true,
             ..c
         };
-        assert!(c.check().unwrap_err().contains("offline needs a loopback"));
+        assert!(
+            c.check()
+                .unwrap_err()
+                .to_string()
+                .contains("offline needs a loopback")
+        );
         let c = AttachConfig {
             client_auth: ClientAuth::Offline,
             ..with_bind("127.0.0.1:25565")

@@ -367,7 +367,7 @@ fn send(
         for f in frames {
             let raw = serialize_packet(f).unwrap();
             server
-                .write_all(&encode_to_network_packet(&raw, None, &mut None))
+                .write_all(&encode_to_network_packet(&raw, None, &mut None).unwrap())
                 .await
                 .unwrap();
         }
@@ -481,11 +481,16 @@ fn replay_handover_passthrough_and_detach() {
     assert!(r.sim.has_component::<GameplayGate>());
     assert!(r.sim.has_component::<azalea_entity::Frozen>());
     assert!(r.sim.component::<AutoReplies>().teleport_accept.muted);
-    // neutral input at H-1, while the bot owned it
+    // H-1 with a bot that held no key and wasn't sprinting: the server has
+    // that already, and a vanilla client says such things only when they
+    // change (a `PlayerInput` and a `StopSprinting` used to go out here
+    // regardless)
     let h = r.server_recv(Duration::from_millis(100));
     assert!(
-        h.iter()
-            .any(|p| matches!(p, ServerboundGamePacket::PlayerInput(i) if !i.forward && !i.jump)),
+        !h.iter().any(|p| matches!(
+            p,
+            ServerboundGamePacket::PlayerInput(_) | ServerboundGamePacket::PlayerCommand(_)
+        )),
         "{h:?}"
     );
     // the client confirms the early position (swallowed), then the handover's
@@ -989,7 +994,7 @@ fn chat(
     ClientboundPlayerChat {
         sender: Uuid::from_u128(7),
         index: 0,
-        signature: Some(sig(signature)),
+        signature: Some(Box::new(sig(signature))),
         body: PackedSignedMessageBody {
             content: "hi".into(),
             timestamp: 0,
@@ -1524,7 +1529,7 @@ fn a_transfer_in_the_low_phase_writes_r_in_configuration() {
         let raw = serialize_packet(&p).unwrap();
         r.sim.rt.block_on(async {
             r.server
-                .write_all(&encode_to_network_packet(&raw, None, &mut None))
+                .write_all(&encode_to_network_packet(&raw, None, &mut None).unwrap())
                 .await
                 .unwrap();
             r.server.flush().await.unwrap();
@@ -2588,7 +2593,7 @@ fn a_replaced_replay_with_a_rejoin_backlog_still_gets_the_handover() {
         let raw = serialize_packet(&p).unwrap();
         r.sim.rt.block_on(async {
             r.server
-                .write_all(&encode_to_network_packet(&raw, None, &mut None))
+                .write_all(&encode_to_network_packet(&raw, None, &mut None).unwrap())
                 .await
                 .unwrap();
             r.server.flush().await.unwrap();
@@ -3010,7 +3015,7 @@ fn server_config(r: &mut Harness, p: ClientboundConfigPacket) {
     let raw = serialize_packet(&p).unwrap();
     r.sim.rt.block_on(async {
         r.server
-            .write_all(&encode_to_network_packet(&raw, None, &mut None))
+            .write_all(&encode_to_network_packet(&raw, None, &mut None).unwrap())
             .await
             .unwrap();
         r.server.flush().await.unwrap();
@@ -3521,4 +3526,499 @@ fn a_panic_in_alices_proxy_leaves_bobs_attach() {
     assert_eq!(s.bob_port.counter("proxy_panics_total"), 0);
     assert!(s.bob_port.attached().is_some());
     assert!(s.proxied(s.bob));
+}
+
+fn server_got<T>(
+    packets: &[ServerboundGamePacket],
+    pick: impl Fn(&ServerboundGamePacket) -> Option<T>,
+) -> Vec<T> {
+    packets.iter().filter_map(pick).collect()
+}
+
+fn player_action(
+    action: azalea_protocol::packets::game::s_player_action::Action,
+    seq: u32,
+) -> ServerboundGamePacket {
+    ServerboundGamePacket::PlayerAction(azalea_protocol::packets::game::ServerboundPlayerAction {
+        action,
+        pos: azalea_core::position::BlockPos::new(8, 69, 8),
+        direction: azalea_core::direction::Direction::Up,
+        seq,
+    })
+}
+
+/// A vanilla client answers the replay's own packets like any others: a
+/// `MovePlayerPosRot` (both flags off) behind each teleport accept, and a
+/// `PlayerLoaded` once its level has loaded, often after the handover. Both
+/// used to go on to the server, which had asked for neither (a move with
+/// `onGround=false` from a player standing on the ground; a second
+/// `PlayerLoaded`). And every `PlayerAction` got the block sequence offset,
+/// also those a vanilla client sends with sequence 0, and the offset
+/// outlived the level it was made in.
+#[test]
+fn the_clients_answers_to_the_replay_stay_with_the_proxy() {
+    use azalea_protocol::packets::game::{
+        ServerboundMovePlayerPosRot, ServerboundPlayerLoaded, s_player_action::Action,
+    };
+    let _lock = init();
+    let mut r = Harness::new();
+    // the bot has used block sequences up to 5 before the attach
+    r.sim
+        .with_component_mut::<azalea_client::interact::BlockStatePredictionHandler>(|h| {
+            h.set_seq_at_least(5)
+        });
+    to_human(&mut r);
+    let _ = r.server_recv(Duration::from_millis(100));
+    let here = *r.sim.component::<azalea_entity::Position>();
+    let echo = ServerboundGamePacket::MovePlayerPosRot(ServerboundMovePlayerPosRot {
+        pos: azalea_core::position::Vec3::new(here.x, here.y, here.z),
+        look_direction: Default::default(),
+        flags: MoveFlags::default(),
+    });
+    let loaded = ServerboundGamePacket::PlayerLoaded(ServerboundPlayerLoaded);
+    let echoes = |got: &[ServerboundGamePacket]| {
+        got.iter()
+            .filter(|p| {
+                matches!(
+                    p,
+                    ServerboundGamePacket::MovePlayerPosRot(_)
+                        | ServerboundGamePacket::PlayerLoaded(_)
+                )
+            })
+            .count()
+    };
+    // right behind the handover's accept
+    r.send_client(&echo);
+    r.send_client(&loaded);
+    let got = r.server_recv(Duration::from_millis(200));
+    assert_eq!(echoes(&got), 0, "{got:?}");
+    // only those: the same packets again are the client's own
+    r.send_client(&echo);
+    r.send_client(&loaded);
+    let got = r.server_recv(Duration::from_millis(200));
+    assert_eq!(echoes(&got), 2, "{got:?}");
+
+    // sequence 0 is no sequence; a block sequence is offset by the bot's
+    let actions = |got: &[ServerboundGamePacket]| {
+        server_got(got, |p| match p {
+            ServerboundGamePacket::PlayerAction(a) => Some((a.action, a.seq)),
+            _ => None,
+        })
+    };
+    r.send_client(&player_action(Action::DropItem, 0));
+    r.send_client(&player_action(Action::StartDestroyBlock, 1));
+    r.send_client(&player_action(Action::AbortDestroyBlock, 0));
+    let got = r.server_recv(Duration::from_millis(200));
+    assert_eq!(
+        actions(&got),
+        [
+            (Action::DropItem, 0),
+            (Action::StartDestroyBlock, 6),
+            (Action::AbortDestroyBlock, 0)
+        ]
+    );
+
+    // a respawn under the human: the client makes a new level (its block
+    // sequence starts again, as the bot's does), and its `PlayerLoaded` for
+    // it is the server's answer
+    r.server_send(&[make_basic_respawn_packet(
+        <azalea_registry::data::DimensionKind as azalea_registry::DataRegistry>::new_raw(0),
+        azalea_registry::identifier::Identifier::new("minecraft:overworld"),
+    )
+    .into_variant()]);
+    let got = r.recv(|g| names_game(g).contains(&"respawn"));
+    assert!(names_game(&got).contains(&"respawn"));
+    r.send_client(&loaded);
+    r.send_client(&player_action(Action::StartDestroyBlock, 1));
+    let got = r.server_recv(Duration::from_millis(300));
+    assert_eq!(echoes(&got), 1, "the client's own PlayerLoaded: {got:?}");
+    assert_eq!(actions(&got), [(Action::StartDestroyBlock, 1)]);
+}
+
+/// What the client did while it was in control is what the bot's model has
+/// at the detach, and what the client left open is closed the way its own
+/// game would close it. The detach used to send a click on slot -1 with a
+/// stale state id and a close of container 0 instead (to make the server
+/// resend everything), left the client's block being broken and its item in
+/// use, and set the body's velocity over a knockback.
+#[test]
+fn the_detach_leaves_the_bot_what_the_client_did() {
+    use azalea::inventory::{ItemStack, operations::ClickType};
+    use azalea_protocol::packets::game::{
+        ClientboundContainerSetContent, ClientboundOpenScreen, ClientboundPlayerAbilities,
+        ClientboundSetEntityMotion, ServerboundClientTickEnd, ServerboundContainerClick,
+        ServerboundPlayerAbilities, ServerboundUseItem, c_player_abilities::PlayerAbilitiesFlags,
+        s_interact::InteractionHand, s_player_action::Action,
+    };
+    use azalea_registry::builtin::{ItemKind, MenuKind};
+    let _lock = init();
+    let dirt = ItemStack::new(ItemKind::Dirt, 32);
+    let mut items = vec![ItemStack::Empty; 46];
+    items[9] = dirt.clone();
+    let mut r = Harness::new_with(vec![
+        ClientboundPlayerAbilities {
+            flags: PlayerAbilitiesFlags {
+                invulnerable: false,
+                flying: false,
+                can_fly: true,
+                instant_break: false,
+            },
+            flying_speed: 0.05,
+            walking_speed: 0.1,
+        }
+        .into_variant(),
+        ClientboundContainerSetContent {
+            container_id: 0,
+            state_id: 1,
+            items,
+            carried_item: ItemStack::Empty,
+        }
+        .into_variant(),
+    ]);
+    to_human(&mut r);
+    let own = r.sim.minecraft_entity_id();
+    // the server opens a chest for the human
+    r.server_send(&[ClientboundOpenScreen {
+        container_id: 3,
+        menu_type: MenuKind::Generic9x3,
+        title: Default::default(),
+    }
+    .into_variant()]);
+    let _ = r.recv(|g| names_game(g).contains(&"open_screen"));
+    let _ = r.server_recv(Duration::from_millis(100));
+
+    // the human picks the dirt up (slot 27 of the chest menu is the
+    // player's first), flies, sneaks, runs into a wall, breaks a block and
+    // uses an item
+    r.send_client(&ServerboundGamePacket::ContainerClick(Box::new(
+        ServerboundContainerClick {
+            container_id: 3,
+            state_id: 0,
+            slot_num: 27,
+            button_num: 0,
+            click_type: ClickType::Pickup,
+            changed_slots: [(27u16, ItemStack::Empty)].into_iter().collect(),
+            carried_item: dirt.clone(),
+        },
+    )));
+    r.send_client(&ServerboundGamePacket::PlayerAbilities(
+        ServerboundPlayerAbilities { is_flying: true },
+    ));
+    r.send_client(&ServerboundGamePacket::PlayerCommand(
+        ServerboundPlayerCommand {
+            id: own,
+            action: s_player_command::Action::PressShiftKey,
+            data: 0,
+        },
+    ));
+    let here = *r.sim.component::<azalea_entity::Position>();
+    r.send_client(&ServerboundGamePacket::MovePlayerPos(
+        ServerboundMovePlayerPos {
+            pos: azalea_core::position::Vec3::new(here.x + 0.5, here.y, here.z),
+            flags: MoveFlags {
+                on_ground: true,
+                horizontal_collision: true,
+            },
+        },
+    ));
+    for _ in 0..3 {
+        r.send_client(&ServerboundGamePacket::ClientTickEnd(
+            ServerboundClientTickEnd,
+        ));
+    }
+    r.send_client(&player_action(Action::StartDestroyBlock, 1));
+    r.send_client(&ServerboundGamePacket::UseItem(ServerboundUseItem {
+        hand: InteractionHand::MainHand,
+        seq: 2,
+        y_rot: 0.,
+        x_rot: 0.,
+    }));
+    let got = r.server_recv(Duration::from_millis(300));
+    assert!(
+        got.iter()
+            .any(|p| matches!(p, ServerboundGamePacket::UseItem(_))),
+        "forwarded: {got:?}"
+    );
+
+    // mirrored while the human plays
+    let inventory = r.sim.component::<azalea_entity::inventory::Inventory>();
+    assert_eq!(inventory.id, 3);
+    assert_eq!(inventory.carried, dirt);
+    assert_eq!(inventory.inventory_menu.slot(9), Some(&ItemStack::Empty));
+    assert!(r.sim.component::<azalea_entity::PlayerAbilities>().flying);
+    assert_eq!(
+        r.sim.component::<azalea_entity::Pose>(),
+        azalea_entity::Pose::Crouching
+    );
+    let physics = r.sim.component::<azalea_entity::Physics>();
+    assert!(physics.horizontal_collision && physics.on_ground() && physics.last_on_ground());
+    let movement = r.sim.component::<ClientMovementState>();
+    assert!(movement.last_horizontal_collision);
+    assert_eq!(
+        movement.position_remainder, 2,
+        "ticks since the client's last position"
+    );
+
+    // the server pushes the player, and the client goes before it moved
+    r.server_send(&[ClientboundSetEntityMotion {
+        id: own,
+        delta: azalea_core::delta::QuantizedVelocity::from_vec3(azalea_core::position::Vec3::new(
+            0.4, 0., 0.,
+        )),
+    }
+    .into_variant()]);
+    let _ = r.recv(|g| names_game(g).contains(&"set_entity_motion"));
+    let _ = r.server_recv(Duration::from_millis(50));
+    r.client.shutdown(std::net::Shutdown::Both).unwrap();
+    let mut after = Vec::new();
+    let mut velocity_at_detach = None;
+    for _ in 0..500 {
+        r.tick();
+        let (frames, _) = r.server_read();
+        after.extend(
+            frames
+                .iter()
+                .map(|f| decode::<ServerboundGamePacket>(f).unwrap()),
+        );
+        if r.controller() == Controller::Bot {
+            velocity_at_detach = Some(r.sim.component::<azalea_entity::Physics>().velocity);
+            break;
+        }
+    }
+    after.extend(r.server_recv(Duration::from_millis(200)));
+    let velocity = velocity_at_detach.expect("detached");
+    assert!(
+        velocity.x > 0.05,
+        "the knockback is the body's: {velocity:?}"
+    );
+
+    // the client's open hands, closed as its own game would
+    assert_eq!(
+        server_got(&after, |p| match p {
+            ServerboundGamePacket::PlayerAction(a) => Some((a.action, a.pos, a.seq)),
+            _ => None,
+        }),
+        [
+            (
+                Action::AbortDestroyBlock,
+                azalea_core::position::BlockPos::new(8, 69, 8),
+                0
+            ),
+            (
+                Action::ReleaseUseItem,
+                azalea_core::position::BlockPos::new(0, 0, 0),
+                0
+            ),
+        ],
+        "{after:?}"
+    );
+    assert_eq!(
+        server_got(&after, |p| match p {
+            ServerboundGamePacket::ContainerClose(c) => Some(c.container_id),
+            _ => None,
+        }),
+        [3],
+        "only the open container is closed: {after:?}"
+    );
+    assert!(
+        !after
+            .iter()
+            .any(|p| matches!(p, ServerboundGamePacket::ContainerClick(_))),
+        "no resync click: {after:?}"
+    );
+    let inventory = r.sim.component::<azalea_entity::inventory::Inventory>();
+    assert_eq!(inventory.id, 0);
+    assert!(inventory.container_menu.is_none());
+    assert_eq!(
+        inventory.carried, dirt,
+        "what the client left on its cursor"
+    );
+}
+
+/// The bot rides a boat and stands next to an armoured zombie and an item
+/// frame when the client attaches; none of them is re-tracked (no refresh
+/// brought them back). The replay left the client standing inside the boat,
+/// the zombie bare and the frame out; a reload's tags weren't replayed; and
+/// the client's `MoveVehicle` moved nothing in the bot's model.
+#[test]
+fn the_replay_mounts_the_client_and_shows_what_the_shadow_kept() {
+    use azalea::inventory::{ItemStack, components::EquipmentSlot};
+    use azalea_protocol::packets::game::{
+        ClientboundSetEquipment, ClientboundSetPassengers, ClientboundUpdateTags,
+        ServerboundMoveVehicle, c_set_equipment::EquipmentSlots,
+    };
+    use azalea_registry::builtin::{EntityKind, ItemKind};
+    let _lock = init_expecting_errors();
+    let at = azalea_core::position::Vec3::new(8.5, 70., 8.5);
+    let helmet = ItemStack::new(ItemKind::IronHelmet, 1);
+    let own = azalea_core::entity_id::MinecraftEntityId(0);
+    let boat = azalea_core::entity_id::MinecraftEntityId(50);
+    let zombie = azalea_core::entity_id::MinecraftEntityId(51);
+    let frame = azalea_core::entity_id::MinecraftEntityId(52);
+    let mut r = Harness::new_with(vec![
+        make_basic_add_entity(EntityKind::OakBoat, 50, at).into_variant(),
+        make_basic_add_entity(EntityKind::Zombie, 51, at).into_variant(),
+        make_basic_add_entity(EntityKind::ItemFrame, 52, at).into_variant(),
+        ClientboundSetPassengers {
+            vehicle: boat,
+            passengers: vec![own],
+        }
+        .into_variant(),
+        ClientboundSetEquipment {
+            entity_id: zombie,
+            slots: EquipmentSlots {
+                slots: vec![(EquipmentSlot::Head, helmet.clone())],
+            },
+        }
+        .into_variant(),
+        ClientboundUpdateTags {
+            tags: azalea_protocol::common::tags::TagMap(Default::default()),
+        }
+        .into_variant(),
+    ]);
+    assert_eq!(r.sim.minecraft_entity_id(), own);
+    let _ = r.recv(|g| {
+        g.last().is_some_and(|f| {
+            matches!(
+                decode::<ClientboundConfigPacket>(f),
+                Ok(ClientboundConfigPacket::FinishConfiguration(_))
+            )
+        })
+    });
+    r.send_client(&ServerboundConfigPacket::FinishConfiguration(
+        ServerboundFinishConfiguration,
+    ));
+    let play = r.recv(|g| {
+        names_game(g)
+            .iter()
+            .filter(|n| **n == "player_position")
+            .count()
+            == 2
+    });
+    let packets: Vec<ClientboundGamePacket> = play
+        .iter()
+        .filter_map(|f| decode::<ClientboundGamePacket>(f).ok())
+        .collect();
+    let n = names_game(&play);
+    assert!(n.contains(&"update_tags"), "{n:?}");
+    let spawned: Vec<_> = packets
+        .iter()
+        .filter_map(|p| match p {
+            ClientboundGamePacket::AddEntity(a) => Some(a.id),
+            _ => None,
+        })
+        .collect();
+    for id in [boat, zombie, frame] {
+        assert!(spawned.contains(&id), "{id:?} in {spawned:?}");
+    }
+    let worn: Vec<_> = packets
+        .iter()
+        .filter_map(|p| match p {
+            ClientboundGamePacket::SetEquipment(e) => Some((e.entity_id, e.slots.slots.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(worn, [(zombie, vec![(EquipmentSlot::Head, helmet)])]);
+    let mounts: Vec<_> = packets
+        .iter()
+        .filter_map(|p| match p {
+            ClientboundGamePacket::SetPassengers(p) => Some((p.vehicle, p.passengers.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(mounts, [(boat, vec![own])]);
+    let last_spawn = n.iter().rposition(|x| *x == "add_entity").unwrap();
+    let mount = n.iter().position(|x| *x == "set_passengers").unwrap();
+    assert!(last_spawn < mount, "mounted after every spawn: {n:?}");
+
+    // under the human: the boat goes where the client steers it, and the
+    // rider with it
+    for _ in 0..2 {
+        r.send_client(&ServerboundGamePacket::AcceptTeleportation(
+            ServerboundAcceptTeleportation { id: 1 },
+        ));
+        r.tick();
+    }
+    let _ = r.recv(|g| names_game(g).contains(&"system_chat"));
+    assert_eq!(r.controller(), Controller::Human);
+    let rider = *r.sim.component::<azalea_entity::Position>();
+    let to = azalea_core::position::Vec3::new(at.x + 2., at.y, at.z + 1.);
+    r.send_client(&ServerboundGamePacket::MoveVehicle(
+        ServerboundMoveVehicle {
+            pos: to,
+            look_direction: Default::default(),
+            on_ground: true,
+        },
+    ));
+    let got = r.server_recv(Duration::from_millis(200));
+    assert!(
+        got.iter()
+            .any(|p| matches!(p, ServerboundGamePacket::MoveVehicle(m) if m.pos == to)),
+        "forwarded: {got:?}"
+    );
+    let world = r.sim.app.world();
+    let boat_entity = world
+        .get::<azalea_entity::indexing::EntityIdIndex>(r.sim.entity)
+        .unwrap()
+        .get_by_minecraft_entity(boat)
+        .unwrap();
+    assert_eq!(
+        **world.get::<azalea_entity::Position>(boat_entity).unwrap(),
+        to
+    );
+    let moved = *r.sim.component::<azalea_entity::Position>();
+    assert_eq!(
+        (moved.x - rider.x, moved.z - rider.z),
+        (2., 1.),
+        "the rider keeps its seat"
+    );
+    // a vehicle move that isn't one detaches like any absurd move
+    r.send_client(&ServerboundGamePacket::MoveVehicle(
+        ServerboundMoveVehicle {
+            pos: azalea_core::position::Vec3::new(f64::NAN, 0., 0.),
+            look_direction: Default::default(),
+            on_ground: true,
+        },
+    ));
+    let got = r.server_recv(Duration::from_millis(300));
+    assert!(
+        !got.iter().any(|p| matches!(
+            p,
+            ServerboundGamePacket::MoveVehicle(m) if m.pos.x.is_nan()
+        )),
+        "not forwarded: {got:?}"
+    );
+    assert_eq!(r.controller(), Controller::Bot);
+}
+
+/// A vanilla client's tab list goes with its play listener at a
+/// `StartConfiguration`. The extras kept for the replay (chat sessions,
+/// listed, order, hat) stayed, and a player listed again by the next play
+/// phase with fewer actions was replayed with the old phase's session.
+#[test]
+fn a_start_configuration_clears_the_kept_tab_extras() {
+    use azalea_client::attach_hooks::{ReplayTabExtras, TabExtras};
+    let _lock = init();
+    let mut r = Harness::new();
+    let mut extras = ReplayTabExtras::default();
+    extras.0.insert(
+        Uuid::from_u128(9),
+        TabExtras {
+            listed: true,
+            ..TabExtras::default()
+        },
+    );
+    let bot = r.sim.entity;
+    r.sim.app.world_mut().entity_mut(bot).insert(extras);
+    r.tick();
+    assert_eq!(r.sim.component::<ReplayTabExtras>().0.len(), 1);
+    r.server_send(&[azalea_protocol::packets::game::ClientboundStartConfiguration.into_variant()]);
+    for _ in 0..10 {
+        r.tick();
+    }
+    assert!(
+        r.sim
+            .get_component::<ReplayTabExtras>()
+            .is_none_or(|e| e.0.is_empty())
+    );
 }

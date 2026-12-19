@@ -86,8 +86,9 @@ impl Menu {
     }
 }
 
-// the player inventory part is always the last 36 slots (except in the Player
-// menu), so we don't have to explicitly specify it
+// the player inventory part is the last 36 slots unless the menu says where it
+// is (the Player and Crafter3x3 menus) or is marked `#[no_player_inventory]`,
+// so we don't have to explicitly specify it
 
 // Client {
 //     ...
@@ -127,8 +128,14 @@ declare_menus! {
     Generic3x3 {
         contents: 9,
     },
+    // 1.21.4 CrafterMenu: the grid, the player's inventory, then the preview of
+    // the result (a NonInteractiveResultSlot), plus which grid slots are
+    // disabled (the menu's first 9 data values)
     Crafter3x3 {
         contents: 9,
+        player: 36,
+        result: 1,
+        disabled_slots: [bool; 9],
     },
     Anvil {
         first: 1,
@@ -169,6 +176,8 @@ declare_menus! {
     Hopper {
         contents: 5,
     },
+    // 1.21.4 LecternMenu has the book and none of the player's slots
+    #[no_player_inventory]
     Lectern {
         book: 1,
     },
@@ -205,4 +214,31 @@ declare_menus! {
         input: 1,
         result: 1,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use azalea_registry::{Registry, builtin::MenuKind};
+
+    use super::*;
+
+    /// `slots_iter` gives the slots that `slots` copies, for every menu.
+    #[test]
+    fn slots_iter_is_every_slot_in_order() {
+        let mut menus = vec![Menu::Player(Player::default())];
+        menus.extend((0..).map_while(MenuKind::from_u32).map(Menu::from_kind));
+        assert!(menus.len() > 20);
+
+        for mut menu in menus {
+            for i in 0..menu.len() {
+                // a different stack in each slot
+                *menu.slot_mut(i).unwrap() =
+                    ItemStack::new(azalea_registry::builtin::ItemKind::Stone, i as i32 + 1);
+            }
+            let slots = menu.slots();
+            assert_eq!(slots.len(), menu.len(), "{menu:?}");
+            assert!(menu.slots_iter().eq(slots.iter()), "{menu:?}");
+            assert_eq!(menu.slots_iter().count(), menu.len());
+        }
+    }
 }

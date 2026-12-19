@@ -11,12 +11,9 @@
 use std::sync::Arc;
 
 use azalea_block::{BlockState, fluid_state::FluidKind};
-use azalea_core::{
-    position::{BlockPos, ChunkPos, Vec3},
-    registry_holder::RegistryHolder,
-};
+use azalea_core::position::{BlockPos, ChunkPos, Vec3};
 use azalea_entity::{
-    FluidOnEyes, InLoadedChunk, Pose, Position, dimensions::calculate_dimensions,
+    FluidOnEyes, InLoadedChunk, LocalEntity, Pose, Position, dimensions::calculate_dimensions,
     metadata::AbstractLiving,
 };
 use azalea_registry::builtin::{BlockKind, EntityKind};
@@ -54,7 +51,7 @@ fn world(
         WorldName::new(name),
         384,
         -64,
-        &RegistryHolder::default(),
+        &Default::default(),
     );
     let keep = chunks
         .iter()
@@ -76,6 +73,7 @@ fn cow(ecs: &mut Ecs, name: &str, pos: Vec3, fluid: FluidKind) -> Entity {
         WorldName::new(name),
         FluidOnEyes::new(fluid),
         AbstractLiving,
+        LocalEntity,
     ))
     .id()
 }

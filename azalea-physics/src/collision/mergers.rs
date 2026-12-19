@@ -2,28 +2,43 @@ use std::cmp::{self, Ordering};
 
 use azalea_core::math::EPSILON;
 
+use super::CompactArray;
+
+/// How many merged coordinates an [`IndexMerger::Indirect`] keeps inline. A
+/// merge of an entity box (two coordinates an axis) with a block's shape (at
+/// most 11 in 1.21.4, the anvil's) fits; a longer merge is on the heap.
+const INLINE_MERGED: usize = 16;
+
+/// The coordinates of two shapes on one axis, merged. The lists of the two
+/// shapes are borrowed, and a merged list is inline up to [`INLINE_MERGED`]
+/// entries, so that a merger is made without a heap allocation.
+///
+/// The inline lists make the `Indirect` variant large. A merger lives on the
+/// stack for one join of two shapes, so boxing it would bring back the
+/// allocation that the inline lists are there to avoid.
 #[derive(Debug)]
-pub enum IndexMerger {
+#[allow(clippy::large_enum_variant)]
+pub enum IndexMerger<'a> {
     Identical {
-        coords: Box<[f64]>,
+        coords: &'a [f64],
     },
     NonOverlapping {
-        lower: Box<[f64]>,
-        upper: Box<[f64]>,
+        lower: &'a [f64],
+        upper: &'a [f64],
         swap: bool,
     },
     Indirect {
-        result: Box<[f64]>,
-        first_indices: Box<[isize]>,
-        second_indices: Box<[isize]>,
+        result: CompactArray<f64, INLINE_MERGED>,
+        first_indices: CompactArray<isize, INLINE_MERGED>,
+        second_indices: CompactArray<isize, INLINE_MERGED>,
         result_length: usize,
     },
 }
 
-impl IndexMerger {
+impl IndexMerger<'_> {
     pub fn get_list(&self) -> Box<[f64]> {
         match self {
-            IndexMerger::Identical { coords } => coords.clone(),
+            IndexMerger::Identical { coords } => (*coords).into(),
             IndexMerger::NonOverlapping { lower, upper, .. } => (0..self.size())
                 .map(|i| {
                     if i < lower.len() {
@@ -45,7 +60,7 @@ impl IndexMerger {
                 } else {
                     // network-safe: result_length <= result.len(): new_indirect
                     // adds at most one entry per index step
-                    result[..*result_length].into()
+                    result.as_slice()[..*result_length].into()
                 }
             }
         }
@@ -76,6 +91,8 @@ impl IndexMerger {
                 ..
             } => {
                 let var2 = result_length - 1;
+                let first_indices = first_indices.as_slice();
+                let second_indices = second_indices.as_slice();
 
                 for var3 in 0..var2 {
                     // network-safe: indexes are -1..len of their coords, var3 <
@@ -108,9 +125,9 @@ impl IndexMerger {
         let coords1_len = coords1.len();
         let coords2_len = coords2.len();
         let number_of_indices = coords1_len + coords2_len;
-        let mut result = Box::<[f64]>::from(vec![0.; number_of_indices]);
-        let mut first_indices = Box::<[isize]>::from(vec![0; number_of_indices]);
-        let mut second_indices = Box::<[isize]>::from(vec![0; number_of_indices]);
+        let mut result = CompactArray::<f64, INLINE_MERGED>::filled(number_of_indices);
+        let mut first_indices = CompactArray::<isize, INLINE_MERGED>::filled(number_of_indices);
+        let mut second_indices = CompactArray::<isize, INLINE_MERGED>::filled(number_of_indices);
         let var10 = !var3;
         let var11 = !var4;
         let mut var12 = 0;
@@ -165,20 +182,20 @@ impl IndexMerger {
                 None | Some(Ordering::Less) => {
                     // network-safe: var12 < coords1_len + coords2_len: at most
                     // one entry per index step
-                    result[var12] = var20;
+                    result.as_mut_slice()[var12] = var20;
                     // network-safe: the same
-                    first_indices[var12] = var18;
+                    first_indices.as_mut_slice()[var12] = var18;
                     // network-safe: the same
-                    second_indices[var12] = var19;
+                    second_indices.as_mut_slice()[var12] = var19;
                     var12 += 1;
                     var5 = var20;
                 }
                 _ => {
                     // network-safe: var12 >= 1: the first step takes the first
                     // branch (var5 starts NaN)
-                    first_indices[var12 - 1] = var18;
+                    first_indices.as_mut_slice()[var12 - 1] = var18;
                     // network-safe: the same
-                    second_indices[var12 - 1] = var19;
+                    second_indices.as_mut_slice()[var12 - 1] = var19;
                 }
             }
         }

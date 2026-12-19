@@ -10,9 +10,5 @@ pub fn long() -> impl ArgumentType {
     )
 }
 pub fn get_long<S, R>(context: &CommandContext<S, R>, name: &str) -> Option<i64> {
-    context
-        .argument(name)
-        .unwrap()
-        .downcast_ref::<i64>()
-        .copied()
+    context.argument(name)?.downcast_ref::<i64>().copied()
 }

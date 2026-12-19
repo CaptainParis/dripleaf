@@ -3,18 +3,25 @@
 //!
 //! See [`SimulationPathfinderExecutionPlugin`] for more information.
 
-use std::{borrow::Cow, time::Instant};
+use std::{borrow::Cow, cell::RefCell, sync::Arc, time::Instant};
 
 use azalea_client::{
     ClientMovementState, SprintDirection, StartSprintEvent, StartWalkEvent,
+    interact::pick::HitResultComponent,
     local_player::WorldHolder,
     mining::{Mining, MiningSystems, StartMiningBlockEvent},
+    movement::LastSentLookDirection,
 };
 use azalea_core::{position::BlockPos, tick::GameTick};
-use azalea_entity::{Attributes, LookDirection, Physics, Position, inventory::Inventory};
+use azalea_entity::{
+    Attributes, LookDirection, Physics, Position, dimensions::EntityDimensions,
+    inventory::Inventory,
+};
 use azalea_physics::PhysicsSystems;
+use azalea_world::World;
 use bevy_app::{App, Plugin};
 use bevy_ecs::{prelude::*, system::SystemState};
+use parking_lot::RwLock;
 use tracing::{debug, trace};
 
 use crate::{
@@ -25,9 +32,10 @@ use crate::{
         system::{Commands, Query},
     },
     pathfinder::{
-        ExecutingPath, PathfinderSystems,
+        ExecutingPath, Pathfinder, PathfinderSystems,
         debug::debug_render_path_with_particles,
-        moves::{ExecuteCtx, IsReachedCtx},
+        execute::{ExecutionProgress, can_mine},
+        moves::{Aim, ExecuteCtx, IsReachedCtx},
         simulation::{SimulatedPlayerBundle, Simulation},
     },
 };
@@ -104,16 +112,23 @@ pub fn tick_execute_path(
     mut commands: Commands,
     mut query: Query<(
         Entity,
+        &Pathfinder,
         &mut ExecutingPath,
+        &mut ExecutionProgress,
         &mut LookDirection,
         &Position,
         &Physics,
-        &ClientMovementState,
+        &mut ClientMovementState,
         Option<&Mining>,
         &WorldHolder,
         &Attributes,
         &Inventory,
         Option<&SimulatingPathState>,
+        (
+            &EntityDimensions,
+            Option<&LastSentLookDirection>,
+            Option<&HitResultComponent>,
+        ),
     )>,
     mut look_at_events: MessageWriter<LookAtEvent>,
     mut sprint_events: MessageWriter<StartSprintEvent>,
@@ -123,16 +138,19 @@ pub fn tick_execute_path(
 ) {
     for (
         entity,
+        pathfinder,
         mut executing_path,
+        mut progress,
         mut look_direction,
         position,
         physics,
-        physics_state,
+        mut physics_state,
         mining,
         world_holder,
         attributes,
         inventory,
         mut simulating_path_state,
+        (dimensions, sent_look_direction, hit_result),
     ) in &mut query
     {
         executing_path.ticks_since_last_node_reached += 1;
@@ -187,9 +205,12 @@ pub fn tick_execute_path(
                         start: executing_path.last_reached_node,
                         physics,
                         is_currently_mining: mining.is_some(),
-                        can_mine: true,
+                        can_mine: can_mine(pathfinder),
                         world: world_holder.shared.clone(),
                         menu: &inventory.inventory_menu,
+                        movement: &mut physics_state,
+                        aim: Aim::new(dimensions, sent_look_direction, hit_result),
+                        progress: &mut progress,
 
                         commands: &mut commands,
                         look_at_events: &mut look_at_events,
@@ -215,7 +236,10 @@ pub fn tick_execute_path(
                 sprinting,
                 y_rot,
             }) => {
-                look_direction.update(LookDirection::new(*y_rot, 0.));
+                // only the yaw is the simulation's. (The pitch used to be
+                // set to exactly 0 on every tick of a simulated stretch.)
+                let x_rot = look_direction.x_rot();
+                look_direction.update(LookDirection::new(*y_rot, x_rot));
 
                 if *sprinting {
                     sprint_events.write(StartSprintEvent {
@@ -249,14 +273,110 @@ pub fn tick_execute_path(
     }
 }
 
+/// What the simulated moves after a candidate are run with (see
+/// [`run_one_simulation`]).
+type FollowupParams = (
+    Commands<'static, 'static>,
+    Query<
+        'static,
+        'static,
+        (
+            &'static Position,
+            &'static Physics,
+            Option<&'static Mining>,
+            &'static Inventory,
+            &'static mut ClientMovementState,
+            &'static EntityDimensions,
+        ),
+    >,
+    MessageWriter<'static, LookAtEvent>,
+    MessageWriter<'static, StartSprintEvent>,
+    MessageWriter<'static, StartWalkEvent>,
+    MessageWriter<'static, JumpEvent>,
+    MessageWriter<'static, StartMiningBlockEvent>,
+);
+
+/// A [`Simulation`] that is kept between runs of the executor, with the
+/// system state of its follow-up moves.
+///
+/// Building one makes a Bevy `App` with the physics, movement and mining
+/// plugins, which used to be done every time a bot needed a new stretch to
+/// simulate. Now it is done once per thread that runs the executor (see
+/// [`SIMULATOR`]), and the chunks are copied again only when they may have
+/// changed.
+struct Simulator {
+    sim: Simulation,
+    followup: SystemState<FollowupParams>,
+    chunks_stamp: ChunksStamp,
+}
+
+/// What the chunks of a [`Simulator`] were copied from: the world, and its
+/// write count and number of chunks at that time.
+///
+/// The copy shares the chunks themselves, so block changes show in it. What
+/// it can miss is a chunk that was loaded since, and that moves the write
+/// count. A chunk that was unloaded is a dead entry in the copy, which reads
+/// as not loaded.
+type ChunksStamp = (usize, u64, usize);
+
+fn chunks_stamp(world: &Arc<RwLock<World>>) -> ChunksStamp {
+    let chunks = &world.read().chunks;
+    (
+        Arc::as_ptr(world) as usize,
+        chunks.block_writes(),
+        chunks.len(),
+    )
+}
+
+thread_local! {
+    /// The simulator of this thread. An `App` isn't `Send`, so it can't be a
+    /// resource that systems on any thread take; a thread that runs the
+    /// executor builds its own the first time.
+    static SIMULATOR: RefCell<Option<Simulator>> = const { RefCell::new(None) };
+}
+
+impl Simulator {
+    /// The simulator in `slot`, with the chunks of `world`.
+    fn with_chunks_of<'a>(
+        slot: &'a mut Option<Simulator>,
+        world: &Arc<RwLock<World>>,
+        player: &SimulatedPlayerBundle,
+    ) -> &'a mut Simulator {
+        let stamp = chunks_stamp(world);
+        let simulator = slot.get_or_insert_with(|| {
+            let mut sim = Simulation::new(world.read().chunks.clone(), player.clone());
+            let followup = SystemState::new(sim.app.world_mut());
+            Simulator {
+                sim,
+                followup,
+                chunks_stamp: stamp,
+            }
+        });
+        if simulator.chunks_stamp != stamp {
+            simulator.sim.set_chunks(world.read().chunks.clone());
+            simulator.chunks_stamp = stamp;
+        }
+        simulator
+    }
+}
+
 fn run_simulations(
     executing_path: &ExecutingPath,
     world_holder: &WorldHolder,
     player: SimulatedPlayerBundle,
 ) -> SimulatingPathState {
-    let swimming = player.physics.is_in_water();
+    SIMULATOR.with_borrow_mut(|slot| {
+        let simulator = Simulator::with_chunks_of(slot, &world_holder.shared, &player);
+        run_simulations_in(simulator, executing_path, player)
+    })
+}
 
-    let mut sim = Simulation::new(world_holder.shared.read().chunks.clone(), player.clone());
+fn run_simulations_in(
+    sim: &mut Simulator,
+    executing_path: &ExecutingPath,
+    player: SimulatedPlayerBundle,
+) -> SimulatingPathState {
+    let swimming = player.physics.is_in_water();
 
     // note that we can't skip more than 50 nodes without causing issues with
     // the executing_path_limit in goto_listener
@@ -273,58 +393,30 @@ fn run_simulations(
                 direction_looking_at(*player.position, simulating_to.movement.target.center())
                     .y_rot();
 
-            for jump_until_target_distance in [0., 1., 3.] {
-                for jump_after_start_distance in [0., 0.5] {
-                    for jumping in [true, false] {
-                        if !jumping
-                            && (jump_until_target_distance != 0. || jump_after_start_distance != 0.)
-                        {
-                            continue;
-                        }
-
-                        // this loop is left here in case you wanna try
-                        // re-enabling walking, but it doesn't seem that useful
-                        for sprinting in [true] {
-                            if !sprinting && nodes_ahead > 2 {
-                                continue;
-                            }
-                            if swimming {
-                                if !sprinting
-                                    || jump_until_target_distance > 0.
-                                    || jump_after_start_distance > 0.
-                                {
-                                    continue;
-                                }
-                            } else if jump_until_target_distance == 0. {
-                                continue;
-                            }
-
-                            let state = SimulatingPathOpts {
-                                start: BlockPos::from(player.position),
-                                target: simulating_to.movement.target,
-                                jumping,
-                                jump_until_target_distance,
-                                jump_after_start_distance,
-                                sprinting,
-                                y_rot,
-                            };
-                            let sim_res = run_one_simulation(
-                                &mut sim,
-                                player.clone(),
-                                state.clone(),
-                                executing_path,
-                                nodes_ahead,
-                                if swimming {
-                                    (nodes_ahead * 12) + 20
-                                } else {
-                                    (nodes_ahead * 4) + 20
-                                },
-                            );
-                            if sim_res.success {
-                                results.push((state, sim_res.ticks));
-                            }
-                        }
-                    }
+            for candidate in candidates(swimming, nodes_ahead) {
+                let state = SimulatingPathOpts {
+                    start: BlockPos::from(player.position),
+                    target: simulating_to.movement.target,
+                    jumping: candidate.jumping,
+                    jump_until_target_distance: candidate.jump_until_target_distance,
+                    jump_after_start_distance: candidate.jump_after_start_distance,
+                    sprinting: candidate.sprinting,
+                    y_rot,
+                };
+                let sim_res = run_one_simulation(
+                    sim,
+                    player.clone(),
+                    state.clone(),
+                    executing_path,
+                    nodes_ahead,
+                    if swimming {
+                        (nodes_ahead * 12) + 20
+                    } else {
+                        (nodes_ahead * 4) + 20
+                    },
+                );
+                if sim_res.success {
+                    results.push((state, sim_res.ticks));
                 }
             }
         }
@@ -338,12 +430,68 @@ fn run_simulations(
     SimulatingPathState::Fail
 }
 
+/// One way of moving to a node that a simulation tries.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Candidate {
+    jumping: bool,
+    jump_until_target_distance: f64,
+    jump_after_start_distance: f64,
+    sprinting: bool,
+}
+
+/// The ways of moving `nodes_ahead` nodes down the path that are tried, in
+/// the order they are tried in.
+fn candidates(swimming: bool, nodes_ahead: usize) -> Vec<Candidate> {
+    let mut candidates = Vec::new();
+    for jump_until_target_distance in [0., 1., 3.] {
+        for jump_after_start_distance in [0., 0.5] {
+            for jumping in [true, false] {
+                if !jumping && (jump_until_target_distance != 0. || jump_after_start_distance != 0.)
+                {
+                    continue;
+                }
+
+                // this loop is left here in case you wanna try
+                // re-enabling walking, but it doesn't seem that useful
+                for sprinting in [true] {
+                    if !sprinting && nodes_ahead > 2 {
+                        continue;
+                    }
+                    if swimming {
+                        if !sprinting
+                            || jump_until_target_distance > 0.
+                            || jump_after_start_distance > 0.
+                        {
+                            continue;
+                        }
+                    } else if jumping && jump_until_target_distance == 0. {
+                        // On land a jump is let go some way before the
+                        // target. (This used to skip the candidate that
+                        // doesn't jump too, the only one with a distance of
+                        // 0, so a bot on land never sprinted without
+                        // jumping.)
+                        continue;
+                    }
+
+                    candidates.push(Candidate {
+                        jumping,
+                        jump_until_target_distance,
+                        jump_after_start_distance,
+                        sprinting,
+                    });
+                }
+            }
+        }
+    }
+    candidates
+}
+
 struct SimulationResult {
     success: bool,
     ticks: usize,
 }
 fn run_one_simulation(
-    sim: &mut Simulation,
+    simulator: &mut Simulator,
     player: SimulatedPlayerBundle,
     state: SimulatingPathOpts,
     executing_path: &ExecutingPath,
@@ -351,6 +499,8 @@ fn run_one_simulation(
     timeout_ticks: usize,
 ) -> SimulationResult {
     let simulating_to = &executing_path.path[nodes_ahead];
+
+    let Simulator { sim, followup, .. } = simulator;
 
     let start = BlockPos::from(player.position);
     sim.reset(player);
@@ -389,9 +539,10 @@ fn run_one_simulation(
 
         let ecs = sim.app.world_mut();
 
-        ecs.get_mut::<LookDirection>(sim.entity)
-            .unwrap()
-            .update(LookDirection::new(state.y_rot, 0.));
+        // the yaw only, as in the real run
+        let mut look_direction = ecs.get_mut::<LookDirection>(sim.entity).unwrap();
+        let x_rot = look_direction.x_rot();
+        look_direction.update(LookDirection::new(state.y_rot, x_rot));
 
         if state.sprinting {
             ecs.write_message(StartSprintEvent {
@@ -440,26 +591,18 @@ fn run_one_simulation(
             total_ticks += 1;
 
             {
-                let mut system_state = SystemState::<(
-                    Commands,
-                    Query<(&Position, &Physics, Option<&Mining>, &Inventory)>,
-                    MessageWriter<LookAtEvent>,
-                    MessageWriter<StartSprintEvent>,
-                    MessageWriter<StartWalkEvent>,
-                    MessageWriter<JumpEvent>,
-                    MessageWriter<StartMiningBlockEvent>,
-                )>::new(sim.app.world_mut());
                 let (
                     mut commands,
-                    query,
+                    mut query,
                     mut look_at_events,
                     mut sprint_events,
                     mut walk_events,
                     mut jump_events,
                     mut start_mining_events,
-                ) = system_state.get_mut(sim.app.world_mut()).unwrap();
+                ) = followup.get_mut(sim.app.world_mut()).unwrap();
 
-                let (position, physics, mining, inventory) = query.get(sim.entity).unwrap();
+                let (position, physics, mining, inventory, mut movement, dimensions) =
+                    query.get_mut(sim.entity).unwrap();
 
                 if physics.horizontal_collision {
                     // if the simulated move made us hit a wall then it's bad
@@ -480,6 +623,10 @@ fn run_one_simulation(
                     can_mine: false,
                     world: sim.world.clone(),
                     menu: &inventory.inventory_menu,
+                    movement: &mut movement,
+                    // nothing is mined, so nothing waits for the aim
+                    aim: Aim::new(dimensions, None, None),
+                    progress: &mut ExecutionProgress::default(),
 
                     commands: &mut commands,
                     look_at_events: &mut look_at_events,
@@ -488,7 +635,7 @@ fn run_one_simulation(
                     jump_events: &mut jump_events,
                     start_mining_events: &mut start_mining_events,
                 });
-                system_state.apply(sim.app.world_mut());
+                followup.apply(sim.app.world_mut());
             }
 
             sim.tick();
@@ -513,5 +660,235 @@ fn run_one_simulation(
     SimulationResult {
         success,
         ticks: total_ticks,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use azalea_core::position::{ChunkPos, Vec3};
+    use azalea_registry::builtin::BlockKind;
+    use azalea_world::{Chunk, ChunkStorage, PartialChunkStorage};
+    use bevy_ecs::system::RunSystemOnce;
+
+    use super::*;
+    use crate::pathfinder::{
+        astar,
+        moves::{MoveData, default_is_reached},
+    };
+
+    /// On land, the candidates with a jump distance of 0 were all skipped,
+    /// and the one that doesn't jump has no other: a bot on land was never
+    /// simulated sprinting without a jump.
+    #[test]
+    fn a_sprint_without_a_jump_is_tried_on_land() {
+        let sprint = Candidate {
+            jumping: false,
+            jump_until_target_distance: 0.,
+            jump_after_start_distance: 0.,
+            sprinting: true,
+        };
+        for nodes_ahead in [0, 1, 5, 20] {
+            let on_land = candidates(false, nodes_ahead);
+            assert_eq!(
+                on_land
+                    .iter()
+                    .filter(|&&candidate| candidate == sprint)
+                    .count(),
+                1
+            );
+            // a jump on land is let go before the target
+            assert!(
+                on_land.iter().all(
+                    |candidate| !candidate.jumping || candidate.jump_until_target_distance > 0.
+                )
+            );
+            assert_eq!(on_land.len(), 5, "{on_land:?}");
+
+            // in water: swimming up or not, all the way
+            let in_water = candidates(true, nodes_ahead);
+            assert_eq!(
+                in_water,
+                [
+                    Candidate {
+                        jumping: true,
+                        ..sprint
+                    },
+                    sprint
+                ]
+            );
+        }
+    }
+
+    #[derive(Resource)]
+    struct BuiltOnce;
+
+    /// A new `App` was built, and the world's chunk map copied, every time a
+    /// bot needed a stretch simulated.
+    #[test]
+    fn the_simulator_is_built_once_and_follows_the_chunks_of_the_world() {
+        let stone = BlockKind::Stone.into();
+        let mut partial = PartialChunkStorage::default();
+        let mut chunks = ChunkStorage::default();
+        partial.set(
+            &ChunkPos { x: 0, z: 0 },
+            Some(Chunk::default()),
+            &mut chunks,
+        );
+        chunks.set_block_state(BlockPos::new(0, 70, 0), stone);
+        let world = Arc::new(RwLock::new(World::from(chunks)));
+        let player = SimulatedPlayerBundle::new(Vec3::new(0.5, 71., 0.5));
+
+        let mut slot = None;
+        let simulator = Simulator::with_chunks_of(&mut slot, &world, &player);
+        simulator.sim.app.insert_resource(BuiltOnce);
+        let seen = |slot: &Option<Simulator>, pos: BlockPos| {
+            let simulator = slot.as_ref().unwrap();
+            simulator.sim.world.read().chunks.get_block_state(pos)
+        };
+        assert_eq!(seen(&slot, BlockPos::new(0, 70, 0)), Some(stone));
+
+        // a block that changes shows as it is: the chunks are shared
+        world
+            .read()
+            .chunks
+            .set_block_state(BlockPos::new(1, 70, 0), stone);
+        assert_eq!(seen(&slot, BlockPos::new(1, 70, 0)), Some(stone));
+
+        // a chunk that is loaded later is in the next use's copy
+        let far = BlockPos::new(50, 70, 0);
+        partial.set(
+            &ChunkPos::from(far),
+            Some(Chunk::default()),
+            &mut world.write().chunks,
+        );
+        world.read().chunks.set_block_state(far, stone);
+        assert_eq!(seen(&slot, far), None);
+        Simulator::with_chunks_of(&mut slot, &world, &player);
+        assert_eq!(seen(&slot, far), Some(stone));
+
+        // another world: its chunks
+        let mut other_partial = PartialChunkStorage::default();
+        let mut other_chunks = ChunkStorage::default();
+        other_partial.set(
+            &ChunkPos { x: 0, z: 0 },
+            Some(Chunk::default()),
+            &mut other_chunks,
+        );
+        let other_world = Arc::new(RwLock::new(World::from(other_chunks)));
+        Simulator::with_chunks_of(&mut slot, &other_world, &player);
+        assert_eq!(
+            seen(&slot, BlockPos::new(0, 70, 0)),
+            Some(BlockKind::Air.into())
+        );
+        assert_eq!(seen(&slot, far), None);
+
+        // all in the simulation that was built first
+        let simulator = slot.as_ref().unwrap();
+        assert!(simulator.sim.app.world().contains_resource::<BuiltOnce>());
+    }
+
+    /// A straight path south on a floor, about to be executed.
+    fn path_south(len: i32) -> ExecutingPath {
+        fn stand_still(_: ExecuteCtx) {}
+        ExecutingPath {
+            path: (1..=len)
+                .map(|z| astar::Edge {
+                    movement: astar::Movement {
+                        target: BlockPos::new(0, 71, z),
+                        data: MoveData {
+                            execute: &stand_still,
+                            is_reached: &default_is_reached,
+                        },
+                    },
+                    cost: 1.,
+                })
+                .collect::<VecDeque<_>>(),
+            queued_path: None,
+            last_reached_node: BlockPos::new(0, 71, 0),
+            ticks_since_last_node_reached: 0,
+            is_path_partial: false,
+        }
+    }
+
+    fn floor_south(len: i32) -> (PartialChunkStorage, ChunkStorage) {
+        let mut partial = PartialChunkStorage::default();
+        let mut chunks = ChunkStorage::default();
+        for z in 0..=len {
+            let pos = BlockPos::new(0, 70, z);
+            if chunks.get(&ChunkPos::from(pos)).is_none() {
+                partial.set(&ChunkPos::from(pos), Some(Chunk::default()), &mut chunks);
+            }
+            chunks.set_block_state(pos, BlockKind::Stone.into());
+        }
+        (partial, chunks)
+    }
+
+    /// Stretch after stretch is simulated in one simulation, for one world
+    /// and then for another.
+    #[test]
+    fn stretches_are_simulated_in_the_simulator_that_is_kept() {
+        let player = SimulatedPlayerBundle::new(Vec3::new(0.5, 71., 0.5));
+        let mut slot = None;
+
+        let (_partial, chunks) = floor_south(30);
+        let world = Arc::new(RwLock::new(World::from(chunks)));
+        let path = path_south(30);
+        for _ in 0..2 {
+            let simulator = Simulator::with_chunks_of(&mut slot, &world, &player);
+            let state = run_simulations_in(simulator, &path, player.clone());
+            let SimulatingPathState::Simulated(found) = state else {
+                panic!("no way down a straight floor");
+            };
+            assert_eq!(found.target, BlockPos::new(0, 71, 21));
+            assert!(found.sprinting);
+        }
+
+        // a world with a wall across the floor: nothing gets anywhere
+        let (_partial, chunks) = floor_south(30);
+        for y in 71..=73 {
+            chunks.set_block_state(BlockPos::new(0, y, 1), BlockKind::Stone.into());
+        }
+        let walled = Arc::new(RwLock::new(World::from(chunks)));
+        let simulator = Simulator::with_chunks_of(&mut slot, &walled, &player);
+        let state = run_simulations_in(simulator, &path, player.clone());
+        assert!(matches!(state, SimulatingPathState::Fail), "{state:?}");
+    }
+
+    /// The pitch was set to exactly 0 on every tick of a simulated stretch,
+    /// whatever the bot was looking at.
+    #[test]
+    fn a_simulated_stretch_turns_the_bot_without_leveling_its_look() {
+        let (_partial, chunks) = floor_south(30);
+        let mut simulation =
+            Simulation::new(chunks, SimulatedPlayerBundle::new(Vec3::new(0.5, 71., 0.5)));
+        // the bot gets its pathfinder
+        simulation.tick();
+        let ecs = simulation.app.world_mut();
+        ecs.entity_mut(simulation.entity).insert((
+            ExecutingPath {
+                // not the first tick of a node, which simulates again
+                ticks_since_last_node_reached: 3,
+                ..path_south(30)
+            },
+            SimulatingPathState::Simulated(SimulatingPathOpts {
+                start: BlockPos::new(0, 71, 0),
+                target: BlockPos::new(0, 71, 10),
+                jumping: false,
+                jump_until_target_distance: 0.,
+                jump_after_start_distance: 0.,
+                sprinting: true,
+                y_rot: 90.,
+            }),
+            LookDirection::new(10., 37.5),
+        ));
+
+        ecs.run_system_once(tick_execute_path).unwrap();
+
+        let look = simulation.component::<LookDirection>();
+        // (a turn is rounded to steps of the mouse)
+        assert!((look.y_rot() - 90.).abs() < 0.2, "{look:?}");
+        assert_eq!(look.x_rot(), 37.5);
     }
 }

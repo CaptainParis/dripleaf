@@ -12,3 +12,4 @@ pub use context_chain::ContextChain;
 pub use parsed_argument::ParsedArgument;
 pub use parsed_command_node::ParsedCommandNode;
 pub use string_range::StringRange;
+pub(crate) use string_range::lenient_slice;

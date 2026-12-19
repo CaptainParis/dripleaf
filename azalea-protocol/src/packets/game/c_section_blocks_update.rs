@@ -18,6 +18,8 @@ pub struct BlockStateWithPosition {
 }
 
 impl AzBuf for BlockStateWithPosition {
+    const MIN_ENCODED_SIZE: usize = 1; // a VarLong
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let data = u64::azalea_read_var(buf)?;
         let position_part = data & 4095;

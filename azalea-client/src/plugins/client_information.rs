@@ -8,6 +8,7 @@ use tracing::{debug, warn};
 
 use super::packet::config::SendConfigPacketEvent;
 use crate::{
+    InConfigState,
     attach_hooks::{AutoReplies, reply_allowed},
     brand::send_brand,
     packet::login::InLoginState,
@@ -33,8 +34,15 @@ pub fn send_client_information(
     mut removed: RemovedComponents<InLoginState>,
     query: Query<&ClientInformation>,
     mut replies: Query<&mut AutoReplies>,
+    in_config: Query<(), With<InConfigState>>,
 ) {
     for entity in removed.read() {
+        // the login state also ends with a disconnect, and then there's no
+        // configuration state to send to (like the brand, this goes out once
+        // after the login, and not when the server reconfigures the client)
+        if !in_config.contains(entity) {
+            continue;
+        }
         if !reply_allowed(replies.get_mut(entity).ok(), |r| &mut r.client_information) {
             continue;
         }

@@ -30,7 +30,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     task::JoinSet,
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::{
@@ -38,7 +38,10 @@ use crate::{
     auth::{self, Joined, ServerKey},
     codec::{FRAME_CAP, FrameCodec, INFLATED_FRAME_CAP, decode},
     config::{AttachConfig, ClientAuth},
-    limits::{HasJoinedLimits, LOGIN_DEADLINE, ListenerLimits, Verdict},
+    limits::{
+        HANDSHAKE_TIMEOUT, HELLO_TIMEOUT, HasJoinedLimits, KEY_TIMEOUT, LOGIN_DEADLINE,
+        ListenerLimits, Verdict,
+    },
     port::{AttachPort, ClientLink},
 };
 
@@ -121,6 +124,9 @@ pub struct Listener {
     pub addr: SocketAddr,
     /// `AuthEndpoints::session_has_joined`.
     pub has_joined_url: String,
+    /// Handshake to `LoginFinished`; [`LOGIN_DEADLINE`] unless a test
+    /// shortens it.
+    pub login_deadline: Duration,
     limits: Mutex<ListenerLimits>,
 }
 
@@ -136,6 +142,7 @@ impl Listener {
             cfg,
             addr,
             has_joined_url,
+            login_deadline: LOGIN_DEADLINE,
             limits: Mutex::new(ListenerLimits::default()),
         }
     }
@@ -266,6 +273,10 @@ async fn accept_loop(tl: TcpListener, l: Arc<Listener>, shared: Arc<Shared>) {
             },
             Some(_) = conns.join_next() => continue,
         };
+        // The link carries small frames both ways (movement, keep-alives).
+        // With Nagle's algorithm each waits for the peer's delayed ACK, which
+        // the human sees as lag. A failure only costs that latency.
+        let _ = stream.set_nodelay(true);
         let ip = peer.ip();
         match l.limits.lock().accept(ip, Instant::now()) {
             Verdict::Go => {}
@@ -280,7 +291,7 @@ async fn accept_loop(tl: TcpListener, l: Arc<Listener>, shared: Arc<Shared>) {
         conns.spawn(async move {
             // gives the pre-auth slot back even if `serve` panics
             let _slot = PreAuth(&l, ip);
-            let _ = tokio::time::timeout(LOGIN_DEADLINE, serve(stream, peer, &l, &shared)).await;
+            let _ = tokio::time::timeout(l.login_deadline, serve(stream, peer, &l, &shared)).await;
         });
     }
 }
@@ -294,20 +305,59 @@ impl Drop for PreAuth<'_> {
     }
 }
 
-/// Read one frame, at most the codec's cap.
-async fn read_frame(s: &mut TcpStream, c: &mut FrameCodec) -> Option<Box<[u8]>> {
-    let mut buf = [0u8; 4096];
-    loop {
-        match c.next_frame() {
-            Ok(Some(f)) => return Some(f),
-            Ok(None) => {}
-            Err(_) => return None,
+/// Why a frame wasn't read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReadFault {
+    /// The peer closed (or the socket failed): not misbehaviour by itself.
+    Closed,
+    /// Nothing complete within the stage's time.
+    Timeout,
+    /// A frame the codec refuses (over the cap, bad length, bad inflate).
+    Malformed,
+}
+
+/// Read one frame, at most the codec's cap, within `within` in all (a peer
+/// that trickles bytes doesn't extend it).
+async fn read_frame(
+    s: &mut TcpStream,
+    c: &mut FrameCodec,
+    within: Duration,
+) -> Result<Box<[u8]>, ReadFault> {
+    tokio::time::timeout(within, async {
+        let mut buf = [0u8; 4096];
+        loop {
+            match c.next_frame() {
+                Ok(Some(f)) => return Ok(f),
+                Ok(None) => {}
+                Err(_) => return Err(ReadFault::Malformed),
+            }
+            let n = s.read(&mut buf).await.map_err(|_| ReadFault::Closed)?;
+            if n == 0 {
+                return Err(ReadFault::Closed);
+            }
+            c.feed(&buf[..n]);
         }
-        let n = s.read(&mut buf).await.ok()?;
-        if n == 0 {
-            return None;
-        }
-        c.feed(&buf[..n]);
+    })
+    .await
+    .unwrap_or(Err(ReadFault::Timeout))
+}
+
+/// Read and decode one pre-auth packet. A timeout or a malformed frame or
+/// packet is a strike against the client's IP (see [`Ctx::strike`]).
+async fn read_packet<P: ProtocolPacket>(
+    s: &mut TcpStream,
+    c: &mut FrameCodec,
+    ctx: &Ctx<'_>,
+    within: Duration,
+) -> Option<P> {
+    match read_frame(s, c, within).await {
+        Ok(f) => match decode(&f) {
+            Ok(p) => Some(p),
+            Err(_) => ctx.strike("decode"),
+        },
+        Err(ReadFault::Closed) => None,
+        Err(ReadFault::Timeout) => ctx.strike("timeout"),
+        Err(ReadFault::Malformed) => ctx.strike("decode"),
     }
 }
 
@@ -338,20 +388,14 @@ async fn serve(mut s: TcpStream, peer: SocketAddr, l: &Listener, shared: &Shared
     let ctx = Ctx { l, shared, ip };
     let mut c = FrameCodec::default();
     let ServerboundHandshakePacket::Intention(intent) =
-        decode(&read_frame(&mut s, &mut c).await?).ok()?;
-    match intent.intention {
-        ClientIntention::Status => {
-            if l.limits.lock().status(ip, Instant::now()) != Verdict::Go {
-                return None;
-            }
-            return status(&mut s, &mut c, l).await;
-        }
-        ClientIntention::Transfer => {
-            disconnect(&mut s, &mut c, TRANSFERS).await;
+        read_packet(&mut s, &mut c, &ctx, HANDSHAKE_TIMEOUT).await?;
+    if intent.intention == ClientIntention::Status {
+        if l.limits.lock().status(ip, Instant::now()) != Verdict::Go {
             return None;
         }
-        ClientIntention::Login => {}
+        return status(&mut s, &mut c, l).await;
     }
+    // a transfer is a login attempt as far as the limits go
     match l.limits.lock().login(ip, Instant::now()) {
         Verdict::Go => {}
         Verdict::Close => return None,
@@ -359,6 +403,10 @@ async fn serve(mut s: TcpStream, peer: SocketAddr, l: &Listener, shared: &Shared
             *shared.observed.banned_closes.lock() += 1;
             return None;
         }
+    }
+    if intent.intention == ClientIntention::Transfer {
+        disconnect(&mut s, &mut c, TRANSFERS).await;
+        return None;
     }
     if intent.protocol_version != PROTOCOL_VERSION {
         return refuse(
@@ -372,9 +420,10 @@ async fn serve(mut s: TcpStream, peer: SocketAddr, l: &Listener, shared: &Shared
         )
         .await;
     }
-    let ServerboundLoginPacket::Hello(hello) = decode(&read_frame(&mut s, &mut c).await?).ok()?
+    let ServerboundLoginPacket::Hello(hello) =
+        read_packet(&mut s, &mut c, &ctx, HELLO_TIMEOUT).await?
     else {
-        return None;
+        return ctx.strike("decode");
     };
     let claimed = Some((hello.name.clone(), hello.profile_id));
     let allow_path = &l.cfg.allow;
@@ -409,7 +458,7 @@ async fn serve(mut s: TcpStream, peer: SocketAddr, l: &Listener, shared: &Shared
                 )
                 .await;
             }
-            let key = ServerKey::get().ok()?;
+            let key = ServerKey::get_async().await.ok()?;
             let token: [u8; 4] = rand::random();
             write(
                 &mut s,
@@ -422,13 +471,17 @@ async fn serve(mut s: TcpStream, peer: SocketAddr, l: &Listener, shared: &Shared
                 }),
             )
             .await?;
-            let ServerboundLoginPacket::Key(k) = decode(&read_frame(&mut s, &mut c).await?).ok()?
+            let ServerboundLoginPacket::Key(k) =
+                read_packet(&mut s, &mut c, &ctx, KEY_TIMEOUT).await?
             else {
-                return None;
+                return ctx.strike("decode");
             };
-            let secret = key
-                .open(&k.key_bytes, &k.encrypted_challenge, &token)
-                .ok()?;
+            let Ok(secret) = key
+                .open_async(k.key_bytes, k.encrypted_challenge, token)
+                .await
+            else {
+                return ctx.strike("decrypt");
+            };
             c.enable_encryption(&secret);
             let hash = auth::server_hash(&secret, &key.public_der);
             // the slot is given back when this guard drops: after the call,
@@ -535,9 +588,9 @@ async fn serve(mut s: TcpStream, peer: SocketAddr, l: &Listener, shared: &Shared
     )
     .await?;
     let ServerboundLoginPacket::LoginAcknowledged(_) =
-        decode(&read_frame(&mut s, &mut c).await?).ok()?
+        read_packet(&mut s, &mut c, &ctx, HELLO_TIMEOUT).await?
     else {
-        return None;
+        return ctx.strike("decode");
     };
     let stream = s.into_std().ok()?;
     stream.set_nonblocking(true).ok()?;
@@ -566,8 +619,16 @@ async fn serve(mut s: TcpStream, peer: SocketAddr, l: &Listener, shared: &Shared
     Some(())
 }
 
+/// A status frame: no strike for a fault, status has its own rate limit.
+async fn read_status_packet(
+    s: &mut TcpStream,
+    c: &mut FrameCodec,
+) -> Option<ServerboundStatusPacket> {
+    decode(&read_frame(s, c, HELLO_TIMEOUT).await.ok()?).ok()
+}
+
 async fn status(s: &mut TcpStream, c: &mut FrameCodec, l: &Listener) -> Option<()> {
-    let ServerboundStatusPacket::StatusRequest(_) = decode(&read_frame(s, c).await?).ok()? else {
+    let ServerboundStatusPacket::StatusRequest(_) = read_status_packet(s, c).await? else {
         return None;
     };
     write(
@@ -576,20 +637,20 @@ async fn status(s: &mut TcpStream, c: &mut FrameCodec, l: &Listener) -> Option<(
         ClientboundStatusPacket::StatusResponse(ClientboundStatusResponse {
             description: FormattedText::from(l.port.description()),
             favicon: l.port.favicon(),
-            players: Players {
+            players: Some(Players {
                 max: 1,
                 online: i32::from(l.port.is_attached()),
                 sample: Vec::new(),
-            },
-            version: Version {
+            }),
+            version: Some(Version {
                 name: "1.21.4".into(),
                 protocol: PROTOCOL_VERSION,
-            },
+            }),
             enforces_secure_chat: None,
         }),
     )
     .await?;
-    if let ServerboundStatusPacket::PingRequest(p) = decode(&read_frame(s, c).await?).ok()? {
+    if let ServerboundStatusPacket::PingRequest(p) = read_status_packet(s, c).await? {
         write(
             s,
             c,
@@ -621,6 +682,40 @@ struct Ctx<'a> {
     ip: IpAddr,
 }
 
+impl Ctx<'_> {
+    /// Advance the IP's refusal window for a fault of the client's own;
+    /// `true` if that banned it (and says so).
+    fn count_refusal(&self) -> bool {
+        self.l.limits.lock().refused(self.ip, Instant::now())
+    }
+
+    fn ban_event(&self) {
+        self.shared.observed.event(ProxyEvent::Banned {
+            account: self.l.port.account.clone(),
+            ip: self.ip,
+        });
+    }
+
+    /// A pre-auth fault (a timeout, a malformed frame, a failed decryption):
+    /// counted under `reason` and toward the IP's ban, then the connection
+    /// closes without a reply (always `None`). Loopback is counted but never
+    /// banned (an SSH tunnel makes every client 127.0.0.1).
+    fn strike<T>(&self, reason: &'static str) -> Option<T> {
+        *self
+            .shared
+            .observed
+            .refused
+            .lock()
+            .entry(reason)
+            .or_default() += 1;
+        debug!(account = self.l.port.account, ip = %self.ip, reason, "attach pre-auth fault");
+        if !crate::limits::rate_key(self.ip).is_loopback() && self.count_refusal() {
+            self.ban_event();
+        }
+        None
+    }
+}
+
 /// Refuse a login: counted, logged, the IP's refusal window advanced for
 /// the client's own faults (a ban after 5), and a login `Disconnect` with
 /// the text.
@@ -640,7 +735,7 @@ async fn refuse(
         reason,
         "not_allowed" | "not_allowed_verified" | "not_authenticated"
     );
-    let banned = counts && ctx.l.limits.lock().refused(ctx.ip, Instant::now());
+    let banned = counts && ctx.count_refusal();
     info!(account, ip = %ctx.ip, ?claimed, ?verified, reason, "attach refused");
     ctx.shared.observed.event(ProxyEvent::Refused {
         account: account.clone(),
@@ -651,10 +746,7 @@ async fn refuse(
         reason,
     });
     if banned {
-        ctx.shared.observed.event(ProxyEvent::Banned {
-            account,
-            ip: ctx.ip,
-        });
+        ctx.ban_event();
     }
     disconnect(s, c, &text).await;
     None
@@ -663,6 +755,60 @@ async fn refuse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_listener() -> (Arc<Listener>, Arc<Shared>) {
+        let registry = crate::port::Registry::new(1, || true);
+        let cfg = AttachConfig::default();
+        let l = Listener::new(registry.port("T"), cfg.clone(), cfg.bind, String::new());
+        let shared = Shared {
+            has_joined: Mutex::new(HasJoinedLimits::new(Instant::now())),
+            observed: Arc::default(),
+        };
+        (Arc::new(l), Arc::new(shared))
+    }
+
+    /// A timeout, a decode error or a failed decryption counts toward the
+    /// ban of a non-loopback IP, and is counted by reason for any IP.
+    #[test]
+    fn pre_auth_faults_count_toward_a_ban_off_loopback_only() {
+        let (l, shared) = test_listener();
+        let remote: IpAddr = "172.17.0.9".parse().unwrap();
+        let ctx = Ctx {
+            l: &l,
+            shared: &shared,
+            ip: remote,
+        };
+        let reasons = ["timeout", "decode", "decrypt", "timeout", "decode"];
+        for r in reasons {
+            assert_eq!(ctx.strike::<()>(r), None);
+        }
+        assert_eq!(
+            l.limits.lock().accept(remote, Instant::now()),
+            Verdict::Banned
+        );
+        assert!(
+            shared
+                .observed
+                .events
+                .lock()
+                .iter()
+                .any(|e| matches!(e, ProxyEvent::Banned { ip, .. } if *ip == remote))
+        );
+        let counted = shared.observed.refused.lock().clone();
+        assert_eq!(counted.get("timeout"), Some(&2));
+        assert_eq!(counted.get("decrypt"), Some(&1));
+
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        let ctx = Ctx {
+            l: &l,
+            shared: &shared,
+            ip: lo,
+        };
+        for _ in 0..10 {
+            ctx.strike::<()>("timeout");
+        }
+        assert_eq!(l.limits.lock().accept(lo, Instant::now()), Verdict::Go);
+    }
 
     /// The event log was a Vec nothing drained: every refused attempt (from
     /// anyone who finds the port) and every admission stayed for the life of

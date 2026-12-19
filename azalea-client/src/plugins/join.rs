@@ -116,7 +116,9 @@ pub fn handle_start_join_server_event(
                         "Received StartJoinServerEvent for {entity:?} but it's already connected. Ignoring the event."
                     );
                 }
-                return;
+                // only this event is ignored: the rest of the batch (the
+                // swarm's other bots) still joins this frame
+                continue;
             }
 
             entity
@@ -219,7 +221,9 @@ pub fn poll_create_connection_task(
                         entity,
                         error: Arc::new(error),
                     });
-                    return;
+                    // the other bots' finished connections are still taken
+                    // this frame
+                    continue;
                 }
             };
 
@@ -263,6 +267,145 @@ pub fn poll_create_connection_task(
                     profile_id: account.uuid(),
                 },
             ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use azalea_protocol::address::ServerAddr;
+    use bevy_ecs::system::SystemState;
+    use bevy_tasks::{IoTaskPool, TaskPoolBuilder};
+
+    use super::*;
+
+    fn init_io_pool() {
+        IoTaskPool::get_or_init(|| TaskPoolBuilder::new().num_threads(1).build());
+    }
+
+    /// Wait for the connection tasks, running them as the app's `Last`
+    /// schedule would: without bevy's `multi_threaded` feature the IO pool
+    /// has no threads, and a task woken by its socket only continues when
+    /// the thread that spawned it ticks the pool.
+    fn wait_until(mut done: impl FnMut() -> bool) {
+        let start = Instant::now();
+        loop {
+            IoTaskPool::get().with_local_executor(|executor| while executor.try_tick() {});
+            if done() {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "tasks never ended"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// An address nothing listens on, so a connection task ends quickly.
+    fn connect_opts() -> ConnectOpts {
+        ConnectOpts {
+            address: ResolvedAddr {
+                server: ServerAddr {
+                    host: "localhost".to_owned(),
+                    port: 1,
+                },
+                socket: "127.0.0.1:1".parse().unwrap(),
+            },
+            server_proxy: None,
+            sessionserver_proxy: None,
+        }
+    }
+
+    /// One join event for an account that is already connected used to end
+    /// the system, so the events behind it (the swarm's other bots) waited
+    /// for a later frame.
+    #[test]
+    fn an_already_connected_account_does_not_stop_the_batch() {
+        init_io_pool();
+        let mut app = App::new();
+        app.add_message::<StartJoinServerEvent>()
+            .init_resource::<EntityUuidIndex>()
+            .add_systems(Update, handle_start_join_server_event);
+
+        let connected_account = Account::offline("connected");
+        let new_account = Account::offline("joining");
+        let connected = app
+            .world_mut()
+            .spawn(RawConnection::new_networkless(ConnectionProtocol::Game))
+            .id();
+        app.world_mut()
+            .resource_mut::<EntityUuidIndex>()
+            .insert(connected_account.uuid(), connected);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for account in [connected_account, new_account] {
+            app.world_mut().write_message(StartJoinServerEvent {
+                account,
+                connect_opts: connect_opts(),
+                start_join_callback_tx: Some(tx.clone()),
+            });
+        }
+        app.update();
+
+        assert_eq!(rx.try_recv().ok(), Some(connected));
+        let joining = rx
+            .try_recv()
+            .expect("the event after the ignored one is handled in the same frame");
+        assert_ne!(joining, connected);
+        assert!(app.world().get::<CreateConnectionTask>(connected).is_none());
+        let task = app
+            .world()
+            .get::<CreateConnectionTask>(joining)
+            .expect("the new account's connection is started");
+        // Let the refused connect end before the app (and this thread) goes:
+        // a connect that is still pending would be dropped with the thread's
+        // locals, after tokio's.
+        wait_until(|| task.0.is_finished());
+    }
+
+    /// One failed connection used to end the system, so the other bots'
+    /// finished connection tasks were only taken a frame later each.
+    #[test]
+    fn a_failed_connection_does_not_delay_the_others() {
+        init_io_pool();
+        let mut app = App::new();
+        app.add_message::<ConnectionFailedEvent>()
+            .add_systems(Update, poll_create_connection_task);
+
+        let bots: Vec<Entity> = ["a", "b", "c"]
+            .into_iter()
+            .map(|name| {
+                let task = crate::task_pool::owner::spawn_io(async {
+                    Err::<LoginConn, _>(ConnectionError::Io(std::io::Error::other("refused")))
+                });
+                app.world_mut()
+                    .spawn((CreateConnectionTask(task), Account::offline(name)))
+                    .id()
+            })
+            .collect();
+        wait_until(|| {
+            bots.iter().all(|&bot| {
+                app.world()
+                    .get::<CreateConnectionTask>(bot)
+                    .is_some_and(|task| task.0.is_finished())
+            })
+        });
+
+        app.update();
+
+        let mut state =
+            SystemState::<ResMut<Messages<ConnectionFailedEvent>>>::new(app.world_mut());
+        let mut failed = state.get_mut(app.world_mut()).unwrap();
+        let mut failed: Vec<Entity> = failed.drain().map(|e| e.entity).collect();
+        failed.sort();
+        let mut want = bots.clone();
+        want.sort();
+        assert_eq!(failed, want, "every failure is reported in one frame");
+        for bot in bots {
+            assert!(app.world().get::<CreateConnectionTask>(bot).is_none());
         }
     }
 }

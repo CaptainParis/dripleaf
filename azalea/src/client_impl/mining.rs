@@ -1,4 +1,4 @@
-use azalea_client::mining::{LeftClickMine, Mining, StartMiningBlockEvent};
+use azalea_client::mining::{LeftClickMine, Mining, MiningQueued, StartMiningBlockEvent};
 use azalea_core::position::BlockPos;
 
 use crate::Client;
@@ -14,9 +14,14 @@ impl Client {
         });
     }
 
-    /// Returns true if the client is currently trying to mine a block.
+    /// Returns true if the client is currently trying to mine a block: it's
+    /// mining one, or it's about to start (a start waits for the delay after
+    /// the last block that broke).
     pub fn is_mining(&self) -> bool {
-        self.component::<Mining>().is_ok()
+        // one read of the ECS for both: a second read lock taken while the
+        // first is held can deadlock behind a waiting writer
+        let ecs = self.ecs.read();
+        ecs.get::<Mining>(self.entity).is_some() || ecs.get::<MiningQueued>(self.entity).is_some()
     }
 
     /// When enabled, the bot will mine any block that it is looking at if it is

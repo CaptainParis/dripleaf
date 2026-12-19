@@ -1,4 +1,6 @@
 pub mod equipment_effects;
+#[cfg(test)]
+mod tests;
 
 use azalea_chat::FormattedText;
 use azalea_core::tick::GameTick;
@@ -18,6 +20,7 @@ use tracing::{error, warn};
 use crate::{
     bad_packet::InventoryUnknown,
     inventory::equipment_effects::{collect_equipment_changes, handle_equipment_changes},
+    local_player::WorldHolder,
     packet::game::SendGamePacketEvent,
 };
 
@@ -33,7 +36,15 @@ impl Plugin for InventoryPlugin {
         app.add_systems(
             GameTick,
             (
-                ensure_has_sent_carried_item.after(super::mining::handle_mining_queued),
+                // 1.21.4 MultiPlayerGameMode.tick: the selected slot goes out
+                // at the start of the tick, ahead of what the tick does with
+                // the item in it. The server works out a block's breaking
+                // speed, an attack's damage and what a use places from the
+                // slot it knows.
+                ensure_has_sent_carried_item
+                    .before(super::mining::MiningSystems)
+                    .before(super::interact::handle_start_use_item_queued)
+                    .before(super::attack::handle_attack_queued),
                 collect_equipment_changes
                     .after(super::interact::handle_start_use_item_queued)
                     .before(azalea_physics::ai_step),
@@ -72,9 +83,11 @@ fn handle_menu_opened_trigger(event: On<MenuOpenedEvent>, mut query: Query<&mut 
         warn!("Got MenuOpenedEvent for an entity without an inventory");
         return;
     };
-    inventory.id = event.window_id;
-    inventory.container_menu = Some(Box::new(Menu::from_kind(event.menu_type)));
-    inventory.container_menu_title = Some(Box::new(event.title.clone()));
+    inventory.open_container(
+        event.window_id,
+        Menu::from_kind(event.menu_type),
+        event.title.clone(),
+    );
 }
 
 /// Tell the server that we want to close a container.
@@ -139,39 +152,7 @@ pub fn handle_client_side_close_container_trigger(
         return;
     };
 
-    // copy the Player part of the container_menu to the inventory_menu
-    if let Some(inventory_menu) = inventory.container_menu.take() {
-        // this isn't the same as what vanilla does. i believe vanilla
-        // synchronizes the slots between inventoryMenu and containerMenu by
-        // just having the player slots point to the same ItemStack in memory,
-        // but emulating this in rust would require us to wrap our `ItemStack`s
-        // as `Arc<Mutex<ItemStack>>` which would have kinda terrible
-        // ergonomics.
-
-        // the simpler solution i chose to go with here is to only copy the
-        // player slots when the container is closed. this is perfectly fine for
-        // vanilla, but it might cause issues if a server modifies id 0 while we
-        // have a container open...
-
-        // if we do encounter this issue in the wild then the simplest solution
-        // would probably be to just add logic for updating the container_menu
-        // when the server tries to modify id 0 for slots within `inventory`.
-        // not implemented for now because i'm not sure if that's worth worrying
-        // about.
-
-        // network-safe: player_slots_range() is a range of this menu's own
-        // slots
-        let new_inventory = inventory_menu.slots()[inventory_menu.player_slots_range()].to_vec();
-        // network-safe: the player slots of every menu are the 36 of the player
-        // inventory
-        let new_inventory = <[ItemStack; 36]>::try_from(new_inventory).unwrap();
-        *inventory.inventory_menu.as_player_mut().inventory = new_inventory;
-    }
-
-    inventory.id = 0;
-    inventory.container_menu_title = None;
-    // back to the inventory menu and its own state id
-    inventory.state_id = inventory.inventory_menu_state_id;
+    inventory.close_container();
 }
 
 #[derive(Debug, EntityEvent)]
@@ -213,10 +194,11 @@ pub fn handle_container_click_event(
         Entity,
         &mut Inv,
         Option<&PlayerAbilities>,
+        Option<&WorldHolder>,
         Has<InventoryUnknown>,
     )>,
 ) {
-    let Ok((entity, mut inventory, player_abilities, unknown)) =
+    let Ok((entity, mut inventory, player_abilities, world_holder, unknown)) =
         query.get_mut(container_click.entity)
     else {
         warn!("Tried to click a container, but the client has no inventory");
@@ -254,23 +236,23 @@ pub fn handle_container_click_event(
         return;
     }
 
-    let old_slots = inventory.menu().slots();
-    inventory.simulate_click(
-        &container_click.operation,
-        player_abilities.unwrap_or(&PlayerAbilities::default()),
-    );
-    let new_slots = inventory.menu().slots();
-
-    // see which slots changed after clicking and put them in the map the server
-    // uses this to check if we desynced. 1.21.4
-    // MultiPlayerGameMode.handleInventoryMouseClick sends copies of the full
-    // item stacks (1.21.5 switched to hashed stacks).
-    let mut changed_slots: IndexMap<u16, ItemStack> = IndexMap::new();
-    for (slot_index, (old_slot, new_slot)) in old_slots.iter().zip(&new_slots).enumerate() {
-        if old_slot != new_slot {
-            changed_slots.insert(slot_index as u16, new_slot.clone());
-        }
+    // The menu as it is before the click, to see which slots the click
+    // changes. A clone of a stack shares its components, so this copies the
+    // slots without allocating.
+    let old_menu = inventory.menu().clone();
+    let default_abilities = PlayerAbilities::default();
+    let player_abilities = player_abilities.unwrap_or(&default_abilities);
+    match world_holder {
+        // the server's registries say which enchantments keep armor on
+        // (Curse of Binding)
+        Some(world_holder) => inventory.simulate_click_with_registries(
+            &container_click.operation,
+            player_abilities,
+            &world_holder.shared.read().registries,
+        ),
+        None => inventory.simulate_click(&container_click.operation, player_abilities),
     }
+    let changed_slots = changed_slots(&old_menu, inventory.menu());
 
     commands.trigger(SendGamePacketEvent::new(
         entity,
@@ -288,6 +270,23 @@ pub fn handle_container_click_event(
             carried_item: inventory.carried.clone(),
         },
     ));
+}
+
+/// The slots of a menu that a click changed, in the order of their indexes,
+/// with the items that they have after it.
+///
+/// The server uses this to check if we desynced. 1.21.4
+/// `MultiPlayerGameMode.handleInventoryMouseClick` sends copies of the full
+/// item stacks (1.21.5 switched to hashed stacks).
+fn changed_slots(old_menu: &Menu, new_menu: &Menu) -> IndexMap<u16, ItemStack> {
+    let mut changed_slots = IndexMap::new();
+    let slots = old_menu.slots_iter().zip(new_menu.slots_iter());
+    for (slot_index, (old_slot, new_slot)) in slots.enumerate() {
+        if old_slot != new_slot {
+            changed_slots.insert(slot_index as u16, new_slot.clone());
+        }
+    }
+    changed_slots
 }
 
 /// Sent from the server when the contents of a container are replaced.
@@ -322,6 +321,7 @@ pub fn handle_set_container_content_trigger(
             *slot_mut = slot.clone();
         }
     }
+    inventory.mirror_container_player_slots();
 }
 
 /// An ECS message to switch our hand to a different hotbar slot.
@@ -341,6 +341,17 @@ pub fn handle_set_selected_hotbar_slot_event(
         warn!("Got SetSelectedHotbarSlotEvent for an entity without an inventory");
         return;
     };
+    // a slot outside the hotbar would go to the server as it is. A vanilla
+    // server keeps its own slot then (and logs "tried to set an invalid
+    // carried item"), so the two would hold different items; held_item()
+    // would also read a slot that isn't in the hotbar.
+    if set_selected_hotbar_slot.slot > 8 {
+        warn!(
+            "Ignoring SetSelectedHotbarSlotEvent for slot {}, the hotbar has slots 0 to 8",
+            set_selected_hotbar_slot.slot
+        );
+        return;
+    }
     inventory.selected_hotbar_slot = set_selected_hotbar_slot.slot;
 }
 

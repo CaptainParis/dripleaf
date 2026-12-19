@@ -385,7 +385,11 @@ fn walk_children(
     let word_end = rest.find(' ').unwrap_or(rest.len());
     // network-safe: word_end is a found index or the length
     let word = &rest[..word_end];
-    // Brigadier: a literal that matches the next word hides the arguments.
+    // Brigadier (`CommandNode.getRelevantNodes`): a literal that matches the
+    // next word hides the arguments beside it, also when nothing under the
+    // literal takes the rest of the input. The server parses the same way, so
+    // going back to an argument here would sign a message the server's parse
+    // doesn't have, which a 1.21.4 server answers by breaking the chat chain.
     let literal = children.iter().find_map(|&c| {
         let n = tree.entries.get(c as usize)?;
         matches!(&n.node_type, NodeType::Literal { name } if name == word).then_some(n)
@@ -952,7 +956,35 @@ mod tests {
         assert_eq!(a("nosuch thing"), None);
     }
 
-    /// A crafted tree whose levels each hold many word arguments, each one
+    /// `tell all` (a literal with nothing under it) beside `tell <target>
+    /// <message>`. Brigadier's parse of `tell all hello` stops at the literal
+    /// and has no message, so vanilla sends the command unsigned. Taking
+    /// `all` as the target instead would sign `hello`, and the server, whose
+    /// parse has no such argument, would break the chat chain.
+    #[test]
+    fn a_matching_literal_hides_the_arguments_beside_it() {
+        let t = ClientboundCommands {
+            entries: vec![
+                node(&[1], None, NodeType::Root),                // 0
+                lit("tell", &[2, 3]),                            // 1
+                lit("all", &[]),                                 // 2
+                arg("target", BrigadierParser::Dimension, &[4]), // 3
+                arg("message", BrigadierParser::Message, &[]),   // 4
+            ],
+            root_index: 0,
+        };
+        assert_eq!(signable_arguments(&t, "tell all hello"), None);
+        assert_eq!(signable_arguments(&t, "tell all"), Some(vec![]));
+        assert_eq!(
+            signable_arguments(&t, "tell Bob hello"),
+            Some(vec![SignableArgument {
+                name: "message".into(),
+                value: "hello".into()
+            }]),
+            "a word that is no literal goes to the arguments"
+        );
+    }
+
     /// leading to the whole next level, with no matching path. A naive walk
     /// backtracks through every path (`k^levels`). Each (node, position) pair
     /// must be tried only once.

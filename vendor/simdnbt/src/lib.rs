@@ -49,6 +49,28 @@ mod tests {
         assert_eq!(nbt_borrow, nbt_owned);
     }
 
+    /// Cutting an NBT off anywhere is an error for both parsers, and neither
+    /// leaves the Cursor past the end of the data.
+    #[test]
+    fn truncated_data_keeps_the_cursor_in_the_data() {
+        let src = gzip_decode(include_bytes!("../tests/bigtest.nbt"));
+        for len in 0..src.len() {
+            let truncated = &src[..len];
+
+            let mut cursor = Cursor::new(truncated);
+            assert!(crate::borrow::read(&mut cursor).is_err(), "{len}");
+            assert!(cursor.position() <= len as u64, "{len}");
+
+            let mut cursor = Cursor::new(truncated);
+            assert!(crate::owned::read(&mut cursor).is_err(), "{len}");
+            assert!(cursor.position() <= len as u64, "{len}");
+        }
+
+        let mut cursor = Cursor::new(&src[..]);
+        assert!(crate::owned::read(&mut cursor).is_ok());
+        assert_eq!(cursor.position(), src.len() as u64);
+    }
+
     #[test]
     fn complex_player_borrow_and_owned() {
         let src = include_bytes!("../tests/complex_player.dat").to_vec();

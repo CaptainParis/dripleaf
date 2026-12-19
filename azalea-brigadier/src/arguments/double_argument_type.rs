@@ -10,9 +10,5 @@ pub fn double() -> impl ArgumentType {
     )
 }
 pub fn get_double<S, R>(context: &CommandContext<S, R>, name: &str) -> Option<f64> {
-    context
-        .argument(name)
-        .unwrap()
-        .downcast_ref::<f64>()
-        .copied()
+    context.argument(name)?.downcast_ref::<f64>().copied()
 }

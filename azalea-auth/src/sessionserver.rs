@@ -9,7 +9,10 @@ use thiserror::Error;
 use tracing::debug;
 use uuid::Uuid;
 
-use crate::game_profile::{GameProfile, SerializableGameProfile};
+use crate::{
+    game_profile::{GameProfile, SerializableGameProfile},
+    http::{self, snippet},
+};
 
 #[derive(Debug, Error)]
 pub enum ClientSessionServerError {
@@ -45,10 +48,24 @@ pub enum ServerSessionServerError {
     Unknown(String),
 }
 
+/// The JSON body of a sessionserver 403.
 #[derive(Deserialize)]
 pub struct ForbiddenError {
+    /// The exception's name, for example `InvalidCredentialsException`.
     pub error: String,
+    /// The request path. Not every answer has it.
+    #[serde(default)]
     pub path: String,
+}
+
+/// Mojang's `error` name in the body of a 403, if the body is the usual JSON.
+///
+/// A 403 can also come from something in front of the sessionserver (a CDN
+/// or a proxy) with a body of its own, which is `None`.
+fn forbidden_error(body: &str) -> Option<String> {
+    serde_json::from_str::<ForbiddenError>(body)
+        .ok()
+        .map(|f| f.error)
 }
 
 pub struct SessionServerJoinOpts<'a> {
@@ -69,13 +86,19 @@ pub async fn join(opts: SessionServerJoinOpts<'_>) -> Result<(), ClientSessionSe
     let client = if let Some(proxy) = opts.proxy {
         // reusing the client is too complicated if we're using proxies, so
         // don't bother
-        reqwest::ClientBuilder::new().proxy(proxy).build()?
+        http::client_builder().proxy(proxy).build()?
     } else {
         // no_proxy so we don't check reqwest's proxy env variables (because
         // azalea doesn't handle them when connecting to servers
         // anyways)
-        static REQWEST_CLIENT: LazyLock<reqwest::Client> =
-            LazyLock::new(|| reqwest::ClientBuilder::new().no_proxy().build().unwrap());
+        static REQWEST_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+            http::client_builder()
+                .no_proxy()
+                .build()
+                // the same failure (no TLS backend) panics in
+                // `reqwest::Client::new` too
+                .expect("the sessionserver HTTP client should build")
+        });
 
         REQWEST_CLIENT.clone()
     };
@@ -122,24 +145,30 @@ pub async fn join_with_server_id_hash_at(
         "selectedProfile": undashed_uuid,
         "serverId": server_hash
     });
-    let res = client.post(url).json(&data).send().await?;
+    let res = http::send(client.post(url).json(&data)).await?;
 
     match res.status() {
         StatusCode::NO_CONTENT => Ok(()),
         StatusCode::FORBIDDEN => {
-            let forbidden = res.json::<ForbiddenError>().await?;
-            match forbidden.error.as_str() {
-                "InsufficientPrivilegesException" => {
-                    Err(ClientSessionServerError::MultiplayerDisabled)
+            let body = res.text().await?;
+            Err(match forbidden_error(&body).as_deref() {
+                Some("InsufficientPrivilegesException") => {
+                    ClientSessionServerError::MultiplayerDisabled
                 }
-                "UserBannedException" => Err(ClientSessionServerError::Banned),
-                "AuthenticationUnavailableException" => {
-                    Err(ClientSessionServerError::AuthServersUnreachable)
+                Some("UserBannedException") => ClientSessionServerError::Banned,
+                Some("AuthenticationUnavailableException") => {
+                    ClientSessionServerError::AuthServersUnreachable
                 }
-                "InvalidCredentialsException" => Err(ClientSessionServerError::InvalidSession),
-                "ForbiddenOperationException" => Err(ClientSessionServerError::ForbiddenOperation),
-                _ => Err(ClientSessionServerError::Unknown(forbidden.error)),
-            }
+                Some("InvalidCredentialsException") => ClientSessionServerError::InvalidSession,
+                Some("ForbiddenOperationException") => ClientSessionServerError::ForbiddenOperation,
+                Some(error) => ClientSessionServerError::Unknown(error.to_owned()),
+                // not Mojang's JSON: keep the status rather than report a
+                // JSON error
+                None => ClientSessionServerError::UnexpectedResponse {
+                    status_code: StatusCode::FORBIDDEN.as_u16(),
+                    body: snippet(&body),
+                },
+            })
         }
         StatusCode::TOO_MANY_REQUESTS => Err(ClientSessionServerError::RateLimited),
         status_code => {
@@ -148,7 +177,7 @@ pub async fn join_with_server_id_hash_at(
             let body = res.text().await?;
             Err(ClientSessionServerError::UnexpectedResponse {
                 status_code: status_code.as_u16(),
-                body,
+                body: snippet(&body),
             })
         }
     }
@@ -180,8 +209,15 @@ pub async fn serverside_auth(
     )
     .expect("URL should always be valid");
 
-    static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
-    let res = HTTP_CLIENT.get(url).send().await?;
+    has_joined(&http::default_client(), url).await
+}
+
+/// The profile in the answer to the `hasJoined` request for `url`.
+async fn has_joined(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+) -> Result<GameProfile, ServerSessionServerError> {
+    let res = http::send(client.get(url)).await?;
 
     match res.status() {
         StatusCode::OK => {}
@@ -189,9 +225,14 @@ pub async fn serverside_auth(
             return Err(ServerSessionServerError::InvalidSession);
         }
         StatusCode::FORBIDDEN => {
-            return Err(ServerSessionServerError::Unknown(
-                res.json::<ForbiddenError>().await?.error,
-            ));
+            let body = res.text().await?;
+            return Err(match forbidden_error(&body) {
+                Some(error) => ServerSessionServerError::Unknown(error),
+                None => ServerSessionServerError::UnexpectedResponse {
+                    status_code: StatusCode::FORBIDDEN.as_u16(),
+                    body: snippet(&body),
+                },
+            });
         }
         status_code => {
             // log the headers
@@ -199,10 +240,122 @@ pub async fn serverside_auth(
             let body = res.text().await?;
             return Err(ServerSessionServerError::UnexpectedResponse {
                 status_code: status_code.as_u16(),
-                body,
+                body: snippet(&body),
             });
         }
     };
 
     Ok(res.json::<SerializableGameProfile>().await?.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::test_server;
+
+    async fn join_answered(status: u16, body: &'static str) -> ClientSessionServerError {
+        let base = test_server::serve(status, "", body).await;
+        join_with_server_id_hash_at(&test_server::client(), &base, "token", &Uuid::nil(), "hash")
+            .await
+            .unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn join_succeeds_on_204() {
+        let base = test_server::serve(204, "", "").await;
+        join_with_server_id_hash_at(&test_server::client(), &base, "token", &Uuid::nil(), "hash")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn join_reads_mojangs_403() {
+        let e = join_answered(
+            403,
+            r#"{"error":"InvalidCredentialsException","path":"/session/minecraft/join"}"#,
+        )
+        .await;
+        assert!(matches!(e, ClientSessionServerError::InvalidSession), "{e}");
+        // `path` isn't needed
+        let e = join_answered(403, r#"{"error":"UserBannedException"}"#).await;
+        assert!(matches!(e, ClientSessionServerError::Banned), "{e}");
+        let e = join_answered(403, r#"{"error":"SomethingNew","errorMessage":"m"}"#).await;
+        assert!(
+            matches!(&e, ClientSessionServerError::Unknown(n) if n == "SomethingNew"),
+            "{e}"
+        );
+    }
+
+    #[tokio::test]
+    async fn join_keeps_the_status_of_a_403_that_is_not_json() {
+        for body in ["<html>Access denied</html>", "", r#"{"message":"blocked"}"#] {
+            let e = join_answered(403, body).await;
+            assert!(
+                matches!(
+                    e,
+                    ClientSessionServerError::UnexpectedResponse {
+                        status_code: 403,
+                        ..
+                    }
+                ),
+                "{e}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn join_reports_other_statuses() {
+        let e = join_answered(429, "").await;
+        assert!(matches!(e, ClientSessionServerError::RateLimited), "{e}");
+        let e = join_answered(503, "down").await;
+        assert!(
+            matches!(
+                &e,
+                ClientSessionServerError::UnexpectedResponse { status_code: 503, body }
+                    if body == "down"
+            ),
+            "{e}"
+        );
+    }
+
+    async fn has_joined_answered(
+        status: u16,
+        body: &'static str,
+    ) -> Result<GameProfile, ServerSessionServerError> {
+        let base = test_server::serve(status, "", body).await;
+        let url = reqwest::Url::parse(&base).unwrap();
+        has_joined(&test_server::client(), url).await
+    }
+
+    #[tokio::test]
+    async fn has_joined_reads_the_profile_and_the_errors() {
+        let profile = has_joined_answered(
+            200,
+            r#"{"id":"f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6","name":"Notch","properties":[]}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(profile.name, "Notch");
+
+        let e = has_joined_answered(204, "").await.unwrap_err();
+        assert!(matches!(e, ServerSessionServerError::InvalidSession), "{e}");
+        let e = has_joined_answered(403, r#"{"error":"Nope"}"#)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&e, ServerSessionServerError::Unknown(n) if n == "Nope"),
+            "{e}"
+        );
+        let e = has_joined_answered(403, "<html>").await.unwrap_err();
+        assert!(
+            matches!(
+                e,
+                ServerSessionServerError::UnexpectedResponse {
+                    status_code: 403,
+                    ..
+                }
+            ),
+            "{e}"
+        );
+    }
 }

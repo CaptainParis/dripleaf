@@ -48,9 +48,15 @@ impl Client {
     /// # }
     /// ```
     pub fn chat(&self, content: impl Into<String>) {
-        self.ecs.write().write_message(SendChatEvent {
+        let mut ecs = self.ecs.write();
+        ecs.write_message(SendChatEvent {
             entity: self.entity,
             content: content.into(),
         });
+        // send it in the next frame instead of waiting for the one before the
+        // next tick
+        if let Some(wake) = ecs.get_resource::<azalea_client::FrameWake>() {
+            wake.wake();
+        }
     }
 }

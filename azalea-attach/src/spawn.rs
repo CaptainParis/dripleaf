@@ -39,7 +39,7 @@ impl SpawnInfo {
     /// Apply a server packet.
     pub fn apply(this: &mut Option<Self>, p: &ClientboundGamePacket) {
         if let ClientboundGamePacket::Login(l) = p {
-            *this = Some(Self::new(l.clone()));
+            *this = Some(Self::new((**l).clone()));
             return;
         }
         let Some(s) = this else {
@@ -81,7 +81,7 @@ impl SpawnInfo {
     /// `Login`. The permission level follows later, with the own player's
     /// state.
     pub fn login_packets(&self) -> Vec<ClientboundGamePacket> {
-        vec![ClientboundGamePacket::Login(self.login.clone())]
+        vec![ClientboundGamePacket::Login(Box::new(self.login.clone()))]
     }
 
     /// The view and simulation distance, always (the direct join's place:
@@ -142,16 +142,16 @@ mod tests {
         let mut s = None;
         SpawnInfo::apply(&mut s, &ev(EventType::ChangeGameMode, 1.));
         assert!(s.is_none(), "nothing before a Login");
-        SpawnInfo::apply(&mut s, &ClientboundGamePacket::Login(login()));
+        SpawnInfo::apply(&mut s, &ClientboundGamePacket::Login(Box::new(login())));
         let mut nether = common("minecraft:the_nether", GameMode::Survival);
         nether.dimension_type = DimensionKind::new_raw(1);
         nether.seed = 99;
         SpawnInfo::apply(
             &mut s,
-            &ClientboundGamePacket::Respawn(ClientboundRespawn {
+            &ClientboundGamePacket::Respawn(Box::new(ClientboundRespawn {
                 common: nether,
                 data_to_keep: 0,
-            }),
+            })),
         );
         for p in [
             ev(EventType::ChangeGameMode, 2.),
@@ -208,7 +208,7 @@ mod tests {
         ));
         // a new Login replaces everything
         let mut s = Some(s);
-        SpawnInfo::apply(&mut s, &ClientboundGamePacket::Login(login()));
+        SpawnInfo::apply(&mut s, &ClientboundGamePacket::Login(Box::new(login())));
         assert_eq!(s.as_ref().unwrap().login_packets().len(), 1);
         assert!(matches!(
             &s.as_ref().unwrap().view_packets()[..],

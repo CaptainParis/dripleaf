@@ -86,3 +86,30 @@ fn expand_replacement() {
         Suggestion::new(StringRange::between(0, 12), "Hello strangers!")
     );
 }
+
+/// The range of a suggestion from a server is not checked against the input.
+/// One past the end of it, or inside a character, used to panic.
+#[test]
+fn apply_and_expand_with_a_range_that_does_not_fit_the_input() {
+    let suggestion = Suggestion::new(StringRange::between(50, 60), "x");
+    assert_eq!(suggestion.apply("Hello"), "Hellox");
+    assert_eq!(
+        suggestion
+            .expand("Hello", StringRange::between(0, 100))
+            .text(),
+        "Hellox"
+    );
+
+    // "é" is bytes 1..3 of "héllo", so 2 is inside it
+    let suggestion = Suggestion::new(StringRange::between(2, 2), "x");
+    assert_eq!(suggestion.apply("héllo"), "hxéllo");
+    assert_eq!(
+        suggestion
+            .expand("héllo", StringRange::between(0, 6))
+            .text(),
+        "hxéllo"
+    );
+
+    assert_eq!(StringRange::between(2, 100).get("héllo"), "éllo");
+    assert_eq!(StringRange::between(9, 3).length(), 0);
+}

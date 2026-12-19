@@ -37,6 +37,8 @@ pub struct DisplayInfo {
 }
 
 impl AzBuf for DisplayInfo {
+    const MIN_ENCODED_SIZE: usize = 4; // the int of flags (and the rest)
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, azalea_buf::BufReadError> {
         let title = AzBuf::azalea_read(buf)?;
         let description = AzBuf::azalea_read(buf)?;

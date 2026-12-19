@@ -10,7 +10,7 @@
 
 use std::{cell::Cell, fmt, io::Cursor, mem};
 
-use crate::{AzBufVar, BufReadError};
+use crate::{AzBuf, AzBufVar, BufReadError};
 
 /// Vanilla `ByteBufCodecs.MAX_INITIAL_COLLECTION_SIZE`: a collection never
 /// preallocates more elements than this, it grows as elements are read.
@@ -202,6 +202,29 @@ pub fn read_collection_len(
     Ok(length)
 }
 
+/// Read the VarInt length prefix of a collection that may hold at most
+/// `limit` elements (vanilla's `ByteBufCodecs.readCount`).
+///
+/// The length must not be negative or above `limit`, and then, as in
+/// [`read_collection_len`], it must fit in the bytes left. Which of the two
+/// is checked first decides the error for a length that breaks both.
+pub fn read_limited_collection_len(
+    buf: &mut Cursor<&[u8]>,
+    limit: u32,
+    min_element_size: usize,
+) -> Result<usize, BufReadError> {
+    let length = read_collection_len(buf, 0)?;
+    if length > limit as usize {
+        return Err(limit_error(
+            LimitKind::CollectionLength,
+            length as u64,
+            limit as u64,
+        ));
+    }
+    check_collection_len(buf, length, min_element_size)?;
+    Ok(length)
+}
+
 /// Check a collection length (already read) against the bytes left, as
 /// [`read_collection_len`] does.
 pub fn check_collection_len(
@@ -234,6 +257,26 @@ pub fn initial_capacity<T>(buf: &Cursor<&[u8]>, length: usize, min_element_size:
         .min(MAX_INITIAL_COLLECTION_SIZE)
         .min(by_bytes_left)
         .min(by_memory)
+}
+
+/// Read `length` elements of `T` into a `Vec`, for a collection whose length
+/// was already read and checked ([`read_collection_len`] or
+/// [`check_collection_len`]).
+///
+/// The elements are charged to the packet's [`PACKET_MEMORY_BUDGET`] first,
+/// and at most [`initial_capacity`] of them are preallocated.
+pub fn read_elements<T: AzBuf>(
+    buf: &mut Cursor<&[u8]>,
+    length: usize,
+) -> Result<Vec<T>, BufReadError> {
+    let min = T::MIN_ENCODED_SIZE;
+    charge_memory::<T>(length)?;
+    let mut contents = Vec::with_capacity(initial_capacity::<T>(buf, length, min));
+    for _ in 0..length {
+        charge_element_if_zero_size(min)?;
+        contents.push(T::azalea_read(buf)?);
+    }
+    Ok(contents)
 }
 
 /// Charge one element of a collection whose element type may encode to zero
@@ -381,6 +424,140 @@ mod tests {
         assert_eq!(kind(e), LimitKind::CollectionLength);
     }
 
+    /// The limited read of a byte array takes the bytes in one piece. It
+    /// accepts, rejects and charges what the limited read of any other list
+    /// does, which `Vec<i8>` (also one byte per element) stands for here.
+    #[test]
+    fn limited_byte_arrays_read_as_other_lists() {
+        /// The result, with the error as its message, the limit that was
+        /// hit, the position of the cursor, and what's left of the packet's
+        /// memory budget.
+        type Outcome = (Result<Vec<u8>, String>, Option<LimitKind>, u64, Option<u64>);
+        fn outcome<T: AzBufLimited>(
+            data: &[u8],
+            limit: u32,
+            into_bytes: impl Fn(T) -> Vec<u8>,
+        ) -> Outcome {
+            with_element_budget(|| {
+                take_limit_hit();
+                let mut cursor = Cursor::new(data);
+                let result = T::azalea_read_limited(&mut cursor, limit)
+                    .map(&into_bytes)
+                    .map_err(|e| e.to_string());
+                let memory_left = MEMORY_LEFT.with(|c| c.get());
+                (result, take_limit_hit(), cursor.position(), memory_left)
+            })
+        }
+        fn check(data: &[u8], limit: u32) -> Outcome {
+            let expected = outcome::<Vec<i8>>(data, limit, |v| {
+                v.into_iter().map(|b| b as u8).collect::<Vec<u8>>()
+            });
+            let context = format!("{data:?} with limit {limit}");
+            assert_eq!(
+                outcome::<Vec<u8>>(data, limit, |v| v),
+                expected,
+                "{context}"
+            );
+            assert_eq!(
+                outcome::<Box<[u8]>>(data, limit, |v| v.into_vec()),
+                expected,
+                "{context}"
+            );
+            expected
+        }
+        fn prefixed(length: i32, bytes: &[u8]) -> Vec<u8> {
+            let mut data = varint(length);
+            data.extend_from_slice(bytes);
+            data
+        }
+
+        let bytes = (0..=255u8).cycle().skip(250).take(300).collect::<Vec<u8>>();
+
+        // every length up to the limit and past it, with all of its bytes, one
+        // too few, none, and with data after them
+        for length in [0, 1, 2, 15, 16, 17, 127, 128, 129, 300] {
+            let whole = prefixed(length as i32, &bytes[..length]);
+            for limit in [0, 1, 16, 128, 300, u32::MAX] {
+                let (result, hit, position, memory_left) = check(&whole, limit);
+                if length as u64 <= limit as u64 {
+                    assert_eq!(result.unwrap(), bytes[..length]);
+                    assert_eq!(position, whole.len() as u64);
+                    assert_eq!(memory_left, Some(PACKET_MEMORY_BUDGET - length as u64));
+                } else {
+                    assert!(result.is_err());
+                    assert_eq!(hit, Some(LimitKind::CollectionLength));
+                    assert_eq!(memory_left, Some(PACKET_MEMORY_BUDGET));
+                }
+
+                let _truncated = check(&whole[..whole.len().saturating_sub(1)], limit);
+                let _no_bytes = check(&varint(length as i32), limit);
+                let mut followed = whole.clone();
+                followed.extend_from_slice(&[9; 5]);
+                let (_, _, position, _) = check(&followed, limit);
+                if length as u64 <= limit as u64 {
+                    assert_eq!(position, whole.len() as u64);
+                }
+            }
+        }
+
+        // lengths that the data can't hold, negative lengths, and a length
+        // prefix that isn't a VarInt or isn't there
+        for limit in [0, 16, u32::MAX] {
+            for length in [-1, i32::MIN, i32::MAX, 301, 1 << 20] {
+                let (result, hit, _, _) = check(&prefixed(length, &bytes), limit);
+                assert!(result.is_err(), "{length}");
+                assert_eq!(hit, Some(LimitKind::CollectionLength), "{length}");
+            }
+            for not_a_length in [&[][..], &[0x80], &[0xff, 0xff, 0xff, 0xff, 0xff, 0x01]] {
+                let (result, hit, _, _) = check(not_a_length, limit);
+                assert!(result.is_err());
+                assert_eq!(hit, None);
+            }
+        }
+
+        // a length over the limit and over what the data holds is the error
+        // of the limit
+        let (result, _, _, _) = check(&prefixed(40, &bytes[..20]), 30);
+        assert_eq!(
+            result.unwrap_err(),
+            limit_error(LimitKind::CollectionLength, 40, 30).to_string()
+        );
+        let (result, _, _, _) = check(&prefixed(40, &bytes[..20]), 50);
+        assert_eq!(
+            result.unwrap_err(),
+            limit_error(LimitKind::CollectionLength, 40, 20).to_string()
+        );
+        take_limit_hit();
+    }
+
+    /// A limited byte array that the packet's memory budget has no room for
+    /// is an error, and nothing is read.
+    #[test]
+    fn limited_byte_arrays_use_the_memory_budget() {
+        let mut data = varint(100);
+        data.extend_from_slice(&[7; 100]);
+
+        fn read<T: AzBufLimited>(data: &[u8], already_charged: u64) -> (bool, Option<LimitKind>) {
+            with_element_budget(|| {
+                take_limit_hit();
+                charge_memory::<u8>(already_charged as usize).unwrap();
+                let result = T::azalea_read_limited(&mut Cursor::new(data), 100);
+                (result.is_ok(), take_limit_hit())
+            })
+        }
+        for (already_charged, fits) in [
+            (0, true),
+            (PACKET_MEMORY_BUDGET - 100, true),
+            (PACKET_MEMORY_BUDGET - 99, false),
+            (PACKET_MEMORY_BUDGET, false),
+        ] {
+            let expected = (fits, (!fits).then_some(LimitKind::PacketMemory));
+            assert_eq!(read::<Vec<i8>>(&data, already_charged), expected);
+            assert_eq!(read::<Vec<u8>>(&data, already_charged), expected);
+            assert_eq!(read::<Box<[u8]>>(&data, already_charged), expected);
+        }
+    }
+
     #[test]
     fn initial_allocation_is_capped() {
         // a length the data could hold, but not preallocated in full
@@ -456,5 +633,10 @@ mod tests {
         assert_eq!(E::MIN_ENCODED_SIZE, 1);
         assert_eq!(<()>::MIN_ENCODED_SIZE, 0);
         assert_eq!(uuid::Uuid::MIN_ENCODED_SIZE, 16);
+        // the impls for bytes keep the constant of the impls that they
+        // specialize
+        assert_eq!(Vec::<u8>::MIN_ENCODED_SIZE, Vec::<u16>::MIN_ENCODED_SIZE);
+        assert_eq!(Box::<[u8]>::MIN_ENCODED_SIZE, 1);
+        assert_eq!(<[u8; 6]>::MIN_ENCODED_SIZE, 6);
     }
 }

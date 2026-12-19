@@ -19,6 +19,8 @@ pub enum Action {
 }
 
 impl AzBuf for ServerboundSeenAdvancements {
+    const MIN_ENCODED_SIZE: usize = 1; // the action's VarInt
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let action = Action::azalea_read(buf)?;
         let tab = if action == Action::OpenedTab {

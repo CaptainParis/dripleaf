@@ -4,7 +4,6 @@ pub mod partial;
 pub mod storage;
 
 use std::{
-    collections::HashMap,
     fmt::Debug,
     io,
     io::{Cursor, Write},
@@ -40,7 +39,11 @@ pub struct Chunk {
     /// Heightmaps are used for identifying the surface blocks in a chunk.
     /// Usually for clients only `WorldSurface` and `MotionBlocking` are
     /// present.
-    pub heightmaps: HashMap<HeightmapKind, Heightmap>,
+    ///
+    /// One entry per kind, in the order the server sent them. Look one up
+    /// with [`Self::heightmap`]. A chunk has at most six, so a list is
+    /// smaller and faster to walk on every block change than a map.
+    pub heightmaps: Box<[(HeightmapKind, Heightmap)]>,
     /// Light as the server sent it (not used by physics; kept for replay).
     pub light: light::ChunkLight,
     /// Block entities as the server sent them, only while a client stores
@@ -61,7 +64,9 @@ pub struct Section {
     /// This may be updated every time [`Self::get_and_set_block_state`] is
     /// called.
     pub block_count: u16,
-    pub states: PalettedContainer<BlockState>,
+    /// Private so that every write goes through a setter that bumps
+    /// [`Self::block_version`]. Read it with [`Self::states`].
+    pub(crate) states: PalettedContainer<BlockState>,
     pub biomes: PalettedContainer<Biome>,
     /// See [`Self::block_version`].
     block_version: u64,
@@ -125,7 +130,7 @@ impl Default for Chunk {
     fn default() -> Self {
         Chunk {
             sections: vec![Section::default(); (384 / 16) as usize].into(),
-            heightmaps: HashMap::new(),
+            heightmaps: Box::default(),
             light: light::ChunkLight::new((384 / 16) as usize),
             block_entities: Default::default(),
             writes: None,
@@ -140,10 +145,17 @@ impl Chunk {
         Chunk {
             light: light::ChunkLight::new(sections.len()),
             sections,
-            heightmaps: HashMap::new(),
+            heightmaps: Box::default(),
             block_entities: Default::default(),
             writes: None,
         }
+    }
+
+    /// The chunk's heightmap of `kind`, if the server sent one.
+    pub fn heightmap(&self, kind: HeightmapKind) -> Option<&Heightmap> {
+        self.heightmaps
+            .iter()
+            .find_map(|(k, heightmap)| (*k == kind).then_some(heightmap))
     }
 
     pub fn read_with_dimension_height(
@@ -174,17 +186,22 @@ impl Chunk {
         }
         let sections = sections.into_boxed_slice();
 
-        let mut heightmaps = HashMap::new();
+        let mut heightmaps: Vec<(HeightmapKind, Heightmap)> =
+            Vec::with_capacity(heightmaps_data.len());
         for (kind, data) in heightmaps_data {
-            let data = data.clone();
-            let heightmap = Heightmap::new(*kind, dimension_height, min_y, data);
-            heightmaps.insert(*kind, heightmap);
+            let heightmap = Heightmap::new(*kind, dimension_height, min_y, data.clone());
+            // a kind that is sent twice keeps its place and takes the later
+            // data, as a map did
+            match heightmaps.iter_mut().find(|(k, _)| k == kind) {
+                Some((_, sent_before)) => *sent_before = heightmap,
+                None => heightmaps.push((*kind, heightmap)),
+            }
         }
 
         Ok(Chunk {
             light: light::ChunkLight::new(sections.len()),
             sections,
-            heightmaps,
+            heightmaps: heightmaps.into_boxed_slice(),
             block_entities: Default::default(),
             writes: None,
         })
@@ -252,7 +269,7 @@ impl Chunk {
         let previous_state = section.get_and_set_block_state_uncounted(chunk_section_pos, state);
         count_block_write(self.writes.as_ref());
 
-        for heightmap in self.heightmaps.values_mut() {
+        for (_, heightmap) in self.heightmaps.iter_mut() {
             heightmap.update(pos, state, &self.sections);
         }
         self.block_changed(pos, previous_state, state);
@@ -276,13 +293,22 @@ impl Chunk {
     }
 
     /// Get the biome at the given position, or `None` if it's out of bounds.
+    ///
+    /// `pos.y` is in biome cells (4 blocks each, see [`ChunkBiomePos`]).
+    /// `min_y` is the world's lowest block y, as for the block getters.
     pub fn get_biome(&self, pos: ChunkBiomePos, min_y: i32) -> Option<Biome> {
-        if pos.y < min_y {
+        // A section is 4 biome cells tall and 16 blocks tall, so the two ys
+        // meet in section coordinates. (Using the cell y as a block y read
+        // the biome of a section 4 times too low.)
+        let section_y = pos.y >> 2;
+        let min_section_y = min_y >> 4;
+        if section_y < min_section_y {
             // y position is out of bounds
             return None;
         }
-        let section_index = section_index(pos.y, min_y);
-        let Some(section) = self.sections.get(section_index as usize) else {
+        // no overflow: both are an i32 shifted right
+        let section_index = (section_y - min_section_y) as usize;
+        let Some(section) = self.sections.get(section_index) else {
             warn!("Tried to get biome at out-of-bounds relative chunk position {pos:?}",);
             return None;
         };
@@ -312,6 +338,8 @@ pub fn get_block_state_from_sections(
 }
 
 impl AzBuf for Section {
+    const MIN_ENCODED_SIZE: usize = 2; // the short block count (and two containers)
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         Self::read_with_biome_registry_size(buf, None)
     }
@@ -345,8 +373,8 @@ impl Section {
     /// of [`Chunk`]. The high 40 bits are a process-wide epoch, unique per
     /// section made. The low 24 bits count writes and wrap. So the same version
     /// at the same place means the same blocks, if the reader reads at least
-    /// every 2^24 - 1 writes. Writes straight to `states` are not counted (as
-    /// for [`unowned_block_writes`]). Never 0 before the epoch wraps. Biome
+    /// every 2^24 - 1 writes. The block states are private to this crate, so
+    /// no write can skip it. Never 0 before the epoch wraps. Biome
     /// writes do not change it; writing the state already there may or may not.
     pub fn block_version(&self) -> u64 {
         self.block_version
@@ -383,10 +411,13 @@ impl Section {
         {
             for i in 0..storage.size() {
                 if !BlockState::is_valid_state(storage.get(i) as BlockStateIntegerRepr) {
-                    return Err(BufReadError::Custom(format!(
-                        "Invalid block state {} (index {i}) found in section.",
-                        storage.get(i)
-                    )));
+                    return Err(BufReadError::Custom(
+                        format!(
+                            "Invalid block state {} (index {i}) found in section.",
+                            storage.get(i)
+                        )
+                        .into(),
+                    ));
                 }
             }
         }
@@ -395,8 +426,23 @@ impl Section {
         Ok(Section::new(block_count, states, biomes))
     }
 
+    /// The block states of this section, read-only.
+    ///
+    /// To write one, use [`Self::set_block_state`] or
+    /// [`Self::get_and_set_block_state`] (or the methods on [`Chunk`], which
+    /// also count the write in the chunk's storage). They keep
+    /// [`Self::block_version`] and [`Self::block_count`] right, which a write
+    /// straight into the container would not.
+    pub fn states(&self) -> &PalettedContainer<BlockState> {
+        &self.states
+    }
+
     pub fn get_block_state(&self, pos: ChunkSectionBlockPos) -> BlockState {
         self.states.get(pos)
+    }
+    /// [`Self::get_and_set_block_state`] without the previous state.
+    pub fn set_block_state(&mut self, pos: ChunkSectionBlockPos, state: BlockState) {
+        self.get_and_set_block_state(pos, state);
     }
     /// Set a block of this section, counted in [`unowned_block_writes`]. A
     /// section doesn't know its world. To count the write in the storage's
@@ -452,15 +498,22 @@ impl WorldBlockWrites {
     pub fn get(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
     }
+
+    /// Count one more write: a block, or a whole chunk put in the storage.
+    pub(crate) fn increment(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 static UNOWNED_BLOCK_WRITES: AtomicU64 = AtomicU64::new(0);
 
 fn count_block_write(writes: Option<&WorldBlockWrites>) {
     match writes {
-        Some(w) => w.0.fetch_add(1, Ordering::Relaxed),
-        None => UNOWNED_BLOCK_WRITES.fetch_add(1, Ordering::Relaxed),
-    };
+        Some(w) => w.increment(),
+        None => {
+            UNOWNED_BLOCK_WRITES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// How many single-block writes this process has made to chunks that no
@@ -477,6 +530,14 @@ fn count_block_write(writes: Option<&WorldBlockWrites>) {
 /// [`ChunkStorageTrait::block_writes`]: storage::ChunkStorageTrait::block_writes
 pub fn unowned_block_writes() -> u64 {
     UNOWNED_BLOCK_WRITES.load(Ordering::Relaxed)
+}
+
+/// Whether block `y` is inside a world that starts at `min_y` and is `height`
+/// blocks tall. Dimensions come from the server, so this can't overflow.
+#[inline]
+pub(crate) fn y_in_world(y: i32, min_y: i32, height: u32) -> bool {
+    let (y, min_y) = (i64::from(y), i64::from(min_y));
+    y >= min_y && y < min_y + i64::from(height)
 }
 
 /// Get the index of where a section is in a chunk based on its y coordinate
@@ -530,6 +591,21 @@ mod tests {
         s.block_count = u16::MAX;
         s.get_and_set_block_state(p, stone());
         assert_eq!(s.block_count, u16::MAX, "no wrap above the top");
+    }
+
+    /// `states` is private, so the only write to a section's blocks from
+    /// outside this crate is a setter. `set_block_state` is one: it moves the
+    /// version and the count, and `states()` reads what it wrote.
+    #[test]
+    fn section_set_block_state_moves_the_version_and_the_count() {
+        let p = ChunkSectionBlockPos::new(4, 5, 6);
+        let mut s = Section::default();
+        let before = s.block_version();
+        s.set_block_state(p, stone());
+        assert_ne!(s.block_version(), before);
+        assert_eq!(s.block_count, 1);
+        assert_eq!(s.states().get(p), stone());
+        assert_eq!(s.get_block_state(p), stone());
     }
 
     #[test]
@@ -643,6 +719,71 @@ mod tests {
         assert_eq!(s, t);
     }
 
+    /// A chunk of `sections` sections where biome cell `y` of section `i`
+    /// (cell x 1, z 2) is biome `i * 4 + y + 1`.
+    fn chunk_with_a_biome_per_cell_y(sections: usize) -> Chunk {
+        let mut chunk = Chunk::from_sections(vec![Section::default(); sections].into());
+        for (i, section) in chunk.sections.iter_mut().enumerate() {
+            for y in 0..4u8 {
+                let biome = Biome::from(i as u32 * 4 + u32::from(y) + 1);
+                section
+                    .biomes
+                    .set(ChunkSectionBiomePos::new(1, y, 2), biome);
+            }
+        }
+        chunk
+    }
+
+    /// The cell y was used as a block y (and compared to the block `min_y`),
+    /// so every biome was read from a section 4 times too low, and the
+    /// biomes of the lowest cells of a world below y 0 were out of bounds.
+    #[test]
+    fn get_biome_reads_the_cell_of_the_block_in_every_section() {
+        for (min_y, sections) in [(-64, 24), (0, 16), (-2032, 254), (16, 4)] {
+            let chunk = chunk_with_a_biome_per_cell_y(sections);
+            let top = min_y + sections as i32 * 16;
+            for y in min_y..top {
+                let block = azalea_core::position::BlockPos::new(5, y, 9);
+                let cell = ((y - min_y) / 4) as u32;
+                assert_eq!(
+                    chunk.get_biome(ChunkBiomePos::from(block), min_y),
+                    Some(Biome::from(cell + 1)),
+                    "y {y} in a world from {min_y}"
+                );
+            }
+            for y in [min_y - 1, min_y - 4, min_y - 64, top, top + 3, top + 1000] {
+                let block = azalea_core::position::BlockPos::new(5, y, 9);
+                assert_eq!(
+                    chunk.get_biome(ChunkBiomePos::from(block), min_y),
+                    None,
+                    "y {y} is outside a world from {min_y} to {top}"
+                );
+            }
+        }
+        // no overflow at the ends of i32
+        let chunk = Chunk::default();
+        for y in [i32::MIN, i32::MAX] {
+            for min_y in [i32::MIN, -64, i32::MAX] {
+                let pos = ChunkBiomePos { x: 0, y, z: 0 };
+                let _ = chunk.get_biome(pos, min_y);
+            }
+        }
+    }
+
+    #[test]
+    fn y_in_world_never_overflows() {
+        assert!(y_in_world(-64, -64, 384));
+        assert!(y_in_world(319, -64, 384));
+        assert!(!y_in_world(320, -64, 384));
+        assert!(!y_in_world(-65, -64, 384));
+        assert!(!y_in_world(0, 0, 0));
+        // `min_y + height as i32` overflowed for these
+        assert!(y_in_world(i32::MAX, i32::MAX, u32::MAX));
+        assert!(y_in_world(i32::MAX, -64, u32::MAX));
+        assert!(!y_in_world(i32::MIN, -64, u32::MAX));
+        assert!(y_in_world(i32::MIN, i32::MIN, 1));
+    }
+
     #[test]
     fn test_section_index() {
         assert_eq!(section_index(0, 0), 0);
@@ -690,10 +831,13 @@ mod tests {
         if let Some(storage) = states.storage() {
             for i in 0..storage.size() {
                 if !BlockState::is_valid_state(storage.get(i) as BlockStateIntegerRepr) {
-                    return Err(BufReadError::Custom(format!(
-                        "Invalid block state {} (index {i}) found in section.",
-                        storage.get(i)
-                    )));
+                    return Err(BufReadError::Custom(
+                        format!(
+                            "Invalid block state {} (index {i}) found in section.",
+                            storage.get(i)
+                        )
+                        .into(),
+                    ));
                 }
             }
         }
@@ -885,5 +1029,68 @@ mod tests {
         }
         assert!(seeds >= 8, "{seeds} seeds in {dir:?}");
         assert!(sections > 0);
+    }
+
+    /// The bytes of a chunk of `sections` empty sections.
+    fn empty_chunk_bytes(sections: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for _ in 0..sections {
+            Section::default().azalea_write(&mut bytes).unwrap();
+        }
+        bytes
+    }
+
+    /// A chunk has one heightmap per kind, in the order they were sent. A
+    /// kind that is sent twice takes the later data. Every one of them
+    /// follows a block change.
+    #[test]
+    fn heightmaps_are_kept_once_per_kind_in_the_order_sent() {
+        use HeightmapKind::{MotionBlocking, OceanFloor, WorldSurface};
+        // 9 bits for each of 256 columns of a world 384 high: 37 longs. The
+        // lowest bits of the first one are the column at 0, 0.
+        let longs = |height: u64| -> Box<[u64]> { vec![height; 37].into() };
+        let bytes = empty_chunk_bytes(24);
+        let mut chunk = Chunk::read_with_dimension_height(
+            &mut Cursor::new(&bytes),
+            384,
+            -64,
+            &[
+                (MotionBlocking, longs(1)),
+                (WorldSurface, longs(2)),
+                (MotionBlocking, longs(3)),
+            ],
+        )
+        .unwrap();
+        let kinds: Vec<_> = chunk.heightmaps.iter().map(|(kind, _)| *kind).collect();
+        assert_eq!(kinds, [MotionBlocking, WorldSurface]);
+        for (kind, heightmap) in chunk.heightmaps.iter() {
+            assert_eq!(*kind, heightmap.kind);
+        }
+        let first = |chunk: &Chunk, kind| {
+            let heightmap: &Heightmap = chunk.heightmap(kind).expect("sent");
+            heightmap.get_first_available(0, 0)
+        };
+        assert_eq!(first(&chunk, MotionBlocking), -64 + 3, "the later data");
+        assert_eq!(first(&chunk, WorldSurface), -64 + 2);
+        assert!(chunk.heightmap(OceanFloor).is_none());
+
+        chunk.set_block_state(&ChunkBlockPos::new(0, 70, 0), stone(), -64);
+        assert_eq!(first(&chunk, MotionBlocking), 71);
+        assert_eq!(first(&chunk, WorldSurface), 71);
+    }
+
+    /// What a chunk holds next to its sections is small while it is unused:
+    /// two boxed lists, the light's empty table and a null pointer for the
+    /// block entities. (With a map of heightmaps and the block entities
+    /// inline, it was nearly twice the size.)
+    #[test]
+    fn a_chunk_is_small_next_to_its_sections() {
+        assert!(size_of::<Chunk>() <= 96, "{}", size_of::<Chunk>());
+        let bytes = empty_chunk_bytes(24);
+        let chunk =
+            Chunk::read_with_dimension_height(&mut Cursor::new(&bytes), 384, -64, &[]).unwrap();
+        assert_eq!(chunk.light.heap_bytes(), 0);
+        assert_eq!(chunk.block_entities.heap_bytes(), 0);
+        assert!(chunk.heightmaps.is_empty());
     }
 }

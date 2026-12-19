@@ -16,9 +16,11 @@ use rustc_hash::FxHashMap;
 /// present.
 ///
 /// Be aware that a read lock is held on the `RwLock` while a path is being
-/// calculated, which may take up to several seconds. For this reason, it may be
-/// favorable to use [`RwLock::try_write`] instead of [`RwLock::write`] when
-/// updating it to avoid blocking the current thread.
+/// calculated, which may take up to several seconds. The search lets a
+/// thread that waits in [`RwLock::write`] in every
+/// [`NODES_PER_CHECK`](super::astar::NODES_PER_CHECK) nodes (about a
+/// millisecond). [`RwLock::try_write`] never blocks the current thread, but
+/// it fails for as long as a path is being calculated.
 #[derive(Clone, Component, Default)]
 pub struct CustomPathfinderState(pub Arc<RwLock<CustomPathfinderStateRef>>);
 

@@ -24,6 +24,7 @@ impl Plugin for AutoRespawnPlugin {
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn auto_respawn(
     mut commands: Commands,
     mut events: MessageReader<DeathEvent>,
@@ -51,6 +52,7 @@ fn auto_respawn(
 /// human may have respawned it). A human's respawn that the server hasn't
 /// answered yet isn't visible here, so the bot may send a second one. Vanilla
 /// ignores it.
+#[allow(clippy::type_complexity)]
 fn send_frozen_death_respawn(
     mut commands: Commands,
     query: Query<

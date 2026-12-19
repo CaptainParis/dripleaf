@@ -1,33 +1,43 @@
 mod blocks;
+mod collider;
 mod discrete_voxel_shape;
 pub mod entity_collisions;
+mod large_shapes;
 mod mergers;
 mod shape;
 mod shape_offset;
 pub mod world_collisions;
+
+/// The old collision code and the tests that compare the new code with it.
+#[cfg(test)]
+#[path = "differential/tests.rs"]
+pub(crate) mod differential;
 
 use std::sync::LazyLock;
 
 use azalea_block::{BlockState, fluid_state::FluidState};
 use azalea_core::{
     aabb::Aabb,
-    direction::Axis,
+    direction::{Axis, Direction},
     math::{self, EPSILON},
     position::{BlockPos, Vec3},
 };
 use azalea_entity::{
-    Attributes, Jumping, LookDirection, OnClimbable, Physics, PlayerAbilities, Pose,
+    ActiveEffects, Attributes, Jumping, LookDirection, OnClimbable, Physics, PlayerAbilities, Pose,
     dimensions::EntityDimensions, metadata::Sprinting,
 };
 use azalea_registry::builtin::BlockKind;
 use azalea_world::{ChunkStorage, World};
 pub use blocks::BlockWithShape;
+pub use collider::Collider;
 pub use discrete_voxel_shape::*;
-use entity_collisions::{EntityColliders, get_entity_collisions};
+use entity_collisions::{EntityColliders, collect_entity_colliders};
+pub use large_shapes::has_large_collision_shape;
 pub use shape::*;
+use smallvec::{SmallVec, smallvec};
 use tracing::warn;
 
-use self::world_collisions::{EntityCollisionContext, get_block_collisions};
+use self::world_collisions::{EntityCollisionContext, collect_block_colliders_into};
 use crate::{client_movement::ClientMovementState, travel::no_collision};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -45,10 +55,12 @@ fn collide(ctx: &MoveCtx, movement: Vec3) -> Vec3 {
         return movement;
     }
     let entity_bounding_box = ctx.physics.bounding_box;
-    let entity_collisions = get_entity_collisions(
+    let mut entity_collisions: SmallVec<[Collider; 16]> = SmallVec::new();
+    collect_entity_colliders(
         ctx.world,
         &entity_bounding_box.expand_towards(movement),
         ctx.colliders,
+        &mut entity_collisions,
     );
     let world = ctx.world;
     let context = collision_context(ctx, entity_bounding_box.min.y);
@@ -78,9 +90,9 @@ fn collide(ctx: &MoveCtx, movement: Vec3) -> Vec3 {
         }
         let list2 = collect_colliders(ctx.world, &entity_collisions, &aabb3, &context);
         let f = collided_delta.y as f32;
-        let mut candidates: Vec<f32> = Vec::new();
+        let mut candidates: SmallVec<[f32; 16]> = SmallVec::new();
         for shape in &list2 {
-            for &d in shape.get_coords(Axis::Y) {
+            for d in shape.coords(Axis::Y) {
                 let h = (d - aabb2.min.y) as f32;
                 if h < 0. || h == f {
                     continue;
@@ -118,6 +130,10 @@ pub struct MoveCtx<'a> {
     pub dimensions: &'a EntityDimensions,
     /// Gliding with an elytra this tick (vanilla `isFallFlying`).
     pub fall_flying: bool,
+    /// The swimming flag (`Entity.isSwimming`).
+    pub swimming: bool,
+    /// Levitation, Slow Falling and Dolphin's Grace change the move.
+    pub effects: Option<&'a ActiveEffects>,
 
     pub direction: LookDirection,
     pub sprinting: Sprinting,
@@ -127,11 +143,22 @@ pub struct MoveCtx<'a> {
     pub leather_boots: bool,
 }
 
+impl MoveCtx<'_> {
+    /// The sneak key is down (`LocalPlayer.isShiftKeyDown`).
+    pub(crate) fn sneaking(&self) -> bool {
+        self.physics_state.is_some_and(|s| s.trying_to_crouch)
+    }
+
+    /// Creative or spectator flight (`Abilities.flying`).
+    pub(crate) fn flying(&self) -> bool {
+        self.abilities.is_some_and(|a| a.flying)
+    }
+}
+
 pub(crate) fn collision_context(ctx: &MoveCtx, entity_bottom: f64) -> EntityCollisionContext {
-    let sneaking = ctx.physics_state.is_some_and(|s| s.trying_to_crouch);
     entity_collision_context(
         entity_bottom,
-        sneaking,
+        ctx.sneaking(),
         ctx.leather_boots,
         ctx.physics.fall_distance,
     )
@@ -145,7 +172,8 @@ pub(crate) fn entity_collision_context(
 ) -> EntityCollisionContext {
     EntityCollisionContext {
         entity_bottom,
-        can_walk_on_powder_snow: leather_boots && !sneaking,
+        descending: sneaking,
+        can_walk_on_powder_snow: leather_boots,
         fall_distance,
     }
 }
@@ -260,6 +288,8 @@ pub fn move_colliding(ctx: &mut MoveCtx, mut movement: Vec3) {
 
     let move_distance_sqr = collide_result.length_squared();
 
+    let sneaking = ctx.sneaking();
+    let flying = ctx.flying();
     let position = &mut ctx.position;
     let physics = &mut *ctx.physics;
     let world = ctx.world;
@@ -277,6 +307,9 @@ pub fn move_colliding(ctx: &mut MoveCtx, mut movement: Vec3) {
 
         if new_pos != **position {
             **position = new_pos;
+            // vanilla's `setPos` moves the box with the position, and the
+            // rest of the tick reads it (`isFree` in a fluid, the pose)
+            physics.bounding_box = ctx.dimensions.make_bounding_box(new_pos);
         }
     }
 
@@ -320,7 +353,8 @@ pub fn move_colliding(ctx: &mut MoveCtx, mut movement: Vec3) {
         physics.main_supporting_block_pos = None;
     }
 
-    // TODO: minecraft checks for a "minor" horizontal collision here
+    physics.minor_horizontal_collision = horizontal_collision
+        && is_horizontal_collision_minor(ctx.direction, physics, collide_result);
 
     check_fall_damage(physics, collide_result.y);
 
@@ -336,22 +370,24 @@ pub fn move_colliding(ctx: &mut MoveCtx, mut movement: Vec3) {
     }
 
     if vertical_collision {
-        // blockBelow.updateEntityAfterFallOn(this.level, this);
-        // the default implementation of updateEntityAfterFallOn sets the y
-        // movement to 0
-        physics.velocity.y = 0.;
-    }
-
-    if on_ground {
-        // blockBelow.stepOn(this.level, blockPosBelow, blockStateBelow,
-        // this);
+        // `Block.updateEntityMovementAfterFallOn` of the block 0.2 below the
+        // feet (`getOnPosLegacy`)
+        let landed_on = world
+            .get_block_state(crate::on_pos_supported(
+                world,
+                **position,
+                physics.main_supporting_block_pos,
+                0.2,
+            ))
+            .unwrap_or_default();
+        physics.velocity.y =
+            velocity_y_after_fall_on(BlockKind::from(landed_on), physics.velocity.y, sneaking);
     }
 
     // sounds
 
     // vanilla `getBlockSpeedFactor` (soul sand), after the move; `Player`'s
     // is 1 while flying or gliding
-    let flying = ctx.abilities.is_some_and(|a| a.flying);
     let f = if flying || ctx.fall_flying {
         1.0
     } else {
@@ -381,6 +417,52 @@ pub fn move_colliding(ctx: &mut MoveCtx, mut movement: Vec3) {
     // getFireImmuneTicks()); }
 }
 
+/// `LocalPlayer.isHorizontalCollisionMinor`: the player ran into something
+/// at less than 8 degrees (0.1396 rad) off its input direction, so it keeps
+/// sprinting.
+fn is_horizontal_collision_minor(look: LookDirection, physics: &Physics, collided: Vec3) -> bool {
+    let y_rot = look.y_rot() * 0.017453292;
+    let sin = math::sin(y_rot) as f64;
+    let cos = math::cos(y_rot) as f64;
+    let input_x = physics.x_acceleration as f64 * cos - physics.z_acceleration as f64 * sin;
+    let input_z = physics.z_acceleration as f64 * cos + physics.x_acceleration as f64 * sin;
+    let input_sqr = input_x * input_x + input_z * input_z;
+    let collided_sqr = collided.x * collided.x + collided.z * collided.z;
+    const MIN_SQR: f64 = 1.0E-5_f32 as f64;
+    // as vanilla writes it: a NaN length is not "too short"
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    if !(input_sqr < MIN_SQR) && !(collided_sqr < MIN_SQR) {
+        let dot = input_x * collided.x + input_z * collided.z;
+        // network-safe: float division (f64 doesn't panic)
+        let angle = (dot / (input_sqr * collided_sqr).sqrt()).acos();
+        angle < 0.13962633907794952
+    } else {
+        false
+    }
+}
+
+/// The Y velocity after a move that a block stopped vertically
+/// (`Block.updateEntityMovementAfterFallOn`): 0, except that a slime block
+/// and a bed bounce a falling entity that isn't sneaking.
+fn velocity_y_after_fall_on(landed_on: BlockKind, velocity_y: f64, sneaking: bool) -> f64 {
+    let bounce = if landed_on == BlockKind::SlimeBlock {
+        // `SlimeBlock.bounceUp`, for a living entity
+        1.
+    } else if azalea_registry::tags::blocks::BEDS.contains(&landed_on) {
+        // `BedBlock.bounceUp`, for a living entity
+        0.66_f32 as f64
+    } else {
+        return 0.;
+    };
+    if sneaking {
+        0.
+    } else if velocity_y < 0. {
+        -velocity_y * bounce
+    } else {
+        velocity_y
+    }
+}
+
 fn check_fall_damage(physics: &mut Physics, delta_y: f64) {
     if !physics.is_in_water() && delta_y < 0. {
         physics.fall_distance -= delta_y as f32 as f64;
@@ -394,7 +476,7 @@ fn check_fall_damage(physics: &mut Physics, delta_y: f64) {
 }
 
 fn maybe_back_off_from_edge(move_ctx: &mut MoveCtx, mut movement: Vec3) -> Vec3 {
-    let is_staying_on_ground_surface = move_ctx.physics_state.is_some_and(|s| s.trying_to_crouch);
+    let is_staying_on_ground_surface = move_ctx.sneaking();
     let max_up_step = get_max_up_step(move_ctx.attributes);
 
     let fall_ctx = CanFallAtLeastCtx {
@@ -461,10 +543,11 @@ fn get_max_up_step(attributes: &Attributes) -> f32 {
     attributes.step_height.calculate() as f32
 }
 
+/// `Player.isAboveGround`: on the ground, or less than a step up over it.
 fn is_above_ground(ctx: &CanFallAtLeastCtx, max_up_step: f32) -> bool {
     ctx.physics.on_ground()
-        && ctx.physics.fall_distance < max_up_step as f64
-        && !can_fall_at_least(ctx, 0., 0., max_up_step as f64 - ctx.physics.fall_distance)
+        || ctx.physics.fall_distance < max_up_step as f64
+            && !can_fall_at_least(ctx, 0., 0., max_up_step as f64 - ctx.physics.fall_distance)
 }
 
 pub struct CanFallAtLeastCtx<'a> {
@@ -474,6 +557,9 @@ pub struct CanFallAtLeastCtx<'a> {
     context: EntityCollisionContext,
 }
 
+/// 1.21.4 `Player.canFallAtLeast`: nothing under the box moved by the deltas,
+/// down to `max_up_step` below it. The box keeps its full width (1.21.5
+/// shrinks it), and the depth is 1.0E-5 (a float) more.
 fn can_fall_at_least(
     ctx: &CanFallAtLeastCtx,
     delta_x: f64,
@@ -483,14 +569,14 @@ fn can_fall_at_least(
     let aabb = ctx.physics.bounding_box;
     let aabb = Aabb {
         min: Vec3 {
-            x: aabb.min.x + EPSILON + delta_x,
-            y: aabb.min.y - max_up_step - EPSILON,
-            z: aabb.min.z + EPSILON + delta_z,
+            x: aabb.min.x + delta_x,
+            y: aabb.min.y - max_up_step - 1.0E-5_f32 as f64,
+            z: aabb.min.z + delta_z,
         },
         max: Vec3 {
-            x: aabb.max.x - EPSILON + delta_x,
+            x: aabb.max.x + delta_x,
             y: aabb.min.y,
-            z: aabb.max.z - EPSILON + delta_z,
+            z: aabb.max.z + delta_z,
         },
     };
     no_collision(ctx.world, ctx.colliders, &aabb, &ctx.context)
@@ -498,19 +584,19 @@ fn can_fall_at_least(
 
 fn collect_colliders(
     world: &World,
-    entity_collisions: &[VoxelShape],
+    entity_collisions: &[Collider],
     aabb: &Aabb,
     context: &EntityCollisionContext,
-) -> Vec<VoxelShape> {
-    let mut collision_boxes: Vec<VoxelShape> = Vec::with_capacity(entity_collisions.len() + 1);
+) -> SmallVec<[Collider; 16]> {
+    let mut collision_boxes: SmallVec<[Collider; 16]> = SmallVec::new();
 
     if !entity_collisions.is_empty() {
-        collision_boxes.extend_from_slice(entity_collisions);
+        collision_boxes.extend(entity_collisions.iter().cloned());
     }
 
     // TODO: world border
 
-    collision_boxes.extend(get_block_collisions(world, aabb, context));
+    collect_block_colliders_into(world, aabb, context, &mut collision_boxes);
     collision_boxes
 }
 
@@ -518,7 +604,7 @@ fn collide_bounding_box(
     movement: Vec3,
     entity_bounding_box: &Aabb,
     world: &World,
-    entity_collisions: &[VoxelShape],
+    entity_collisions: &[Collider],
     context: &EntityCollisionContext,
 ) -> Vec3 {
     let collision_boxes = collect_colliders(
@@ -533,7 +619,7 @@ fn collide_bounding_box(
 fn collide_with_shapes(
     mut movement: Vec3,
     mut entity_box: Aabb,
-    collision_boxes: &[VoxelShape],
+    collision_boxes: &[Collider],
 ) -> Vec3 {
     if collision_boxes.is_empty() {
         return movement;
@@ -576,9 +662,12 @@ fn collide_with_shapes(
 /// The world and position are required so it can check if the block above is
 /// also the same fluid type.
 pub fn fluid_shape(fluid: &FluidState, world: &ChunkStorage, pos: BlockPos) -> &'static VoxelShape {
-    if fluid.amount == 9 {
+    // a full fluid (a source or a falling one, amount 8) under more of the
+    // same fluid fills its block. `FluidState` never has the amount 9 that
+    // this check used to wait for.
+    if fluid.amount == 8 {
         let fluid_state_above = world.get_fluid_state(pos.up(1)).unwrap_or_default();
-        if fluid_state_above.kind == fluid.kind {
+        if fluid.height_below(&fluid_state_above) == 1. {
             return &BLOCK_SHAPE;
         }
     }
@@ -611,6 +700,76 @@ pub fn fluid_shape(fluid: &FluidState, world: &ChunkStorage, pos: BlockPos) -> &
 }
 fn calculate_shape_for_fluid(amount: u8) -> VoxelShape {
     box_shape(0.0, 0.0, 0.0, 1.0, (f32::from(amount) / 9.0) as f64, 1.0)
+}
+
+/// Vanilla's `BlockState.isFaceSturdy` (full support) for the `direction`
+/// side of a block: the block covers that whole side.
+///
+/// This reads the collision shape. Vanilla reads the support shape, which is
+/// the collision shape for nearly every block; the differences that are known
+/// here are leaves (never sturdy), and soul sand and mud (a full block).
+pub fn is_face_sturdy(block: BlockState, direction: Direction) -> bool {
+    if block.is_air() {
+        return false;
+    }
+    let kind = BlockKind::from(block);
+    if azalea_registry::tags::blocks::LEAVES.contains(&kind) {
+        return false;
+    }
+    if matches!(kind, BlockKind::SoulSand | BlockKind::Mud) || block.is_collision_shape_full() {
+        return true;
+    }
+    is_face_full(block.base_collision_shape(), direction)
+}
+
+/// Whether the boxes of a block's `shape` that reach its `direction` side
+/// cover that whole side (vanilla's `Block.isFaceFull`).
+fn is_face_full(shape: &VoxelShape, direction: Direction) -> bool {
+    const NEAR: f64 = 1.0E-7;
+    // the rectangles on the side, as (u0, u1, v0, v1) on the two other axes
+    let mut rects: SmallVec<[[f64; 4]; 8]> = SmallVec::new();
+    shape.for_all_boxes(|x0, y0, z0, x1, y1, z1| {
+        let (reaches, rect) = match direction {
+            Direction::Down => (y0 <= NEAR, [x0, x1, z0, z1]),
+            Direction::Up => (y1 >= 1. - NEAR, [x0, x1, z0, z1]),
+            Direction::North => (z0 <= NEAR, [x0, x1, y0, y1]),
+            Direction::South => (z1 >= 1. - NEAR, [x0, x1, y0, y1]),
+            Direction::West => (x0 <= NEAR, [y0, y1, z0, z1]),
+            Direction::East => (x1 >= 1. - NEAR, [y0, y1, z0, z1]),
+        };
+        if reaches {
+            rects.push(rect);
+        }
+    });
+    if rects.is_empty() {
+        return false;
+    }
+    // every cell of the grid that the rectangles' edges cut the side into
+    // must be inside one of them
+    let cuts = |lo: usize, hi: usize| {
+        let mut cuts: SmallVec<[f64; 8]> = smallvec![0., 1.];
+        for rect in &rects {
+            for i in [lo, hi] {
+                // network-safe: `i` is 0..4, an index into a [f64; 4]
+                let c = rect[i].clamp(0., 1.);
+                if !cuts.iter().any(|&known| (known - c).abs() <= NEAR) {
+                    cuts.push(c);
+                }
+            }
+        }
+        cuts.sort_by(f64::total_cmp);
+        cuts
+    };
+    let (u_cuts, v_cuts) = (cuts(0, 1), cuts(2, 3));
+    u_cuts.array_windows::<2>().all(|&[u0, u1]| {
+        let u = (u0 + u1) / 2.;
+        v_cuts.array_windows::<2>().all(|&[v0, v1]| {
+            let v = (v0 + v1) / 2.;
+            rects
+                .iter()
+                .any(|&[ru0, ru1, rv0, rv1]| ru0 < u && u < ru1 && rv0 < v && v < rv1)
+        })
+    })
 }
 
 /// Whether the block is treated as "motion blocking".
@@ -687,6 +846,8 @@ mod tests {
             abilities: None,
             dimensions: &dimensions,
             fall_flying: false,
+            swimming: false,
+            effects: None,
             direction: LookDirection::default(),
             sprinting: Sprinting(false),
             on_climbable: OnClimbable(false),

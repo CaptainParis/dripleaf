@@ -209,20 +209,16 @@ impl<S, R> CommandNode<S, R> {
             }
             ArgumentBuilderType::Literal(ref literal) => {
                 let start = reader.cursor();
-                if reader.can_read_length(literal.value.len()) {
+                // Compare as a prefix instead of slicing `start..start + len`.
+                // The input is untrusted, and a slice by the literal's byte
+                // length can end inside a multi-byte character and panic.
+                if reader.remaining().starts_with(literal.value.as_str()) {
                     let end = start + literal.value.len();
-                    if reader
-                        .string()
-                        .get(start..end)
-                        .expect("Couldn't slice reader correctly?")
-                        == literal.value
-                    {
-                        reader.cursor = end;
-                        if !reader.can_read() || reader.peek() == ' ' {
-                            return Some(end);
-                        } else {
-                            reader.cursor = start;
-                        }
+                    reader.cursor = end;
+                    if !reader.can_read() || reader.peek() == ' ' {
+                        return Some(end);
+                    } else {
+                        reader.cursor = start;
                     }
                 }
             }
@@ -282,53 +278,47 @@ impl<S, R> Default for CommandNode<S, R> {
     }
 }
 
+impl<S, R> CommandNode<S, R> {
+    /// The address of the command this node runs, if any.
+    ///
+    /// A `dyn Fn` can't be compared, so two commands are the same when they
+    /// are the same allocation. The vtable half of the pointer is dropped
+    /// because it is not stable for one type across codegen units.
+    fn command_addr(&self) -> Option<*const ()> {
+        self.command.as_ref().map(|c| Arc::as_ptr(c).cast::<()>())
+    }
+}
+
+// `Hash` and `PartialEq` must agree: nodes that compare equal have to hash the
+// same. Both look at exactly the node's kind and name, the identity of each
+// child and the identity of the command.
 impl<S, R> Hash for CommandNode<S, R> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        // hash the children
+        matches!(self.value, ArgumentBuilderType::Literal(_)).hash(state);
+        self.name().hash(state);
+        // Children are hashed by identity, like `eq` compares them. Hashing
+        // their contents would take a read lock on every descendant.
+        self.children.len().hash(state);
         for (k, v) in &self.children {
             k.hash(state);
-            v.read().hash(state);
+            ptr::hash(Arc::as_ptr(v), state);
         }
-        // i hope this works because if doesn't then that'll be a problem
-        ptr::hash(&self.command, state);
+        self.command_addr().hash(state);
     }
 }
 
 impl<S, R> PartialEq for CommandNode<S, R> {
     fn eq(&self, other: &Self) -> bool {
-        if self.children.len() != other.children.len() {
-            return false;
-        }
-        for (k, v) in &self.children {
-            let Some(other_child) = other.children.get(k) else {
-                return false;
-            };
-            if !Arc::ptr_eq(v, other_child) {
-                return false;
-            }
-        }
-
-        match &self.command {
-            Some(selfexecutes) => {
-                // idk how to do this better since we can't compare `dyn Fn`s
-                match &other.command {
-                    Some(otherexecutes) => {
-                        if !Arc::ptr_eq(selfexecutes, otherexecutes) {
-                            return false;
-                        }
-                    }
-                    _ => {
-                        return false;
-                    }
-                }
-            }
-            _ => {
-                if other.command.is_some() {
-                    return false;
-                }
-            }
-        }
-        true
+        matches!(self.value, ArgumentBuilderType::Literal(_))
+            == matches!(other.value, ArgumentBuilderType::Literal(_))
+            && self.name() == other.name()
+            && self.children.len() == other.children.len()
+            && self
+                .children
+                .iter()
+                .zip(&other.children)
+                .all(|((k, v), (other_k, other_v))| k == other_k && Arc::ptr_eq(v, other_v))
+            && self.command_addr() == other.command_addr()
     }
 }
 impl<S, R> Eq for CommandNode<S, R> {}

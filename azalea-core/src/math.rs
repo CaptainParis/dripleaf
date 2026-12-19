@@ -80,10 +80,16 @@ pub fn ceil_log2(x: u32) -> u32 {
     u32::BITS - x.saturating_sub(1).leading_zeros()
 }
 
+/// The fractional part of `x`, as vanilla's `Mth.frac`: `x - floor(x)`, so
+/// it's in `0.0..=1.0` for a negative `x` too (`fract(-0.25)` is `0.75`).
+///
+/// For every `x` a `long` can hold this is bit for bit what vanilla computes.
+/// Past that, vanilla's `(long)` cast saturates and its result is no fraction
+/// anymore; here it stays one (0, every such `f64` is whole).
 pub fn fract(x: f64) -> f64 {
-    let x_int = x as i64 as f64;
-    let floor = if x < x_int { x_int - 1. } else { x_int };
-    x - floor
+    // `+ 0.0` turns the -0.0 that `floor(-0.0)` gives into 0.0, as vanilla's
+    // floor (a long) has no negative zero: fract(-0.0) is -0.0 there
+    x - (x.floor() + 0.0)
 }
 
 // these are copied from the java standard library, we don't calculate the
@@ -106,9 +112,17 @@ pub fn sign_as_int(num: f64) -> i32 {
     if num == 0. { 0 } else { num.signum() as i32 }
 }
 
+/// The smallest integer that is at least `x`, as vanilla's `Mth.lceil`.
+///
+/// The cast saturates, and so does the result: an `x` past `i64::MAX` gives
+/// `i64::MAX` (vanilla wraps to `Long.MIN_VALUE` there), and NaN gives 0.
 pub fn ceil_long(x: f64) -> i64 {
     let x_i64 = x as i64;
-    if x > x_i64 as f64 { x_i64 + 1 } else { x_i64 }
+    if x > x_i64 as f64 {
+        x_i64.saturating_add(1)
+    } else {
+        x_i64
+    }
 }
 
 pub fn equal(a: f64, b: f64) -> bool {
@@ -147,6 +161,75 @@ mod tests {
 
         assert_eq!(gcd(12, 7), 1);
         assert_eq!(gcd(7, 12), 1);
+    }
+
+    /// `Mth.frac`: `d - (double)Mth.lfloor(d)`, with `lfloor` as
+    /// `long l = (long)d; return d < (double)l ? l - 1L : l;`
+    fn vanilla_frac(x: f64) -> f64 {
+        let l = x as i64;
+        let floor = if x < l as f64 { l.wrapping_sub(1) } else { l };
+        x - floor as f64
+    }
+
+    #[test]
+    fn fract_is_vanillas_for_every_position_a_long_holds() {
+        assert_eq!(fract(1.25), 0.25);
+        assert_eq!(fract(-0.25), 0.75);
+        assert_eq!(fract(-1.5), 0.5);
+        assert_eq!(fract(-3.0), 0.0);
+        let mut samples = vec![
+            0.0,
+            -0.0,
+            0.5,
+            -0.5,
+            1.0,
+            -1.0,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            1.0e-300,
+            -1.0e-300,
+            29_999_999.999_999_9,
+            -29_999_999.999_999_9,
+            4_503_599_627_370_495.5,
+            -4_503_599_627_370_495.5,
+            9.0e18,
+            -9.0e18,
+        ];
+        // a spread of ordinary coordinates, both signs
+        let mut x = -3.0e7;
+        while x < 3.0e7 {
+            samples.push(x);
+            x += 12_345.678_901_234_5;
+        }
+        for x in samples {
+            let (got, want) = (fract(x), vanilla_frac(x));
+            assert_eq!(got.to_bits(), want.to_bits(), "fract({x}): {got} != {want}");
+            assert!((0.0..=1.0).contains(&got), "fract({x}) = {got}");
+        }
+    }
+
+    #[test]
+    fn fract_stays_a_fraction_past_the_longs() {
+        // vanilla's saturated cast gives about 1e300 here
+        for x in [1.0e300, -1.0e300, 9.3e18, -9.3e18, f64::MAX, f64::MIN] {
+            assert_eq!(fract(x), 0.0, "fract({x})");
+        }
+        assert!(fract(f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn ceil_long_saturates() {
+        assert_eq!(ceil_long(1.2), 2);
+        assert_eq!(ceil_long(2.0), 2);
+        assert_eq!(ceil_long(-1.2), -1);
+        assert_eq!(ceil_long(-0.0), 0);
+        // `i64::MAX + 1` overflowed here (a panic in a debug build)
+        assert_eq!(ceil_long(1.0e300), i64::MAX);
+        assert_eq!(ceil_long(f64::INFINITY), i64::MAX);
+        assert_eq!(ceil_long(9_223_372_036_854_775_807.0), i64::MAX);
+        assert_eq!(ceil_long(-1.0e300), i64::MIN);
+        assert_eq!(ceil_long(f64::NEG_INFINITY), i64::MIN);
+        assert_eq!(ceil_long(f64::NAN), 0);
     }
 
     #[test]

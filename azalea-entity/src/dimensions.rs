@@ -223,7 +223,26 @@ pub fn calculate_dimensions(kind: EntityKind, pose: Pose) -> EntityDimensions {
         (EntityKind::Player, Pose::Swimming) => EntityDimensions::new(0.6, 0.6).eye_height(0.4),
         (EntityKind::Player, Pose::SpinAttack) => EntityDimensions::new(0.6, 0.6).eye_height(0.4),
         (EntityKind::Player, Pose::Crouching) => EntityDimensions::new(0.6, 1.5).eye_height(1.27),
-        (EntityKind::Player, Pose::Dying) => EntityDimensions::new(0.2, 1.2).eye_height(1.62),
+        // `Player.POSES`: `EntityDimensions.fixed(0.2F,
+        // 0.2F).withEyeHeight(1.62F)`
+        (EntityKind::Player, Pose::Dying) => {
+            EntityDimensions::new(0.2, 0.2).fixed().eye_height(1.62)
+        }
         _ => EntityDimensions::from(kind),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `Player.POSES`: a dying player is 0.2 wide and 0.2 high, with its
+    /// eyes where they were.
+    #[test]
+    fn a_dying_player_is_a_fifth_of_a_block_high() {
+        let dimensions = calculate_dimensions(EntityKind::Player, Pose::Dying);
+        assert_eq!(dimensions.width, 0.2);
+        assert_eq!(dimensions.height, 0.2);
+        assert_eq!(dimensions.eye_height, 1.62);
     }
 }

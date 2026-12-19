@@ -63,19 +63,22 @@ impl<S: PalletedContainerKind> OldPalettedContainer<S> {
         let palette_type = S::bits_per_entry_to_palette_kind(sent_bits);
         let bits_per_entry = S::storage_bits(sent_bits, registry_size);
         if bits_per_entry > 32 {
-            return Err(BufReadError::Custom(format!(
-                "Paletted container with {bits_per_entry} bits per entry"
-            )));
+            return Err(BufReadError::Custom(
+                format!("Paletted container with {bits_per_entry} bits per entry").into(),
+            ));
         }
         let palette = palette_type.read(buf)?;
         if let Palette::Linear(values) = &palette
             && values.len() > 1 << bits_per_entry
         {
             // LinearPalette.read writes into an array of 2^bits
-            return Err(BufReadError::Custom(format!(
-                "Linear palette with {} entries for {bits_per_entry} bits",
-                values.len()
-            )));
+            return Err(BufReadError::Custom(
+                format!(
+                    "Linear palette with {} entries for {bits_per_entry} bits",
+                    values.len()
+                )
+                .into(),
+            ));
         }
         let size = S::size();
 
@@ -89,7 +92,7 @@ impl<S: PalletedContainerKind> OldPalettedContainer<S> {
                 None
             },
         )
-        .map_err(|e| BufReadError::Custom(format!("Failed to create bit storage: {e:?}")))?;
+        .map_err(|e| BufReadError::Custom(format!("Failed to create bit storage: {e:?}").into()))?;
 
         // now read the data. 1.21.4 prefixes the long array with its length
         // (PalettedContainer.read -> FriendlyByteBuf.readLongArray(long[])). if

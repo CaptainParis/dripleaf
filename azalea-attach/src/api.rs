@@ -30,15 +30,15 @@ use crate::{
     acceptor::{Acceptor, Listener, ListenerGuard},
     allow::AllowList,
     config::{
-        AttachConfig, ClientAuth, DEFAULT_COMPRESSION_THRESHOLD, DEFAULT_MAX_ATTACHED,
-        DEFAULT_REFRESH_MAX_PER_10MIN, DEFAULT_REFRESH_MIN_INTERVAL_S,
+        AttachConfig, AttachConfigError, ClientAuth, DEFAULT_COMPRESSION_THRESHOLD,
+        DEFAULT_MAX_ATTACHED, DEFAULT_REFRESH_MAX_PER_10MIN, DEFAULT_REFRESH_MIN_INTERVAL_S,
         DEFAULT_REFRESH_VIEW_DISTANCE, DEFAULT_SHARED_STORE_BYTES, DEFAULT_SHARED_STORE_ENTRIES,
         RefreshMode,
     },
     plugin::{ProxyPlugin, ProxySystems, account_matches, check_accounts},
     port::{
-        AttachInfo, AttachPhase, AttachPort, BotStatus, Intervention, InterventionKind, Joinable,
-        Registry, now_ms,
+        AttachInfo, AttachPhase, AttachPort, BotStatus, ClientLink, DetachReason, Intervention,
+        InterventionKind, Joinable, Registry, now_ms,
     },
 };
 
@@ -91,12 +91,14 @@ impl RefreshSettings {
 /// Resource bounds. The ones marked process-wide are shared by every
 /// [`AttachPlugin`] in the process: each is the tightest (smallest) value
 /// any plugin built so far asked for, so a plugin built later with looser
-/// limits (the defaults, say) never loosens what an earlier one set.
+/// limits (the defaults, say) never loosens what an earlier one set. The
+/// others belong to the plugin they are set on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttachLimits {
     /// Clients attached at once in the process (process-wide).
     pub max_attached: usize,
-    /// Compression threshold toward the client; `None`: off.
+    /// Compression threshold toward this plugin's client; `None`: off.
+    /// Per plugin, not process-wide.
     pub compression_threshold: Option<u32>,
     /// Sign-type block entity bytes the engine keeps for replays
     /// (process-wide).
@@ -119,34 +121,62 @@ impl Default for AttachLimits {
     }
 }
 
-/// The process-wide limits in force, the per-field minimum over every
-/// plugin built (`None` before the first build).
-static PROCESS_LIMITS: Mutex<Option<AttachLimits>> = Mutex::new(None);
+/// The limits shared by every plugin in the process (the process-wide
+/// fields of [`AttachLimits`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessLimits {
+    /// See [`AttachLimits::max_attached`].
+    pub max_attached: usize,
+    /// See [`AttachLimits::sign_store_bytes`].
+    pub sign_store_bytes: usize,
+    /// See [`AttachLimits::shared_store_bytes`].
+    pub shared_store_bytes: usize,
+    /// See [`AttachLimits::shared_store_entries`].
+    pub shared_store_entries: usize,
+}
 
-/// Fold `limits` into the process-wide ones (per field, the smaller wins)
-/// and return the result. `compression_threshold` is per plugin and is
-/// carried through from the first build unchanged.
-fn tighten_process_limits(limits: &AttachLimits) -> AttachLimits {
+impl ProcessLimits {
+    fn of(l: &AttachLimits) -> Self {
+        Self {
+            max_attached: l.max_attached,
+            sign_store_bytes: l.sign_store_bytes,
+            shared_store_bytes: l.shared_store_bytes,
+            shared_store_entries: l.shared_store_entries,
+        }
+    }
+
+    /// The tighter of the two, per field.
+    fn tightest(self, other: Self) -> Self {
+        Self {
+            max_attached: self.max_attached.min(other.max_attached),
+            sign_store_bytes: self.sign_store_bytes.min(other.sign_store_bytes),
+            shared_store_bytes: self.shared_store_bytes.min(other.shared_store_bytes),
+            shared_store_entries: self.shared_store_entries.min(other.shared_store_entries),
+        }
+    }
+}
+
+/// The process-wide limits in force, the per-field minimum over every
+/// plugin built (`None` before the first build). Per-plugin settings, such as
+/// the compression threshold, are not part of it.
+static PROCESS_LIMITS: Mutex<Option<ProcessLimits>> = Mutex::new(None);
+
+/// Fold `limits`' process-wide fields into the ones in force (per field,
+/// the smaller wins) and return the result.
+fn tighten_process_limits(limits: &AttachLimits) -> ProcessLimits {
     let mut p = PROCESS_LIMITS.lock();
     let next = match *p {
-        None => *limits,
-        Some(prev) => AttachLimits {
-            max_attached: prev.max_attached.min(limits.max_attached),
-            compression_threshold: prev.compression_threshold,
-            sign_store_bytes: prev.sign_store_bytes.min(limits.sign_store_bytes),
-            shared_store_bytes: prev.shared_store_bytes.min(limits.shared_store_bytes),
-            shared_store_entries: prev.shared_store_entries.min(limits.shared_store_entries),
-        },
+        None => ProcessLimits::of(limits),
+        Some(prev) => prev.tightest(ProcessLimits::of(limits)),
     };
     *p = Some(next);
     next
 }
 
 /// The process-wide limits in force (see [`AttachLimits`]); `None` before
-/// any [`AttachPlugin`] was built. Its `compression_threshold` means
-/// nothing: that one is per plugin.
+/// any [`AttachPlugin`] was built.
 #[doc(hidden)]
-pub fn process_limits() -> Option<AttachLimits> {
+pub fn process_limits() -> Option<ProcessLimits> {
     *PROCESS_LIMITS.lock()
 }
 
@@ -166,7 +196,7 @@ pub enum AttachEvent {
         account: String,
         uuid: Uuid,
         name: String,
-        reason: String,
+        reason: DetachReason,
     },
     /// Something the operator should know: a proxy panic, a listener that
     /// couldn't bind, a full store, a refresh the server ignored.
@@ -295,7 +325,7 @@ impl AttachPlugin {
     /// private unless public binds are allowed, offline auth binds loopback
     /// only, the refresh's view distance is at least 2, and the `hasJoined`
     /// URL is https (plain http only to a loopback host, for a local fake).
-    pub fn check(&self) -> Result<(), String> {
+    pub fn check(&self) -> Result<(), AttachConfigError> {
         self.config().check()?;
         check_has_joined_url(&self.has_joined_url)
     }
@@ -317,8 +347,11 @@ impl AttachPlugin {
 
 /// The session server answers who a client is, so it must be reached over
 /// TLS; plain http is accepted only to a loopback host.
-fn check_has_joined_url(url: &str) -> Result<(), String> {
-    let u = reqwest::Url::parse(url).map_err(|e| format!("hasJoined URL {url:?}: {e}"))?;
+fn check_has_joined_url(url: &str) -> Result<(), AttachConfigError> {
+    let u = reqwest::Url::parse(url).map_err(|e| AttachConfigError::HasJoinedUrlInvalid {
+        url: url.to_owned(),
+        error: e.to_string(),
+    })?;
     let host = u.host_str().unwrap_or_default();
     let loopback = host.eq_ignore_ascii_case("localhost")
         || host
@@ -329,19 +362,24 @@ fn check_has_joined_url(url: &str) -> Result<(), String> {
     match u.scheme() {
         "https" if !host.is_empty() => Ok(()),
         "http" if loopback => Ok(()),
-        "http" => Err(format!(
-            "hasJoined URL {url:?} must be https (plain http only to a loopback host)"
-        )),
-        s => Err(format!("hasJoined URL {url:?}: scheme {s} is not https")),
+        "http" => Err(AttachConfigError::HasJoinedUrlInsecure {
+            url: url.to_owned(),
+        }),
+        s => Err(AttachConfigError::HasJoinedUrlScheme {
+            url: url.to_owned(),
+            scheme: s.to_owned(),
+        }),
     }
 }
 
 impl Plugin for AttachPlugin {
     fn build(&self, app: &mut App) {
-        let cfg = self.config();
-        if let Err(e) = cfg.check() {
+        // `self.check()`, not only the config's: it also holds the
+        // `hasJoined` URL to https, which the config doesn't know about
+        if let Err(e) = self.check() {
             panic!("AttachPlugin refuses to start: {e}");
         }
+        let cfg = self.config();
         if let Some(bots) = app.world().get_resource::<AttachBots>() {
             check_accounts(
                 bots.0.iter().map(|b| b.account.as_deref()),
@@ -389,6 +427,7 @@ impl Plugin for AttachPlugin {
             cfg,
             waiting_ttl: self.waiting_ttl,
             _listener: guard,
+            registered: self.account.is_none(),
             bound: None,
             joinable: None,
             checked_view_distance: None,
@@ -426,9 +465,23 @@ struct AttachBot {
     cfg: AttachConfig,
     waiting_ttl: Duration,
     _listener: Option<ListenerGuard>,
+    /// The port was made for this plugin alone (under a generated label no
+    /// one looks up): its registry entry goes with the bot. A named
+    /// account's port outlives its apps, for the owner's next one.
+    registered: bool,
     bound: Option<Entity>,
     joinable: Option<Joinable>,
     checked_view_distance: Option<u8>,
+}
+
+impl Drop for AttachBot {
+    fn drop(&mut self) {
+        // the listener guard (a field) stops listening after this; the
+        // registry must not keep a port for every plugin ever built
+        if self.registered {
+            Registry::global().remove(&self.handle.0.port);
+        }
+    }
 }
 
 #[derive(Resource)]
@@ -610,9 +663,27 @@ fn check_refresh_view_distance(
         bot.checked_view_distance = Some(info.view_distance);
         if let Err(e) = bot.cfg.check_refresh(info.view_distance) {
             warn!("{e}");
-            bot.handle.0.port.alert(e);
+            bot.handle.0.port.alert(e.to_string());
         }
     }
+}
+
+/// Let go a client that was waiting for the bot: reported, then
+/// disconnected with the reason.
+fn drop_waiting(port: &AttachPort, link: ClientLink, reason: DetachReason) {
+    let text = reason.to_string();
+    info!("[attach] {} never taken: {text}", link.name);
+    port.intervention(Intervention {
+        account: port.account.clone(),
+        kind: InterventionKind::Detach,
+        uuid: link.uuid,
+        name: link.name.clone(),
+        reason: text.clone(),
+        detach: Some(reason),
+        phase: AttachPhase::Config,
+        at: now_ms(),
+    });
+    crate::link::refuse(link, &text);
 }
 
 /// Attach and detach facts and alerts become [`AttachEvent`]s; a client that
@@ -622,21 +693,18 @@ fn bookkeeping(bots: Res<AttachBots>, mut events: MessageWriter<AttachEvent>) {
     for bot in &bots.0 {
         let port = &bot.handle.0.port;
         let ttl = bot.waiting_ttl;
-        if port.link_waiting()
-            && let Some(link) = port.expire_waiting(ttl)
-        {
-            let reason = format!("bot still not in play after {} s", ttl.as_secs());
-            info!("[attach] {} never taken: {reason}", link.name);
-            port.intervention(Intervention {
-                account: port.account.clone(),
-                kind: InterventionKind::Detach,
-                uuid: link.uuid,
-                name: link.name.clone(),
-                reason: reason.clone(),
-                phase: AttachPhase::Config,
-                at: now_ms(),
-            });
-            crate::link::refuse(link, &reason);
+        if port.link_waiting() {
+            // a detach armed for a client the bot hasn't taken yet: no proxy
+            // runs for it, so it is let go here
+            if let Some(link) = port.take_waiting_if_armed() {
+                let reason = DetachReason::Requested(AttachPhase::Config);
+                drop_waiting(port, link, reason);
+            } else if let Some(link) = port.expire_waiting(ttl) {
+                let reason = DetachReason::NeverTaken {
+                    secs: ttl.as_secs(),
+                };
+                drop_waiting(port, link, reason);
+            }
         }
         if !port.take_events_pending() {
             continue;
@@ -653,7 +721,7 @@ fn bookkeeping(bots: Res<AttachBots>, mut events: MessageWriter<AttachEvent>) {
                     account,
                     uuid: i.uuid,
                     name: i.name,
-                    reason: i.reason,
+                    reason: i.detach.unwrap_or(DetachReason::Other(i.reason)),
                 },
             });
         }
@@ -664,5 +732,106 @@ fn bookkeeping(bots: Res<AttachBots>, mut events: MessageWriter<AttachEvent>) {
                 text,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bind() -> SocketAddr {
+        "127.0.0.1:0".parse().unwrap()
+    }
+
+    /// The compression threshold is the plugin's own: a later plugin's
+    /// setting changes neither an earlier plugin's nor the process limits.
+    #[test]
+    fn compression_threshold_is_per_plugin_not_process_wide() {
+        let with = |t: Option<u32>| {
+            AttachPlugin::new(bind())
+                .limits(AttachLimits {
+                    compression_threshold: t,
+                    ..AttachLimits::default()
+                })
+                .config()
+                .compression_threshold
+        };
+        let a = with(Some(64));
+        let b = with(None);
+        let c = with(Some(1024));
+        assert_eq!((a, b, c), (Some(64), None, Some(1024)));
+        // process limits carry no threshold at all; folding in one plugin's
+        // limits can't change another's
+        let before = tighten_process_limits(&AttachLimits::default());
+        let after = tighten_process_limits(&AttachLimits {
+            compression_threshold: Some(1),
+            ..AttachLimits::default()
+        });
+        assert_eq!(before, after);
+    }
+
+    /// A plugin made with a generated label leaves the global registry when
+    /// its bot goes; a named account's port stays for the owner's next app.
+    #[test]
+    fn an_anonymous_plugin_leaves_the_registry_with_its_bot() {
+        let plugin = AttachPlugin::new(bind());
+        let port = plugin.handle().port().clone();
+        assert!(Registry::global().get(&port.account).is_some());
+        let bot = |account: Option<String>, handle: AttachHandle| AttachBot {
+            registered: account.is_none(),
+            handle,
+            account,
+            cfg: AttachConfig::default(),
+            waiting_ttl: WAITING_TTL,
+            _listener: None,
+            bound: None,
+            joinable: None,
+            checked_view_distance: None,
+        };
+        drop(bot(None, plugin.handle()));
+        assert!(Registry::global().get(&port.account).is_none());
+        // the handle still works
+        assert!(plugin.handle().attached().is_none());
+
+        let named = AttachPlugin::for_account("api-test-named-bot", bind());
+        drop(bot(Some("api-test-named-bot".into()), named.handle()));
+        assert!(Registry::global().get("api-test-named-bot").is_some());
+    }
+
+    #[test]
+    fn detach_reasons_read_as_the_old_text() {
+        assert_eq!(
+            DetachReason::Requested(AttachPhase::Human).to_string(),
+            "detach requested at Human"
+        );
+        assert_eq!(
+            DetachReason::AllowListRemoved.to_string(),
+            "removed from the allow list"
+        );
+        assert_eq!(
+            DetachReason::NeverTaken { secs: 60 }.to_string(),
+            "bot still not in play after 60 s"
+        );
+        assert_eq!(
+            DetachReason::from("client flood").to_string(),
+            "client flood"
+        );
+    }
+
+    #[test]
+    fn config_errors_read_as_the_old_text() {
+        let public: SocketAddr = "8.8.8.8:25565".parse().unwrap();
+        let e = AttachPlugin::new(public).check().unwrap_err();
+        assert_eq!(e, AttachConfigError::PublicBind { bind: public });
+        assert_eq!(
+            e.to_string(),
+            "attach bind 8.8.8.8:25565 is not loopback or private (set allow_public_bind to bind it anyway)"
+        );
+        let e = AttachPlugin::new(bind())
+            .has_joined_url("http://example.org/x")
+            .check()
+            .unwrap_err();
+        assert!(matches!(e, AttachConfigError::HasJoinedUrlInsecure { .. }));
+        assert!(e.to_string().contains("must be https"));
     }
 }

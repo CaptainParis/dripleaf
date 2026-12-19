@@ -371,6 +371,32 @@ impl ReplayEntityState {
         self.epoch = epoch;
     }
 
+    /// What is left of a client's own state after a `Respawn`, as 1.21.4
+    /// `handleRespawn` makes the new `LocalPlayer` from the old one.
+    ///
+    /// - The entity data is the new player's, unless `keep_entity_data`.
+    /// - The attributes keep their base values (`assignBaseValues`), and their
+    ///   modifiers only if `keep_attribute_modifiers`.
+    /// - The new player rides nothing, carries nobody and isn't leashed.
+    ///
+    /// The server sends none of this again when it is unchanged on its
+    /// side, so what stayed here would be replayed to an attaching client
+    /// as the state of a player that no longer has it.
+    pub(crate) fn respawned(&mut self, keep_entity_data: bool, keep_attribute_modifiers: bool) {
+        if !keep_entity_data {
+            self.metadata.clear();
+        }
+        if !keep_attribute_modifiers {
+            for attribute in &mut self.attributes {
+                attribute.modifiers = Vec::new();
+            }
+        }
+        self.head_yaw = None;
+        self.equipment = Vec::new();
+        self.passengers = Vec::new();
+        self.leash_holder = None;
+    }
+
     pub(crate) fn merge_metadata(&mut self, items: &[azalea_entity::EntityDataItem]) {
         for item in items.iter() {
             self.metadata.insert(item.index, item.value.clone());
@@ -711,6 +737,19 @@ pub(crate) fn store_tab_extras(
     if ecs.get::<KeepTabSessions>(player).is_none() {
         return;
     }
+    // Most updates are of the latency alone, for every player at once. They
+    // (and the game mode and the display name, which `PlayerInfo` keeps) set
+    // none of the fields here: an entry that was never made reads as the
+    // defaults it would be made with.
+    let a = &p.actions;
+    if !(a.add_player
+        || a.initialize_chat
+        || a.update_listed
+        || a.update_list_order
+        || a.update_hat)
+    {
+        return;
+    }
     let Ok(mut e) = ecs.get_entity_mut(player) else {
         return;
     };
@@ -879,6 +918,51 @@ pub(crate) fn apply_block_entity_data(
 #[derive(Clone, Component, Copy, Debug, Default)]
 pub struct KeepSignBlockEntities;
 
+/// Marker: while it is on a client entity, the client's world keeps the
+/// light of its chunks as the server sent it, for an attach proxy to replay.
+///
+/// Without it in a world, chunk packets leave
+/// [`Chunk::light`](azalea_world::Chunk::light) empty and light updates are
+/// dropped unread, since nothing else in a bot uses light. An attach proxy
+/// inserts it at connect when attach is enabled. A chunk that arrived before
+/// its world had a keeper has no light until the server sends it again. Like
+/// [`KeepSignBlockEntities`], it outlives a disconnect and is counted per
+/// world ([`CountedIn`]).
+#[derive(Clone, Component, Copy, Debug, Default)]
+pub struct KeepLight;
+
+/// What one client keeps in its world: one flag for each count in
+/// [`ReplayCounts`](azalea_world::ReplayCounts).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Kept {
+    sign: bool,
+    storage: bool,
+    light: bool,
+}
+
+impl Kept {
+    /// No flag set.
+    const NONE: Self = Self {
+        sign: false,
+        storage: false,
+        light: false,
+    };
+
+    /// The number of flags set.
+    fn count(self) -> usize {
+        usize::from(self.sign) + usize::from(self.storage) + usize::from(self.light)
+    }
+
+    /// The flags set here and not in `other`.
+    fn without(self, other: Self) -> Self {
+        Self {
+            sign: self.sign && !other.sign,
+            storage: self.storage && !other.storage,
+            light: self.light && !other.light,
+        }
+    }
+}
+
 /// What a client is counted for in a world's
 /// [`ReplayCounts`](azalea_world::ReplayCounts), and in which world.
 ///
@@ -903,8 +987,7 @@ pub struct KeepSignBlockEntities;
 #[component(on_discard = counted_in_removed)]
 pub struct CountedIn {
     world: std::sync::Weak<parking_lot::RwLock<azalea_world::World>>,
-    sign: bool,
-    storage: bool,
+    kept: Kept,
 }
 
 impl CountedIn {
@@ -914,11 +997,15 @@ impl CountedIn {
     }
     /// Counted as a sign keeper.
     pub fn sign(&self) -> bool {
-        self.sign
+        self.kept.sign
     }
     /// Counted as a storage client.
     pub fn storage(&self) -> bool {
-        self.storage
+        self.kept.storage
+    }
+    /// Counted as a light keeper.
+    pub fn light(&self) -> bool {
+        self.kept.light
     }
 }
 
@@ -929,12 +1016,12 @@ fn counted_in_removed(
     let Some(c) = world.get::<CountedIn>(ctx.entity) else {
         return;
     };
-    let (sign, storage, old_world) = (c.sign, c.storage, c.world.upgrade());
+    let (kept, old_world) = (c.kept, c.world.upgrade());
     if let Some(mut share) = world.get_resource_mut::<ReplayCountsShare>() {
-        share.note(usize::from(sign) + usize::from(storage), 0);
+        share.note(kept.count(), 0);
     }
     if let Some(w) = old_world {
-        let ended = change_counts(&w, sign, storage, false);
+        let ended = change_counts(&w, kept, false);
         if ended && let Some(mut clears) = world.get_resource_mut::<ReplayClears>() {
             clears.start(&w);
         }
@@ -975,7 +1062,7 @@ pub fn sub_count_saturating(c: &mut u32) -> bool {
 }
 
 /// The number of flags set over every [`CountedIn`] in the process. A client
-/// counted as both a sign keeper and a storage client counts 2.
+/// counted as a sign keeper, a storage client and a light keeper counts 3.
 ///
 /// [`reconcile_one`] and the remove hook keep it through each app's
 /// [`ReplayCountsShare`], whatever happened to the worlds. When it is 0, the
@@ -983,8 +1070,8 @@ pub fn sub_count_saturating(c: &mut u32) -> bool {
 static REPLAY_COUNTS_IN_PROCESS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// Whether any client in the process is counted as a sign keeper or a
-/// storage client.
+/// Whether any client in the process is counted as a sign keeper, a storage
+/// client or a light keeper.
 pub fn any_replay_counts() -> bool {
     REPLAY_COUNTS_IN_PROCESS.load(std::sync::atomic::Ordering::Relaxed) > 0
 }
@@ -1025,14 +1112,14 @@ impl Drop for ReplayCountsShare {
     }
 }
 
-/// Add (if `add`) or subtract one client's `sign` and `storage` counts in
-/// `w`. Returns `true` if the storage count went from above 0 to 0.
-fn change_counts(
-    w: &parking_lot::RwLock<azalea_world::World>,
-    sign: bool,
-    storage: bool,
-    add: bool,
-) -> bool {
+/// Add (if `add`) or subtract what one client keeps in the counts of `w`.
+/// Returns `true` if the storage count went from above 0 to 0.
+fn change_counts(w: &parking_lot::RwLock<azalea_world::World>, kept: Kept, add: bool) -> bool {
+    let Kept {
+        sign,
+        storage,
+        light,
+    } = kept;
     let mut w = w.write();
     let c = &mut w.replay;
     if add {
@@ -1047,16 +1134,34 @@ fn change_counts(
             c.storage_epoch += 1;
         }
         c.storage_clients += u32::from(storage);
+        if light && c.light_keepers == 0 {
+            // light stored before may have missed updates nobody read
+            c.light_epoch += 1;
+        }
+        c.light_keepers += u32::from(light);
         false
     } else {
         if sign {
             sub_count(&mut c.sign_keepers);
+        }
+        if light {
+            sub_count(&mut c.light_keepers);
         }
         let before = c.storage_clients;
         if storage {
             sub_count(&mut c.storage_clients);
         }
         before > 0 && c.storage_clients == 0
+    }
+}
+
+/// What the markers on a client entity ask its world to keep. A client
+/// without a world keeps nothing.
+fn kept_by_markers(in_world: bool, storage: bool, sign: bool, light: bool) -> Kept {
+    Kept {
+        sign: in_world && sign,
+        storage: in_world && storage,
+        light: in_world && light,
     }
 }
 
@@ -1078,20 +1183,19 @@ pub fn reconcile_one(ecs: &mut World, entity: Entity) {
         return;
     };
     let holder = e.get::<crate::local_player::WorldHolder>();
-    if !needs_reconcile(
-        holder,
+    let kept = kept_by_markers(
+        holder.is_some(),
         e.contains::<ReplayStorage>(),
         e.contains::<KeepSignBlockEntities>(),
-        e.get::<CountedIn>(),
-    ) {
+        e.contains::<KeepLight>(),
+    );
+    if !needs_reconcile(holder, kept, e.get::<CountedIn>()) {
         return;
     }
     let target = holder.map(|h| h.shared.clone());
-    let sign = target.is_some() && e.contains::<KeepSignBlockEntities>();
-    let storage = target.is_some() && e.contains::<ReplayStorage>();
-    let (old_world, old_sign, old_storage) = match e.get::<CountedIn>() {
-        Some(c) => (c.world.clone(), c.sign, c.storage),
-        None => (std::sync::Weak::new(), false, false),
+    let (old_world, old) = match e.get::<CountedIn>() {
+        Some(c) => (c.world.clone(), c.kept),
+        None => (std::sync::Weak::new(), Kept::NONE),
     };
     let same_world = target
         .as_ref()
@@ -1099,40 +1203,31 @@ pub fn reconcile_one(ecs: &mut World, entity: Entity) {
     // In the same world, only the flags that changed move. A marker added
     // while storage is on must not take storage through 0, because a clear
     // and a new epoch would make the live attach's sets stale.
-    let (sub_sign, sub_storage, add_sign, add_storage) = if same_world {
-        (
-            old_sign && !sign,
-            old_storage && !storage,
-            sign && !old_sign,
-            storage && !old_storage,
-        )
+    let (sub, add) = if same_world {
+        (old.without(kept), kept.without(old))
     } else {
-        (old_sign, old_storage, sign, storage)
+        (old, kept)
     };
     // Update the process count first. If the world counts below panic (a
     // debug assert), the process count still matches this app's share, and
     // the share's Drop gives it back.
     ecs.get_resource_or_insert_with(ReplayCountsShare::default)
-        .note(
-            usize::from(old_sign) + usize::from(old_storage),
-            usize::from(sign) + usize::from(storage),
-        );
-    if (sub_sign || sub_storage)
+        .note(old.count(), kept.count());
+    if sub != Kept::NONE
         && let Some(w) = old_world.upgrade()
-        && change_counts(&w, sub_sign, sub_storage, false)
+        && change_counts(&w, sub, false)
         && let Some(mut clears) = ecs.get_resource_mut::<ReplayClears>()
     {
         clears.start(&w);
     }
     if let Some(w) = &target
-        && (add_sign || add_storage)
+        && add != Kept::NONE
     {
-        change_counts(w, add_sign, add_storage, true);
+        change_counts(w, add, true);
     }
     let counted = CountedIn {
         world: target.as_ref().map(Arc::downgrade).unwrap_or_default(),
-        sign,
-        storage,
+        kept,
     };
     let Ok(mut e) = ecs.get_entity_mut(entity) else {
         return;
@@ -1145,19 +1240,18 @@ pub fn reconcile_one(ecs: &mut World, entity: Entity) {
     }
 }
 
-/// Whether a client's [`CountedIn`] differs from what its [`WorldHolder`]
-/// and markers say. It doesn't allocate or lock.
+/// Whether a client's [`CountedIn`] differs from its [`WorldHolder`] and
+/// from `kept`, which is what its markers say ([`kept_by_markers`]). It
+/// doesn't allocate or lock.
 ///
 /// [`WorldHolder`]: crate::local_player::WorldHolder
 fn needs_reconcile(
     holder: Option<&crate::local_player::WorldHolder>,
-    storage: bool,
-    sign: bool,
+    kept: Kept,
     counted: Option<&CountedIn>,
 ) -> bool {
-    let (sign, storage) = (sign && holder.is_some(), storage && holder.is_some());
-    let (old_sign, old_storage) = counted.map_or((false, false), |c| (c.sign, c.storage));
-    if !(sign || storage || old_sign || old_storage) {
+    let old = counted.map_or(Kept::NONE, |c| c.kept);
+    if kept == Kept::NONE && old == Kept::NONE {
         return false;
     }
     let same_world = match (holder, counted) {
@@ -1165,7 +1259,7 @@ fn needs_reconcile(
         (None, _) => true,
         (Some(_), None) => false,
     };
-    !same_world || (sign, storage) != (old_sign, old_storage)
+    !same_world || kept != old
 }
 
 /// The clients [`reconcile_counts`] looks at.
@@ -1175,12 +1269,14 @@ pub type ReconcileQuery = QueryState<
         Option<&'static crate::local_player::WorldHolder>,
         Has<ReplayStorage>,
         Has<KeepSignBlockEntities>,
+        Has<KeepLight>,
         Option<&'static CountedIn>,
     ),
     Or<(
         With<CountedIn>,
         With<ReplayStorage>,
         With<KeepSignBlockEntities>,
+        With<KeepLight>,
     )>,
 >;
 
@@ -1190,16 +1286,31 @@ pub type ReconcileQuery = QueryState<
 /// Runs every `Update` before the chunk handler, and in `PostUpdate` after
 /// the disconnect cleanup. Its query state is kept between runs, and it
 /// allocates nothing while every count is up to date.
-pub fn reconcile_counts(ecs: &mut World, query: &mut ReconcileQuery) {
-    let todo: Vec<Entity> = query
-        .iter(ecs)
-        .filter(|(_, holder, storage, sign, counted)| {
-            needs_reconcile(*holder, *storage, *sign, *counted)
-        })
-        .map(|(e, ..)| e)
-        .collect();
-    for e in todo {
-        reconcile_one(ecs, e);
+#[allow(clippy::type_complexity)]
+pub fn reconcile_counts(
+    query: Query<
+        (
+            Entity,
+            Option<&crate::local_player::WorldHolder>,
+            Has<ReplayStorage>,
+            Has<KeepSignBlockEntities>,
+            Has<KeepLight>,
+            Option<&CountedIn>,
+        ),
+        Or<(
+            With<CountedIn>,
+            With<ReplayStorage>,
+            With<KeepSignBlockEntities>,
+            With<KeepLight>,
+        )>,
+    >,
+    mut commands: Commands,
+) {
+    for (e, holder, storage, sign, light, counted) in &query {
+        let kept = kept_by_markers(holder.is_some(), storage, sign, light);
+        if needs_reconcile(holder, kept, counted) {
+            commands.queue(move |ecs: &mut World| reconcile_one(ecs, e));
+        }
     }
 }
 
@@ -1379,6 +1490,7 @@ impl bevy_app::Plugin for AttachHooksPlugin {
             .add_systems(
                 bevy_app::Update,
                 replay_clear_system
+                    .run_if(|c: Res<ReplayClears>| !c.pending.is_empty())
                     .in_set(AttachHooksSystems::Clear)
                     .after(AttachHooksSystems::Reconcile)
                     .ambiguous_with_all(),

@@ -4,7 +4,7 @@ use std::{
 };
 
 use azalea_auth::game_profile::{GameProfile, GameProfileProperties};
-use azalea_buf::{AzBuf, AzBufVar, BufReadError};
+use azalea_buf::{AzBuf, AzBufLimited, AzBufVar, BufReadError};
 use azalea_chat::FormattedText;
 use azalea_core::{bitset::FixedBitSet, game_type::GameMode};
 use azalea_protocol_macros::ClientboundGamePacket;
@@ -31,28 +31,29 @@ pub struct PlayerInfoEntry {
 }
 
 impl AzBuf for ClientboundPlayerInfoUpdate {
+    const MIN_ENCODED_SIZE: usize = 2; // the byte of actions and the entry count
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let actions = ActionEnumSet::azalea_read(buf)?;
 
         // every entry starts with its 16-byte uuid
         let entry_count = azalea_buf::limits::read_collection_len(buf, 16)?;
         azalea_buf::limits::charge_memory::<PlayerInfoEntry>(entry_count)?;
-        let mut entries = Vec::with_capacity(azalea_buf::limits::initial_capacity::<
-            PlayerInfoEntry,
-        >(buf, entry_count, 16));
+        let mut entries = Vec::with_capacity(
+            azalea_buf::limits::initial_capacity::<PlayerInfoEntry>(buf, entry_count, 16),
+        );
         for _ in 0..entry_count {
             let profile_id = Uuid::azalea_read(buf)?;
             let mut entry = PlayerInfoEntry::default();
             entry.profile.uuid = profile_id;
 
             if actions.add_player {
-                entry.profile.name = String::azalea_read(buf)?;
-                entry.profile.properties =
-                    Arc::new(GameProfileProperties::azalea_read(buf)?);
+                // ClientboundPlayerInfoUpdatePacket: readUtf(16)
+                entry.profile.name = String::azalea_read_limited(buf, 16)?;
+                entry.profile.properties = Arc::new(GameProfileProperties::azalea_read(buf)?);
             }
             if actions.initialize_chat {
-                entry.chat_session =
-                    Option::<RemoteChatSessionData>::azalea_read(buf)?;
+                entry.chat_session = Option::<RemoteChatSessionData>::azalea_read(buf)?;
             }
             if actions.update_game_mode {
                 entry.game_mode = GameMode::azalea_read(buf)?;
@@ -64,8 +65,7 @@ impl AzBuf for ClientboundPlayerInfoUpdate {
                 entry.latency = i32::azalea_read_var(buf)?;
             }
             if actions.update_display_name {
-                entry.display_name =
-                    Option::<Box<FormattedText>>::azalea_read(buf)?;
+                entry.display_name = Option::<Box<FormattedText>>::azalea_read(buf)?;
             }
             if actions.update_list_order {
                 entry.list_order = i32::azalea_read_var(buf)?;
@@ -130,6 +130,8 @@ pub struct ActionEnumSet {
 }
 
 impl AzBuf for ActionEnumSet {
+    const MIN_ENCODED_SIZE: usize = 1; // a byte of flags
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let set = FixedBitSet::<8>::azalea_read(buf)?;
         Ok(ActionEnumSet {
@@ -289,5 +291,39 @@ mod tests {
         let _packet = ClientboundPlayerInfoUpdate::azalea_read(&mut buf).unwrap();
 
         assert_eq!(buf.position(), contents.len() as u64);
+    }
+
+    fn add_player_packet(name: &str) -> Vec<u8> {
+        let packet = ClientboundPlayerInfoUpdate {
+            actions: ActionEnumSet {
+                add_player: true,
+                initialize_chat: false,
+                update_game_mode: false,
+                update_listed: false,
+                update_latency: false,
+                update_display_name: false,
+                update_list_order: false,
+                update_hat: false,
+            },
+            entries: vec![PlayerInfoEntry {
+                profile: GameProfile::new(Uuid::from_u128(1), name.to_owned()),
+                ..Default::default()
+            }],
+        };
+        let mut buf = Vec::new();
+        packet.azalea_write(&mut buf).unwrap();
+        buf
+    }
+
+    /// Vanilla reads the name of an added player with `readUtf(16)`.
+    #[test]
+    fn added_player_name_is_limited_to_16_characters() {
+        let longest = add_player_packet("a_16_letter_name");
+        let read =
+            ClientboundPlayerInfoUpdate::azalea_read(&mut Cursor::new(&longest[..])).unwrap();
+        assert_eq!(read.entries[0].profile.name, "a_16_letter_name");
+
+        let too_long = add_player_packet("a_17_letter_name_");
+        assert!(ClientboundPlayerInfoUpdate::azalea_read(&mut Cursor::new(&too_long[..])).is_err());
     }
 }

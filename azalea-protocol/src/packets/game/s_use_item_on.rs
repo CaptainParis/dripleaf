@@ -36,6 +36,8 @@ pub struct BlockHit {
 }
 
 impl AzBuf for BlockHit {
+    const MIN_ENCODED_SIZE: usize = 10; // a long and two bools (and more)
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let block_pos = BlockPos::azalea_read(buf)?;
         let direction = Direction::azalea_read(buf)?;

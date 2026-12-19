@@ -9,12 +9,12 @@ use std::{
 use azalea_block::{BlockState, fluid_state::FluidState};
 use azalea_core::position::{BlockPos, ChunkBiomePos, ChunkBlockPos, ChunkPos};
 use azalea_registry::data::Biome;
-use nohash_hasher::IntMap;
 use parking_lot::RwLock;
+use rustc_hash::FxHashMap;
 
 use crate::{
     Chunk,
-    chunk::{WorldBlockWrites, unowned_block_writes},
+    chunk::{WorldBlockWrites, unowned_block_writes, y_in_world},
 };
 
 /// An abstract chunk storage backed by a [`ChunkStorageTrait`] implementation.
@@ -41,10 +41,11 @@ pub trait ChunkStorageTrait: Send + Sync + Any {
     fn clone_box(&self) -> Box<dyn ChunkStorageTrait>;
 
     /// A count that changes with every block write to the chunks in this
-    /// storage (see [`unowned_block_writes`]). If a reader sees the same value
-    /// twice, no block in the storage changed in between. azalea-client's hit
-    /// result uses this to skip its raycast, so a wrong value leaves a stale
-    /// hit result. That is why there is no default implementation.
+    /// storage (see [`unowned_block_writes`]) and with every chunk put in it
+    /// ([`Self::upsert`]). If a reader sees the same value twice, no block in
+    /// the storage changed in between. azalea-client's hit result uses this
+    /// to skip its raycast, so a wrong value leaves a stale hit result. That
+    /// is why there is no default implementation.
     ///
     /// - A storage whose chunks have no count of their own returns
     ///   [`unowned_block_writes`].
@@ -87,7 +88,7 @@ pub trait ChunkStorageTrait: Send + Sync + Any {
     /// Returns the block that was previously there, or `None` if the position
     /// is outside of the world.
     fn set_block_state(&self, pos: BlockPos, state: BlockState) -> Option<BlockState> {
-        if pos.y < self.min_y() || pos.y >= (self.min_y() + self.height() as i32) {
+        if !y_in_world(pos.y, self.min_y(), self.height()) {
             return None;
         }
         let chunk = self.get(&ChunkPos::from(pos))?;
@@ -146,7 +147,7 @@ impl Clone for ChunkStorage {
 /// replaces the chunk ([`ChunkStorageTrait::prune`]) and by a periodic
 /// [`ChunkStorageTrait::sweep`] (azalea-client's `ResourcesPlugin`).
 ///
-/// This is relatively cheap to clone since it's just an `IntMap` with `Weak`
+/// This is relatively cheap to clone since it's just a map of `Weak`
 /// pointers.
 #[derive(Clone, Debug)]
 pub struct WeakChunkStorage {
@@ -161,9 +162,17 @@ pub struct WeakChunkStorage {
     /// This exists because in modern Minecraft versions, worlds can extend
     /// below y=0.
     pub min_y: i32,
-    pub map: IntMap<ChunkPos, Weak<RwLock<Chunk>>>,
+    /// The chunks by position.
+    ///
+    /// The map hashes its keys (`FxHashMap`). A map that uses a `ChunkPos`
+    /// as its own hash puts every chunk with the same `x` in one bucket,
+    /// with the same tag for nearby `z`: `x` is the low half of the hash and
+    /// `z` the high half, and the table takes the bucket from the low bits
+    /// and the tag from the top seven. A lookup then walks the whole column.
+    pub map: FxHashMap<ChunkPos, Weak<RwLock<Chunk>>>,
     /// The block writes of the chunks stored here (each chunk gets it at
-    /// `upsert`); a clone of the storage shares it.
+    /// `upsert`, which counts as a write too); a clone of the storage shares
+    /// it.
     writes: WorldBlockWrites,
 }
 
@@ -172,11 +181,31 @@ impl WeakChunkStorage {
         WeakChunkStorage {
             height,
             min_y,
-            map: IntMap::default(),
+            map: FxHashMap::default(),
             writes: WorldBlockWrites::new(),
         }
     }
+
+    /// Give back the map's memory when it is much larger than what the map
+    /// holds: after a client left for another dimension, or a view distance
+    /// shrank, the capacity would stay at the most chunks ever loaded.
+    fn shrink_if_oversized(&mut self) {
+        if is_oversized(self.map.capacity(), self.map.len()) {
+            self.map.shrink_to_fit();
+        }
+    }
 }
+
+/// Whether a map with room for `capacity` entries that holds `len` should be
+/// shrunk: it has more than four times the room it needs, and at least 64
+/// entries too many (small maps aren't worth a rehash).
+///
+/// A shrunk map has to shrink to under a quarter again before the next
+/// shrink, so maps that grow and shrink in turns don't rehash every time.
+pub(crate) fn is_oversized(capacity: usize, len: usize) -> bool {
+    capacity > len.saturating_mul(4).saturating_add(64)
+}
+
 impl ChunkStorageTrait for WeakChunkStorage {
     fn min_y(&self) -> i32 {
         self.min_y
@@ -190,6 +219,8 @@ impl ChunkStorageTrait for WeakChunkStorage {
 
     fn upsert(&mut self, pos: ChunkPos, mut chunk: Chunk) -> Arc<RwLock<Chunk>> {
         chunk.count_block_writes_in(self.writes.clone());
+        // a new or replaced chunk changes blocks too
+        self.writes.increment();
         match self.map.entry(pos) {
             Entry::Occupied(mut e) => {
                 if let Some(existing) = e.get_mut().upgrade() {
@@ -221,12 +252,14 @@ impl ChunkStorageTrait for WeakChunkStorage {
         if self.map.get(pos).is_some_and(|w| w.strong_count() == 0) {
             // network-safe: HashMap::remove by key, not an index
             self.map.remove(pos);
+            self.shrink_if_oversized();
         }
     }
 
     fn sweep(&mut self) -> usize {
         let before = self.map.len();
         self.map.retain(|_, w| w.strong_count() > 0);
+        self.shrink_if_oversized();
         before - self.map.len()
     }
 
@@ -262,12 +295,123 @@ impl Debug for ChunkStorage {
 
 #[cfg(test)]
 mod tests {
-    use azalea_core::position::{BlockPos, ChunkPos};
+    use super::*;
+    use crate::chunk::partial::PartialChunkStorage;
 
-    use crate::{
-        Chunk,
-        chunk::{partial::PartialChunkStorage, storage::ChunkStorage},
-    };
+    /// A chunk that replaces another in place (the same `Arc`) or fills a
+    /// new entry changes blocks without a block write. The count a reader
+    /// compares (azalea-client's hit result) must move for it too.
+    #[test]
+    fn upsert_moves_the_block_write_count() {
+        let mut storage = WeakChunkStorage::default();
+        let pos = ChunkPos { x: 0, z: 0 };
+        // the count includes the process's unowned writes, which other
+        // tests move: it only ever grows
+        let empty = storage.block_writes();
+        let first = storage.upsert(pos, Chunk::default());
+        let loaded = storage.block_writes();
+        assert!(loaded > empty, "a new chunk");
+        let replaced = storage.upsert(pos, Chunk::default());
+        assert!(Arc::ptr_eq(&first, &replaced));
+        assert!(storage.block_writes() > loaded, "a chunk replaced in place");
+        // the storage's own count, without the unowned part
+        assert_eq!(storage.writes.get(), 2);
+        storage.set_block_state(BlockPos { x: 0, y: 0, z: 0 }, Default::default());
+        assert_eq!(storage.writes.get(), 3);
+    }
+
+    /// A view distance of 32 is a ring of 65 by 65 chunks.
+    fn ring() -> impl Iterator<Item = ChunkPos> {
+        (-32..=32).flat_map(|x| (-32..=32).map(move |z| ChunkPos::new(x, z)))
+    }
+
+    /// The table takes a key's bucket from the low bits of its hash and its
+    /// tag from the top seven. With the position as its own hash (`x` low,
+    /// `z` high), the chunks of one column share both.
+    #[test]
+    fn chunks_of_one_column_spread_over_the_map() {
+        use std::{collections::HashSet, hash::BuildHasher};
+
+        let storage = WeakChunkStorage::default();
+        let column = || (-32..=32).map(|z| ChunkPos::new(5, z));
+        let hash = |pos: ChunkPos| storage.map.hasher().hash_one(pos);
+        // the buckets of a table with room for the ring (8192 buckets)
+        let buckets: HashSet<u64> = column().map(|pos| hash(pos) & 8191).collect();
+        assert!(
+            buckets.len() > 55,
+            "{} buckets for 65 chunks",
+            buckets.len()
+        );
+        let tags: HashSet<u64> = column().map(|pos| hash(pos) >> 57).collect();
+        assert!(tags.len() > 30, "{} tags for 65 chunks", tags.len());
+        // and over the whole ring (a perfect hash would fill about 3300)
+        let buckets: HashSet<u64> = ring().map(|pos| hash(pos) & 8191).collect();
+        assert!(
+            buckets.len() > 2000,
+            "{} buckets for 4225 chunks",
+            buckets.len()
+        );
+        // the position as its own hash, which the map used to have: one
+        // bucket per column, and one tag for each sign of `z`
+        let own = |pos: ChunkPos| u64::from(pos);
+        let buckets: HashSet<u64> = ring().map(|pos| own(pos) & 8191).collect();
+        assert_eq!(buckets.len(), 65);
+        let tags: HashSet<u64> = ring().map(|pos| own(pos) >> 57).collect();
+        assert_eq!(tags.len(), 2);
+    }
+
+    /// A world that a client left for another dimension gives the map's
+    /// memory back at the next sweep; one that is in use keeps it.
+    #[test]
+    fn a_sweep_shrinks_a_map_that_lost_its_chunks() {
+        let mut storage = WeakChunkStorage::default();
+        let mut held: Vec<_> = ring()
+            .map(|pos| storage.upsert(pos, Chunk::default()))
+            .collect();
+        let full = storage.map.capacity();
+        assert_eq!(storage.sweep(), 0);
+        assert_eq!(storage.map.capacity(), full, "nothing to give back");
+
+        held.truncate(10);
+        assert_eq!(storage.sweep(), 65 * 65 - 10);
+        assert_eq!(storage.len(), 10);
+        let left = storage.map.capacity();
+        assert!(left < 64, "{left} of {full}");
+
+        // the last chunks go one by one, as a ring drops them
+        held.clear();
+        for pos in ring() {
+            storage.prune(&pos);
+        }
+        assert!(storage.is_empty());
+    }
+
+    #[test]
+    fn only_much_too_large_maps_are_oversized() {
+        assert!(!is_oversized(0, 0));
+        assert!(!is_oversized(64, 0), "small maps aren't worth a rehash");
+        assert!(is_oversized(65, 0));
+        assert!(!is_oversized(464, 100));
+        assert!(is_oversized(465, 100));
+        assert!(!is_oversized(usize::MAX, usize::MAX));
+    }
+
+    #[test]
+    fn set_block_state_outside_a_huge_world_does_not_overflow() {
+        // `min_y + height as i32` overflowed
+        let storage = ChunkStorage::new(u32::MAX, i32::MAX - 15);
+        assert!(
+            storage
+                .set_block_state(BlockPos { x: 0, y: 0, z: 0 }, Default::default())
+                .is_none()
+        );
+        assert!(
+            storage
+                .set_block_state(BlockPos::new(0, i32::MAX, 0), Default::default())
+                .is_none(),
+            "inside, but no chunk is loaded"
+        );
+    }
 
     #[test]
     fn test_out_of_bounds_y() {

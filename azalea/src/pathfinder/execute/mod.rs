@@ -6,11 +6,16 @@ use std::{cmp, time::Duration};
 use azalea_block::BlockState;
 use azalea_client::{
     StartSprintEvent, StartWalkEvent,
+    interact::pick::HitResultComponent,
     local_player::WorldHolder,
-    mining::{Mining, MiningSystems, StartMiningBlockEvent},
+    mining::{Mining, MiningSystems, StartMiningBlockEvent, StopMiningBlockEvent},
+    movement::LastSentLookDirection,
 };
-use azalea_core::{position::Vec3, tick::GameTick};
-use azalea_entity::{Physics, Position, inventory::Inventory};
+use azalea_core::{
+    position::{BlockPos, Vec3},
+    tick::GameTick,
+};
+use azalea_entity::{Physics, Position, dimensions::EntityDimensions, inventory::Inventory};
 use azalea_physics::{
     PhysicsSystems, client_movement::ClientMovementState, get_block_pos_below_that_affects_movement,
 };
@@ -20,7 +25,6 @@ use bevy_ecs::prelude::*;
 use tracing::{debug, info, trace, warn};
 
 use crate::{
-    WalkDirection,
     bot::{JumpEvent, LookAtEvent},
     ecs::{
         entity::Entity,
@@ -33,10 +37,79 @@ use crate::{
         custom_state::CustomPathfinderState,
         debug::debug_render_path_with_particles,
         execute::simulation::SimulatingPathState,
-        moves::{ExecuteCtx, IsReachedCtx},
+        moves::{Aim, ExecuteCtx, IsReachedCtx},
         player_pos_to_block_pos, release_walk,
     },
 };
+
+/// What the execution of a path keeps count of, for the checks that end
+/// something that would otherwise go on forever.
+///
+/// It's required by [`ExecutingPath`], and stays on the entity between paths.
+#[derive(Component, Debug, Default)]
+pub struct ExecutionProgress {
+    mining: Option<MiningAttempt>,
+    /// Whether a longer path was already asked for because the path being
+    /// executed nears its end. Cleared when a queued path replaces it.
+    recalculated_near_end: bool,
+}
+
+/// The blocks that the bot has tried to break from one node, and for how
+/// long.
+#[derive(Debug)]
+struct MiningAttempt {
+    from_node: BlockPos,
+    /// Every block tried from the node. The last is the one being tried.
+    blocks: Vec<BlockPos>,
+    ticks: u32,
+    /// The sum of what each of `blocks` may take.
+    allowed_ticks: u32,
+}
+
+impl ExecutionProgress {
+    /// The bot spends this tick on breaking `block` from `from_node`, which
+    /// may take `allowed_ticks`.
+    ///
+    /// The ticks of a node are counted together, and a block adds its
+    /// allowance once: a block that the server puts back (a protected one)
+    /// is tried again and again, with other blocks of the move in between,
+    /// and none of that may start the count over.
+    pub(crate) fn note_mining_attempt(
+        &mut self,
+        from_node: BlockPos,
+        block: BlockPos,
+        allowed_ticks: u32,
+    ) {
+        let attempt = match &mut self.mining {
+            Some(attempt) if attempt.from_node == from_node => attempt,
+            _ => self.mining.insert(MiningAttempt {
+                from_node,
+                blocks: Vec::new(),
+                ticks: 0,
+                allowed_ticks: 0,
+            }),
+        };
+        attempt.ticks = attempt.ticks.saturating_add(1);
+        if let Some(index) = attempt.blocks.iter().position(|&tried| tried == block) {
+            // keep the block being tried last
+            let last = attempt.blocks.len() - 1;
+            attempt.blocks.swap(index, last);
+        } else {
+            attempt.blocks.push(block);
+            attempt.allowed_ticks = attempt.allowed_ticks.saturating_add(allowed_ticks);
+        }
+    }
+
+    /// The block that the bot is trying to break, if the blocks of its node
+    /// have taken longer than they may.
+    pub(crate) fn stalled_mining_block(&self) -> Option<BlockPos> {
+        let attempt = self.mining.as_ref()?;
+        if attempt.ticks <= attempt.allowed_ticks {
+            return None;
+        }
+        attempt.blocks.last().copied()
+    }
+}
 
 pub struct DefaultPathfinderExecutionPlugin;
 impl Plugin for DefaultPathfinderExecutionPlugin {
@@ -74,12 +147,20 @@ pub fn tick_execute_path(
     mut commands: Commands,
     mut query: Query<(
         Entity,
+        &Pathfinder,
         &mut ExecutingPath,
+        &mut ExecutionProgress,
         &Position,
         &Physics,
+        &mut ClientMovementState,
         Option<&Mining>,
         &WorldHolder,
         &Inventory,
+        (
+            &EntityDimensions,
+            Option<&LastSentLookDirection>,
+            Option<&HitResultComponent>,
+        ),
     )>,
     mut look_at_events: MessageWriter<LookAtEvent>,
     mut sprint_events: MessageWriter<StartSprintEvent>,
@@ -87,8 +168,19 @@ pub fn tick_execute_path(
     mut jump_events: MessageWriter<JumpEvent>,
     mut start_mining_events: MessageWriter<StartMiningBlockEvent>,
 ) {
-    for (entity, mut executing_path, position, physics, mining, world_holder, inventory) in
-        &mut query
+    for (
+        entity,
+        pathfinder,
+        mut executing_path,
+        mut progress,
+        position,
+        physics,
+        mut movement,
+        mining,
+        world_holder,
+        inventory,
+        (dimensions, sent_look_direction, hit_result),
+    ) in &mut query
     {
         executing_path.ticks_since_last_node_reached += 1;
 
@@ -100,9 +192,12 @@ pub fn tick_execute_path(
                 start: executing_path.last_reached_node,
                 physics,
                 is_currently_mining: mining.is_some(),
-                can_mine: true,
+                can_mine: can_mine(pathfinder),
                 world: world_holder.shared.clone(),
                 menu: &inventory.inventory_menu,
+                movement: &mut movement,
+                aim: Aim::new(dimensions, sent_look_direction, hit_result),
+                progress: &mut progress,
 
                 commands: &mut commands,
                 look_at_events: &mut look_at_events,
@@ -121,20 +216,36 @@ pub fn tick_execute_path(
     }
 }
 
+/// Whether the moves of the path being executed may break blocks: what the
+/// goto that planned it allowed. (A path planned without mining has no block
+/// to break, but a block can land on it later.) A stop clears the options
+/// while the last move ends; that move may still break what it was planned
+/// to.
+pub(crate) fn can_mine(pathfinder: &Pathfinder) -> bool {
+    pathfinder
+        .opts
+        .as_ref()
+        .is_none_or(|opts| opts.allow_mining)
+}
+
 pub fn check_node_reached(
     mut query: Query<(
         Entity,
         &mut Pathfinder,
         &mut ExecutingPath,
+        &mut ExecutionProgress,
         &Position,
         &Physics,
         &WorldName,
     )>,
     mut walk_events: MessageWriter<StartWalkEvent>,
+    mut movement: Query<&mut ClientMovementState>,
     mut commands: Commands,
     worlds: Res<Worlds>,
 ) {
-    for (entity, mut pathfinder, mut executing_path, position, physics, world_name) in &mut query {
+    for (entity, mut pathfinder, mut executing_path, mut progress, position, physics, world_name) in
+        &mut query
+    {
         let Some(world) = worlds.get(world_name) else {
             warn!("entity is pathfinding but not in a valid world");
             continue;
@@ -151,7 +262,14 @@ pub fn check_node_reached(
                 let movement = &executing_path.path[i].movement;
                 let is_reached_ctx = IsReachedCtx {
                     target: movement.target,
-                    start: executing_path.last_reached_node,
+                    // the node that this move starts from. (Every move was
+                    // given the last node the bot reached, so a move further
+                    // down the path that looks at its start, like a descent,
+                    // could take another place for its target.)
+                    start: match i.checked_sub(1) {
+                        Some(previous) => executing_path.path[previous].movement.target,
+                        None => executing_path.last_reached_node,
+                    },
                     position: **position,
                     physics,
                 };
@@ -216,13 +334,12 @@ pub fn check_node_reached(
                         new_path.iter().take(10).collect::<Vec<_>>()
                     );
                     executing_path.path = new_path;
+                    // a new path may be extended once as it nears its end
+                    progress.recalculated_near_end = false;
 
                     if executing_path.path.is_empty() {
                         info!("the path we just swapped to was empty, so reached end of path");
-                        walk_events.write(StartWalkEvent {
-                            entity,
-                            direction: WalkDirection::None,
-                        });
+                        release_walk(entity, &mut movement, &mut walk_events);
                         commands.entity(entity).remove::<ExecutingPath>();
                         break;
                     }
@@ -233,10 +350,7 @@ pub fn check_node_reached(
 
                 if executing_path.path.is_empty() {
                     debug!("pathfinder path is now empty");
-                    walk_events.write(StartWalkEvent {
-                        entity,
-                        direction: WalkDirection::None,
-                    });
+                    release_walk(entity, &mut movement, &mut walk_events);
                     commands.entity(entity).remove::<ExecutingPath>();
                     if let Some(goal) = pathfinder.goal.clone()
                         && goal.success(movement_target)
@@ -244,6 +358,7 @@ pub fn check_node_reached(
                         info!("goal was reached!");
                         pathfinder.goal = None;
                         pathfinder.opts = None;
+                        pathfinder.unbreakable.clear();
                     }
                 }
 
@@ -260,6 +375,7 @@ pub fn timeout_movement(
         Entity,
         &mut Pathfinder,
         &mut ExecutingPath,
+        &mut ExecutionProgress,
         &Position,
         Option<&Mining>,
         &WorldName,
@@ -269,6 +385,7 @@ pub fn timeout_movement(
     )>,
     worlds: Res<Worlds>,
     mut walk_events: MessageWriter<StartWalkEvent>,
+    mut stop_mining_events: MessageWriter<StopMiningBlockEvent>,
     mut movement: Query<&mut ClientMovementState>,
     mut commands: Commands,
 ) {
@@ -276,6 +393,7 @@ pub fn timeout_movement(
         entity,
         mut pathfinder,
         mut executing_path,
+        mut progress,
         position,
         mining,
         world_name,
@@ -349,6 +467,35 @@ pub fn timeout_movement(
                 );
                 continue;
             }
+        }
+
+        // A block that the bot has been at for longer than it may take is
+        // given up: the server puts it back (a protected block), or nothing
+        // of it can be seen. The planner then counts it as unbreakable.
+        // (Mining used to hold the timeout below off for as long as it went
+        // on, so the bot dug at such a block forever.)
+        if let Some(block) = progress.stalled_mining_block() {
+            warn!("pathfinder couldn't break {block} in time, giving the block up");
+            progress.mining = None;
+            stop_mining_events.write(StopMiningBlockEvent { entity });
+            if stopping {
+                give_up(&mut executing_path);
+                continue;
+            }
+            pathfinder.give_up_block(block);
+            if !executing_path.path.is_empty() {
+                patch_path_from_timeout(
+                    entity,
+                    &mut executing_path,
+                    &mut pathfinder,
+                    &worlds,
+                    position,
+                    world_name,
+                    custom_state,
+                    inventory,
+                );
+            }
+            continue;
         }
 
         // don't timeout if we're mining
@@ -438,84 +585,75 @@ fn patch_path_from_timeout(
     executing_path.ticks_since_last_node_reached = 0
 }
 
+/// A path that doesn't reach its goal is extended when it is down to this
+/// many nodes, once, and then whenever it is down to its last few.
+const EXTEND_PATH_AT_LEN: usize = 50;
+
 pub fn recalculate_near_end_of_path(
-    mut query: Query<(Entity, &mut Pathfinder, &mut ExecutingPath)>,
+    mut query: Query<(
+        Entity,
+        &mut Pathfinder,
+        &ExecutingPath,
+        &mut ExecutionProgress,
+    )>,
     mut walk_events: MessageWriter<StartWalkEvent>,
+    mut movement: Query<&mut ClientMovementState>,
     mut goto_events: MessageWriter<GotoEvent>,
     mut commands: Commands,
 ) {
-    for (entity, mut pathfinder, mut executing_path) in &mut query {
-        let Some(mut opts) = pathfinder.opts.clone() else {
+    for (entity, mut pathfinder, executing_path, mut progress) in &mut query {
+        let Some(opts) = pathfinder.opts.clone() else {
             continue;
         };
 
-        // start recalculating if the path ends soon. 50 is arbitrary, that's
-        // just to make us recalculate once when we start nearing the
-        // end. this doesn't account for skipping nodes, though...
-
-        // TODO: have a variable to store whether we've recalculated, and then
-        // check that `&& path.len() <= 50` to see if we should
-        // recalculate.
-
-        if (executing_path.path.len() == 50 || executing_path.path.len() < 5)
-            && !pathfinder.is_calculating
-            && executing_path.is_path_partial
+        // Start recalculating if the path ends soon. A path can skip nodes,
+        // so "soon" is a length that it is at or under (it used to be a
+        // length of exactly 50, which a skip jumps over), and
+        // `recalculated_near_end` keeps it to once per path.
+        let len = executing_path.path.len();
+        let at_end = len < 5;
+        let nears_end = len <= EXTEND_PATH_AT_LEN && !progress.recalculated_near_end;
+        if !(at_end || nears_end)
+            || pathfinder.is_calculating
+            || !executing_path.is_path_partial
             // don't recalculate if we're already planning on switching to a different path
-            && executing_path.queued_path.is_none()
+            || executing_path.queued_path.is_some()
         {
-            match pathfinder.goal.as_ref().cloned() {
-                Some(goal) => {
-                    debug!("Recalculating path because it's empty or ends soon");
-                    debug!(
-                        "   executing_path.is_path_partial: {}",
-                        executing_path.is_path_partial
-                    );
+            continue;
+        }
 
-                    opts.min_timeout = if executing_path.path.len() == 50 {
-                        // we have quite some time until the node is reached,
-                        // soooo we might as well burn some cpu cycles to get a
-                        // good path
-                        PathfinderTimeout::Time(Duration::from_secs(5))
-                    } else {
-                        PathfinderTimeout::Time(Duration::from_secs(1))
-                    };
-
-                    goto_events.write(GotoEvent { entity, goal, opts });
-                    pathfinder.is_calculating = true;
-
-                    if executing_path.path.is_empty() {
-                        if let Some(new_path) = executing_path.queued_path.take() {
-                            executing_path.path = new_path;
-                            if executing_path.path.is_empty() {
-                                info!(
-                                    "the path we just swapped to was empty, so reached end of path"
-                                );
-                                walk_events.write(StartWalkEvent {
-                                    entity,
-                                    direction: WalkDirection::None,
-                                });
-                                commands.entity(entity).remove::<ExecutingPath>();
-                                break;
-                            }
-                        } else {
-                            walk_events.write(StartWalkEvent {
-                                entity,
-                                direction: WalkDirection::None,
-                            });
-                            commands.entity(entity).remove::<ExecutingPath>();
-                        }
-                    }
-                }
-                _ => {
-                    if executing_path.path.is_empty() {
-                        // idk when this can happen but stop moving just in case
-                        walk_events.write(StartWalkEvent {
-                            entity,
-                            direction: WalkDirection::None,
-                        });
-                    }
-                }
+        let Some(goal) = pathfinder.goal.clone() else {
+            if executing_path.path.is_empty() {
+                // idk when this can happen but stop moving just in case
+                release_walk(entity, &mut movement, &mut walk_events);
             }
+            continue;
+        };
+
+        debug!("Recalculating path because it's empty or ends soon");
+
+        let min_timeout = if at_end {
+            PathfinderTimeout::Time(Duration::from_secs(1))
+        } else {
+            // we have quite some time until the node is reached,
+            // soooo we might as well burn some cpu cycles to get a
+            // good path
+            PathfinderTimeout::Time(Duration::from_secs(5))
+        };
+        // the timeout is for this search only: the options that the goto was
+        // given stay as they are
+        goto_events.write(GotoEvent::recalculation(
+            entity,
+            goal,
+            opts,
+            Some(min_timeout),
+        ));
+        pathfinder.is_calculating = true;
+        progress.recalculated_near_end = true;
+
+        if executing_path.path.is_empty() {
+            release_walk(entity, &mut movement, &mut walk_events);
+            commands.entity(entity).remove::<ExecutingPath>();
         }
     }
 }
@@ -531,7 +669,7 @@ pub fn recalculate_if_has_goal_but_no_path(
             && let Some(opts) = pathfinder.opts.clone()
         {
             debug!("Recalculating path because it has a goal but no ExecutingPath");
-            goto_events.write(GotoEvent { entity, goal, opts });
+            goto_events.write(GotoEvent::recalculation(entity, goal, opts, None));
             pathfinder.is_calculating = true;
         }
     }
@@ -566,5 +704,57 @@ pub fn point_line_distance_1d(point: f64, (start, end): (f64, f64)) -> f64 {
         point - max
     } else {
         0.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pathfinder::goto_event::PathfinderOpts;
+
+    #[test]
+    fn the_blocks_of_a_node_share_one_count_of_ticks() {
+        let node = BlockPos::new(0, 70, 0);
+        let (top, bottom) = (BlockPos::new(1, 71, 0), BlockPos::new(1, 70, 0));
+        let mut progress = ExecutionProgress::default();
+        assert_eq!(progress.stalled_mining_block(), None);
+
+        // a block that may take 10 ticks
+        for _ in 0..10 {
+            progress.note_mining_attempt(node, top, 10);
+            assert_eq!(progress.stalled_mining_block(), None);
+        }
+        progress.note_mining_attempt(node, top, 10);
+        assert_eq!(progress.stalled_mining_block(), Some(top));
+
+        // the next block of the move adds what it may take
+        let mut progress = ExecutionProgress::default();
+        for _ in 0..8 {
+            progress.note_mining_attempt(node, top, 10);
+        }
+        for _ in 0..12 {
+            progress.note_mining_attempt(node, bottom, 10);
+            assert_eq!(progress.stalled_mining_block(), None);
+        }
+        // a block that came back adds nothing: the server put it back, and
+        // going back and forth between the two never starts the count over
+        progress.note_mining_attempt(node, top, 10);
+        assert_eq!(progress.stalled_mining_block(), Some(top));
+        progress.note_mining_attempt(node, bottom, 10);
+        assert_eq!(progress.stalled_mining_block(), Some(bottom));
+
+        // from another node the count starts again
+        progress.note_mining_attempt(node.up(1), top, 10);
+        assert_eq!(progress.stalled_mining_block(), None);
+    }
+
+    #[test]
+    fn a_path_mines_if_its_goto_allowed_mining() {
+        let with = |allow_mining: bool| Pathfinder {
+            opts: Some(PathfinderOpts::new().allow_mining(allow_mining)),
+            ..Default::default()
+        };
+        assert!(can_mine(&with(true)));
+        assert!(!can_mine(&with(false)));
     }
 }

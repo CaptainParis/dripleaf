@@ -17,6 +17,8 @@ pub struct Tags {
 }
 
 impl AzBuf for TagMap {
+    const MIN_ENCODED_SIZE: usize = 1; // the VarInt length
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         // an identifier and a count are at least 2 bytes
         let length = azalea_buf::limits::read_collection_len(buf, 2)?;
@@ -51,6 +53,8 @@ impl AzBuf for TagMap {
     }
 }
 impl AzBuf for Tags {
+    const MIN_ENCODED_SIZE: usize = 2; // a string's VarInt length, and a list's
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let name = Identifier::azalea_read(buf)?;
         let elements = Vec::<i32>::azalea_read_var(buf)?;

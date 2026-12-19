@@ -100,6 +100,8 @@ fn apply_change<T: Add<Output = T>>(base: T, condition: bool, change: T) -> T {
 }
 
 impl AzBuf for RelativeMovements {
+    const MIN_ENCODED_SIZE: usize = 4; // an int
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         // yes minecraft seriously wastes that many bits, smh
         let set = u32::azalea_read(buf)?;
@@ -143,6 +145,8 @@ pub struct MoveFlags {
     pub horizontal_collision: bool,
 }
 impl AzBuf for MoveFlags {
+    const MIN_ENCODED_SIZE: usize = 1; // a byte of flags
+
     fn azalea_read(buf: &mut Cursor<&[u8]>) -> Result<Self, BufReadError> {
         let bitset = FixedBitSet::<8>::azalea_read(buf)?;
         let on_ground = bitset.index(0);

@@ -11,6 +11,10 @@ pub const JUMP_PENALTY: f32 = 2.;
 pub const ENTER_WATER_PENALTY: f32 = 3.;
 pub const CENTER_AFTER_FALL_COST: f32 = WALK_ONE_BLOCK_COST - WALK_OFF_BLOCK_COST; // 0.927
 pub const WALK_ONE_IN_WATER_COST: f32 = 20. / 1.960; // 10.204
+/// Added to a move that ends with the head under water. The bot can't
+/// breathe there and the search doesn't count its air, so it keeps to the
+/// surface where there is one.
+pub const SUBMERGED_PENALTY: f32 = 4.;
 
 // explanation here:
 // https://github.com/cabaletta/baritone/blob/f147519a5c291015d4f18c94558a3f1bdcdb9588/src/api/java/baritone/api/Settings.java#L405

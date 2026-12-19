@@ -155,6 +155,14 @@ impl Aabb {
         self.deflate(Vec3::new(amount, amount, amount))
     }
 
+    /// Where the segment from `min` to `max` first enters this box, as
+    /// vanilla's `AABB.clip`.
+    ///
+    /// Only a face crossed from outside counts. So this is `None` when the
+    /// segment misses the box, and also when it starts inside the box (even
+    /// if it leaves it). Vanilla's callers check [`Self::contains`] for the
+    /// start themselves (`ProjectileUtil.getEntityHitResult`,
+    /// `AABB.collidedAlongVector`), and a caller here must too.
     pub fn clip(&self, min: Vec3, max: Vec3) -> Option<Vec3> {
         let mut t = 1.0;
         let delta = max - min;
@@ -192,6 +200,18 @@ impl Aabb {
             miss: false,
             world_border: false,
         })
+    }
+
+    /// Advance a ray-clip state `(t, dir)` against this box for a ray starting
+    /// at `from` with direction `delta = to - from`.
+    pub fn clip_step(
+        &self,
+        from: Vec3,
+        delta: Vec3,
+        t: &mut f64,
+        dir: Option<Direction>,
+    ) -> Option<Direction> {
+        Self::get_direction_aabb(self, from, t, dir, delta)
     }
 
     fn get_direction_aabb(
@@ -455,6 +475,35 @@ mod tests {
         let (c1, c2) = (Vec3::new(3., -2., 2.), Vec3::new(2., 0.5, 0.5));
         assert!(!b.intersects_vec3(c1, c2));
         assert!(!b.intersects_vec3(c2, c1));
+    }
+
+    /// `AABB.clip` only reports a face entered from outside. The entity
+    /// pick and `collided_along_vector` rely on that and check `contains`
+    /// for the start, as vanilla does.
+    #[test]
+    fn clip_is_vanillas_for_a_segment_that_starts_inside() {
+        let b = Aabb {
+            min: Vec3::new(0., 0., 0.),
+            max: Vec3::new(1., 1., 1.),
+        };
+        let inside = Vec3::new(0.5, 0.5, 0.5);
+        let east = Vec3::new(3., 0.5, 0.5);
+        let west = Vec3::new(-1., 0.5, 0.5);
+        // from outside: the point on the entered face
+        assert_eq!(b.clip(east, west), Some(Vec3::new(1., 0.5, 0.5)));
+        assert_eq!(b.clip(west, east), Some(Vec3::new(0., 0.5, 0.5)));
+        // a miss
+        assert_eq!(b.clip(east, Vec3::new(3., 4., 0.5)), None);
+        // from inside, leaving or not: no face is entered
+        assert!(b.contains(inside));
+        assert_eq!(b.clip(inside, east), None);
+        assert_eq!(b.clip(inside, Vec3::new(0.75, 0.5, 0.5)), None);
+        // the caller's `contains` check is what reports these
+        let unit = Aabb {
+            min: Vec3::new(0.25, 0.25, 0.25),
+            max: Vec3::new(0.75, 0.75, 0.75),
+        };
+        assert!(unit.collided_along_vector(Vec3::new(3., 0., 0.), &[b]));
     }
 
     #[test]

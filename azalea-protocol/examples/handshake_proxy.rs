@@ -106,8 +106,8 @@ async fn handle_connection(stream: TcpStream) -> eyre::Result<()> {
                             conn.write(ClientboundStatusResponse {
                                 description: PROXY_DESC.into(),
                                 favicon: PROXY_FAVICON.clone(),
-                                players: PROXY_PLAYERS.clone(),
-                                version: PROXY_VERSION.clone(),
+                                players: Some(PROXY_PLAYERS.clone()),
+                                version: Some(PROXY_VERSION.clone()),
                                 enforces_secure_chat: PROXY_SECURE_CHAT,
                             })
                             .await?;

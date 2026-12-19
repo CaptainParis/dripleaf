@@ -12,6 +12,9 @@ azalea-registry-macros.workspace = true
 serde = { workspace = true, optional = true, features = ["derive"] }
 simdnbt.workspace = true
 
+[dev-dependencies]
+serde_json.workspace = true
+
 [features]
 serde = ["azalea-registry-macros/serde", "dep:serde"]
 default = ["serde"]
