@@ -3208,6 +3208,75 @@ fn no_chat_notice_follows_an_unacked_start_configuration() {
     );
 }
 
+/// The pilot's app commands (`/pp ...`, a listed `/status`, `!status` in
+/// chat) and their tab completion never reach the server; a command name
+/// that isn't listed and plain chat do.
+#[test]
+fn app_commands_and_chat_never_reach_the_server() {
+    use azalea_protocol::packets::game::{
+        ServerboundChat, ServerboundChatCommand, ServerboundCommandSuggestion,
+    };
+    let _lock = init();
+    let mut r = Harness::new();
+    r.port.set_command_prefix(Some("pp".into()));
+    r.port.set_app_commands(["status".to_owned()]);
+    r.port.set_chat_prefix(Some("!".into()));
+    to_human(&mut r);
+    let _ = r.server_recv(Duration::from_millis(100));
+    let chat = |m: &str| {
+        ServerboundGamePacket::Chat(ServerboundChat {
+            message: m.to_owned(),
+            timestamp: 0,
+            salt: 0,
+            signature: None,
+            last_seen_messages: Default::default(),
+        })
+    };
+    let command = |c: &str| {
+        ServerboundGamePacket::ChatCommand(ServerboundChatCommand {
+            command: c.to_owned(),
+        })
+    };
+    let suggest = |c: &str| {
+        ServerboundGamePacket::CommandSuggestion(ServerboundCommandSuggestion {
+            id: 1,
+            command: c.to_owned(),
+        })
+    };
+    for p in [
+        command("pp help"),
+        command("STATUS on"),
+        chat("!killaura off"),
+        suggest("status "),
+        suggest("/pp "),
+        command("home"),
+        suggest("home "),
+        chat("hello"),
+    ] {
+        r.send_client(&p);
+        r.tick();
+    }
+    let seen = r.server_recv(Duration::from_millis(400));
+    // the bot sends its own chat and commands on its own schedule
+    let mut said: Vec<String> = seen
+        .iter()
+        .filter_map(|p| match p {
+            ServerboundGamePacket::Chat(c) => Some(format!("chat {}", c.message)),
+            ServerboundGamePacket::ChatCommand(c) => Some(format!("command {}", c.command)),
+            ServerboundGamePacket::ChatCommandSigned(c) => Some(format!("command {}", c.command)),
+            ServerboundGamePacket::CommandSuggestion(c) => Some(format!("suggest {}", c.command)),
+            _ => None,
+        })
+        .collect();
+    said.sort();
+    assert_eq!(said, ["chat hello", "command home", "suggest home "]);
+    assert_eq!(
+        r.port.take_commands(),
+        ["pp help", "STATUS on", "killaura off"]
+    );
+    assert_eq!(r.port.counter("proxy_app_commands_total"), 3);
+}
+
 fn cfg_names(frames: &[Box<[u8]>]) -> Vec<&'static str> {
     frames
         .iter()

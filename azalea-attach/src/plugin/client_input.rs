@@ -201,6 +201,11 @@ impl Proxy {
                 self.plugin.port.count(ctr::SWALLOWED, 1);
             }
             S::ClientTickEnd(_) | S::PlayerLoaded(_) if !human => {}
+            S::Chat(c) if human && self.plugin.port.app_chat(&c.message).is_some() => {
+                let text = self.plugin.port.app_chat(&c.message).unwrap_or_default();
+                self.plugin.port.count(ctr::APP_COMMANDS, 1);
+                self.plugin.port.push_command(text.to_owned());
+            }
             S::Chat(c) if human => self.chat(
                 world,
                 bot,

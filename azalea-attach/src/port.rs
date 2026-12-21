@@ -258,6 +258,10 @@ pub struct AttachPort {
     /// The pilot's commands that start with `/<prefix>` go to the bot app
     /// instead of the server.
     command_prefix: Mutex<Option<String>>,
+    /// More command names (lowercase) that go to the bot app: `/status`.
+    app_commands: Mutex<std::collections::HashSet<String>>,
+    /// A chat message that starts with this goes to the bot app too.
+    chat_prefix: Mutex<Option<String>>,
     /// Those commands (without the slash), oldest first.
     commands: Mutex<Vec<String>>,
     /// Proxy counters by name, exported by the bot app.
@@ -388,6 +392,8 @@ impl Registry {
                     notices: Mutex::new(Vec::new()),
                     client_packets: Mutex::new(Vec::new()),
                     command_prefix: Mutex::new(None),
+                    app_commands: Mutex::new(Default::default()),
+                    chat_prefix: Mutex::new(None),
                     commands: Mutex::new(Vec::new()),
                     counters: Mutex::new(Default::default()),
                     alerts: Mutex::new(Default::default()),
@@ -900,14 +906,45 @@ impl AttachPort {
         *self.command_prefix.lock() = prefix;
     }
 
+    /// Command names (first word, case ignored) that belong to the bot app
+    /// besides the prefix.
+    pub fn set_app_commands(&self, names: impl IntoIterator<Item = String>) {
+        *self.app_commands.lock() = names
+            .into_iter()
+            .filter(|n| !n.is_empty())
+            .map(|n| n.to_ascii_lowercase())
+            .collect();
+    }
+
+    pub fn set_chat_prefix(&self, prefix: Option<String>) {
+        *self.chat_prefix.lock() = prefix.filter(|p| !p.is_empty());
+    }
+
     /// The command (without its slash) belongs to the bot app: it is
-    /// `prefix` or starts with `prefix `.
+    /// `prefix` or starts with `prefix `, or its first word is one of the
+    /// app's command names.
     pub fn is_app_command(&self, command: &str) -> bool {
         let head = command.split(' ').next().unwrap_or("");
-        self.command_prefix
+        if head.is_empty() {
+            return false;
+        }
+        let prefixed = self
+            .command_prefix
             .lock()
             .as_deref()
-            .is_some_and(|p| !p.is_empty() && head.eq_ignore_ascii_case(p))
+            .is_some_and(|p| !p.is_empty() && head.eq_ignore_ascii_case(p));
+        prefixed || {
+            let names = self.app_commands.lock();
+            !names.is_empty() && names.contains(&head.to_ascii_lowercase())
+        }
+    }
+
+    /// The chat message starts with the app's chat prefix: the text after
+    /// it (leading spaces cut), else `None`.
+    pub fn app_chat<'a>(&self, message: &'a str) -> Option<&'a str> {
+        let prefix = self.chat_prefix.lock();
+        let rest = message.strip_prefix(prefix.as_deref()?)?;
+        Some(rest.trim_start())
     }
 
     pub fn push_command(&self, command: String) {
@@ -1266,6 +1303,41 @@ mod tests {
         assert_eq!(got.len(), COMMANDS_KEPT);
         assert_eq!(got[0], "pp 3");
         assert!(p.take_commands().is_empty());
+    }
+
+    #[test]
+    fn app_command_names_and_the_chat_prefix() {
+        let r = Registry::new(1, || true);
+        let p = r.port("A");
+        assert!(!p.is_app_command("status"));
+        assert_eq!(
+            p.app_chat("!status"),
+            None,
+            "no chat prefix: all to the server"
+        );
+        p.set_app_commands(["Status".to_owned(), "set".to_owned(), String::new()]);
+        assert!(p.is_app_command("status"));
+        assert!(p.is_app_command("STATUS on"));
+        assert!(p.is_app_command("set a b"));
+        assert!(!p.is_app_command("statusx"));
+        assert!(
+            !p.is_app_command("home"),
+            "names not listed stay the server's"
+        );
+        assert!(!p.is_app_command(""));
+        assert!(!p.is_app_command(" status"));
+        p.set_command_prefix(Some("pp".into()));
+        assert!(p.is_app_command("pp home"), "the prefix still works");
+        p.set_app_commands([]);
+        assert!(!p.is_app_command("status"));
+        p.set_chat_prefix(Some("!".into()));
+        assert_eq!(p.app_chat("!status on"), Some("status on"));
+        assert_eq!(p.app_chat("!  status"), Some("status"));
+        assert_eq!(p.app_chat("!"), Some(""));
+        assert_eq!(p.app_chat("hi !status"), None);
+        assert_eq!(p.app_chat("status"), None);
+        p.set_chat_prefix(Some(String::new()));
+        assert_eq!(p.app_chat("!status"), None, "empty is off");
     }
 
     #[test]

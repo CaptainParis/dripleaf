@@ -588,8 +588,24 @@ impl AttachHandle {
         self.port().set_command_prefix(prefix);
     }
 
+    /// More command names for the bot app, besides the prefix: the
+    /// pilot's `/<name> ...` (first word, case ignored) goes to
+    /// [`AttachHandle::take_commands`] instead of the server, and so does
+    /// its tab completion. Replaces the earlier set. Names a server has
+    /// too are the app's for the pilot, so list only names that are safe.
+    pub fn set_app_commands(&self, names: impl IntoIterator<Item = String>) {
+        self.port().set_app_commands(names);
+    }
+
+    /// A chat message that starts with `prefix` (`!`) goes to the bot app
+    /// instead of the server: [`AttachHandle::take_commands`] gets the text
+    /// after the prefix. `None` (the default) sends all chat on.
+    pub fn set_chat_prefix(&self, prefix: Option<String>) {
+        self.port().set_chat_prefix(prefix);
+    }
+
     /// The pilot's commands for the bot app since the last call, without
-    /// the slash (`pp status`), oldest first.
+    /// the slash (`pp status`, `status`; chat after its prefix), oldest first.
     pub fn take_commands(&self) -> Vec<String> {
         self.port().take_commands()
     }
