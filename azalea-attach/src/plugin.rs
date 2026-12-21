@@ -78,9 +78,11 @@ mod client_input;
 mod handover;
 mod refreshing;
 mod replay;
+mod spectate;
 
 use refreshing::RefreshRun;
 pub use refreshing::ViewRefresh;
+use spectate::Watcher;
 
 /// Who owns the bot's actuators (the human has priority).
 #[derive(Clone, Component, Copy, Debug, Default, Eq, PartialEq)]
@@ -439,6 +441,8 @@ struct Attach {
     /// The replay synthesized near-zone data: chunks without their
     /// block entity data, entities from the model.
     degraded_core: bool,
+    /// The client may only spectate: its attach ends at T0, as a spectator.
+    spectator_only: bool,
 }
 
 /// Counter names.
@@ -472,6 +476,16 @@ mod ctr {
     pub const DEGRADED_CHUNKS: &str = "proxy_degraded_chunks_total";
     pub const DEGRADED_ENTITIES: &str = "proxy_degraded_entities_total";
     pub const LOGIN_INCOMPLETE: &str = "proxy_login_set_incomplete_total";
+    /// Spectators taken, controllers that became spectators, spectators
+    /// that took control.
+    pub const SPECTATORS: &str = "proxy_spectators_total";
+    pub const SPECTATES: &str = "proxy_spectates_total";
+    pub const CONTROLS: &str = "proxy_controls_total";
+    /// Server frames dropped or rewritten toward the spectators (by name).
+    pub const SPECTATOR_DROPPED: &str = "proxy_spectator_dropped_total";
+    pub const SPECTATOR_REWRITTEN: &str = "proxy_spectator_rewritten_total";
+    /// What a spectator sent that went nowhere.
+    pub const SPECTATOR_CLIENT_DROPPED: &str = "proxy_spectator_client_dropped_total";
 }
 
 /// The world epoch (`Login`, `Respawn`, `StartConfiguration`) and the
@@ -609,6 +623,14 @@ pub struct Proxy {
     /// state is the bot's entity, not its vehicle's).
     riding: Option<Riding>,
     attach: Option<Attach>,
+    /// The spectators, in the order they came.
+    watchers: Vec<Watcher>,
+    /// The controller asked to spectate, and a spectator to take control;
+    /// carried out when they can be.
+    spectate_wanted: bool,
+    control_wanted: Option<uuid::Uuid>,
+    /// The bot's UUID (its own tab entry in a spectator's view).
+    bot_uuid: uuid::Uuid,
     /// Hook counters already exported (they go with the components on a
     /// disconnect).
     exported_gate: u64,
@@ -650,6 +672,10 @@ impl Proxy {
             times: refresh::Times::default(),
             riding: None,
             attach: None,
+            watchers: Vec::new(),
+            spectate_wanted: false,
+            control_wanted: None,
+            bot_uuid: uuid::Uuid::nil(),
             exported_gate: 0,
             exported_muted: 0,
             exported_overflow: 0,
@@ -877,6 +903,10 @@ fn run_one(world: &mut World, proxy: &mut Proxy, inbox: &mut Inbox, bot: Entity)
         // app's attach here)
         let had_attach = proxy.port().attached().map(|a| (a.uuid, a.since));
         let generation = proxy.generation;
+        // the spectators go first: the detach then turns storage off
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            proxy.end_watchers(DetachReason::ProxyPanic);
+        }));
         let r = catch_unwind(AssertUnwindSafe(|| {
             proxy.detach(world, DetachReason::ProxyPanic);
         }));
@@ -924,6 +954,7 @@ impl Drop for Proxy {
     fn drop(&mut self) {
         // the bot app is going (session ended, panic, abandoned): the client
         // is disconnected and the slot freed
+        self.end_watchers(DetachReason::SessionEnded);
         if let Some(mut a) = self.attach.take() {
             let text = format!(
                 "[attach] {} lost its session. Attach again when the server list shows it in play.",
@@ -1046,6 +1077,7 @@ impl Proxy {
                 // a new entity is a new session; the old one, if it is still
                 // there, gets its hooks back
                 if world.get_entity(old).is_ok() {
+                    self.end_watchers(DetachReason::EntityChanged);
                     self.detach(world, DetachReason::EntityChanged);
                     self.storage_off_now(world, old);
                 }
@@ -1200,6 +1232,10 @@ impl Proxy {
         // guard (L out or its check armed: world changes matter then),
         // login frames kept unshared, or a moved profile or tab list do
         if self.attach.is_none()
+            && self.watchers.is_empty()
+            && !self.spectate_wanted
+            && self.control_wanted.is_none()
+            && !self.plugin.port.watchers_waiting()
             && ended.is_none()
             && !self.guard.armed()
             && !self.guard.l_outstanding()
@@ -1224,6 +1260,9 @@ impl Proxy {
         }
 
         // 3. the tap, in stream order
+        if let Some(p) = world.get::<azalea::player::GameProfileComponent>(bot) {
+            self.bot_uuid = p.0.uuid;
+        }
         let frames = world
             .get_mut::<InboundFrameTap>(bot)
             .map(|mut t| t.take())
@@ -1291,9 +1330,17 @@ impl Proxy {
             }
             // the attach first, so a panic from here on finds it and its
             // detach turns storage off again
-            let warm = self.take_warm(now);
+            // spectators keep the storage on and complete
+            let watched = !self.watchers.is_empty();
+            let warm = self.take_warm(now) || watched;
+            let spectator_only = self
+                .plugin
+                .port
+                .attached()
+                .is_some_and(|i| i.spectator_only);
             self.start_attach(link, now);
             if let Some(a) = &mut self.attach {
+                a.spectator_only = spectator_only;
                 a.refresh.warm = warm;
                 a.full_rate = world
                     .get_resource::<azalea::FrameWake>()
@@ -1303,18 +1350,21 @@ impl Proxy {
             // R0: the signature mirror starts from the engine's
             // cache, which is exactly the cache before the first frame the tap
             // gives this attach (every packet read in this Update is handled)
-            self.signatures = Some(
-                world
-                    .get::<azalea::secure_chat::SecureChatState>(bot)
-                    .map(|s| s.cache.clone())
-                    .unwrap_or_default(),
-            );
-            self.plugin.port.set_mirror_live(true);
-            storage_on(world, bot);
+            if !watched {
+                self.signatures = Some(
+                    world
+                        .get::<azalea::secure_chat::SecureChatState>(bot)
+                        .map(|s| s.cache.clone())
+                        .unwrap_or_default(),
+                );
+                self.plugin.port.set_mirror_live(true);
+                storage_on(world, bot);
+            }
             self.set_controller(world, bot, Controller::Replay);
             // S0 and the radius before L
             self.refresh_r0(world, bot);
         }
+        self.step_watchers(world, bot, now);
         if self.attach.is_none() {
             return;
         }
@@ -1474,6 +1524,11 @@ impl Proxy {
                 },
                 _ => undecodable_rewrite = true,
             }
+        }
+        if f.state == ConnectionProtocol::Game && !undecodable_rewrite && !self.watchers.is_empty()
+        {
+            let raw = rewritten.clone().unwrap_or_else(|| f.raw.clone());
+            self.feed_watchers(id, raw, Instant::now());
         }
         let Some(a) = &mut self.attach else {
             return;
@@ -1682,11 +1737,21 @@ impl Proxy {
     fn start_attach(&mut self, link: crate::port::ClientLink, now: Instant) {
         info!(account = %self.plugin.port.account, client = %link.name, "attach: client taken");
         self.plugin.port.count(ctr::ATTACHES, 1);
-        let a = Attach {
+        let (uuid, name) = (link.uuid, link.name.clone());
+        let a = self.new_attach(Link::new(link), uuid, name, now);
+        self.attach = Some(a);
+        self.plugin
+            .port
+            .set_phase_for(self.generation, AttachPhase::Refresh);
+    }
+
+    /// The state of a client in the hold, before the refresh.
+    fn new_attach(&self, link: Link, uuid: uuid::Uuid, name: String, now: Instant) -> Attach {
+        Attach {
             full_rate: None,
-            uuid: link.uuid,
-            name: link.name.clone(),
-            link: Link::new(link),
+            uuid,
+            name,
+            link,
             since: now,
             link_state: LinkState::Config,
             controller: Controller::Replay,
@@ -1706,6 +1771,7 @@ impl Proxy {
             },
             refresh: RefreshRun::new(self.world_changes, self.marks.epoch),
             degraded_core: false,
+            spectator_only: false,
             live: ByteQueue::default(),
             handover_at: None,
             teleports_delivered: 0,
@@ -1734,11 +1800,7 @@ impl Proxy {
             tick_ends: 0,
             position_this_tick: false,
             end: None,
-        };
-        self.attach = Some(a);
-        self.plugin
-            .port
-            .set_phase_for(self.generation, AttachPhase::Refresh);
+        }
     }
 
     fn set_controller(&mut self, world: &mut World, bot: Entity, c: Controller) {
@@ -1816,7 +1878,12 @@ impl Proxy {
             }
             if now.duration_since(a.allow_checked) >= ALLOW_RECHECK {
                 a.allow_checked = now;
-                if !crate::allow::allowed(&self.plugin.cfg.allow, a.uuid) {
+                let list = if a.spectator_only {
+                    &self.plugin.cfg.spectator_allow
+                } else {
+                    &self.plugin.cfg.allow
+                };
+                if !crate::allow::allowed(list, a.uuid) {
                     a.end = Some(DetachReason::AllowListRemoved);
                 }
             }
@@ -1877,14 +1944,26 @@ impl Proxy {
         reason: String,
         detach: Option<DetachReason>,
     ) {
+        self.intervention_for(a.uuid, &a.name, a.phase, kind, reason, detach);
+    }
+
+    fn intervention_for(
+        &self,
+        uuid: uuid::Uuid,
+        name: &str,
+        phase: AttachPhase,
+        kind: InterventionKind,
+        reason: String,
+        detach: Option<DetachReason>,
+    ) {
         let i = Intervention {
             account: self.plugin.port.account.clone(),
             kind,
-            uuid: a.uuid,
-            name: a.name.clone(),
+            uuid,
+            name: name.to_owned(),
             reason,
             detach,
-            phase: a.phase,
+            phase,
             at: now_ms(),
         };
         info!(account = %i.account, phase = ?i.phase, "intervention: {kind:?} ({})", i.reason);
@@ -1902,22 +1981,27 @@ impl Proxy {
         if a.link_state != LinkState::Play || !settled(a) || a.end.is_some() {
             return;
         }
-        for text in self.plugin.port.take_notices() {
+        let notices = self.plugin.port.take_notices();
+        for text in &notices {
             a.link.send_raw(game(ClientboundSystemChat {
                 content: text.as_str().into(),
                 overlay: false,
             }));
         }
         // a chat line needs no world; entities do
+        let mut packets = Vec::new();
         if a.handover_at.is_none()
             && a.controller == Controller::Human
             && !a.awaiting_login
             && a.live.front().is_none()
         {
-            for p in self.plugin.port.take_client_packets() {
-                a.link.send_raw(raw_of(&p));
+            packets = self.plugin.port.take_client_packets();
+            for p in &packets {
+                a.link.send_raw(raw_of(p));
             }
         }
+        // the spectators see them too
+        spectate::give_app(&mut self.watchers, &notices, &packets);
     }
 
     fn flush_live(&mut self) {

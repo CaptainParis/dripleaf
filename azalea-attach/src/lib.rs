@@ -20,7 +20,7 @@ pub use api::{
 };
 pub use config::{AttachConfigError, ClientAuth, RefreshMode};
 pub use plugin::Controller;
-pub use port::{AttachInfo, AttachPhase, DetachReason};
+pub use port::{AppCommand, AttachInfo, AttachPhase, DetachReason, SpectatorInfo};
 
 #[doc(hidden)]
 pub mod acceptor;
@@ -54,6 +54,8 @@ pub mod refresh;
 pub mod shadow;
 #[doc(hidden)]
 pub mod spawn;
+#[doc(hidden)]
+pub mod spectator;
 #[doc(hidden)]
 pub mod store;
 #[cfg(test)]

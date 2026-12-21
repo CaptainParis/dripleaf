@@ -44,6 +44,28 @@ ClientBuilder::new()
 In a swarm, add one `AttachPlugin::for_account(name, bind)` per bot, each on its own port,
 all in the same app. The proxy works with Minecraft 1.21.4 (protocol 769) on both sides.
 
+## Spectators
+
+Clients on `spectator_allow` (`AttachPlugin::spectator_allow`, `AttachHandle::set_spectator_allow`)
+may only watch; clients on `allow` may control and spectate. A spectator gets its own
+entity id, game mode spectator, and the bot as a separate player entity its camera follows
+(`set_spectator_follow(false)` for free flight). Up to `max_spectators` (default 4) watch
+at once, beside a controller or with nobody in control.
+
+- `AttachHandle::spectate()` gives the bot back and keeps the controller as a spectator.
+- `AttachHandle::take_control(uuid)` lets a spectator on `allow` take control again
+  through the normal replay, when nobody else controls. A spectator-only client never can.
+- `spectators()`, `detach_spectator(uuid)`.
+- Nothing a spectator sends reaches the server. App commands and the app chat prefix still
+  reach the app (`take_app_commands()` says who sent them), and notices and app packets
+  reach spectators.
+- Each spectator's queue is capped (`spectator_queue_cap`, 4 MiB). A spectator that falls
+  behind or stops reading is dropped; the bot never waits for it.
+
+Limits: spectators don't count toward `max_attached`; a server reconfiguration restarts
+their view; a spectator-only client arriving while nobody controls goes through the attach
+replay first, and the bot is paused meanwhile.
+
 ## Safety defaults
 
 - The allow list grants full control of the bot's account. Anyone on it can do anything the

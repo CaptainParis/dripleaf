@@ -427,10 +427,12 @@ async fn serve(mut s: TcpStream, peer: SocketAddr, l: &Listener, shared: &Shared
     };
     let claimed = Some((hello.name.clone(), hello.profile_id));
     let allow_path = &l.cfg.allow;
+    let spectate_path = &l.cfg.spectator_allow;
+    let listed = |u: Uuid| allow::allowed(allow_path, u) || allow::allowed(spectate_path, u);
     let (uuid, name) = match l.cfg.client_auth {
         ClientAuth::Offline => {
             let u = azalea_crypto::offline::generate_uuid(&hello.name);
-            if !allow::allowed(allow_path, u) {
+            if !listed(u) {
                 return refuse(
                     &mut s,
                     &mut c,
@@ -446,7 +448,7 @@ async fn serve(mut s: TcpStream, peer: SocketAddr, l: &Listener, shared: &Shared
         }
         ClientAuth::Online => {
             // the claim is only a pre-check: strangers never cost a Mojang call
-            if !allow::allowed(allow_path, hello.profile_id) {
+            if !listed(hello.profile_id) {
                 return refuse(
                     &mut s,
                     &mut c,
@@ -502,7 +504,7 @@ async fn serve(mut s: TcpStream, peer: SocketAddr, l: &Listener, shared: &Shared
             drop(_in_flight);
             match joined {
                 Joined::Yes(profile) => {
-                    if !allow::allowed(allow_path, profile.uuid) {
+                    if !listed(profile.uuid) {
                         if l.limits.lock().probe(Instant::now()) {
                             warn!(
                                 account,
@@ -554,7 +556,12 @@ async fn serve(mut s: TcpStream, peer: SocketAddr, l: &Listener, shared: &Shared
             }
         }
     };
-    let reservation = match l.port.admit(uuid, &name) {
+    let control = allow::allowed(allow_path, uuid);
+    let spectate = allow::allowed(spectate_path, uuid);
+    let admitted = l
+        .port
+        .admit_client(uuid, &name, control, spectate, l.cfg.max_spectators);
+    let reservation = match admitted {
         Ok(r) => r,
         Err(text) => {
             return refuse(&mut s, &mut c, &ctx, "admission", text, claimed, Some(uuid)).await;

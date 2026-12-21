@@ -207,7 +207,9 @@ impl Proxy {
                 match app {
                     Some(text) => {
                         self.plugin.port.count(ctr::APP_COMMANDS, 1);
-                        self.plugin.port.push_command(text);
+                        self.plugin
+                            .port
+                            .push_command_from(a.uuid, &a.name, false, text);
                     }
                     None => self.chat(
                         world,
@@ -220,11 +222,15 @@ impl Proxy {
             }
             S::ChatCommand(c) if human && self.plugin.port.is_app_command(&c.command) => {
                 self.plugin.port.count(ctr::APP_COMMANDS, 1);
-                self.plugin.port.push_command(c.command);
+                self.plugin
+                    .port
+                    .push_command_from(a.uuid, &a.name, false, c.command);
             }
             S::ChatCommandSigned(c) if human && self.plugin.port.is_app_command(&c.command) => {
                 self.plugin.port.count(ctr::APP_COMMANDS, 1);
-                self.plugin.port.push_command(c.command);
+                self.plugin
+                    .port
+                    .push_command_from(a.uuid, &a.name, false, c.command);
             }
             S::ChatCommand(c) if human => self.chat(
                 world,

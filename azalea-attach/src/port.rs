@@ -5,7 +5,7 @@
 //! acceptor admits clients through it.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::{SocketAddr, TcpStream},
     sync::{
         Arc,
@@ -53,6 +53,8 @@ pub enum AttachPhase {
     /// From H until the client's confirm.
     Handover,
     Human,
+    /// Connected and watching: never in control.
+    Spectator,
 }
 
 impl AttachPhase {
@@ -65,6 +67,7 @@ impl AttachPhase {
             "PreHandover" => Self::PreHandover,
             "Handover" => Self::Handover,
             "Human" => Self::Human,
+            "Spectator" => Self::Spectator,
             _ => return None,
         })
     }
@@ -129,6 +132,29 @@ pub struct AttachInfo {
     /// How the refresh ended (`Done`, `Incomplete`, `Skipped(reason)`),
     /// once it did.
     pub refresh: Option<String>,
+    /// The client may only spectate: it holds the slot while the bot's
+    /// state is gathered for it, then moves to the spectators.
+    pub spectator_only: bool,
+}
+
+/// A client watching the bot as a spectator.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpectatorInfo {
+    pub uuid: Uuid,
+    pub name: String,
+    /// Unix milliseconds.
+    pub since: u64,
+}
+
+/// A command for the bot app, with who sent it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppCommand {
+    /// Without the slash (`pp status`; chat after its prefix).
+    pub text: String,
+    pub uuid: Uuid,
+    pub name: String,
+    /// Sent by a spectator.
+    pub spectator: bool,
 }
 
 /// What the bot side says about the account, for status pings and
@@ -192,6 +218,37 @@ struct Slot {
     seq: u64,
 }
 
+/// The spectators of one port: admitted, waiting for the bot app, and
+/// watching, with what the owner asked for them.
+#[derive(Default)]
+struct Watchers {
+    /// Admitted; the link is not delivered yet.
+    reserved: usize,
+    waiting: VecDeque<(ClientLink, std::time::Instant)>,
+    active: Vec<SpectatorInfo>,
+    kicks: Vec<Uuid>,
+    control: Option<Uuid>,
+    /// The controller spectates (the attach it is for: [`Slot::seq`]).
+    spectate: Option<u64>,
+}
+
+impl Watchers {
+    fn total(&self) -> usize {
+        self.reserved + self.waiting.len() + self.active.len()
+    }
+}
+
+/// What the owner asked for the spectators, taken by the bot app.
+#[derive(Debug, Default, PartialEq)]
+pub struct SpectatorRequests {
+    /// The controller gives control back and stays as a spectator.
+    pub spectate: bool,
+    /// A spectator takes control.
+    pub control: Option<Uuid>,
+    /// Spectators to disconnect.
+    pub kicks: Vec<Uuid>,
+}
+
 #[derive(Clone, Copy)]
 struct Armed {
     phase: ArmedPhase,
@@ -226,6 +283,9 @@ pub const WAITING_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 pub enum InterventionKind {
     Attach,
     Detach,
+    /// A client started spectating (it joined as a spectator, or gave
+    /// control back).
+    Spectate,
 }
 
 /// Every human touch on a bot, with its reason.
@@ -255,6 +315,12 @@ pub struct AttachPort {
     /// Extra packets for the attached client from the owner (markers drawn
     /// only for the pilot).
     client_packets: Mutex<Vec<azalea::protocol::packets::game::ClientboundGamePacket>>,
+    /// The spectators.
+    watchers: Mutex<Watchers>,
+    /// A spectator waits in the port for the bot app (no lock to read).
+    watchers_waiting: AtomicBool,
+    /// Spectators follow the bot's view (camera locked to it).
+    follow: AtomicBool,
     /// The pilot's commands that start with `/<prefix>` go to the bot app
     /// instead of the server.
     command_prefix: Mutex<Option<String>>,
@@ -263,7 +329,7 @@ pub struct AttachPort {
     /// A chat message that starts with this goes to the bot app too.
     chat_prefix: Mutex<Option<String>>,
     /// Those commands (without the slash), oldest first.
-    commands: Mutex<Vec<String>>,
+    commands: Mutex<Vec<AppCommand>>,
     /// Proxy counters by name, exported by the bot app.
     counters: Mutex<std::collections::BTreeMap<String, u64>>,
     /// Proxy alerts for the owner, the latest [`ALERTS_KEPT`].
@@ -398,6 +464,9 @@ impl Registry {
                     counters: Mutex::new(Default::default()),
                     alerts: Mutex::new(Default::default()),
                     store: self.store.clone(),
+                    watchers: Mutex::new(Watchers::default()),
+                    watchers_waiting: AtomicBool::new(false),
+                    follow: AtomicBool::new(true),
                     link_waiting: AtomicBool::new(false),
                     events_pending: AtomicBool::new(false),
                     waker: Mutex::new(None),
@@ -483,6 +552,8 @@ pub struct Reservation {
     delivered: bool,
     /// The port's generation at admission: an abandon since voids it.
     generation: u64,
+    /// A spectator's place, not the slot.
+    watcher: bool,
 }
 
 impl Reservation {
@@ -494,6 +565,18 @@ impl Reservation {
         let mut slot = self.port.slot.lock();
         if self.port.generation.load(Ordering::Acquire) != self.generation {
             self.port.stale();
+            return;
+        }
+        if self.watcher {
+            let mut w = self.port.watchers.lock();
+            w.reserved = w.reserved.saturating_sub(1);
+            w.waiting.push_back((link, std::time::Instant::now()));
+            self.port.watchers_waiting.store(true, Ordering::Release);
+            drop(w);
+            drop(slot);
+            if let Some(w) = &*self.port.waker.lock() {
+                w.wake();
+            }
             return;
         }
         slot.waiting = Some((link, std::time::Instant::now()));
@@ -509,7 +592,11 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         if !self.delivered {
-            self.port.release_for(self.generation);
+            if self.watcher {
+                self.port.release_reserved(self.generation);
+            } else {
+                self.port.release_for(self.generation);
+            }
         }
     }
 }
@@ -584,11 +671,35 @@ impl AttachPort {
         d
     }
 
-    /// Admission after auth, in a fixed order; the allow list was
-    /// checked by the caller. `Ok` holds the slot.
+    /// Admission of a client that may control the bot:
+    /// [`AttachPort::admit_client`] with no spectating.
     pub fn admit(self: &Arc<Self>, uuid: Uuid, name: &str) -> Result<Reservation, String> {
+        self.admit_client(uuid, name, true, false, 0)
+    }
+
+    /// Admission after auth, in a fixed order; the allow lists were
+    /// checked by the caller (`control`: the client may control the bot,
+    /// `spectate`: it may watch it, up to `max_spectators` at once). A
+    /// client that may control and finds the slot free holds it; one that
+    /// may only spectate holds it too while nobody watches (the bot's state
+    /// is gathered for it); else it is admitted as a spectator. `Ok` holds
+    /// the slot or a spectator place.
+    pub fn admit_client(
+        self: &Arc<Self>,
+        uuid: Uuid,
+        name: &str,
+        control: bool,
+        spectate: bool,
+        max_spectators: usize,
+    ) -> Result<Reservation, String> {
         let s = self.status();
         let mut slot = self.slot.lock();
+        if spectate {
+            let watching = self.watchers.lock().total() > 0;
+            if slot.attached.is_some() || (!control && watching) {
+                return self.admit_watcher(&slot, &s, uuid, max_spectators);
+            }
+        }
         if let Some(a) = &slot.attached {
             return Err(format!(
                 "{} already has a pilot (since {} UTC).",
@@ -637,6 +748,7 @@ impl AttachPort {
             since: now_ms(),
             phase: AttachPhase::Config,
             refresh: None,
+            spectator_only: !control,
         });
         let generation = self.generation.load(Ordering::Acquire);
         drop(slot);
@@ -644,6 +756,49 @@ impl AttachPort {
             port: self.clone(),
             delivered: false,
             generation,
+            watcher: false,
+        })
+    }
+
+    fn admit_watcher(
+        self: &Arc<Self>,
+        slot: &Slot,
+        s: &BotStatus,
+        uuid: Uuid,
+        max_spectators: usize,
+    ) -> Result<Reservation, String> {
+        let c = &self.registry;
+        if s.joinable == Joinable::No || s.profile.is_none() {
+            return Err(format!(
+                "{} is not in a session (state {}).",
+                s.name, s.state
+            ));
+        }
+        if !(c.margin_ok)() {
+            return Err("Proxy memory margin too small; try later.".to_owned());
+        }
+        let mut w = self.watchers.lock();
+        let same = slot.attached.as_ref().is_some_and(|a| a.uuid == uuid)
+            || w.active.iter().any(|a| a.uuid == uuid)
+            || w.waiting.iter().any(|(l, _)| l.uuid == uuid);
+        if same {
+            return Err(format!("You already are connected to {}.", s.name));
+        }
+        if w.total() >= max_spectators {
+            return Err(format!(
+                "{} has {max_spectators} spectators already.",
+                s.name
+            ));
+        }
+        // spectators are not counted in the process cap of attached
+        // clients: they carry no replay state of their own to keep, and
+        // their queues are bounded
+        w.reserved += 1;
+        Ok(Reservation {
+            port: self.clone(),
+            delivered: false,
+            generation: self.generation.load(Ordering::Acquire),
+            watcher: true,
         })
     }
 
@@ -707,6 +862,7 @@ impl AttachPort {
 
     fn abandon_locked(&self, slot: &mut Slot) -> bool {
         self.generation.fetch_add(1, Ordering::AcqRel);
+        self.clear_watchers();
         slot.waiting = None;
         slot.armed = None;
         self.link_waiting.store(false, Ordering::Release);
@@ -723,13 +879,255 @@ impl AttachPort {
         if slot.attached.take().is_none() {
             return false;
         }
-        // what was meant for this client is not the next one's
-        self.notices.lock().clear();
-        self.client_packets.lock().clear();
-        self.commands.lock().clear();
+        // what was meant for this client is not the next one's (spectators
+        // still read theirs)
+        if self.watchers.lock().active.is_empty() {
+            self.notices.lock().clear();
+            self.client_packets.lock().clear();
+            self.commands.lock().clear();
+        }
         self.registry.attached.fetch_sub(1, Ordering::SeqCst);
         self.registry.freed.fetch_add(1, Ordering::SeqCst);
         true
+    }
+
+    /// Every spectator goes (the waiting links are dropped).
+    fn clear_watchers(&self) {
+        let mut w = self.watchers.lock();
+        *w = Watchers::default();
+        self.watchers_waiting.store(false, Ordering::Release);
+    }
+
+    /// Every spectator of an app made in `generation` goes (the app is
+    /// going, or its proxy panicked).
+    pub fn clear_watchers_for(&self, generation: u64) {
+        let _slot = self.slot.lock();
+        if self.generation.load(Ordering::Acquire) != generation {
+            self.stale();
+            return;
+        }
+        let mut w = self.watchers.lock();
+        // reservations are the acceptor's still
+        let reserved = w.reserved;
+        *w = Watchers::default();
+        w.reserved = reserved;
+        self.watchers_waiting.store(false, Ordering::Release);
+    }
+
+    /// A spectator's reservation that never delivered its link.
+    fn release_reserved(&self, generation: u64) {
+        let _slot = self.slot.lock();
+        if self.generation.load(Ordering::Acquire) != generation {
+            self.stale();
+            return;
+        }
+        let mut w = self.watchers.lock();
+        w.reserved = w.reserved.saturating_sub(1);
+    }
+
+    /// Spectators waiting for the bot app (no lock).
+    pub fn watchers_waiting(&self) -> bool {
+        self.watchers_waiting.load(Ordering::Acquire)
+    }
+
+    /// The bot app takes the spectators' links (they are listed as
+    /// watching from now on). Nothing for an app the owner abandoned.
+    pub fn take_watcher_links_for(&self, generation: u64) -> Vec<ClientLink> {
+        if !self.watchers_waiting.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let _slot = self.slot.lock();
+        if self.generation.load(Ordering::Acquire) != generation {
+            return Vec::new();
+        }
+        let mut w = self.watchers.lock();
+        self.watchers_waiting.store(false, Ordering::Release);
+        let links: Vec<ClientLink> = w.waiting.drain(..).map(|(l, _)| l).collect();
+        for l in &links {
+            w.active.push(SpectatorInfo {
+                uuid: l.uuid,
+                name: l.name.clone(),
+                since: now_ms(),
+            });
+        }
+        links
+    }
+
+    /// Close the spectator links no bot app took within `ttl`; the places
+    /// are freed. Called by the owner.
+    pub fn expire_watchers(&self, ttl: std::time::Duration) -> Vec<ClientLink> {
+        if !self.watchers_waiting.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let _slot = self.slot.lock();
+        let mut w = self.watchers.lock();
+        let mut out = Vec::new();
+        let mut keep = VecDeque::new();
+        for (l, at) in w.waiting.drain(..) {
+            if at.elapsed() >= ttl {
+                out.push(l);
+            } else {
+                keep.push_back((l, at));
+            }
+        }
+        w.waiting = keep;
+        self.watchers_waiting
+            .store(!w.waiting.is_empty(), Ordering::Release);
+        out
+    }
+
+    /// A spectator left: its place is freed (`false` if it wasn't listed,
+    /// or the app was abandoned).
+    pub fn watcher_gone_for(&self, generation: u64, uuid: Uuid) -> bool {
+        let _slot = self.slot.lock();
+        if self.generation.load(Ordering::Acquire) != generation {
+            self.stale();
+            return false;
+        }
+        let mut w = self.watchers.lock();
+        let Some(i) = w.active.iter().position(|a| a.uuid == uuid) else {
+            return false;
+        };
+        w.active.remove(i);
+        true
+    }
+
+    /// The controller holding the slot (`uuid`, `since`) becomes a
+    /// spectator: the slot is freed. `false` if the slot isn't held by that
+    /// attach.
+    pub fn convert_to_spectator_for(&self, generation: u64, uuid: Uuid, since: u64) -> bool {
+        let mut slot = self.slot.lock();
+        if self.generation.load(Ordering::Acquire) != generation {
+            self.stale();
+            return false;
+        }
+        let Some(a) = slot
+            .attached
+            .take_if(|a| a.uuid == uuid && a.since == since)
+        else {
+            return false;
+        };
+        slot.armed = None;
+        slot.waiting = None;
+        self.link_waiting.store(false, Ordering::Release);
+        self.registry.freed.fetch_add(1, Ordering::SeqCst);
+        self.registry.attached.fetch_sub(1, Ordering::SeqCst);
+        let mut w = self.watchers.lock();
+        w.spectate = None;
+        w.active.push(SpectatorInfo {
+            uuid,
+            name: a.name,
+            since: now_ms(),
+        });
+        true
+    }
+
+    /// The spectator `uuid` takes the free slot: `false` if the slot is
+    /// held or it isn't a spectator.
+    pub fn promote_spectator_for(&self, generation: u64, uuid: Uuid) -> bool {
+        let mut slot = self.slot.lock();
+        if self.generation.load(Ordering::Acquire) != generation {
+            self.stale();
+            return false;
+        }
+        if slot.attached.is_some() {
+            return false;
+        }
+        let mut w = self.watchers.lock();
+        let Some(i) = w.active.iter().position(|a| a.uuid == uuid) else {
+            return false;
+        };
+        let max = self.registry.max_attached.load(Ordering::SeqCst);
+        if self
+            .registry
+            .attached
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < max).then_some(n + 1)
+            })
+            .is_err()
+        {
+            return false;
+        }
+        let info = w.active.remove(i);
+        self.registry.taken.fetch_add(1, Ordering::SeqCst);
+        slot.seq += 1;
+        slot.attached = Some(AttachInfo {
+            uuid,
+            name: info.name,
+            since: now_ms(),
+            phase: AttachPhase::Config,
+            refresh: None,
+            spectator_only: false,
+        });
+        true
+    }
+
+    /// The spectators now.
+    pub fn spectators(&self) -> Vec<SpectatorInfo> {
+        self.watchers.lock().active.clone()
+    }
+
+    /// The controller gives control back and stays as a spectator: asked
+    /// for the attach holding the slot, `false` if none does.
+    pub fn request_spectate(&self) -> bool {
+        let slot = self.slot.lock();
+        if slot.attached.is_none() {
+            return false;
+        }
+        self.watchers.lock().spectate = Some(slot.seq);
+        true
+    }
+
+    /// The spectator takes control (carried out when the slot is free).
+    /// `false` if `uuid` isn't a spectator.
+    pub fn request_control(&self, uuid: Uuid) -> bool {
+        let mut w = self.watchers.lock();
+        if !w.active.iter().any(|a| a.uuid == uuid) {
+            return false;
+        }
+        w.control = Some(uuid);
+        true
+    }
+
+    /// Disconnect the spectator `uuid`; `false` if it isn't one.
+    pub fn request_kick(&self, uuid: Uuid) -> bool {
+        let mut w = self.watchers.lock();
+        if !w.active.iter().any(|a| a.uuid == uuid) {
+            return false;
+        }
+        if !w.kicks.contains(&uuid) {
+            w.kicks.push(uuid);
+        }
+        true
+    }
+
+    /// What was asked for the spectators, taken by an app made in
+    /// `generation`.
+    pub fn take_spectator_requests_for(&self, generation: u64) -> SpectatorRequests {
+        let slot = self.slot.lock();
+        if self.generation.load(Ordering::Acquire) != generation {
+            return SpectatorRequests::default();
+        }
+        let mut w = self.watchers.lock();
+        let spectate = w
+            .spectate
+            .take()
+            .is_some_and(|seq| slot.attached.is_some() && seq == slot.seq);
+        SpectatorRequests {
+            spectate,
+            control: w.control.take(),
+            kicks: std::mem::take(&mut w.kicks),
+        }
+    }
+
+    /// Spectators follow the bot's view (the camera is locked to the bot's
+    /// player) or fly free.
+    pub fn set_follow(&self, follow: bool) {
+        self.follow.store(follow, Ordering::Relaxed);
+    }
+
+    pub fn follow(&self) -> bool {
+        self.follow.load(Ordering::Relaxed)
     }
 
     /// A slot call refused for a stale generation (counted).
@@ -859,7 +1257,7 @@ impl AttachPort {
     /// A system message for the attached client, if one is attached.
     pub fn notice(&self, text: String) {
         let slot = self.slot.lock();
-        if slot.attached.is_some() {
+        if slot.attached.is_some() || !self.watchers.lock().active.is_empty() {
             let mut n = self.notices.lock();
             if n.len() >= NOTICES_KEPT {
                 n.remove(0);
@@ -882,7 +1280,7 @@ impl AttachPort {
         packets: impl IntoIterator<Item = azalea::protocol::packets::game::ClientboundGamePacket>,
     ) {
         let slot = self.slot.lock();
-        if slot.attached.is_none() {
+        if slot.attached.is_none() && self.watchers.lock().active.is_empty() {
             return;
         }
         let batch: Vec<_> = packets.into_iter().collect();
@@ -947,15 +1345,35 @@ impl AttachPort {
         Some(rest.trim_start())
     }
 
+    /// A command for the bot app, from nobody in particular.
     pub fn push_command(&self, command: String) {
+        self.push_command_from(Uuid::nil(), "", false, command);
+    }
+
+    /// A command for the bot app, from the pilot or a spectator.
+    pub fn push_command_from(&self, uuid: Uuid, name: &str, spectator: bool, text: String) {
         let mut c = self.commands.lock();
         if c.len() >= COMMANDS_KEPT {
             c.remove(0);
         }
-        c.push(command);
+        c.push(AppCommand {
+            text,
+            uuid,
+            name: name.to_owned(),
+            spectator,
+        });
     }
 
+    /// The commands without who sent them (see
+    /// [`AttachPort::take_app_commands`]).
     pub fn take_commands(&self) -> Vec<String> {
+        self.take_app_commands()
+            .into_iter()
+            .map(|c| c.text)
+            .collect()
+    }
+
+    pub fn take_app_commands(&self) -> Vec<AppCommand> {
         std::mem::take(&mut *self.commands.lock())
     }
 
@@ -1652,6 +2070,96 @@ mod tests {
         assert_eq!(p.favicon().as_deref(), Some("data:image/png;base64,AA=="));
         p.set_motd(None);
         assert_eq!(p.description(), "Bot: Play");
+    }
+
+    /// Spectators: beside a pilot, or beside nobody once one watches;
+    /// capped; the slot of a spectator-only client is as any; a controller
+    /// that spectates frees the slot, a spectator that controls takes it;
+    /// an abandon takes them all.
+    #[test]
+    fn spectators_are_admitted_beside_the_slot_and_move_between_the_two() {
+        let r = Registry::new(2, || true);
+        let p = r.port("A");
+        joinable(&p);
+        let gen_ = p.generation();
+        let (u1, u2, u3) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        // the slot is free: a controller holds it, a spectator-only client too
+        let c = p.admit_client(u1, "c", true, true, 2).unwrap();
+        assert!(p.attached().is_some_and(|a| !a.spectator_only));
+        // a spectator is taken beside it, a controller that may not spectate
+        // is refused as ever
+        assert!(p.admit_client(u3, "x", true, false, 2).is_err());
+        let w1 = p.admit_client(u2, "w1", false, true, 2).unwrap();
+        let (l1, _k1) = link(1);
+        c.deliver(l1);
+        let (l2, _k2) = link(2);
+        w1.deliver(l2);
+        assert!(
+            p.admit_client(u2, "w1", false, true, 2)
+                .err()
+                .is_some_and(|e| e.contains("already")),
+            "once"
+        );
+        assert!(p.watchers_waiting());
+        assert!(p.spectators().is_empty(), "not taken yet");
+        let links = p.take_watcher_links_for(gen_);
+        assert_eq!(links.len(), 1);
+        assert_eq!(p.spectators()[0].uuid, u2);
+        assert!(!p.watchers_waiting());
+        // the cap
+        let w2 = p.admit_client(u3, "w2", false, true, 2).unwrap();
+        assert!(
+            p.admit_client(Uuid::from_u128(4), "w3", false, true, 2)
+                .err()
+                .is_some_and(|e| e.contains("2 spectators"))
+        );
+        drop(w2);
+        assert!(
+            p.admit_client(Uuid::from_u128(4), "w3", false, true, 2)
+                .is_ok()
+        );
+
+        // the controller spectates: the slot is free, it is listed, and the
+        // process count follows
+        let since = p.attached().unwrap().since;
+        assert!(p.request_spectate());
+        assert_eq!(
+            p.take_spectator_requests_for(gen_),
+            SpectatorRequests {
+                spectate: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(r.attached(), 1);
+        assert!(p.convert_to_spectator_for(gen_, u1, since));
+        assert!(p.attached().is_none());
+        assert_eq!(r.attached(), 0);
+        assert_eq!(p.spectators().len(), 2);
+        assert!(!p.request_spectate(), "nobody controls");
+        // a spectator takes the free slot, once
+        assert!(p.request_control(u1));
+        assert!(!p.request_control(Uuid::from_u128(9)));
+        assert_eq!(p.take_spectator_requests_for(gen_).control, Some(u1));
+        assert!(p.promote_spectator_for(gen_, u1));
+        assert_eq!(p.attached().unwrap().uuid, u1);
+        assert_eq!(r.attached(), 1);
+        assert!(!p.promote_spectator_for(gen_, u2), "the slot is held");
+        // kicks are asked for spectators only
+        assert!(p.request_kick(u2));
+        assert!(!p.request_kick(u1));
+        assert_eq!(p.take_spectator_requests_for(gen_).kicks, [u2]);
+        assert!(p.watcher_gone_for(gen_, u2));
+        assert!(p.spectators().is_empty());
+
+        // an abandon takes them all and voids the old app's calls
+        let w = p.admit_client(u2, "w1", false, true, 2).unwrap();
+        let (l3, _k3) = link(2);
+        w.deliver(l3);
+        assert!(p.abandon());
+        assert!(!p.watchers_waiting());
+        assert!(p.take_watcher_links_for(gen_).is_empty());
+        assert!(p.spectators().is_empty());
+        assert_eq!(r.attached(), 0);
     }
 
     #[test]

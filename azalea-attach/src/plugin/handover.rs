@@ -196,9 +196,12 @@ impl Proxy {
             reason.to_string(),
             Some(reason),
         );
-        let _ = self.plugin.port.take_notices();
-        let _ = self.plugin.port.take_client_packets();
-        let _ = self.plugin.port.take_commands();
+        if self.watchers.is_empty() {
+            let _ = self.plugin.port.take_notices();
+            let _ = self.plugin.port.take_client_packets();
+            let _ = self.plugin.port.take_commands();
+        }
+        self.spectate_wanted = false;
         self.plugin.port.release_for(self.generation);
         self.plugin.port.disarm_for(self.generation);
     }
@@ -211,8 +214,6 @@ impl Proxy {
         let bot = self.bot;
         info!(account = %self.plugin.port.account, phase = ?a.phase, "detach: {reason}");
         self.plugin.port.count(ctr::DETACHES, 1);
-        let in_play = self.bot_state == ConnectionProtocol::Game;
-        let mut answered_teleport = false;
         if let Some(bot) = bot {
             #[cfg(feature = "fault-injection")]
             if world
@@ -221,140 +222,166 @@ impl Proxy {
             {
                 panic!("injected panic in the detach");
             }
-            // 1. the bot answers every open Client half, in stream order
-            if in_play {
-                for (kind, v) in a.ledger.detach() {
-                    self.plugin
-                        .port
-                        .count(&format!("{}{{{kind:?}}}", ctr::DETACH_ANSWERED), 1);
-                    // network-safe: request values came from u32 fields
-                    let v32 = v as u32;
-                    match kind {
-                        Kind::Teleport => {
-                            answered_teleport = true;
-                            world.trigger(SendGamePacketEvent::from_proxy(
-                                bot,
-                                ServerboundAcceptTeleportation { id: v32 },
-                            ));
-                            let pos = world
-                                .get::<Position>(bot)
-                                .map_or(azalea::Vec3::ZERO, |p| **p);
-                            let look = world.get::<LookDirection>(bot).copied().unwrap_or_default();
-                            world.trigger(SendGamePacketEvent::from_proxy(
-                                bot,
-                                ServerboundMovePlayerPosRot {
-                                    pos,
-                                    look_direction: look,
-                                    flags: Default::default(),
-                                },
-                            ));
-                            // the bot's senders compare with these
-                            if let Some(mut l) = world.get_mut::<LastSentPosition>(bot) {
-                                **l = pos;
-                            }
-                            if let Some(mut l) =
-                                world.get_mut::<azalea::movement::LastSentLookDirection>(bot)
-                            {
-                                l.y_rot = look.y_rot();
-                                l.x_rot = look.x_rot();
-                            }
-                        }
-                        Kind::Ping => world.trigger(SendGamePacketEvent::from_proxy(
-                            bot,
-                            ServerboundPong { id: v32 },
-                        )),
-                        Kind::ChunkBatch => {
-                            // what the bot's own reply would say (its batch
-                            // timing ran on under the human, only muted)
-                            let desired_chunks_per_tick = world
-                                .get::<azalea::chunks::ChunkBatchInfo>(bot)
-                                .map_or(20., |c| c.desired_chunks_per_tick());
-                            world.trigger(SendGamePacketEvent::from_proxy(
-                                bot,
-                                ServerboundChunkBatchReceived {
-                                    desired_chunks_per_tick,
-                                },
-                            ));
-                        }
-                    }
-                }
-            }
-            // 2. the bot owns again; storage off, the hook counters
-            // exported first
-            let was_human = matches!(a.controller, Controller::Human | Controller::Handover);
-            // after a complete refresh the storage stays on for a while: a
-            // quick attach again replays complete data without one
-            let warm_for = self.times.warm_for;
-            let complete = in_play
-                && !warm_for.is_zero()
-                && self.world_changes == a.refresh.world_changes_at_r0
-                && matches!(
-                    a.refresh.outcome,
-                    Some(refresh::Outcome::Done | refresh::Outcome::Skipped(refresh::Skip::Warm))
-                );
-            if complete {
-                self.storage_off_with(world, bot, true);
-                self.warm = Some(Warm {
-                    until: Instant::now() + warm_for,
-                    world_changes: self.world_changes,
-                });
-            } else {
-                self.storage_off_now(world, bot);
-            }
-            if was_human && in_play {
-                // 3. body: velocity from the mirror, unless a teleport set
-                // it, or the server did (knockback) and the client hasn't
-                // moved since: that velocity is still the body's to take
-                let last_move = a.moves.back().map(|(_, at)| *at);
-                if !answered_teleport && !knockback_is_pending(a.knockback_at, last_move) {
-                    let v = match (a.moves.front(), a.moves.back()) {
-                        (Some((p0, t0)), Some((p1, t1))) if t1 > t0 && t1 - t0 <= 2 => {
-                            // network-safe: tick counts are small
-                            (*p1 - *p0) * (1. / (t1 - t0) as f64)
-                        }
-                        _ => azalea::Vec3::ZERO,
-                    };
-                    if let Some(mut ph) = world.get_mut::<Physics>(bot) {
-                        ph.velocity = v;
-                    }
-                }
-                // a bot left dead by the human: Azalea's auto-respawn sends
-                // the respawn once Frozen is off
-                // 4. what the client was doing with its hands ends here, as
-                // it would when its player closes the game: the block being
-                // broken, the item in use and the open container. The
-                // inventory itself needs nothing: the mirror kept it.
-                for packet in client_lets_go(world, bot, &a) {
-                    world.trigger(SendGamePacketEvent::from_proxy(bot, packet));
-                }
-                // 5. own client information; block sequence above the highest
-                //    sent
-                if let Some(ci) = world.get::<ClientInformation>(bot).cloned() {
-                    world.trigger(SendGamePacketEvent::from_proxy(
-                        bot,
-                        ServerboundClientInformation {
-                            client_information: ci,
-                        },
-                    ));
-                }
-                if let Some(mut h) =
-                    world.get_mut::<azalea::interact::BlockStatePredictionHandler>(bot)
-                {
-                    h.set_seq_at_least(a.seq_max);
-                }
-            } else if was_human {
-                // the bot is between two play phases: the server has no
-                // container of the old one left to close, and the model
-                // mustn't keep one open into the next
-                if let Some(mut inv) = world.get_mut::<Inventory>(bot)
-                    && inv.id != 0
-                {
-                    inv.close_container();
-                }
-            }
+            let keep = !self.watchers.is_empty();
+            self.give_back(world, bot, &mut a, keep);
         }
         let text = format!("[attach] detached: {reason}");
         self.end_attach(&mut a, &text, reason, false);
+    }
+
+    /// The detach's steps 1 to 5: the bot answers what the client owed,
+    /// owns its actuators again and its body, containers, client
+    /// information and block sequence follow what the client left. With
+    /// `keep_storage` (spectators watch, or the client becomes one) the
+    /// tap, replay storage and reply switches stay on (all unmuted); else
+    /// storage goes off.
+    pub(super) fn give_back(
+        &mut self,
+        world: &mut World,
+        bot: Entity,
+        a: &mut Attach,
+        keep_storage: bool,
+    ) {
+        let in_play = self.bot_state == ConnectionProtocol::Game;
+        let mut answered_teleport = false;
+        // 1. the bot answers every open Client half, in stream order
+        if in_play {
+            for (kind, v) in a.ledger.detach() {
+                self.plugin
+                    .port
+                    .count(&format!("{}{{{kind:?}}}", ctr::DETACH_ANSWERED), 1);
+                // network-safe: request values came from u32 fields
+                let v32 = v as u32;
+                match kind {
+                    Kind::Teleport => {
+                        answered_teleport = true;
+                        world.trigger(SendGamePacketEvent::from_proxy(
+                            bot,
+                            ServerboundAcceptTeleportation { id: v32 },
+                        ));
+                        let pos = world
+                            .get::<Position>(bot)
+                            .map_or(azalea::Vec3::ZERO, |p| **p);
+                        let look = world.get::<LookDirection>(bot).copied().unwrap_or_default();
+                        world.trigger(SendGamePacketEvent::from_proxy(
+                            bot,
+                            ServerboundMovePlayerPosRot {
+                                pos,
+                                look_direction: look,
+                                flags: Default::default(),
+                            },
+                        ));
+                        // the bot's senders compare with these
+                        if let Some(mut l) = world.get_mut::<LastSentPosition>(bot) {
+                            **l = pos;
+                        }
+                        if let Some(mut l) =
+                            world.get_mut::<azalea::movement::LastSentLookDirection>(bot)
+                        {
+                            l.y_rot = look.y_rot();
+                            l.x_rot = look.x_rot();
+                        }
+                    }
+                    Kind::Ping => world.trigger(SendGamePacketEvent::from_proxy(
+                        bot,
+                        ServerboundPong { id: v32 },
+                    )),
+                    Kind::ChunkBatch => {
+                        // what the bot's own reply would say (its batch
+                        // timing ran on under the human, only muted)
+                        let desired_chunks_per_tick = world
+                            .get::<azalea::chunks::ChunkBatchInfo>(bot)
+                            .map_or(20., |c| c.desired_chunks_per_tick());
+                        world.trigger(SendGamePacketEvent::from_proxy(
+                            bot,
+                            ServerboundChunkBatchReceived {
+                                desired_chunks_per_tick,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        // 2. the bot owns again; storage off (unless spectators watch), the
+        // hook counters exported first
+        let was_human = matches!(a.controller, Controller::Human | Controller::Handover);
+        // after a complete refresh the storage stays on for a while: a
+        // quick attach again replays complete data without one
+        let warm_for = self.times.warm_for;
+        let complete = in_play
+            && !warm_for.is_zero()
+            && self.world_changes == a.refresh.world_changes_at_r0
+            && matches!(
+                a.refresh.outcome,
+                Some(refresh::Outcome::Done | refresh::Outcome::Skipped(refresh::Skip::Warm))
+            );
+        if keep_storage {
+            // the spectators keep the tap and the replay storage on
+            self.export_hook_counters(world, bot);
+            if let Ok(mut e) = world.get_entity_mut(bot) {
+                hooks_off(&mut e);
+                e.insert(Controller::Bot);
+            }
+            a.controller = Controller::Bot;
+            self.warm = None;
+        } else if complete {
+            self.storage_off_with(world, bot, true);
+            self.warm = Some(Warm {
+                until: Instant::now() + warm_for,
+                world_changes: self.world_changes,
+            });
+        } else {
+            self.storage_off_now(world, bot);
+        }
+        if was_human && in_play {
+            // 3. body: velocity from the mirror, unless a teleport set
+            // it, or the server did (knockback) and the client hasn't
+            // moved since: that velocity is still the body's to take
+            let last_move = a.moves.back().map(|(_, at)| *at);
+            if !answered_teleport && !knockback_is_pending(a.knockback_at, last_move) {
+                let v = match (a.moves.front(), a.moves.back()) {
+                    (Some((p0, t0)), Some((p1, t1))) if t1 > t0 && t1 - t0 <= 2 => {
+                        // network-safe: tick counts are small
+                        (*p1 - *p0) * (1. / (t1 - t0) as f64)
+                    }
+                    _ => azalea::Vec3::ZERO,
+                };
+                if let Some(mut ph) = world.get_mut::<Physics>(bot) {
+                    ph.velocity = v;
+                }
+            }
+            // a bot left dead by the human: Azalea's auto-respawn sends
+            // the respawn once Frozen is off
+            // 4. what the client was doing with its hands ends here, as
+            // it would when its player closes the game: the block being
+            // broken, the item in use and the open container. The
+            // inventory itself needs nothing: the mirror kept it.
+            for packet in client_lets_go(world, bot, a) {
+                world.trigger(SendGamePacketEvent::from_proxy(bot, packet));
+            }
+            // 5. own client information; block sequence above the highest sent
+            if let Some(ci) = world.get::<ClientInformation>(bot).cloned() {
+                world.trigger(SendGamePacketEvent::from_proxy(
+                    bot,
+                    ServerboundClientInformation {
+                        client_information: ci,
+                    },
+                ));
+            }
+            if let Some(mut h) = world.get_mut::<azalea::interact::BlockStatePredictionHandler>(bot)
+            {
+                h.set_seq_at_least(a.seq_max);
+            }
+        } else if was_human {
+            // the bot is between two play phases: the server has no
+            // container of the old one left to close, and the model
+            // mustn't keep one open into the next
+            if let Some(mut inv) = world.get_mut::<Inventory>(bot)
+                && inv.id != 0
+            {
+                inv.close_container();
+            }
+        }
     }
 
     /// The bot's session ended while attached (the client is disconnected;
@@ -362,6 +389,7 @@ impl Proxy {
     pub(super) fn session_ended(&mut self, reason: Option<String>) {
         self.ended = true;
         self.warm = None;
+        self.end_watchers(DetachReason::SessionEnded);
         // the engine's disconnect cleanup takes the lazy components off; the
         // next session's login sends the real client information
         self.lazy_off();

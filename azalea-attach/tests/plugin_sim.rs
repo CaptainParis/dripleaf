@@ -87,7 +87,7 @@ impl Harness {
 
     /// As [`Self::new_with`], with the attach config changed by `f`.
     fn with_config(pre: Vec<ClientboundGamePacket>, f: impl FnOnce(&mut AttachConfig)) -> Self {
-        Self::build(pre, f, None)
+        Self::build(pre, f, None, true)
     }
 
     /// As [`Self::new`], the client link's kernel buffers about `buf` bytes
@@ -95,13 +95,14 @@ impl Harness {
     /// what the client hasn't read backs up into the proxy's own queue at
     /// once instead of into several MB of loopback buffers.
     fn with_small_buffers(pre: Vec<ClientboundGamePacket>, buf: u32) -> Self {
-        Self::build(pre, |c| c.refresh = RefreshMode::Off, Some(buf))
+        Self::build(pre, |c| c.refresh = RefreshMode::Off, Some(buf), true)
     }
 
     fn build(
         pre: Vec<ClientboundGamePacket>,
         f: impl FnOnce(&mut AttachConfig),
         buf: Option<u32>,
+        pilot: bool,
     ) -> Self {
         let mut sim = Simulation::new(ConnectionProtocol::Configuration);
         let registry = Registry::new(2, || true);
@@ -194,14 +195,16 @@ impl Harness {
         codec.threshold = Some(256);
         let mut ccodec = FrameCodec::new(FRAME_CAP);
         ccodec.threshold = Some(256);
-        let r = port.admit(PILOT, "pilot").unwrap();
-        r.deliver(ClientLink {
-            stream: proxy_side,
-            codec,
-            peer,
-            uuid: PILOT,
-            name: "pilot".into(),
-        });
+        if pilot {
+            let r = port.admit(PILOT, "pilot").unwrap();
+            r.deliver(ClientLink {
+                stream: proxy_side,
+                codec,
+                peer,
+                uuid: PILOT,
+                name: "pilot".into(),
+            });
+        }
         Self {
             sim,
             server,
@@ -4089,5 +4092,932 @@ fn a_start_configuration_clears_the_kept_tab_extras() {
         r.sim
             .get_component::<ReplayTabExtras>()
             .is_none_or(|e| e.0.is_empty())
+    );
+}
+
+// --- spectators ---
+
+const SPEC: Uuid = Uuid::from_u128(0x51);
+const SPEC2: Uuid = Uuid::from_u128(0x52);
+
+/// A second client link (a spectator's), on the same bot.
+struct Extra {
+    client: TcpStream,
+    ccodec: FrameCodec,
+}
+
+impl Extra {
+    fn send<P: ProtocolPacket + std::fmt::Debug>(&mut self, p: &P) {
+        let raw = serialize_packet(p).unwrap();
+        let wire = self.ccodec.encode(&raw);
+        self.client.set_nonblocking(false).unwrap();
+        self.client.write_all(&wire).unwrap();
+        self.client.set_nonblocking(true).unwrap();
+    }
+
+    /// What arrived so far, without ticking.
+    fn read(&mut self) -> Vec<Box<[u8]>> {
+        let mut got = Vec::new();
+        let mut buf = [0u8; 65536];
+        loop {
+            match self.client.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => self.ccodec.feed(&buf[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+        while let Some(f) = self.ccodec.next_frame().unwrap_or(None) {
+            got.push(f);
+        }
+        got
+    }
+}
+
+impl Harness {
+    /// A harness whose spectator list holds `SPEC` and `SPEC2`; `pilot`:
+    /// the pilot's link is handed over at the start.
+    fn with_spectators(
+        pre: Vec<ClientboundGamePacket>,
+        pilot: bool,
+        f: impl FnOnce(&mut AttachConfig),
+    ) -> Self {
+        Self::build(
+            pre,
+            |c| {
+                c.refresh = RefreshMode::Off;
+                c.spectator_allow = azalea_attach::AllowList::new([SPEC, SPEC2]);
+                f(c);
+            },
+            None,
+            pilot,
+        )
+    }
+
+    /// A client link as the acceptor hands it over, admitted with the
+    /// roles the allow lists give `uuid`. `buf`: the kernel buffers.
+    fn join(&mut self, uuid: Uuid, name: &str, buf: Option<u32>) -> Extra {
+        let (client, proxy_side, peer) = match buf {
+            None => {
+                let l = TcpListener::bind("127.0.0.1:0").unwrap();
+                let client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+                let (proxy_side, peer) = l.accept().unwrap();
+                (client, proxy_side, peer)
+            }
+            Some(buf) => self.sim.rt.block_on(async {
+                let l = tokio::net::TcpSocket::new_v4().unwrap();
+                l.set_send_buffer_size(buf).unwrap();
+                l.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+                let l = l.listen(1).unwrap();
+                let c = tokio::net::TcpSocket::new_v4().unwrap();
+                c.set_recv_buffer_size(buf).unwrap();
+                let client = c.connect(l.local_addr().unwrap()).await.unwrap();
+                let (proxy_side, peer) = l.accept().await.unwrap();
+                (
+                    client.into_std().unwrap(),
+                    proxy_side.into_std().unwrap(),
+                    peer,
+                )
+            }),
+        };
+        client.set_nonblocking(true).unwrap();
+        proxy_side.set_nonblocking(true).unwrap();
+        let mut codec = FrameCodec::new(FRAME_CAP);
+        codec.threshold = Some(256);
+        let mut ccodec = FrameCodec::new(FRAME_CAP);
+        ccodec.threshold = Some(256);
+        let control = uuid == PILOT;
+        let spectate = uuid == SPEC || uuid == SPEC2 || uuid == PILOT;
+        let r = self
+            .port
+            .admit_client(uuid, name, control, spectate, 4)
+            .unwrap();
+        r.deliver(ClientLink {
+            stream: proxy_side,
+            codec,
+            peer,
+            uuid,
+            name: name.into(),
+        });
+        Extra { client, ccodec }
+    }
+
+    /// Ticks until `until` holds for what `x` received (or 3 s).
+    fn recv_extra(
+        &mut self,
+        x: &mut Extra,
+        until: impl Fn(&[Box<[u8]>]) -> bool,
+    ) -> Vec<Box<[u8]>> {
+        let mut got = Vec::new();
+        let t0 = Instant::now();
+        while !until(&got) && t0.elapsed() < Duration::from_secs(3) {
+            self.tick();
+            got.extend(x.read());
+        }
+        got
+    }
+
+    /// A spectator's join: its configuration replay, its finish, the
+    /// replay of the bot's world with the bot as another player.
+    fn spectator_in(&mut self, x: &mut Extra) -> Vec<Box<[u8]>> {
+        let cfg = self.recv_extra(x, |g| {
+            g.last().is_some_and(|f| {
+                matches!(
+                    decode::<ClientboundConfigPacket>(f),
+                    Ok(ClientboundConfigPacket::FinishConfiguration(_))
+                )
+            })
+        });
+        assert_eq!(
+            cfg_names(&cfg).last().copied(),
+            Some("finish_configuration"),
+            "{:?}",
+            cfg_names(&cfg)
+        );
+        x.send(&ServerboundConfigPacket::FinishConfiguration(
+            ServerboundFinishConfiguration,
+        ));
+        self.recv_extra(x, |g| {
+            names_game(g).contains(&"add_entity")
+                && names_game(g).contains(&"level_chunk_with_light")
+                && names_game(g).contains(&"system_chat")
+        })
+    }
+}
+
+/// The client's own reconfiguration into a new view: the `StartConfiguration`,
+/// the client's ack, the configuration replay up to its finish, the client's
+/// finish; the play frames of the new view until `until`.
+fn reconfigure(r: &mut Harness, until: impl Fn(&[Box<[u8]>]) -> bool) -> Vec<Box<[u8]>> {
+    use azalea_protocol::packets::game::ServerboundConfigurationAcknowledged;
+    let start = r.recv(|g| names_game(g).contains(&"start_configuration"));
+    assert!(
+        names_game(&start).contains(&"start_configuration"),
+        "{:?}",
+        names_game(&start)
+    );
+    r.send_client(&ServerboundGamePacket::ConfigurationAcknowledged(
+        ServerboundConfigurationAcknowledged,
+    ));
+    let cfg = r.recv(|g| {
+        g.last().is_some_and(|f| {
+            matches!(
+                decode::<ClientboundConfigPacket>(f),
+                Ok(ClientboundConfigPacket::FinishConfiguration(_))
+            )
+        })
+    });
+    assert_eq!(
+        cfg_names(&cfg),
+        ["registry_data", "finish_configuration"],
+        "the configuration replayed"
+    );
+    r.send_client(&ServerboundConfigPacket::FinishConfiguration(
+        ServerboundFinishConfiguration,
+    ));
+    r.recv(until)
+}
+
+fn decoded(frames: &[Box<[u8]>]) -> Vec<ClientboundGamePacket> {
+    frames
+        .iter()
+        .filter_map(|f| decode::<ClientboundGamePacket>(f).ok())
+        .collect()
+}
+
+fn swing(id: i32) -> ClientboundGamePacket {
+    use azalea_core::entity_id::MinecraftEntityId;
+    use azalea_protocol::packets::game::{ClientboundAnimate, c_animate::AnimationAction};
+    ClientboundAnimate {
+        id: MinecraftEntityId(id),
+        action: AnimationAction::SwingMainHand,
+    }
+    .into_variant()
+}
+
+/// The entity id of the first swing in `frames`.
+fn swung(frames: &[Box<[u8]>]) -> Option<i32> {
+    decoded(frames).iter().find_map(|p| match p {
+        ClientboundGamePacket::Animate(a) => Some(a.id.0),
+        _ => None,
+    })
+}
+
+/// The proxy's own `to_human` for a client link other than the harness's.
+fn extra_to_human(r: &mut Harness, x: &mut Extra) {
+    let _ = r.recv_extra(x, |g| {
+        g.last().is_some_and(|f| {
+            matches!(
+                decode::<ClientboundConfigPacket>(f),
+                Ok(ClientboundConfigPacket::FinishConfiguration(_))
+            )
+        })
+    });
+    x.send(&ServerboundConfigPacket::FinishConfiguration(
+        ServerboundFinishConfiguration,
+    ));
+    let _ = r.recv_extra(x, |g| {
+        names_game(g)
+            .iter()
+            .filter(|n| **n == "player_position")
+            .count()
+            == 2
+    });
+    for _ in 0..2 {
+        x.send(&ServerboundGamePacket::AcceptTeleportation(
+            ServerboundAcceptTeleportation { id: 1 },
+        ));
+        r.tick();
+    }
+    let _ = r.recv_extra(x, |g| names_game(g).contains(&"system_chat"));
+    assert_eq!(r.controller(), Controller::Human);
+}
+
+fn is_chat_frame(f: &[u8], text: &str) -> bool {
+    matches!(
+        decode::<ClientboundGamePacket>(f),
+        Ok(ClientboundGamePacket::SystemChat(c)) if c.content.to_string().contains(text)
+    )
+}
+
+/// Spectate and control again: the bot gets control back as at a
+/// detach and the client stays, moved into a spectator's view (a login of
+/// its own, spectator mode, the bot as another player with an unlisted tab
+/// entry); the server's packets for the bot reach that player; nothing the
+/// client sends reaches the server but app commands are taken; then the
+/// spectator takes control again through a fresh replay and handover.
+#[test]
+fn spectate_and_take_control_again() {
+    use azalea_attach::spectator::{FAKE_BOT_ID, SPECTATOR_ID, fake_uuid};
+    use azalea_core::{entity_id::MinecraftEntityId, game_type::GameMode};
+    use azalea_protocol::packets::game::ServerboundChatCommand;
+    let _lock = init();
+    let mut r = Harness::new();
+    r.port.set_command_prefix(Some("pp".into()));
+    to_human(&mut r);
+    let _ = r.port.take_interventions();
+    let bot_uuid = r
+        .sim
+        .component::<azalea_client::player::GameProfileComponent>()
+        .0
+        .uuid;
+    assert!(r.port.request_spectate());
+
+    // the client's view: a login of its own in spectator mode, its own tab
+    // entry in spectator mode, the bot as another player
+    let view = reconfigure(&mut r, |g| {
+        names_game(g).contains(&"add_entity") && names_game(g).contains(&"level_chunk_with_light")
+    });
+    let packets = decoded(&view);
+    let n = names_game(&view);
+    assert_eq!(n[0], "login", "{n:?}");
+    let ClientboundGamePacket::Login(login) = &packets[0] else {
+        panic!()
+    };
+    assert_eq!(login.player_id, MinecraftEntityId(SPECTATOR_ID));
+    assert_ne!(login.player_id, MinecraftEntityId(0), "not the bot's id");
+    assert_eq!(login.common.game_type, GameMode::Spectator);
+    let fake = fake_uuid(bot_uuid);
+    let tab: Vec<_> = packets
+        .iter()
+        .filter_map(|p| match p {
+            ClientboundGamePacket::PlayerInfoUpdate(u) => Some(u.entries.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let fake_entry = tab
+        .iter()
+        .find(|e| e.profile.uuid == fake)
+        .expect("the bot's player's tab entry");
+    assert!(!fake_entry.listed, "unlisted");
+    assert_eq!(fake_entry.profile.name, "azalea");
+    if let Some(own) = tab.iter().find(|e| e.profile.uuid == bot_uuid) {
+        assert_eq!(own.game_mode, GameMode::Spectator);
+    }
+    let add = packets
+        .iter()
+        .find_map(|p| match p {
+            ClientboundGamePacket::AddEntity(a) if a.id.0 == FAKE_BOT_ID => Some(a),
+            _ => None,
+        })
+        .expect("the bot's player spawned");
+    assert_eq!(add.uuid, fake);
+    assert_eq!(
+        add.entity_type,
+        azalea_registry::builtin::EntityKind::Player
+    );
+    let tab_at = n.iter().position(|x| *x == "player_info_update").unwrap();
+    let add_at = n.iter().position(|x| *x == "add_entity").unwrap();
+    assert!(tab_at < add_at, "the tab entry first: {n:?}");
+    for own in ["set_health", "container_set_content", "set_held_slot"] {
+        assert!(!n.contains(&own), "{own} is the client's own: {n:?}");
+    }
+    // its camera follows the bot's player
+    assert!(
+        packets.iter().any(|p| matches!(
+            p,
+            ClientboundGamePacket::SetCamera(c) if c.camera_id.0 == FAKE_BOT_ID
+        )),
+        "{n:?}"
+    );
+    // the bot has control again; the app sees nobody attached
+    assert_eq!(r.controller(), Controller::Bot);
+    assert!(!r.sim.has_component::<GameplayGate>());
+    assert!(!r.sim.has_component::<azalea_entity::Frozen>());
+    assert!(!r.sim.component::<AutoReplies>().teleport_accept.muted);
+    assert!(r.port.attached().is_none(), "the control slot is free");
+    let s = r.port.spectators();
+    assert_eq!(s.len(), 1);
+    assert_eq!(s[0].uuid, PILOT);
+    let i = r.port.take_interventions();
+    assert!(
+        i.iter().any(|i| i.kind == InterventionKind::Spectate),
+        "{i:?}"
+    );
+    // the spectator confirms its place: swallowed
+    r.send_client(&ServerboundGamePacket::AcceptTeleportation(
+        ServerboundAcceptTeleportation { id: 1 },
+    ));
+
+    // the server's packets for the bot reach the bot's player; a ping is
+    // the bot's to answer
+    let _ = r.server_recv(Duration::from_millis(100));
+    r.server_send(&[swing(0), ClientboundPing { id: 77 }.into_variant()]);
+    let got = r.recv(|g| names_game(g).contains(&"animate"));
+    assert_eq!(swung(&got), Some(FAKE_BOT_ID));
+    assert!(
+        !names_game(&got).contains(&"ping"),
+        "{:?}",
+        names_game(&got)
+    );
+
+    // nothing the client sends reaches the server; app commands are taken
+    r.send_client(&ServerboundGamePacket::MovePlayerPos(
+        ServerboundMovePlayerPos {
+            pos: azalea_core::position::Vec3::new(1234.5, 70., 8.5),
+            flags: MoveFlags::default(),
+        },
+    ));
+    r.send_client(&ServerboundGamePacket::ChatCommand(
+        ServerboundChatCommand {
+            command: "tp 1 2 3".into(),
+        },
+    ));
+    r.send_client(&ServerboundGamePacket::Pong(ServerboundPong { id: 77 }));
+    r.send_client(&ServerboundGamePacket::ChatCommand(
+        ServerboundChatCommand {
+            command: "pp status".into(),
+        },
+    ));
+    let sent = r.server_recv(Duration::from_millis(400));
+    assert_eq!(
+        sent.iter()
+            .filter(|p| matches!(p, ServerboundGamePacket::Pong(p) if p.id == 77))
+            .count(),
+        1,
+        "the bot answers the ping, once: {sent:?}"
+    );
+    assert!(
+        !sent.iter().any(|p| matches!(
+            p,
+            ServerboundGamePacket::MovePlayerPos(m) if m.pos.x == 1234.5
+        ) || matches!(p, ServerboundGamePacket::ChatCommand(_))),
+        "nothing of the spectator's: {sent:?}"
+    );
+    assert_eq!(r.port.take_commands(), ["pp status"]);
+    assert_eq!(r.port.spectators().len(), 1, "still connected");
+    assert_eq!(r.controller(), Controller::Bot);
+
+    // the bot respawns: the spectator's respawn stays in spectator mode, its
+    // teleport is the bot's (not shown), then the spectator is placed at the
+    // bot's new position and the bot's player spawned again
+    r.server_send(&[
+        azalea_protocol::packets::game::ClientboundRespawn {
+            common: default_login_packet().common,
+            data_to_keep: 0,
+        }
+        .into_variant(),
+        ClientboundPlayerPosition {
+            id: 9,
+            change: PositionMoveRotation {
+                pos: azalea_core::position::Vec3::new(30.5, 72., 8.5),
+                delta: azalea_core::position::Vec3::ZERO,
+                look_direction: Default::default(),
+            },
+            relative: RelativeMovements::all_absolute(),
+        }
+        .into_variant(),
+    ]);
+    let got = r.recv(|g| names_game(g).contains(&"add_entity"));
+    let got = decoded(&got);
+    let respawn = got.iter().position(|p| {
+        matches!(p, ClientboundGamePacket::Respawn(r) if r.common.game_type == GameMode::Spectator)
+    });
+    let placed = got.iter().position(|p| {
+        matches!(p, ClientboundGamePacket::PlayerPosition(t)
+            if t.change.pos == azalea_core::position::Vec3::new(30.5, 72., 8.5) && t.id != 9)
+    });
+    let spawned = got
+        .iter()
+        .position(|p| matches!(p, ClientboundGamePacket::AddEntity(a) if a.id.0 == FAKE_BOT_ID));
+    assert!(
+        respawn.is_some() && respawn < placed && placed < spawned,
+        "{got:?}"
+    );
+    assert_eq!(
+        got.iter()
+            .filter(|p| matches!(p, ClientboundGamePacket::PlayerPosition(_)))
+            .count(),
+        1,
+        "the bot's own teleport is not the spectator's"
+    );
+    r.send_client(&ServerboundGamePacket::AcceptTeleportation(
+        ServerboundAcceptTeleportation { id: 2 },
+    ));
+    let sent = r.server_recv(Duration::from_millis(300));
+    assert!(
+        sent.iter()
+            .any(|p| matches!(p, ServerboundGamePacket::AcceptTeleportation(a) if a.id == 9)),
+        "the bot confirms its teleport: {sent:?}"
+    );
+    assert!(
+        !sent
+            .iter()
+            .any(|p| matches!(p, ServerboundGamePacket::AcceptTeleportation(a) if a.id == 2)),
+        "{sent:?}"
+    );
+
+    // the spectator takes control again: a fresh replay as the bot's player
+    // and the handover
+    assert!(r.port.request_control(PILOT));
+    let pilot = reconfigure(&mut r, |g| {
+        names_game(g)
+            .iter()
+            .filter(|n| **n == "player_position")
+            .count()
+            == 2
+    });
+    let n = names_game(&pilot);
+    assert_eq!(n[0], "login", "{n:?}");
+    assert!(matches!(
+        decode::<ClientboundGamePacket>(&pilot[0]),
+        Ok(ClientboundGamePacket::Login(l)) if l.player_id == MinecraftEntityId(0)
+    ));
+    assert_eq!(r.controller(), Controller::Handover);
+    for _ in 0..2 {
+        r.send_client(&ServerboundGamePacket::AcceptTeleportation(
+            ServerboundAcceptTeleportation { id: 1 },
+        ));
+        r.tick();
+    }
+    let _ = r.recv(|g| names_game(g).contains(&"system_chat"));
+    assert_eq!(r.controller(), Controller::Human);
+    assert_eq!(r.port.attached().unwrap().phase, AttachPhase::Human);
+    assert!(r.port.spectators().is_empty(), "it controls now");
+    assert!(r.sim.has_component::<GameplayGate>());
+    assert!(
+        r.port
+            .take_interventions()
+            .iter()
+            .any(|i| i.kind == InterventionKind::Attach)
+    );
+    // and the client's moves reach the server again
+    let here = *r.sim.component::<azalea_entity::Position>();
+    r.send_client(&ServerboundGamePacket::MovePlayerPos(
+        ServerboundMovePlayerPos {
+            pos: azalea_core::position::Vec3::new(9.5, here.y, 8.5),
+            flags: MoveFlags {
+                on_ground: true,
+                horizontal_collision: false,
+            },
+        },
+    ));
+    let fwd = r.server_recv(Duration::from_millis(300));
+    assert!(
+        fwd.iter()
+            .any(|p| matches!(p, ServerboundGamePacket::MovePlayerPos(m) if m.pos.x == 9.5)),
+        "{fwd:?}"
+    );
+    // a detach still disconnects
+    r.port.arm_detach(None);
+    let _ = r.take_interventions_until_detach();
+    assert!(r.port.attached().is_none());
+    assert_eq!(r.controller(), Controller::Bot);
+}
+
+/// A panic in the proxy while a client spectates: the client is
+/// disconnected, the bot keeps control and its session, storage goes off.
+#[test]
+fn a_panic_while_spectating_disconnects_the_spectator() {
+    // the alerts are warnings
+    let _lock = init_expecting_errors();
+    let mut r = Harness::new();
+    to_human(&mut r);
+    assert!(r.port.request_spectate());
+    let _ = reconfigure(&mut r, |g| names_game(g).contains(&"add_entity"));
+    assert_eq!(r.port.spectators().len(), 1);
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let e = r.sim.entity;
+    r.sim
+        .app
+        .world_mut()
+        .entity_mut(e)
+        .insert(azalea_attach::plugin::PanicInProxy);
+    r.tick();
+    r.tick();
+    std::panic::set_hook(prev);
+    assert_eq!(r.port.counter("proxy_panics_total"), 1);
+    assert!(r.port.spectators().is_empty(), "the spectator went");
+    assert_eq!(r.controller(), Controller::Bot);
+    assert!(
+        !r.sim
+            .has_component::<azalea_client::attach_hooks::ReplayStorage>()
+    );
+    // its link was closed: the client reads to the end
+    let frames = client_frames_for(&mut r, Duration::from_millis(300));
+    assert!(
+        names_game(&frames).contains(&"disconnect"),
+        "{:?}",
+        names_game(&frames)
+    );
+    // the bot's session goes on
+    r.server_send(&[ClientboundPing { id: 5 }.into_variant()]);
+    let sent = r.server_recv(Duration::from_millis(300));
+    assert!(
+        sent.iter()
+            .any(|p| matches!(p, ServerboundGamePacket::Pong(p) if p.id == 5)),
+        "{sent:?}"
+    );
+}
+
+/// The app's commands and chat prefix are taken from a spectator as from
+/// the pilot, and nothing else it says reaches the server; the app's
+/// notices and packets reach it.
+#[test]
+fn app_commands_chat_notices_and_packets_work_while_spectating() {
+    use azalea_protocol::packets::game::{
+        ClientboundSetChunkCacheCenter, ServerboundChat, ServerboundChatCommand,
+        ServerboundCommandSuggestion,
+    };
+    let _lock = init();
+    let mut r = Harness::new();
+    r.port.set_command_prefix(Some("pp".into()));
+    r.port.set_app_commands(["status".to_owned()]);
+    r.port.set_chat_prefix(Some("!".into()));
+    to_human(&mut r);
+    assert!(r.port.request_spectate());
+    let _ = reconfigure(&mut r, |g| {
+        names_game(g).contains(&"add_entity") && names_game(g).contains(&"system_chat")
+    });
+    let _ = r.server_recv(Duration::from_millis(100));
+    let chat = |m: &str| {
+        ServerboundGamePacket::Chat(ServerboundChat {
+            message: m.to_owned(),
+            timestamp: 0,
+            salt: 0,
+            signature: None,
+            last_seen_messages: Default::default(),
+        })
+    };
+    let command = |c: &str| {
+        ServerboundGamePacket::ChatCommand(ServerboundChatCommand {
+            command: c.to_owned(),
+        })
+    };
+    for p in [
+        command("pp help"),
+        command("STATUS on"),
+        chat("!killaura off"),
+        ServerboundGamePacket::CommandSuggestion(ServerboundCommandSuggestion {
+            id: 1,
+            command: "home ".to_owned(),
+        }),
+        command("home"),
+        chat("hello"),
+    ] {
+        r.send_client(&p);
+        r.tick();
+    }
+    let seen = r.server_recv(Duration::from_millis(400));
+    assert!(
+        !seen.iter().any(|p| matches!(
+            p,
+            ServerboundGamePacket::Chat(_)
+                | ServerboundGamePacket::ChatCommand(_)
+                | ServerboundGamePacket::ChatCommandSigned(_)
+                | ServerboundGamePacket::CommandSuggestion(_)
+        )),
+        "{seen:?}"
+    );
+    let cmds = r.port.take_app_commands();
+    assert_eq!(
+        cmds.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+        ["pp help", "STATUS on", "killaura off"]
+    );
+    assert!(cmds.iter().all(|c| c.spectator && c.uuid == PILOT));
+    assert_eq!(r.port.counter("proxy_app_commands_total"), 3);
+    assert_eq!(
+        r.port.counter("proxy_spectator_client_dropped_total{chat}"),
+        2
+    );
+    // told once that chat doesn't go anywhere
+    let told = r.recv(|g| g.iter().any(|f| is_chat_frame(f, "don't reach the server")));
+    assert!(
+        told.iter()
+            .any(|f| is_chat_frame(f, "don't reach the server"))
+    );
+
+    // the app's notice and packet reach the spectator
+    r.port.notice("hello spectators".into());
+    r.port
+        .send_to_client([ClientboundSetChunkCacheCenter { x: 3, z: 4 }.into_variant()]);
+    let got = r.recv(|g| {
+        g.iter().any(|f| is_chat_frame(f, "hello spectators"))
+            && names_game(g).contains(&"set_chunk_cache_center")
+    });
+    assert!(got.iter().any(|f| is_chat_frame(f, "hello spectators")));
+    assert!(decoded(&got).iter().any(|p| matches!(
+        p,
+        ClientboundGamePacket::SetChunkCacheCenter(c) if c.x == 3 && c.z == 4
+    )));
+}
+
+/// Another allowed client joins as a spectator while the pilot controls:
+/// the pilot's attach is as it was, the spectator gets a view of its own
+/// (several can), the server's packets reach both, and nothing the
+/// spectator sends reaches the server. The pilot leaving leaves the
+/// spectators; the last spectator leaving turns the storage off.
+#[test]
+fn spectators_join_while_a_pilot_controls() {
+    use azalea_attach::spectator::{FAKE_BOT_ID, SPECTATOR_ID};
+    use azalea_core::{entity_id::MinecraftEntityId, game_type::GameMode};
+    use azalea_protocol::packets::game::ServerboundChatCommand;
+    let _lock = init();
+    let mut r = Harness::with_spectators(Vec::new(), true, |_| {});
+    r.port.set_command_prefix(Some("pp".into()));
+    to_human(&mut r);
+
+    let mut s = r.join(SPEC, "watcher", None);
+    let view = r.spectator_in(&mut s);
+    let packets = decoded(&view);
+    let ClientboundGamePacket::Login(login) = &packets[0] else {
+        panic!("{:?}", names_game(&view))
+    };
+    assert_eq!(login.player_id, MinecraftEntityId(SPECTATOR_ID));
+    assert_eq!(login.common.game_type, GameMode::Spectator);
+    assert!(
+        packets
+            .iter()
+            .any(|p| matches!(p, ClientboundGamePacket::AddEntity(a) if a.id.0 == FAKE_BOT_ID))
+    );
+    // the pilot is as it was
+    assert_eq!(r.controller(), Controller::Human);
+    let a = r.port.attached().unwrap();
+    assert_eq!((a.uuid, a.phase), (PILOT, AttachPhase::Human));
+    let sp = r.port.spectators();
+    assert_eq!(sp.len(), 1);
+    assert_eq!(sp[0].uuid, SPEC);
+    assert!(r.sim.has_component::<GameplayGate>());
+
+    // a second spectator
+    let mut s2 = r.join(SPEC2, "watcher2", None);
+    let _ = r.spectator_in(&mut s2);
+    assert_eq!(r.port.spectators().len(), 2);
+
+    // what the server sends reaches the pilot as it is and the spectators
+    // with the bot's entity id mapped to its player
+    let _ = r.server_recv(Duration::from_millis(100));
+    r.server_send(&[swing(0)]);
+    let pilot_got = r.recv(|g| names_game(g).contains(&"animate"));
+    assert_eq!(swung(&pilot_got), Some(0));
+    for x in [&mut s, &mut s2] {
+        let got = r.recv_extra(x, |g| names_game(g).contains(&"animate"));
+        assert_eq!(swung(&got), Some(FAKE_BOT_ID));
+    }
+
+    // nothing a spectator sends reaches the server; its app commands do
+    // reach the app
+    s.send(&ServerboundGamePacket::MovePlayerPos(
+        ServerboundMovePlayerPos {
+            pos: azalea_core::position::Vec3::new(1234.5, 70., 8.5),
+            flags: MoveFlags::default(),
+        },
+    ));
+    s.send(&ServerboundGamePacket::ChatCommand(
+        ServerboundChatCommand {
+            command: "tp 1 2 3".into(),
+        },
+    ));
+    s.send(&ServerboundGamePacket::ChatCommand(
+        ServerboundChatCommand {
+            command: "pp status".into(),
+        },
+    ));
+    let sent = r.server_recv(Duration::from_millis(400));
+    assert!(
+        !sent.iter().any(|p| matches!(
+            p,
+            ServerboundGamePacket::MovePlayerPos(m) if m.pos.x == 1234.5
+        ) || matches!(p, ServerboundGamePacket::ChatCommand(_))),
+        "{sent:?}"
+    );
+    let cmds = r.port.take_app_commands();
+    assert_eq!(cmds.len(), 1);
+    assert_eq!((cmds[0].text.as_str(), cmds[0].uuid), ("pp status", SPEC));
+    assert!(cmds[0].spectator);
+    // the pilot still plays
+    let here = *r.sim.component::<azalea_entity::Position>();
+    r.send_client(&ServerboundGamePacket::MovePlayerPos(
+        ServerboundMovePlayerPos {
+            pos: azalea_core::position::Vec3::new(9.5, here.y, 8.5),
+            flags: MoveFlags {
+                on_ground: true,
+                horizontal_collision: false,
+            },
+        },
+    ));
+    let fwd = r.server_recv(Duration::from_millis(300));
+    assert!(
+        fwd.iter()
+            .any(|p| matches!(p, ServerboundGamePacket::MovePlayerPos(m) if m.pos.x == 9.5)),
+        "{fwd:?}"
+    );
+
+    // the pilot detaches: the spectators stay, storage with them
+    r.port.arm_detach(None);
+    let _ = r.take_interventions_until_detach();
+    assert!(r.port.attached().is_none());
+    assert_eq!(r.port.spectators().len(), 2);
+    assert!(
+        r.sim
+            .has_component::<azalea_client::attach_hooks::ReplayStorage>()
+    );
+    assert_eq!(r.controller(), Controller::Bot);
+    r.server_send(&[swing(0)]);
+    let got = r.recv_extra(&mut s, |g| names_game(g).contains(&"animate"));
+    assert_eq!(swung(&got), Some(FAKE_BOT_ID));
+
+    // a spectator disconnected by the owner; the last one's leaving turns
+    // the storage off
+    assert!(r.port.request_kick(SPEC));
+    assert!(!r.port.request_kick(PILOT), "not a spectator");
+    let _ = r.recv_extra(&mut s, |_| false);
+    assert_eq!(r.port.spectators().len(), 1);
+    drop(s2);
+    let t0 = Instant::now();
+    while !r.port.spectators().is_empty() && t0.elapsed() < Duration::from_secs(3) {
+        r.tick();
+    }
+    assert!(r.port.spectators().is_empty());
+    r.tick();
+    assert!(
+        !r.sim
+            .has_component::<azalea_client::attach_hooks::ReplayStorage>()
+    );
+}
+
+/// A client that may only spectate: it watches with nobody in control and
+/// while someone is, and it cannot take control, however it asks. A client
+/// that may control still attaches while spectators watch.
+#[test]
+fn a_spectator_only_client_cannot_take_control() {
+    let _lock = init();
+    let mut r = Harness::with_spectators(Vec::new(), false, |_| {});
+    // nobody controls: the spectator is taken, gets its view, and the slot
+    // and the bot are free
+    let mut s = r.join(SPEC, "watcher", None);
+    assert!(r.port.attached().is_some_and(|a| a.spectator_only));
+    let view = r.spectator_in(&mut s);
+    assert_eq!(names_game(&view)[0], "login");
+    assert!(r.port.attached().is_none(), "the slot is free");
+    assert_eq!(r.port.spectators().len(), 1);
+    assert_eq!(r.controller(), Controller::Bot);
+    assert!(!r.sim.has_component::<GameplayGate>());
+
+    // it asks for control with nobody in the way: refused, told
+    assert!(r.port.request_control(SPEC));
+    let got = r.recv_extra(&mut s, |g| {
+        g.iter().any(|f| is_chat_frame(f, "only spectate"))
+    });
+    assert!(got.iter().any(|f| is_chat_frame(f, "only spectate")));
+    assert!(r.port.attached().is_none());
+    assert_eq!(r.controller(), Controller::Bot);
+    assert_eq!(r.port.spectators().len(), 1);
+
+    // the pilot attaches while it watches, with no refresh
+    let mut p = r.join(PILOT, "pilot", None);
+    extra_to_human(&mut r, &mut p);
+    assert_eq!(r.port.attached().unwrap().uuid, PILOT);
+    assert_eq!(r.port.spectators().len(), 1);
+    // and the spectator still cannot take over
+    assert!(r.port.request_control(SPEC));
+    for _ in 0..30 {
+        r.tick();
+    }
+    assert_eq!(r.port.attached().unwrap().uuid, PILOT);
+    assert_eq!(r.controller(), Controller::Human);
+    assert_eq!(r.port.spectators()[0].uuid, SPEC);
+}
+
+/// A spectator that doesn't read is dropped once its queue is over the cap;
+/// the bot, the pilot and the other spectator don't wait for it.
+#[test]
+fn a_slow_spectator_is_dropped_and_nobody_waits_for_it() {
+    let _lock = init();
+    let mut r = Harness::with_spectators(Vec::new(), true, |c| {
+        c.spectator_queue_cap = 256 << 10;
+    });
+    to_human(&mut r);
+    // 8 KiB kernel buffers, so what it doesn't read backs up at once
+    let mut slow = r.join(SPEC, "slow", Some(8192));
+    let _ = r.spectator_in(&mut slow);
+    let mut fast = r.join(SPEC2, "fast", None);
+    let _ = r.spectator_in(&mut fast);
+    assert_eq!(r.port.spectators().len(), 2);
+    let _ = r.port.take_interventions();
+
+    let t0 = Instant::now();
+    let mut n = 0;
+    while r.port.spectators().len() == 2 && t0.elapsed() < Duration::from_secs(10) {
+        let batch: Vec<_> = (0..20).map(|_| noise_fill(n + 1)).collect();
+        n += 20;
+        r.server_send(&batch);
+        // the others read
+        let _ = r.recv(|_| true);
+        let _ = fast.read();
+        r.tick();
+    }
+    let left = r.port.spectators();
+    assert_eq!(left.len(), 1, "after {n} frames");
+    assert_eq!(left[0].uuid, SPEC2);
+    let i = r.port.take_interventions();
+    let gone = i
+        .iter()
+        .find(|i| i.kind == InterventionKind::Detach && i.uuid == SPEC)
+        .expect("the slow spectator's detach");
+    assert!(gone.reason.contains("too slow"), "{}", gone.reason);
+    // the pilot and the bot go on
+    assert_eq!(r.controller(), Controller::Human);
+    assert_eq!(r.port.attached().unwrap().uuid, PILOT);
+    let _ = r.server_recv(Duration::from_millis(100));
+    r.server_send(&[ClientboundPing { id: 99 }.into_variant()]);
+    let got = r.recv(|g| names_game(g).contains(&"ping"));
+    assert!(names_game(&got).contains(&"ping"), "the pilot's ping");
+    r.send_client(&ServerboundGamePacket::Pong(ServerboundPong { id: 99 }));
+    let sent = r.server_recv(Duration::from_millis(300));
+    assert!(
+        sent.iter()
+            .any(|p| matches!(p, ServerboundGamePacket::Pong(p) if p.id == 99)),
+        "{sent:?}"
+    );
+    // the fast one still gets the stream
+    r.server_send(&[swing(0)]);
+    let got = r.recv_extra(&mut fast, |g| names_game(g).contains(&"animate"));
+    assert!(names_game(&got).contains(&"animate"));
+}
+
+/// The camera: locked to the bot's player by default, free flight on
+/// request (and the spectator placed at the bot), locked again later.
+#[test]
+fn the_spectators_camera_follows_the_bot_or_flies_free() {
+    use azalea_attach::spectator::{FAKE_BOT_ID, SPECTATOR_ID};
+    let _lock = init();
+    let mut r = Harness::with_spectators(Vec::new(), true, |_| {});
+    to_human(&mut r);
+    let cams = |frames: &[Box<[u8]>]| -> Vec<i32> {
+        decoded(frames)
+            .iter()
+            .filter_map(|p| match p {
+                ClientboundGamePacket::SetCamera(c) => Some(c.camera_id.0),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut s = r.join(SPEC, "watcher", None);
+    let view = r.spectator_in(&mut s);
+    assert_eq!(cams(&view), [FAKE_BOT_ID]);
+
+    r.port.set_follow(false);
+    let got = r.recv_extra(&mut s, |g| !cams(g).is_empty());
+    assert_eq!(cams(&got), [SPECTATOR_ID]);
+    assert!(
+        names_game(&got).contains(&"player_position"),
+        "free flight starts at the bot: {:?}",
+        names_game(&got)
+    );
+    r.port.set_follow(true);
+    let got = r.recv_extra(&mut s, |g| !cams(g).is_empty());
+    assert_eq!(cams(&got), [FAKE_BOT_ID]);
+
+    // a spectator joining later gets the current setting
+    r.port.set_follow(false);
+    let mut s2 = r.join(SPEC2, "second", None);
+    let view = r.spectator_in(&mut s2);
+    assert!(
+        cams(&view).iter().all(|c| *c == SPECTATOR_ID),
+        "{:?}",
+        cams(&view)
     );
 }

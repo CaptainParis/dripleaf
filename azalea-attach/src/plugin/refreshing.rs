@@ -62,6 +62,13 @@ impl RefreshRun {
         }
     }
 
+    /// No refresh: the replay storage is complete already (a spectator
+    /// takes control).
+    pub fn skipped(&mut self) {
+        self.state = RunState::Ended;
+        self.outcome = Some(refresh::Outcome::Skipped(Skip::Warm));
+    }
+
     /// The attach ends while the refresh runs: counted as `aborted` with its
     /// phase times; the process slot goes with the run.
     pub fn abort(&mut self, port: &AttachPort, now: Instant) {

@@ -827,3 +827,82 @@ fn an_undecryptable_key_response_is_counted() {
     assert_eq!(acc.observed.refused.lock().get("decrypt"), Some(&1));
     assert_eq!(fake.count("/session/minecraft/hasJoined"), 0);
 }
+
+/// Two allow lists: who may control and who may only spectate. A client on
+/// either list gets in; one on neither is refused. A spectator-only client
+/// holds the slot while nobody watches, and is a spectator beside any
+/// other client; a client that may only control meets the usual refusal.
+#[test]
+fn the_spectator_list_admits_spectators_beside_a_pilot() {
+    let s = setup(2);
+    let pilot = azalea_crypto::offline::generate_uuid("pilot");
+    let spec1 = azalea_crypto::offline::generate_uuid("spec1");
+    let spec2 = azalea_crypto::offline::generate_uuid("spec2");
+    let spec3 = azalea_crypto::offline::generate_uuid("spec3");
+    allow(&s, &[pilot]);
+    let cfg = AttachConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        client_auth: ClientAuth::Offline,
+        allow: s.allow.clone(),
+        spectator_allow: AllowList::new([spec1, spec2, spec3]),
+        max_spectators: 1,
+        ..Default::default()
+    };
+    let port = s.registry.port("A");
+    joinable(&port);
+    let l = Listener::new(
+        port.clone(),
+        cfg.clone(),
+        cfg.bind,
+        "http://127.0.0.1:1/".into(),
+    );
+    let acc = Acceptor::start().unwrap();
+    let g = acc.add(l).unwrap();
+    let rt = rt();
+    rt.block_on(async {
+        // neither list
+        pace().await;
+        let mut cl = Client::connect(g.addr).await;
+        cl.hello("stranger", Uuid::nil()).await;
+        assert_eq!(
+            disconnect_text(cl.login_packet().await),
+            acceptor::NOT_ALLOWED
+        );
+        // spectator only, slot free: it holds the slot until its view is
+        // gathered
+        pace().await;
+        let mut c1 = Client::connect(g.addr).await;
+        c1.hello("spec1", spec1).await;
+        finish(&mut c1).await;
+        assert_eq!(take_link_and_read_pipelined(&port), client_info());
+        let a = port.attached().unwrap();
+        assert!(a.spectator_only && a.uuid == spec1);
+        // the pilot finds the slot taken
+        pace().await;
+        let mut cp = Client::connect(g.addr).await;
+        cp.hello("pilot", pilot).await;
+        let t = disconnect_text(cp.login_packet().await);
+        assert!(t.contains("already has a pilot"), "{t}");
+        // another spectator is a spectator, up to the cap
+        pace().await;
+        let mut c2 = Client::connect(g.addr).await;
+        c2.hello("spec2", spec2).await;
+        finish(&mut c2).await;
+        let t = Instant::now();
+        while !port.watchers_waiting() {
+            assert!(t.elapsed() < Duration::from_secs(10), "not handed over");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            port.attached().unwrap().uuid,
+            spec1,
+            "the slot is as it was"
+        );
+        // the cap: one spectator
+        pace().await;
+        let mut c3 = Client::connect(g.addr).await;
+        c3.hello("spec3", spec3).await;
+        let t = disconnect_text(c3.login_packet().await);
+        assert!(t.contains("1 spectators already"), "{t}");
+    });
+}

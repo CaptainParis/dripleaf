@@ -284,6 +284,10 @@ impl Proxy {
         let Some(spawn) = self.spawn.clone() else {
             return;
         };
+        if self.attach.as_ref().is_some_and(|a| a.spectator_only) {
+            self.anchor_to_watcher(world, bot, now);
+            return;
+        }
         let Some(a) = &mut self.attach else { return };
         a.link.drop_unsent();
         a.live.clear();
@@ -344,31 +348,8 @@ impl Proxy {
         // the radius recorded at R0, before L, when this attach lowered it in
         // this world (a restoring frame after T0 goes live)
         let radius = a.refresh.replay_radius(self.marks.epoch);
-        for p in spawn.view_packets_with(radius) {
-            early.push(raw_of(&p));
-        }
-        let center = world
-            .get::<WorldHolder>(bot)
-            .map(|h| h.partial.read().chunks.view_center())
-            .unwrap_or(ChunkPos::new(0, 0));
-        early.push(game(ClientboundSetChunkCacheCenter {
-            x: center.x,
-            z: center.z,
-        }));
-        if let Some(b) = self.shadow.border(now) {
-            early.push(game(b));
-        }
-        early.extend(one(One::Time));
-        early.extend(one(One::SpawnPosition));
-        early.extend(one(One::Rain));
-        early.extend(one(One::RainLevel));
-        early.extend(one(One::ThunderLevel));
-        early.push(game(ClientboundGameEvent {
-            event: EventType::WaitForLevelChunks,
-            param: 0.,
-        }));
-        early.extend(one(One::TickingState));
-        early.extend(one(One::TickingStep));
+        let (state, center) = world_state(&self.shadow, &spawn, radius, world, bot, now);
+        early.extend(state);
         if let Some(inv) = world.get::<Inventory>(bot) {
             early.push(game(ClientboundContainerSetContent {
                 container_id: 0,
@@ -411,132 +392,14 @@ impl Proxy {
         }
 
         // the chunk set: loaded at T0, nearest first
-        let mut chunks: Vec<ChunkPos> = world
-            .get::<WorldHolder>(bot)
-            .map(|h| h.partial.read().chunks.loaded_positions().collect())
-            .unwrap_or_default();
-        chunks.sort_by_key(|c| {
-            let dx = i64::from(c.x - center.x);
-            let dz = i64::from(c.z - center.z);
-            dx * dx + dz * dz
-        });
-        a.replay.chunks = chunks.into();
+        a.replay.chunks = chunk_set(world, bot, center);
 
         // the tail: entities, links, maps, own effects and cooldowns, HUD
-        let mut tail: Vec<Arc<[u8]>> = Vec::new();
-        let mut links = Vec::new();
-        let storage_epoch = world
-            .get::<WorldHolder>(bot)
-            .map_or(0, |h| h.shared.read().replay.storage_epoch);
-        let mut degraded_entities = 0u64;
-        // the bot's vehicle: whether the replay spawns it, and whether its
-        // own state mounts the bot on it
-        let riding = self.riding.as_ref();
-        let (mut vehicle_spawned, mut mounted) = (false, false);
-        {
-            use azalea::entity::metadata as m;
-            let mut q = world.query_filtered::<(
-                &azalea::entity::EntityKindComponent,
-                &azalea::entity::EntityUuid,
-                &azalea::core::entity_id::MinecraftEntityId,
-                &Position,
-                &LookDirection,
-                &Physics,
-                Option<&ReplayEntityState>,
-                &LoadedBy,
-                Option<&azalea::attach_hooks::SpawnData>,
-                // the base metadata, for an entity without replay state
-                (
-                    Option<&m::OnFire>,
-                    Option<&m::AbstractEntityShiftKeyDown>,
-                    Option<&m::Sprinting>,
-                    Option<&m::Swimming>,
-                    Option<&m::Invisible>,
-                    Option<&m::CurrentlyGlowing>,
-                    Option<&m::FallFlying>,
-                    Option<&m::CustomName>,
-                    Option<&m::CustomNameVisible>,
-                    Option<&m::Silent>,
-                    Option<&m::NoGravity>,
-                    Option<&azalea::entity::Pose>,
-                ),
-            ), Without<LocalEntity>>();
-            for (kind, uuid, id, p, l, ph, s, by, spawn_data, base) in q.iter(world) {
-                if !by.contains(&bot) {
-                    continue;
-                }
-                let is_vehicle = riding.is_some_and(|r| r.vehicle == *id);
-                // current state from storage (re-tracked since R0, the
-                // storage epoch), else the model
-                match s
-                    .filter(|s| s.current(storage_epoch))
-                    .and_then(|s| s.spawn.as_ref().map(|sp| (s, sp)))
-                {
-                    Some((s, spawn)) => {
-                        for pk in encode::entity_packets(&encode::EntityNow {
-                            state: s,
-                            position: **p,
-                            y_rot: l.y_rot(),
-                            x_rot: l.x_rot(),
-                            velocity: ph.velocity,
-                        }) {
-                            tail.push(raw_of(&pk));
-                        }
-                        links.extend(encode::entity_links(spawn.id, s));
-                        vehicle_spawned |= is_vehicle;
-                        mounted |= is_vehicle && s.passengers.contains(&own_id);
-                    }
-                    None => {
-                        degraded_entities += 1;
-                        let (
-                            on_fire,
-                            shift,
-                            sprinting,
-                            swimming,
-                            invisible,
-                            glowing,
-                            fall_flying,
-                            name,
-                            name_visible,
-                            silent,
-                            no_gravity,
-                            pose,
-                        ) = base;
-                        let packets =
-                            crate::degraded::entity_packets(&crate::degraded::ModelEntity {
-                                id: *id,
-                                uuid: **uuid,
-                                kind: kind.0,
-                                position: **p,
-                                y_rot: l.y_rot(),
-                                x_rot: l.x_rot(),
-                                velocity: ph.velocity,
-                                data: spawn_data.map(|d| d.0),
-                                base: crate::degraded::BaseState {
-                                    on_fire: on_fire.is_some_and(|c| c.0),
-                                    shift_key_down: shift.is_some_and(|c| c.0),
-                                    sprinting: sprinting.is_some_and(|c| c.0),
-                                    swimming: swimming.is_some_and(|c| c.0),
-                                    invisible: invisible.is_some_and(|c| c.0),
-                                    glowing: glowing.is_some_and(|c| c.0),
-                                    fall_flying: fall_flying.is_some_and(|c| c.0),
-                                    custom_name: name.and_then(|c| c.0.as_deref()),
-                                    custom_name_visible: name_visible.is_some_and(|c| c.0),
-                                    silent: silent.is_some_and(|c| c.0),
-                                    no_gravity: no_gravity.is_some_and(|c| c.0),
-                                    pose: pose.copied().unwrap_or_default(),
-                                },
-                                equipment: self.shadow.equipment(*id),
-                                hanging: self.shadow.hanging(*id),
-                            });
-                        vehicle_spawned |= is_vehicle && !packets.is_empty();
-                        for pk in packets {
-                            tail.push(raw_of(&pk));
-                        }
-                    }
-                }
-            }
-        }
+        let found = replay_entities(world, bot, &self.shadow, self.riding.as_ref(), own_id);
+        let mut tail: Vec<Arc<[u8]>> = found.entities.iter().map(raw_of).collect();
+        let mut links = found.links;
+        let (degraded_entities, vehicle_spawned, mounted) =
+            (found.degraded, found.vehicle_spawned, found.mounted);
         self.plugin
             .port
             .count(ctr::DEGRADED_ENTITIES, degraded_entities);
@@ -546,7 +409,7 @@ impl Proxy {
         // the bot rides a vehicle whose own state didn't say so (it wasn't
         // re-tracked): the client is mounted from what the proxy saw, or it
         // would stand inside its vehicle and send its own moves
-        if let Some(r) = riding
+        if let Some(r) = self.riding.as_ref()
             && vehicle_spawned
             && !mounted
         {
@@ -579,4 +442,190 @@ impl Proxy {
             .port
             .set_phase_for(self.generation, AttachPhase::Chunks);
     }
+}
+
+/// The world around the bot after the tab list, as a direct join has it:
+/// view and simulation distance, the chunk cache centre (returned too),
+/// the border, time, spawn, weather, the wait for chunks, the tick rate.
+pub(super) fn world_state(
+    shadow: &Shadow,
+    spawn: &SpawnInfo,
+    radius: Option<u32>,
+    world: &World,
+    bot: Entity,
+    now: Instant,
+) -> (Vec<Arc<[u8]>>, ChunkPos) {
+    let one = |k: One| shadow.one(k).map(|p| raw_of(&**p));
+    let mut early: Vec<Arc<[u8]>> = Vec::new();
+    for p in spawn.view_packets_with(radius) {
+        early.push(raw_of(&p));
+    }
+    let center = world
+        .get::<WorldHolder>(bot)
+        .map(|h| h.partial.read().chunks.view_center())
+        .unwrap_or(ChunkPos::new(0, 0));
+    early.push(game(ClientboundSetChunkCacheCenter {
+        x: center.x,
+        z: center.z,
+    }));
+    if let Some(b) = shadow.border(now) {
+        early.push(game(b));
+    }
+    early.extend(one(One::Time));
+    early.extend(one(One::SpawnPosition));
+    early.extend(one(One::Rain));
+    early.extend(one(One::RainLevel));
+    early.extend(one(One::ThunderLevel));
+    early.push(game(ClientboundGameEvent {
+        event: EventType::WaitForLevelChunks,
+        param: 0.,
+    }));
+    early.extend(one(One::TickingState));
+    early.extend(one(One::TickingStep));
+    (early, center)
+}
+
+/// The chunks loaded at T0, nearest to `center` first.
+pub(super) fn chunk_set(world: &World, bot: Entity, center: ChunkPos) -> VecDeque<ChunkPos> {
+    let mut chunks: Vec<ChunkPos> = world
+        .get::<WorldHolder>(bot)
+        .map(|h| h.partial.read().chunks.loaded_positions().collect())
+        .unwrap_or_default();
+    chunks.sort_by_key(|c| {
+        let dx = i64::from(c.x - center.x);
+        let dz = i64::from(c.z - center.z);
+        dx * dx + dz * dz
+    });
+    chunks.into()
+}
+
+/// What the replay shows of the bot's surroundings.
+pub(super) struct ReplayEntities {
+    /// Every entity the bot sees but itself, as spawn bundles.
+    pub entities: Vec<ClientboundGamePacket>,
+    /// Their passengers and leashes (after every spawn).
+    pub links: Vec<ClientboundGamePacket>,
+    /// How many came from the model alone.
+    pub degraded: u64,
+    /// The bot's vehicle is among them, and its own state mounts the bot.
+    pub vehicle_spawned: bool,
+    pub mounted: bool,
+}
+
+pub(super) fn replay_entities(
+    world: &mut World,
+    bot: Entity,
+    shadow: &Shadow,
+    riding: Option<&Riding>,
+    own_id: MinecraftEntityId,
+) -> ReplayEntities {
+    let mut out = ReplayEntities {
+        entities: Vec::new(),
+        links: Vec::new(),
+        degraded: 0,
+        vehicle_spawned: false,
+        mounted: false,
+    };
+    let storage_epoch = world
+        .get::<WorldHolder>(bot)
+        .map_or(0, |h| h.shared.read().replay.storage_epoch);
+    use azalea::entity::metadata as m;
+    let mut q = world.query_filtered::<(
+        &azalea::entity::EntityKindComponent,
+        &azalea::entity::EntityUuid,
+        &azalea::core::entity_id::MinecraftEntityId,
+        &Position,
+        &LookDirection,
+        &Physics,
+        Option<&ReplayEntityState>,
+        &LoadedBy,
+        Option<&azalea::attach_hooks::SpawnData>,
+        // the base metadata, for an entity without replay state
+        (
+            Option<&m::OnFire>,
+            Option<&m::AbstractEntityShiftKeyDown>,
+            Option<&m::Sprinting>,
+            Option<&m::Swimming>,
+            Option<&m::Invisible>,
+            Option<&m::CurrentlyGlowing>,
+            Option<&m::FallFlying>,
+            Option<&m::CustomName>,
+            Option<&m::CustomNameVisible>,
+            Option<&m::Silent>,
+            Option<&m::NoGravity>,
+            Option<&azalea::entity::Pose>,
+        ),
+    ), Without<LocalEntity>>();
+    for (kind, uuid, id, p, l, ph, s, by, spawn_data, base) in q.iter(world) {
+        if !by.contains(&bot) {
+            continue;
+        }
+        let is_vehicle = riding.is_some_and(|r| r.vehicle == *id);
+        // current state from storage (re-tracked since R0, the
+        // storage epoch), else the model
+        match s
+            .filter(|s| s.current(storage_epoch))
+            .and_then(|s| s.spawn.as_ref().map(|sp| (s, sp)))
+        {
+            Some((s, spawn)) => {
+                out.entities
+                    .extend(encode::entity_packets(&encode::EntityNow {
+                        state: s,
+                        position: **p,
+                        y_rot: l.y_rot(),
+                        x_rot: l.x_rot(),
+                        velocity: ph.velocity,
+                    }));
+                out.links.extend(encode::entity_links(spawn.id, s));
+                out.vehicle_spawned |= is_vehicle;
+                out.mounted |= is_vehicle && s.passengers.contains(&own_id);
+            }
+            None => {
+                out.degraded += 1;
+                let (
+                    on_fire,
+                    shift,
+                    sprinting,
+                    swimming,
+                    invisible,
+                    glowing,
+                    fall_flying,
+                    name,
+                    name_visible,
+                    silent,
+                    no_gravity,
+                    pose,
+                ) = base;
+                let packets = crate::degraded::entity_packets(&crate::degraded::ModelEntity {
+                    id: *id,
+                    uuid: **uuid,
+                    kind: kind.0,
+                    position: **p,
+                    y_rot: l.y_rot(),
+                    x_rot: l.x_rot(),
+                    velocity: ph.velocity,
+                    data: spawn_data.map(|d| d.0),
+                    base: crate::degraded::BaseState {
+                        on_fire: on_fire.is_some_and(|c| c.0),
+                        shift_key_down: shift.is_some_and(|c| c.0),
+                        sprinting: sprinting.is_some_and(|c| c.0),
+                        swimming: swimming.is_some_and(|c| c.0),
+                        invisible: invisible.is_some_and(|c| c.0),
+                        glowing: glowing.is_some_and(|c| c.0),
+                        fall_flying: fall_flying.is_some_and(|c| c.0),
+                        custom_name: name.and_then(|c| c.0.as_deref()),
+                        custom_name_visible: name_visible.is_some_and(|c| c.0),
+                        silent: silent.is_some_and(|c| c.0),
+                        no_gravity: no_gravity.is_some_and(|c| c.0),
+                        pose: pose.copied().unwrap_or_default(),
+                    },
+                    equipment: shadow.equipment(*id),
+                    hanging: shadow.hanging(*id),
+                });
+                out.vehicle_spawned |= is_vehicle && !packets.is_empty();
+                out.entities.extend(packets);
+            }
+        }
+    }
+    out
 }

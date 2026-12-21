@@ -190,8 +190,17 @@ pub enum AttachEvent {
         uuid: Uuid,
         name: String,
     },
+    /// A client watches the bot as a spectator: it joined as one, or gave
+    /// control back with [`AttachHandle::spectate`] (the bot has control
+    /// again). [`AttachEvent::Attached`] follows if it takes control again.
+    Spectating {
+        account: String,
+        uuid: Uuid,
+        name: String,
+    },
     /// A client was let go (or never got control): it was disconnected and
-    /// the bot owns its actuators again.
+    /// the bot owns its actuators again (a spectator too, when it leaves or
+    /// is disconnected).
     Detached {
         account: String,
         uuid: Uuid,
@@ -227,6 +236,7 @@ pub struct AttachPlugin {
     limits: AttachLimits,
     has_joined_url: String,
     waiting_ttl: Duration,
+    max_spectators: usize,
     handle: AttachHandle,
 }
 
@@ -257,9 +267,11 @@ impl AttachPlugin {
             limits: AttachLimits::default(),
             has_joined_url: MOJANG_HAS_JOINED.into(),
             waiting_ttl: WAITING_TTL,
+            max_spectators: crate::config::DEFAULT_MAX_SPECTATORS,
             handle: AttachHandle(Arc::new(HandleInner {
                 port,
                 allow: AllowList::default(),
+                spectator_allow: AllowList::default(),
                 bound: Mutex::new(None),
             })),
         }
@@ -278,6 +290,23 @@ impl AttachPlugin {
     #[must_use]
     pub fn allow(self, uuids: impl IntoIterator<Item = Uuid>) -> Self {
         self.handle.0.allow.set(uuids);
+        self
+    }
+
+    /// Who may only spectate (replaces the list). A client on it watches
+    /// the bot with its own view and nothing it sends reaches the server;
+    /// clients on [`AttachPlugin::allow`] may spectate too while someone
+    /// else controls. Empty: nobody.
+    #[must_use]
+    pub fn spectator_allow(self, uuids: impl IntoIterator<Item = Uuid>) -> Self {
+        self.handle.0.spectator_allow.set(uuids);
+        self
+    }
+
+    /// Spectators at once (default 4).
+    #[must_use]
+    pub fn max_spectators(mut self, n: usize) -> Self {
+        self.max_spectators = n;
         self
     }
 
@@ -335,6 +364,9 @@ impl AttachPlugin {
             bind: self.bind,
             client_auth: self.client_auth,
             allow: self.handle.0.allow.clone(),
+            spectator_allow: self.handle.0.spectator_allow.clone(),
+            max_spectators: self.max_spectators,
+            spectator_queue_cap: crate::config::DEFAULT_SPECTATOR_QUEUE,
             compression_threshold: self.limits.compression_threshold,
             allow_public_bind: self.allow_public_bind,
             refresh: self.refresh.mode,
@@ -494,6 +526,7 @@ pub struct BotAttach(pub AttachHandle);
 struct HandleInner {
     port: Arc<AttachPort>,
     allow: AllowList,
+    spectator_allow: AllowList,
     bound: Mutex<Option<SocketAddr>>,
 }
 
@@ -522,6 +555,60 @@ impl AttachHandle {
     /// detached by it.
     pub fn detach(&self) -> bool {
         self.0.port.arm_detach(None)
+    }
+
+    /// Give control back to the bot and keep the client connected as a
+    /// spectator (ZenithProxy's spectator mode): the client is moved into a
+    /// view of its own (game mode spectator, its own entity id, the bot
+    /// shown as another player it can follow), nothing it sends reaches the
+    /// server except commands and chat for the bot app, and the bot goes
+    /// back to its own logic: [`AttachHandle::attached`] is `None` and
+    /// [`crate::Controller`] is `Bot` once it is done. `true` when a client
+    /// held the attach slot; carried out once it has control, and
+    /// [`AttachEvent::Spectating`] follows.
+    /// [`AttachHandle::take_control`] gives it control again.
+    pub fn spectate(&self) -> bool {
+        self.0.port.request_spectate()
+    }
+
+    /// A spectator takes control: a fresh replay and handover as an
+    /// attach. Only a client on [`AttachPlugin::allow`] can, and only while
+    /// nobody controls the bot (otherwise it keeps spectating).
+    /// `true` when `uuid` is a spectator.
+    pub fn take_control(&self, uuid: Uuid) -> bool {
+        self.0.port.request_control(uuid)
+    }
+
+    /// The spectators now.
+    pub fn spectators(&self) -> Vec<crate::port::SpectatorInfo> {
+        self.0.port.spectators()
+    }
+
+    /// Disconnect a spectator. `true` if `uuid` is one.
+    pub fn detach_spectator(&self, uuid: Uuid) -> bool {
+        self.0.port.request_kick(uuid)
+    }
+
+    /// Replace the spectator allow list. A spectator taken off it (and not
+    /// on the control list) is disconnected within a few seconds.
+    pub fn set_spectator_allow(&self, uuids: impl IntoIterator<Item = Uuid>) {
+        self.0.spectator_allow.set(uuids);
+    }
+
+    /// The spectator allow list (shared: changes through it apply at once).
+    pub fn spectator_allow_list(&self) -> &AllowList {
+        &self.0.spectator_allow
+    }
+
+    /// Spectators follow the bot's view: their camera is locked to the
+    /// bot's player (the default); `false` lets them fly free. Applies to
+    /// the spectators now and later.
+    pub fn set_spectator_follow(&self, follow: bool) {
+        self.0.port.set_follow(follow);
+    }
+
+    pub fn spectator_follow(&self) -> bool {
+        self.0.port.follow()
     }
 
     /// The client attached, if any: `Some` from the moment the client is
@@ -568,11 +655,12 @@ impl AttachHandle {
         self.0.port.counters()
     }
 
-    /// Packets for the attached client only (the server never sees them),
-    /// e.g. client-side entities for an overlay. Dropped if nobody is
-    /// attached; sent in order once the client controls the bot. The
-    /// client forgets them at the detach. Entity ids must not collide with
-    /// the server's.
+    /// Packets for the attached client and the spectators only (the server
+    /// never sees them), e.g. client-side entities for an overlay. Dropped
+    /// if nobody is attached; sent in order once the client controls the
+    /// bot (a spectator gets them once its view is in place). The client
+    /// forgets them at the detach, and a controller that spectates, at the
+    /// view change. Entity ids must not collide with the server's.
     pub fn send_to_client(
         &self,
         packets: impl IntoIterator<Item = azalea::protocol::packets::game::ClientboundGamePacket>,
@@ -604,14 +692,22 @@ impl AttachHandle {
         self.port().set_chat_prefix(prefix);
     }
 
-    /// The pilot's commands for the bot app since the last call, without
-    /// the slash (`pp status`, `status`; chat after its prefix), oldest first.
+    /// The commands for the bot app since the last call (the pilot's and
+    /// the spectators'), without the slash (`pp status`, `status`; chat after
+    /// its prefix), oldest first.
     pub fn take_commands(&self) -> Vec<String> {
         self.port().take_commands()
     }
 
-    /// A system message for the attached player (`§` colour codes work).
-    /// Dropped if nobody is attached; sent once the client is in play.
+    /// As [`AttachHandle::take_commands`], with who sent each (a
+    /// spectator's command is the app's to allow or refuse).
+    pub fn take_app_commands(&self) -> Vec<crate::port::AppCommand> {
+        self.port().take_app_commands()
+    }
+
+    /// A system message for the attached player and the spectators (`§`
+    /// colour codes work). Dropped if nobody is attached; sent once the
+    /// client is in play.
     pub fn notice(&self, text: impl Into<String>) {
         self.port().notice(text.into());
     }
@@ -754,6 +850,14 @@ fn bookkeeping(bots: Res<AttachBots>, mut events: MessageWriter<AttachEvent>) {
                 drop_waiting(port, link, reason);
             }
         }
+        if port.watchers_waiting() {
+            for link in port.expire_watchers(ttl) {
+                let reason = DetachReason::NeverTaken {
+                    secs: ttl.as_secs(),
+                };
+                drop_waiting(port, link, reason);
+            }
+        }
         if !port.take_events_pending() {
             continue;
         }
@@ -761,6 +865,11 @@ fn bookkeeping(bots: Res<AttachBots>, mut events: MessageWriter<AttachEvent>) {
             let account = i.account;
             events.write(match i.kind {
                 InterventionKind::Attach => AttachEvent::Attached {
+                    account,
+                    uuid: i.uuid,
+                    name: i.name,
+                },
+                InterventionKind::Spectate => AttachEvent::Spectating {
                     account,
                     uuid: i.uuid,
                     name: i.name,

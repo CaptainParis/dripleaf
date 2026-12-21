@@ -11,6 +11,11 @@ use crate::allow::AllowList;
 pub const DEFAULT_COMPRESSION_THRESHOLD: u32 = 256;
 /// Default clients attached at once per process.
 pub const DEFAULT_MAX_ATTACHED: usize = 2;
+/// Spectators at once per bot.
+pub const DEFAULT_MAX_SPECTATORS: usize = 4;
+/// Bytes unsent toward a spectator (its queue and the frames waiting for
+/// it) before it is dropped.
+pub const DEFAULT_SPECTATOR_QUEUE: usize = 4 << 20;
 
 /// How the client logs in to the listener.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
@@ -107,6 +112,13 @@ pub struct AttachConfig {
     pub client_auth: ClientAuth,
     /// Who may attach. Empty: nobody.
     pub allow: AllowList,
+    /// Who may only spectate (clients on `allow` may spectate too, while
+    /// someone else controls). Empty: nobody.
+    pub spectator_allow: AllowList,
+    /// Spectators at once.
+    pub max_spectators: usize,
+    /// Bytes unsent toward a spectator before it is dropped.
+    pub spectator_queue_cap: usize,
     /// Toward the client; `None`: no compression.
     pub compression_threshold: Option<u32>,
     /// Bind outside loopback and private ranges (off by default).
@@ -124,6 +136,9 @@ impl Default for AttachConfig {
             bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             client_auth: ClientAuth::Online,
             allow: AllowList::default(),
+            spectator_allow: AllowList::default(),
+            max_spectators: DEFAULT_MAX_SPECTATORS,
+            spectator_queue_cap: DEFAULT_SPECTATOR_QUEUE,
             compression_threshold: Some(DEFAULT_COMPRESSION_THRESHOLD),
             allow_public_bind: false,
             refresh: RefreshMode::On,
