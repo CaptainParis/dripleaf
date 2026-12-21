@@ -15,6 +15,7 @@ use tokio::{
     sync::Mutex,
 };
 use tracing::{debug, warn};
+use uuid::Uuid;
 
 /// Seconds before its expiry that a value already counts as expired, so a
 /// token isn't used just as it runs out.
@@ -36,8 +37,55 @@ pub(crate) fn now_utc() -> chrono::DateTime<chrono::Utc> {
 }
 
 /// Held while changing a cache file, so bots in one process don't undo each
-/// other's changes.
+/// other's changes. [`lock_file`] does the same across processes.
 static WRITE_LOCK: Mutex<()> = Mutex::const_new(());
+
+/// An OS advisory lock on `<cache>.lock`, released when dropped. It makes
+/// the read-modify-write of the cache file exclusive between processes too:
+/// without it one could drop a refresh token another just rotated.
+struct FileLock {
+    #[cfg(unix)]
+    _file: std::fs::File,
+}
+
+#[cfg(unix)]
+async fn lock_file(cache_file: &Path) -> Result<FileLock, CacheError> {
+    use std::os::unix::{fs::OpenOptionsExt as _, io::AsRawFd as _};
+
+    if let Some(parent) = missing_parent_dir(cache_file) {
+        fs::create_dir_all(parent)
+            .await
+            .map_err(CacheError::MkDir)?;
+    }
+    let path = with_suffix(cache_file, ".lock");
+    tokio::task::spawn_blocking(move || {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)?;
+        loop {
+            // SAFETY: the fd is open for as long as `file` is
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                return Ok(FileLock { _file: file });
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+    })
+    .await
+    .map_err(|e| CacheError::Write(io::Error::other(e)))?
+    .map_err(CacheError::Write)
+}
+
+#[cfg(not(unix))]
+async fn lock_file(_cache_file: &Path) -> Result<FileLock, CacheError> {
+    Ok(FileLock {})
+}
 
 /// Copies of cache files that didn't parse kept at most: `<file>.bad`, then
 /// `<file>.bad.1` and so on.
@@ -251,13 +299,26 @@ pub async fn get_account_in_cache(cache_file: &Path, cache_key: &str) -> Option<
         .find(|account| account.cache_key == cache_key)
 }
 
+/// Keeps `account` as the one for `cache_key`.
+///
+/// An `account` without `certs` keeps the chat signing certificates the file
+/// has now for the same profile (they are read under the lock, not taken from
+/// before a slow sign-in). Certificates of another profile, or of a profile
+/// not known yet (a nil ID), are dropped: they are bound to the profile.
 pub async fn set_account_in_cache(
     cache_file: &Path,
     cache_key: &str,
-    account: CachedAccount,
+    mut account: CachedAccount,
 ) -> Result<(), CacheError> {
     let _lock = WRITE_LOCK.lock().await;
+    let _file_lock = lock_file(cache_file).await?;
     let mut cache = get_cache_for_write(cache_file).await?;
+    if account.certs.is_none() && !account.profile.id.is_nil() {
+        account.certs = cache
+            .iter_mut()
+            .find(|a| a.cache_key == cache_key && a.profile.id == account.profile.id)
+            .and_then(|a| a.certs.take());
+    }
     cache.retain(|account| account.cache_key != cache_key);
     cache.push(account);
     set_entire_cache(cache_file, cache).await
@@ -272,28 +333,39 @@ pub async fn needs_sign_in(cache_file: &Path, cache_key: &str) -> bool {
 }
 
 /// The cached chat signing certificates of the account that are still good
-/// (see [`crate::certs::Certificates::from_cached`]).
+/// (see [`crate::certs::Certificates::from_cached`]), if the account is the
+/// profile `profile_id`: the certificates are bound to it.
 pub async fn get_certs_in_cache(
     cache_file: &Path,
     cache_key: &str,
+    profile_id: Uuid,
 ) -> Option<crate::certs::Certificates> {
     let account = get_account_in_cache(cache_file, cache_key).await?;
+    if account.profile.id != profile_id {
+        return None;
+    }
     crate::certs::Certificates::from_cached(&account.certs?, now_utc())
 }
 
-/// Keep `certs` on the cached account, if there is one (the certificates
-/// don't need a sign-in of their own).
+/// Keep `certs` on the cached account, if there is one and it is the profile
+/// `profile_id` (the certificates don't need a sign-in of their own). A cache
+/// file that doesn't parse is an error and is left alone.
 pub async fn set_certs_in_cache(
     cache_file: &Path,
     cache_key: &str,
+    profile_id: Uuid,
     certs: &crate::certs::Certificates,
 ) -> Result<(), CacheError> {
     let cached = certs
         .to_cached()
         .map_err(|e| CacheError::Write(io::Error::new(io::ErrorKind::InvalidData, e)))?;
     let _lock = WRITE_LOCK.lock().await;
-    let mut cache = get_cache_for_write(cache_file).await?;
-    let Some(account) = cache.iter_mut().find(|a| a.cache_key == cache_key) else {
+    let _file_lock = lock_file(cache_file).await?;
+    let mut cache = get_entire_cache(cache_file).await?;
+    let Some(account) = cache
+        .iter_mut()
+        .find(|a| a.cache_key == cache_key && a.profile.id == profile_id)
+    else {
         return Ok(());
     };
     account.certs = Some(cached);
@@ -302,6 +374,7 @@ pub async fn set_certs_in_cache(
 
 pub async fn remove_account_in_cache(cache_file: &Path, cache_key: &str) -> Result<(), CacheError> {
     let _lock = WRITE_LOCK.lock().await;
+    let _file_lock = lock_file(cache_file).await?;
     let mut cache = get_cache_for_write(cache_file).await?;
     cache.retain(|account| account.cache_key != cache_key);
     set_entire_cache(cache_file, cache).await
@@ -391,6 +464,7 @@ mod tests {
         set_account_in_cache(file, "a", account("a")).await.unwrap();
         assert!(get_account_in_cache(file, "a").await.is_some());
         std::fs::remove_file(file).unwrap();
+        std::fs::remove_file(format!("{name}.lock")).unwrap();
     }
 
     #[test]
@@ -405,17 +479,24 @@ mod tests {
     }
 
     fn account(key: &str) -> CachedAccount {
+        account_for(key, Uuid::nil())
+    }
+
+    fn account_for(key: &str, id: Uuid) -> CachedAccount {
         let text = format!(
             r#"{{"cache_key": "{key}", "msa": {{"expires_at": 1, "data": {{"token_type": "b",
             "expires_in": 0, "scope": "s", "access_token": "", "refresh_token": "r",
             "user_id": ""}}}}, "xbl": {{"expires_at": 1, "data": {{"token": "", "user_hash": ""}}}},
           "mca": {{"expires_at": 1, "data": {{"username": "", "roles": [], "access_token": "",
             "token_type": "", "expires_in": 0}}}},
-          "profile": {{"id": "00000000-0000-0000-0000-000000000000", "name": "n",
+          "profile": {{"id": "{id}", "name": "n",
             "skins": [], "capes": []}}}}"#
         );
         serde_json::from_str(&text).unwrap()
     }
+
+    const ID_A: Uuid = Uuid::from_u128(1);
+    const ID_B: Uuid = Uuid::from_u128(2);
 
     #[tokio::test]
     async fn certificates_are_kept_with_the_account_and_survive_a_new_sign_in() {
@@ -424,30 +505,112 @@ mod tests {
         let file = dir.join("cache.json");
         let c = certs(48, 24);
         // no account yet: nothing is made up
-        set_certs_in_cache(&file, "a", &c).await.unwrap();
-        assert!(get_certs_in_cache(&file, "a").await.is_none());
-        set_account_in_cache(&file, "a", account("a"))
+        set_certs_in_cache(&file, "a", ID_A, &c).await.unwrap();
+        assert!(get_certs_in_cache(&file, "a", ID_A).await.is_none());
+        set_account_in_cache(&file, "a", account_for("a", ID_A))
             .await
             .unwrap();
-        assert!(get_certs_in_cache(&file, "a").await.is_none());
-        set_certs_in_cache(&file, "a", &c).await.unwrap();
-        let back = get_certs_in_cache(&file, "a").await.unwrap();
+        assert!(get_certs_in_cache(&file, "a", ID_A).await.is_none());
+        set_certs_in_cache(&file, "a", ID_A, &c).await.unwrap();
+        let back = get_certs_in_cache(&file, "a", ID_A).await.unwrap();
         assert_eq!(back.public_key_der, c.public_key_der);
-        assert!(get_certs_in_cache(&file, "b").await.is_none());
+        assert!(get_certs_in_cache(&file, "b", ID_A).await.is_none());
+        // certificates are bound to the profile
+        assert!(get_certs_in_cache(&file, "a", ID_B).await.is_none());
         assert!(needs_sign_in(&file, "a").await, "its token is long expired");
         assert!(needs_sign_in(&file, "b").await);
-        let mut fresh = account("a");
+        // a new sign-in of the same profile keeps what the file has now
+        let mut fresh = account_for("a", ID_A);
         fresh.mca.expires_at = unix_now() + 3600;
         set_account_in_cache(&file, "a", fresh).await.unwrap();
         assert!(!needs_sign_in(&file, "a").await);
-        // a new sign-in keeps nothing it shouldn't: certs were replaced with
-        // none here
-        assert!(get_certs_in_cache(&file, "a").await.is_none());
-        set_certs_in_cache(&file, "a", &c).await.unwrap();
+        assert!(get_certs_in_cache(&file, "a", ID_A).await.is_some());
+        // another profile (or one not known yet) gets none of them
+        set_account_in_cache(&file, "a", account_for("a", ID_B))
+            .await
+            .unwrap();
+        assert!(get_certs_in_cache(&file, "a", ID_A).await.is_none());
+        assert!(get_certs_in_cache(&file, "a", ID_B).await.is_none());
+        set_certs_in_cache(&file, "a", ID_B, &c).await.unwrap();
+        set_account_in_cache(&file, "a", account("a"))
+            .await
+            .unwrap();
+        assert!(
+            get_account_in_cache(&file, "a")
+                .await
+                .unwrap()
+                .certs
+                .is_none()
+        );
+        // setting for a profile the cache doesn't have changes nothing
+        set_account_in_cache(&file, "a", account_for("a", ID_A))
+            .await
+            .unwrap();
+        set_certs_in_cache(&file, "a", ID_B, &c).await.unwrap();
+        assert!(
+            get_account_in_cache(&file, "a")
+                .await
+                .unwrap()
+                .certs
+                .is_none()
+        );
         // expired ones are not handed out
         let old = certs(-1, -2);
-        set_certs_in_cache(&file, "a", &old).await.unwrap();
-        assert!(get_certs_in_cache(&file, "a").await.is_none());
+        set_certs_in_cache(&file, "a", ID_A, &old).await.unwrap();
+        assert!(get_certs_in_cache(&file, "a", ID_A).await.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A sign-in that read the certificates before its slow requests must
+    /// not undo ones kept meanwhile.
+    #[tokio::test]
+    async fn new_account_keeps_certs_written_meanwhile() {
+        use crate::certs::tests::certs;
+        let dir = temp_dir("meanwhile");
+        let file = dir.join("cache.json");
+        set_account_in_cache(&file, "a", account_for("a", ID_A))
+            .await
+            .unwrap();
+        // the account is built (with no certs) before the certs arrive
+        let stale = account_for("a", ID_A);
+        set_certs_in_cache(&file, "a", ID_A, &certs(48, 24))
+            .await
+            .unwrap();
+        set_account_in_cache(&file, "a", stale).await.unwrap();
+        assert!(get_certs_in_cache(&file, "a", ID_A).await.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn setting_certs_in_a_bad_cache_is_an_error_and_makes_no_copy() {
+        use crate::certs::tests::certs;
+        let dir = temp_dir("certs-bad");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("cache.json");
+        std::fs::write(&file, "{ not json").unwrap();
+        let r = set_certs_in_cache(&file, "a", ID_A, &certs(48, 24)).await;
+        assert!(matches!(r, Err(CacheError::Parse(_))));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ not json");
+        assert!(!dir.join("cache.json.bad").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Another process (here another open file) can't take the lock while a
+    /// write holds it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_lock_excludes_other_holders() {
+        use std::os::unix::io::AsRawFd as _;
+        let dir = temp_dir("flock");
+        let file = dir.join("cache.json");
+        let guard = lock_file(&file).await.unwrap();
+        let other = std::fs::File::open(dir.join("cache.json.lock")).unwrap();
+        let try_lock = |f: &std::fs::File| unsafe {
+            libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0
+        };
+        assert!(!try_lock(&other));
+        drop(guard);
+        assert!(try_lock(&other));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -471,11 +634,12 @@ mod tests {
         assert_eq!(get_entire_cache(&file).await.unwrap().len(), 2);
         assert!(get_account_in_cache(&file, "b").await.is_some());
         // no temp file left behind
-        let names: Vec<_> = std::fs::read_dir(file.parent().unwrap())
+        let mut names: Vec<_> = std::fs::read_dir(file.parent().unwrap())
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
-        assert_eq!(names, ["cache.json"]);
+        names.sort();
+        assert_eq!(names, ["cache.json", "cache.json.lock"]);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -515,7 +679,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let copies = std::fs::read_dir(&dir).unwrap().count() - 1;
+        let copies = std::fs::read_dir(&dir).unwrap().count() - 2;
         assert_eq!(copies, MAX_BAD_COPIES);
         assert_eq!(get_entire_cache(&file).await.unwrap().len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -548,7 +712,7 @@ mod tests {
         }
         let cache = get_entire_cache(&file).await.unwrap();
         assert_eq!(cache.len(), 16);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

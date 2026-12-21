@@ -43,10 +43,16 @@ pub struct AuthOpts<'a> {
     /// Get a new Minecraft token even if the cached one hasn't expired (for
     /// when a server rejected it). The cached Microsoft token is still used.
     pub force_refresh: bool,
+    /// Never start the device-code sign-in: when the cache has no account or
+    /// Microsoft turned its refresh token down, fail with
+    /// [`AuthError::NeedsSignIn`] instead (for programs nobody is watching).
+    pub non_interactive: bool,
 }
 
 #[derive(Debug, Error)]
 pub enum AuthError {
+    #[error("A new interactive sign-in is needed, and that is turned off")]
+    NeedsSignIn,
     #[error(
         "The Minecraft API is indicating that you don't own the game. \
         If you're using Xbox Game Pass, set `check_ownership` to false in the auth options."
@@ -110,7 +116,7 @@ impl AuthError {
     pub fn failure(&self) -> AuthFailure {
         use AuthFailure::Permanent;
         match self {
-            Self::DoesNotOwnGame => Permanent,
+            Self::DoesNotOwnGame | Self::NeedsSignIn => Permanent,
             Self::GetMicrosoftAuthToken(e) => match e {
                 GetMicrosoftAuthTokenError::Http(e) => http_failure(e),
                 GetMicrosoftAuthTokenError::Response(e) => bad_response_failure(e),
@@ -189,9 +195,6 @@ pub async fn auth_with_client(
         None
     };
 
-    // the certificates don't depend on a sign-in: they stay in the cache
-    let certs = cached_account.as_ref().and_then(|a| a.certs.clone());
-
     if let Some(account) = &cached_account
         && !opts.force_refresh
         && !account.mca.is_expired()
@@ -211,7 +214,7 @@ pub async fn auth_with_client(
 
         // whether `msa` is one the cache doesn't have yet
         let mut msa_is_new = cached_account.is_none();
-        let (mut msa, mut client_id, rest) = if let Some(account) = cached_account {
+        let (mut msa, mut client_id, mut rest) = if let Some(account) = cached_account {
             // a cache without the field predates it: it was made with the
             // caller's own client ID, or Switch when that's the launcher one
             // (which old caches never used)
@@ -226,6 +229,9 @@ pub async fn auth_with_client(
                 Some((account.xbl, account.mca, account.profile)),
             )
         } else {
+            if opts.non_interactive {
+                return Err(AuthError::NeedsSignIn);
+            }
             let msa = interactive_get_ms_auth_token(client, cache_key, Some(fresh_id), Some(scope))
                 .await?;
             (msa, fresh_id.to_owned(), None)
@@ -245,6 +251,9 @@ pub async fn auth_with_client(
                     // Microsoft turned the refresh down for good, ask the
                     // user to auth again
                     error!("Error refreshing Microsoft auth token: {}", e);
+                    if opts.non_interactive {
+                        return Err(AuthError::NeedsSignIn);
+                    }
                     msa = interactive_get_ms_auth_token(
                         client,
                         cache_key,
@@ -253,6 +262,9 @@ pub async fn auth_with_client(
                     )
                     .await?;
                     client_id = fresh_id.to_owned();
+                    // maybe another account: nothing of the old one (its
+                    // profile, and so its certificates) is kept
+                    rest = None;
                 }
                 // anything else (network, server trouble, rate limits) may
                 // pass: let the caller try again later rather than ask for a
@@ -266,8 +278,7 @@ pub async fn auth_with_client(
         // made the old refresh token useless) now: if an Xbox or Minecraft
         // step below fails, the next try must not need the user again
         if msa_is_new && let Some(cache_file) = &opts.cache_file {
-            let mut account = account_with_new_msa(cache_key, &client_id, msa.clone(), rest);
-            account.certs = certs.clone();
+            let account = account_with_new_msa(cache_key, &client_id, msa.clone(), rest);
             if let Err(e) = cache::set_account_in_cache(cache_file, cache_key, account).await {
                 error!("{}", e);
             }
@@ -301,7 +312,8 @@ pub async fn auth_with_client(
                     msa,
                     xbl: res.xbl,
                     profile: profile.clone(),
-                    certs,
+                    // the file's own for this profile are kept
+                    certs: None,
                 },
             )
             .await
@@ -1042,6 +1054,25 @@ pub async fn get_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn non_interactive_without_an_account_does_not_start_a_sign_in() {
+        let file = std::env::temp_dir().join(format!("azalea-auth-ni-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let r = auth_with_client(
+            &http::default_client(),
+            "nobody",
+            AuthOpts {
+                cache_file: Some(file),
+                non_interactive: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let e = r.unwrap_err();
+        assert!(matches!(e, AuthError::NeedsSignIn));
+        assert_eq!(e.failure(), AuthFailure::Permanent);
+    }
 
     fn oauth(status: u16, error: &str) -> RefreshMicrosoftAuthTokenError {
         RefreshMicrosoftAuthTokenError::OAuth {

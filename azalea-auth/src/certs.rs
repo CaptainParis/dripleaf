@@ -47,7 +47,7 @@ pub async fn fetch_certificates_at(
 }
 
 /// A chat signing certificate.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Certificates {
     /// The RSA private key.
     pub private_key: RsaPrivateKey,
@@ -83,7 +83,7 @@ pub struct CertificatesResponse {
     pub refreshed_after: DateTime<Utc>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct KeyPairResponse {
     /// -----BEGIN RSA PRIVATE KEY-----
     /// ...
@@ -100,7 +100,7 @@ pub struct KeyPairResponse {
 
 /// [`Certificates`] as the auth cache file keeps them: the keys and
 /// signatures as base64 text.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct CachedCertificates {
     /// The private key as PKCS#8 DER.
     pub private_key: String,
@@ -109,6 +109,37 @@ pub struct CachedCertificates {
     pub signature_v2: String,
     pub expires_at: DateTime<Utc>,
     pub refresh_after: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for Certificates {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Certificates")
+            .field("private_key", &"<redacted>")
+            .field("public_key_der", &self.public_key_der)
+            .field("expires_at", &self.expires_at)
+            .field("refresh_after", &self.refresh_after)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for KeyPairResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyPairResponse")
+            .field("private_key", &"<redacted>")
+            .field("public_key", &self.public_key)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for CachedCertificates {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedCertificates")
+            .field("private_key", &"<redacted>")
+            .field("public_key_der", &self.public_key_der)
+            .field("expires_at", &self.expires_at)
+            .field("refresh_after", &self.refresh_after)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Certificates {
@@ -184,6 +215,20 @@ pub(crate) mod tests {
         assert_eq!(back.signature_v2, c.signature_v2);
         assert_eq!(back.expires_at, c.expires_at);
         assert_eq!(back.refresh_after, c.refresh_after);
+    }
+
+    #[test]
+    fn debug_hides_the_private_key() {
+        let c = certs(48, 24);
+        let cached = c.to_cached().unwrap();
+        let pair = KeyPairResponse {
+            private_key: "SECRETKEY".into(),
+            public_key: "pub".into(),
+        };
+        let out = format!("{c:?} {cached:?} {pair:?}");
+        assert!(!out.contains(&cached.private_key));
+        assert!(!out.contains("SECRETKEY"));
+        assert!(out.contains("<redacted>"));
     }
 
     #[test]

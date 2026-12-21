@@ -38,6 +38,9 @@ pub struct MicrosoftAccountOpts {
     pub scope: Option<String>,
     /// Get a new Minecraft token even if the cached one hasn't expired.
     pub force_refresh: bool,
+    /// Fail instead of starting the interactive sign-in (see
+    /// [`AuthOpts::non_interactive`]).
+    pub non_interactive: bool,
 }
 
 impl MicrosoftAccountOpts {
@@ -53,6 +56,7 @@ impl MicrosoftAccountOpts {
             client_id: self.client_id.as_deref(),
             scope: self.scope.as_deref(),
             force_refresh: self.force_refresh,
+            non_interactive: self.non_interactive,
         }
     }
 }
@@ -64,6 +68,7 @@ fn default_account_opts(client_id: Option<&str>, scope: Option<&str>) -> Microso
         client_id: client_id.map(str::to_owned),
         scope: scope.map(str::to_owned),
         force_refresh: false,
+        non_interactive: false,
     }
 }
 
@@ -72,7 +77,6 @@ fn default_account_opts(client_id: Option<&str>, scope: Option<&str>) -> Microso
 /// This type is not intended to be used directly by the user. To actually make
 /// an account that authenticates with Microsoft, see [`Account::microsoft`] or
 /// [`Account::microsoft_with_opts`].
-#[derive(Debug)]
 pub struct MicrosoftAccount {
     cache_key: String,
     auth_opts: MicrosoftAccountOpts,
@@ -82,6 +86,15 @@ pub struct MicrosoftAccount {
 
     access_token: Mutex<String>,
     certs: Mutex<Option<Certificates>>,
+}
+impl std::fmt::Debug for MicrosoftAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MicrosoftAccount")
+            .field("cache_key", &self.cache_key)
+            .field("username", &self.username)
+            .field("uuid", &self.uuid)
+            .finish_non_exhaustive()
+    }
 }
 impl MicrosoftAccount {
     // deliberately private, use `Account::microsoft` or
@@ -96,7 +109,10 @@ impl MicrosoftAccount {
         // chat signing certificates kept from the last run, if still good:
         // a restart then doesn't ask Mojang for them again
         let certs = match &cache_file {
-            Some(file) => azalea_auth::cache::get_certs_in_cache(file, cache_key).await,
+            Some(file) => {
+                azalea_auth::cache::get_certs_in_cache(file, cache_key, auth_result.profile.id)
+                    .await
+            }
             None => None,
         };
 
@@ -140,8 +156,13 @@ impl AccountTrait for MicrosoftAccount {
         Box::pin(async move {
             let certs = azalea_auth::certs::fetch_certificates(&token).await?;
             if let Some(file) = cache_file
-                && let Err(e) =
-                    azalea_auth::cache::set_certs_in_cache(&file, &self.cache_key, &certs).await
+                && let Err(e) = azalea_auth::cache::set_certs_in_cache(
+                    &file,
+                    &self.cache_key,
+                    self.uuid,
+                    &certs,
+                )
+                .await
             {
                 tracing::warn!("couldn't keep the chat signing certificates: {e}");
             }

@@ -22,9 +22,12 @@ rsa.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["fs", "sync"] }
+tokio = { workspace = true, features = ["fs", "sync", "rt"] }
 tracing.workspace = true
 uuid = { workspace = true, features = ["serde", "v3"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 env_logger.workspace = true
