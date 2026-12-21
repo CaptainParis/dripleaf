@@ -70,6 +70,93 @@ pub enum AuthError {
     Sisu(#[from] crate::sisu::SisuError),
 }
 
+/// How a failed sign-in is worth handling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthFailure {
+    /// HTTP 429: too many sign-ins from this address. Try again much later.
+    RateLimited,
+    /// The network, DNS, a timeout or a 5xx: trying again later may work.
+    Transient,
+    /// A revoked or invalid token, an account without Minecraft, a bad
+    /// answer: trying again changes nothing.
+    Permanent,
+}
+
+fn status_failure(status: u16) -> AuthFailure {
+    match status {
+        429 => AuthFailure::RateLimited,
+        408 | 500..=599 => AuthFailure::Transient,
+        _ => AuthFailure::Permanent,
+    }
+}
+
+fn http_failure(e: &reqwest::Error) -> AuthFailure {
+    if e.is_decode() || e.is_builder() || e.is_redirect() {
+        AuthFailure::Permanent
+    } else {
+        AuthFailure::Transient
+    }
+}
+
+fn bad_response_failure(e: &BadResponse) -> AuthFailure {
+    match e {
+        BadResponse::Status { status, .. } => status_failure(*status),
+        BadResponse::Decode(_) => AuthFailure::Permanent,
+    }
+}
+
+impl AuthError {
+    /// Whether this failure is worth retrying, and how.
+    pub fn failure(&self) -> AuthFailure {
+        use AuthFailure::Permanent;
+        match self {
+            Self::DoesNotOwnGame => Permanent,
+            Self::GetMicrosoftAuthToken(e) => match e {
+                GetMicrosoftAuthTokenError::Http(e) => http_failure(e),
+                GetMicrosoftAuthTokenError::Response(e) => bad_response_failure(e),
+                _ => Permanent,
+            },
+            Self::RefreshMicrosoftAuthToken(e) => match e {
+                RefreshMicrosoftAuthTokenError::Http(e) => http_failure(e),
+                RefreshMicrosoftAuthTokenError::Json(_) => Permanent,
+                RefreshMicrosoftAuthTokenError::OAuth { .. } if e.needs_new_sign_in() => Permanent,
+                // a 400 that isn't a rejection: temporarily_unavailable,
+                // slow_down
+                RefreshMicrosoftAuthTokenError::OAuth { status: 400, .. } => AuthFailure::Transient,
+                RefreshMicrosoftAuthTokenError::OAuth { status, .. }
+                | RefreshMicrosoftAuthTokenError::Status { status, .. } => status_failure(*status),
+            },
+            Self::GetXboxLiveAuthToken(e) => match e {
+                MinecraftXstsAuthError::Http(e) => http_failure(e),
+                MinecraftXstsAuthError::Response(e) => bad_response_failure(e),
+            },
+            Self::GetMinecraftProfile(e) => match e {
+                GetProfileError::Http(e) => http_failure(e),
+                GetProfileError::Response(e) => bad_response_failure(e),
+            },
+            Self::CheckOwnership(e) => match e {
+                CheckOwnershipError::Http(e) => http_failure(e),
+                CheckOwnershipError::Response(e) => bad_response_failure(e),
+            },
+            Self::GetMinecraftAuthToken(e) => match e {
+                MinecraftAuthError::Http(e) => http_failure(e),
+                MinecraftAuthError::Status { status, .. } => status_failure(*status),
+                MinecraftAuthError::Decode(_) => Permanent,
+            },
+            Self::GetXboxLiveAuth(e) => match e {
+                XboxLiveAuthError::Http(e) => http_failure(e),
+                XboxLiveAuthError::Response(e) => bad_response_failure(e),
+                _ => Permanent,
+            },
+            Self::Sisu(e) => match e {
+                crate::sisu::SisuError::Http(e) => http_failure(e),
+                crate::sisu::SisuError::Status { status, .. } => status_failure(*status),
+                _ => Permanent,
+            },
+        }
+    }
+}
+
 /// Authenticate with Microsoft. If the data isn't cached, the user will be
 /// asked to go to log into Microsoft in a web page.
 ///
@@ -101,6 +188,9 @@ pub async fn auth_with_client(
     } else {
         None
     };
+
+    // the certificates don't depend on a sign-in: they stay in the cache
+    let certs = cached_account.as_ref().and_then(|a| a.certs.clone());
 
     if let Some(account) = &cached_account
         && !opts.force_refresh
@@ -176,7 +266,8 @@ pub async fn auth_with_client(
         // made the old refresh token useless) now: if an Xbox or Minecraft
         // step below fails, the next try must not need the user again
         if msa_is_new && let Some(cache_file) = &opts.cache_file {
-            let account = account_with_new_msa(cache_key, &client_id, msa.clone(), rest);
+            let mut account = account_with_new_msa(cache_key, &client_id, msa.clone(), rest);
+            account.certs = certs.clone();
             if let Err(e) = cache::set_account_in_cache(cache_file, cache_key, account).await {
                 error!("{}", e);
             }
@@ -210,6 +301,7 @@ pub async fn auth_with_client(
                     msa,
                     xbl: res.xbl,
                     profile: profile.clone(),
+                    certs,
                 },
             )
             .await
@@ -280,6 +372,7 @@ fn account_with_new_msa(
         xbl,
         mca,
         profile,
+        certs: None,
     }
 }
 
@@ -956,6 +1049,73 @@ mod tests {
             error: error.to_owned(),
             body: String::new(),
         }
+    }
+
+    fn status(code: u16) -> BadResponse {
+        BadResponse::Status {
+            status: code,
+            body: String::new(),
+        }
+    }
+
+    #[test]
+    fn failures_are_told_apart() {
+        use AuthFailure::*;
+        let profile = |c| AuthError::GetMinecraftProfile(GetProfileError::Response(status(c)));
+        assert_eq!(profile(429).failure(), RateLimited);
+        for c in [408, 500, 502, 503, 504] {
+            assert_eq!(profile(c).failure(), Transient, "{c}");
+        }
+        // no Minecraft profile, a bad token
+        for c in [400, 401, 403, 404] {
+            assert_eq!(profile(c).failure(), Permanent, "{c}");
+        }
+        assert_eq!(AuthError::DoesNotOwnGame.failure(), Permanent);
+        let refresh = |e| AuthError::RefreshMicrosoftAuthToken(e);
+        assert_eq!(refresh(oauth(400, "invalid_grant")).failure(), Permanent);
+        assert_eq!(refresh(oauth(400, "slow_down")).failure(), Transient);
+        assert_eq!(refresh(oauth(429, "x")).failure(), RateLimited);
+        let gateway = RefreshMicrosoftAuthTokenError::Status {
+            status: 502,
+            body: String::new(),
+        };
+        assert_eq!(refresh(gateway).failure(), Transient);
+        let mc = |status| {
+            AuthError::GetMinecraftAuthToken(MinecraftAuthError::Status {
+                status,
+                body: String::new(),
+            })
+        };
+        assert_eq!(mc(429).failure(), RateLimited);
+        assert_eq!(mc(503).failure(), Transient);
+        assert_eq!(mc(401).failure(), Permanent);
+        let decode = AuthError::GetMinecraftAuthToken(MinecraftAuthError::Decode("x".into()));
+        assert_eq!(decode.failure(), Permanent);
+        let sisu = |status| {
+            AuthError::Sisu(crate::sisu::SisuError::Status {
+                step: "s",
+                status,
+                body: String::new(),
+            })
+        };
+        assert_eq!(sisu(500).failure(), Transient);
+        assert_eq!(sisu(403).failure(), Permanent);
+        assert_eq!(
+            AuthError::GetMicrosoftAuthToken(GetMicrosoftAuthTokenError::Denied).failure(),
+            Permanent
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_is_transient() {
+        // nothing listens on port 1
+        let e = reqwest::Client::new()
+            .get("http://127.0.0.1:1/")
+            .send()
+            .await
+            .unwrap_err();
+        let e = AuthError::GetMinecraftProfile(GetProfileError::Http(e));
+        assert_eq!(e.failure(), AuthFailure::Transient);
     }
 
     #[test]

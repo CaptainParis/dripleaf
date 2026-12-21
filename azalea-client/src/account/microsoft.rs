@@ -90,7 +90,15 @@ impl MicrosoftAccount {
         cache_key: &str,
         auth_opts: MicrosoftAccountOpts,
     ) -> Result<Self, azalea_auth::AuthError> {
-        let auth_result = azalea_auth::auth(cache_key, auth_opts.to_auth_opts()).await?;
+        let opts = auth_opts.to_auth_opts();
+        let cache_file = opts.cache_file.clone();
+        let auth_result = azalea_auth::auth(cache_key, opts).await?;
+        // chat signing certificates kept from the last run, if still good:
+        // a restart then doesn't ask Mojang for them again
+        let certs = match &cache_file {
+            Some(file) => azalea_auth::cache::get_certs_in_cache(file, cache_key).await,
+            None => None,
+        };
 
         Ok(Self {
             cache_key: cache_key.to_owned(),
@@ -98,7 +106,7 @@ impl MicrosoftAccount {
             username: auth_result.profile.name,
             uuid: auth_result.profile.id,
             access_token: Mutex::new(auth_result.access_token),
-            certs: Mutex::new(None),
+            certs: Mutex::new(certs),
         })
     }
 }
@@ -120,6 +128,25 @@ impl AccountTrait for MicrosoftAccount {
     }
     fn set_certs(&self, certs: azalea_auth::certs::Certificates) {
         *self.certs.lock() = Some(certs);
+    }
+    fn fetch_certificates(
+        &self,
+    ) -> BoxFuture<
+        '_,
+        Result<azalea_auth::certs::Certificates, azalea_auth::certs::FetchCertificatesError>,
+    > {
+        let token = self.access_token.lock().clone();
+        let cache_file = self.auth_opts.to_auth_opts().cache_file;
+        Box::pin(async move {
+            let certs = azalea_auth::certs::fetch_certificates(&token).await?;
+            if let Some(file) = cache_file
+                && let Err(e) =
+                    azalea_auth::cache::set_certs_in_cache(&file, &self.cache_key, &certs).await
+            {
+                tracing::warn!("couldn't keep the chat signing certificates: {e}");
+            }
+            Ok(certs)
+        })
     }
     fn refresh(&self) -> BoxFuture<'_, Result<(), azalea_auth::AuthError>> {
         Box::pin(async {

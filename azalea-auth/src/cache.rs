@@ -31,6 +31,10 @@ pub(crate) fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+pub(crate) fn now_utc() -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::from_timestamp(unix_now() as i64, 0).unwrap_or_default()
+}
+
 /// Held while changing a cache file, so bots in one process don't undo each
 /// other's changes.
 static WRITE_LOCK: Mutex<()> = Mutex::const_new(());
@@ -81,6 +85,10 @@ pub struct CachedAccount {
     pub mca: ExpiringValue<crate::auth::MinecraftAuthResponse>,
     /// The user's Minecraft profile (i.e. username, UUID, skin)
     pub profile: crate::auth::ProfileResponse,
+    /// The chat signing certificates, kept so a restart doesn't ask Mojang
+    /// for them again. Missing in older caches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certs: Option<crate::certs::CachedCertificates>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -255,6 +263,43 @@ pub async fn set_account_in_cache(
     set_entire_cache(cache_file, cache).await
 }
 
+/// Whether [`crate::auth`] has to ask Microsoft or Mojang for this account:
+/// it isn't cached, or its Minecraft token has run out.
+pub async fn needs_sign_in(cache_file: &Path, cache_key: &str) -> bool {
+    get_account_in_cache(cache_file, cache_key)
+        .await
+        .is_none_or(|a| a.mca.is_expired())
+}
+
+/// The cached chat signing certificates of the account that are still good
+/// (see [`crate::certs::Certificates::from_cached`]).
+pub async fn get_certs_in_cache(
+    cache_file: &Path,
+    cache_key: &str,
+) -> Option<crate::certs::Certificates> {
+    let account = get_account_in_cache(cache_file, cache_key).await?;
+    crate::certs::Certificates::from_cached(&account.certs?, now_utc())
+}
+
+/// Keep `certs` on the cached account, if there is one (the certificates
+/// don't need a sign-in of their own).
+pub async fn set_certs_in_cache(
+    cache_file: &Path,
+    cache_key: &str,
+    certs: &crate::certs::Certificates,
+) -> Result<(), CacheError> {
+    let cached = certs
+        .to_cached()
+        .map_err(|e| CacheError::Write(io::Error::new(io::ErrorKind::InvalidData, e)))?;
+    let _lock = WRITE_LOCK.lock().await;
+    let mut cache = get_cache_for_write(cache_file).await?;
+    let Some(account) = cache.iter_mut().find(|a| a.cache_key == cache_key) else {
+        return Ok(());
+    };
+    account.certs = Some(cached);
+    set_entire_cache(cache_file, cache).await
+}
+
 pub async fn remove_account_in_cache(cache_file: &Path, cache_key: &str) -> Result<(), CacheError> {
     let _lock = WRITE_LOCK.lock().await;
     let mut cache = get_cache_for_write(cache_file).await?;
@@ -297,6 +342,7 @@ mod tests {
             "skins": [], "capes": []}}]"#;
         let v: Vec<CachedAccount> = serde_json::from_str(text).unwrap();
         assert!(v[0].client_id.is_none());
+        assert!(v[0].certs.is_none());
     }
 
     fn now() -> u64 {
@@ -369,6 +415,40 @@ mod tests {
             "skins": [], "capes": []}}}}"#
         );
         serde_json::from_str(&text).unwrap()
+    }
+
+    #[tokio::test]
+    async fn certificates_are_kept_with_the_account_and_survive_a_new_sign_in() {
+        use crate::certs::tests::certs;
+        let dir = temp_dir("certs");
+        let file = dir.join("cache.json");
+        let c = certs(48, 24);
+        // no account yet: nothing is made up
+        set_certs_in_cache(&file, "a", &c).await.unwrap();
+        assert!(get_certs_in_cache(&file, "a").await.is_none());
+        set_account_in_cache(&file, "a", account("a"))
+            .await
+            .unwrap();
+        assert!(get_certs_in_cache(&file, "a").await.is_none());
+        set_certs_in_cache(&file, "a", &c).await.unwrap();
+        let back = get_certs_in_cache(&file, "a").await.unwrap();
+        assert_eq!(back.public_key_der, c.public_key_der);
+        assert!(get_certs_in_cache(&file, "b").await.is_none());
+        assert!(needs_sign_in(&file, "a").await, "its token is long expired");
+        assert!(needs_sign_in(&file, "b").await);
+        let mut fresh = account("a");
+        fresh.mca.expires_at = unix_now() + 3600;
+        set_account_in_cache(&file, "a", fresh).await.unwrap();
+        assert!(!needs_sign_in(&file, "a").await);
+        // a new sign-in keeps nothing it shouldn't: certs were replaced with
+        // none here
+        assert!(get_certs_in_cache(&file, "a").await.is_none());
+        set_certs_in_cache(&file, "a", &c).await.unwrap();
+        // expired ones are not handed out
+        let old = certs(-1, -2);
+        set_certs_in_cache(&file, "a", &old).await.unwrap();
+        assert!(get_certs_in_cache(&file, "a").await.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
