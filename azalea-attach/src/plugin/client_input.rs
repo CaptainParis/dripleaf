@@ -201,18 +201,23 @@ impl Proxy {
                 self.plugin.port.count(ctr::SWALLOWED, 1);
             }
             S::ClientTickEnd(_) | S::PlayerLoaded(_) if !human => {}
-            S::Chat(c) if human && self.plugin.port.app_chat(&c.message).is_some() => {
-                let text = self.plugin.port.app_chat(&c.message).unwrap_or_default();
-                self.plugin.port.count(ctr::APP_COMMANDS, 1);
-                self.plugin.port.push_command(text.to_owned());
+            // one read of the prefix: a change between two would send "" on
+            S::Chat(c) if human => {
+                let app = self.plugin.port.app_chat(&c.message).map(str::to_owned);
+                match app {
+                    Some(text) => {
+                        self.plugin.port.count(ctr::APP_COMMANDS, 1);
+                        self.plugin.port.push_command(text);
+                    }
+                    None => self.chat(
+                        world,
+                        bot,
+                        c.message,
+                        azalea::client_chat::ChatKind::Message,
+                        now,
+                    ),
+                }
             }
-            S::Chat(c) if human => self.chat(
-                world,
-                bot,
-                c.message,
-                azalea::client_chat::ChatKind::Message,
-                now,
-            ),
             S::ChatCommand(c) if human && self.plugin.port.is_app_command(&c.command) => {
                 self.plugin.port.count(ctr::APP_COMMANDS, 1);
                 self.plugin.port.push_command(c.command);
