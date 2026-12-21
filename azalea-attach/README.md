@@ -66,6 +66,61 @@ Limits: spectators don't count toward `max_attached`; a server reconfiguration r
 their view; a spectator-only client arriving while nobody controls goes through the attach
 replay first, and the bot is paused meanwhile.
 
+## Action limiter
+
+`AttachHandle::set_limits(uuid or None, Limits)` sets what the controlling client may do;
+`None` is the default for clients without a policy of their own, so the app can make one
+client an owner and another a friend. Everything is allowed until set. `Limits` has
+`allow_movement`, `movement_distance` (blocks from `movement_home`, default the bot's
+position when the client got control), `movement_min_y`, `allow_inventory` (container
+clicks, dropping, hand swap), `allow_block_breaking`, `allow_interact` (use item on block,
+interact with or attack entities), `allow_ender_chest`, `allow_use_item`,
+`allow_book_signing`, `allow_chat`, `allow_server_commands`, `allow_respawn` and
+`items_blacklist` (items that can't be used, placed or dropped).
+
+A refused packet is not forwarded. The client is put back in step: a teleport to the bot's
+position for movement (moves are refused until the client accepts it), the block and the
+sequence for breaking and using, the inventory menu for clicks and items. It is told in
+chat, at most once a second. The app's commands and chat prefix always work. Limits apply
+to the controlling client only; spectators send nothing to the server anyway.
+
+## Chat history
+
+`AttachHandle::set_chat_history(seconds, max_count, spectators)` keeps the chat the bot
+sees (system, player and disguised chat; at most 3600 s, 1000 messages, 1 MiB) and sends
+it to a client after it attaches, and to spectators when placed if `spectators`. It is
+replayed as plain system chat. Off by default.
+
+## Coordinate obfuscation (experimental)
+
+`AttachHandle::set_coord_obfuscation_experimental(uuid or None, CoordObf)` with
+`CoordObf::constant(offset_x, offset_z)` (multiples of 16) shifts x and z in everything
+sent to that client, pilot or spectator, and shifts what the pilot sends back. It applies
+to clients that connect afterwards. There is no nether rule (offsets are not scaled per
+dimension), no Bedrock pattern obfuscation and no biome obfuscation.
+
+Covered, clientbound: `add_entity`, `block_destruction`, `block_entity_data`, `block_event`,
+`block_update`, `chunks_biomes`, `damage_event`, `entity_position_sync`, `explode`,
+`forget_level_chunk`, `initialize_border`, `level_chunk_with_light`, `level_event`,
+`level_particles` (also vibration and trail targets), `light_update`, `login` and `respawn`
+(last death location), `move_minecart_along_track`, `move_vehicle`, `open_sign_editor`,
+`player_look_at`, `player_position`, `section_blocks_update`, `set_border_center`,
+`set_chunk_cache_center`, `set_default_spawn_position`, `set_entity_data` (block position
+values), `sound`, `teleport_entity`. Relative axes of position packets are left alone.
+
+Covered, serverbound: `move_player_pos`, `move_player_pos_rot`, `move_vehicle`,
+`player_action`, `use_item_on`, `sign_update`, `jigsaw_generate`, `pick_item_from_block`,
+`set_command_block`, `set_jigsaw_block`, `set_structure_block`, `block_entity_tag_query`.
+
+Not covered, still real coordinates: item components with a position (a lodestone
+compass's target) in `container_set_content`, `container_set_slot`, `set_cursor_item`,
+`set_equipment`, `set_player_inventory`, `merchant_offers` and item values in
+`set_entity_data`; NBT in `tag_query` and in block entity data (an end gateway's exit
+portal, a structure block's name); text with coordinates in `system_chat`, `player_chat`,
+`disguised_chat`, titles, the action bar, boss bars and death messages; and what the
+client types (`/tp 100 64 100`, `/setblock`). A frame that can't be decoded to be rewritten
+is dropped and counted (`proxy_obf_dropped_total`), never sent with real coordinates.
+
 ## Safety defaults
 
 - The allow list grants full control of the bot's account. Anyone on it can do anything the

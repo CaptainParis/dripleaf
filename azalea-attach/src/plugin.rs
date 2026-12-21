@@ -76,6 +76,7 @@ use crate::{
 
 mod client_input;
 mod handover;
+mod limiter;
 mod refreshing;
 mod replay;
 mod spectate;
@@ -443,6 +444,19 @@ struct Attach {
     degraded_core: bool,
     /// The client may only spectate: its attach ends at T0, as a spectator.
     spectator_only: bool,
+    /// The pilot's policy, the port's generation it was read at, and
+    /// whether it limits anything.
+    limits: Arc<crate::action_limits::Limits>,
+    limits_gen: u64,
+    limited: bool,
+    /// Where the bot stood when the client got control (x, z).
+    home: Option<(f64, f64)>,
+    /// A position correction toward the client is open until this many
+    /// teleports are consumed.
+    correction_slot: Option<u64>,
+    limit_notice_at: Option<Instant>,
+    /// Frames the link dropped for obfuscation, already counted.
+    obf_counted: u64,
 }
 
 /// Counter names.
@@ -460,6 +474,10 @@ mod ctr {
     pub const RESTARTS: &str = "proxy_replay_restarts_total";
     pub const REPLAYS_STOPPED: &str = "proxy_replays_replaced_total";
     pub const CHAT_DROPPED: &str = "proxy_chat_dropped_total";
+    /// Pilot packets refused by the action limiter.
+    pub const LIMIT_REFUSED: &str = "proxy_limit_refused_total";
+    /// Frames dropped because coordinate obfuscation couldn't rewrite them.
+    pub const OBF_DROPPED: &str = "proxy_obf_dropped_total";
     pub const TAP_OVERFLOW: &str = "proxy_tap_overflowed_total";
     pub const SWALLOWED: &str = "proxy_swallowed_total";
     /// Pilot commands taken by the bot app (never sent to the server).
@@ -1178,6 +1196,15 @@ impl Proxy {
                     knockback = true;
                 }
                 ClientboundGamePacket::Commands(_) => self.commands_since_login = true,
+                ClientboundGamePacket::SystemChat(p) if !p.overlay => {
+                    remember_chat(&self.plugin.port, now, p.content.clone());
+                }
+                ClientboundGamePacket::PlayerChat(p) => {
+                    remember_chat(&self.plugin.port, now, p.message())
+                }
+                ClientboundGamePacket::DisguisedChat(p) => {
+                    remember_chat(&self.plugin.port, now, p.message())
+                }
                 ClientboundGamePacket::SetTime(t) => self.tps.set_time(now, t.game_time),
                 ClientboundGamePacket::ForgetLevelChunk(_) => {
                     if let Some(r) = refresh.as_deref_mut() {
@@ -1738,7 +1765,9 @@ impl Proxy {
         info!(account = %self.plugin.port.account, client = %link.name, "attach: client taken");
         self.plugin.port.count(ctr::ATTACHES, 1);
         let (uuid, name) = (link.uuid, link.name.clone());
-        let a = self.new_attach(Link::new(link), uuid, name, now);
+        let mut link = Link::new(link);
+        link.set_obf(self.plugin.port.obf_for(uuid));
+        let a = self.new_attach(link, uuid, name, now);
         self.attach = Some(a);
         self.plugin
             .port
@@ -1800,6 +1829,13 @@ impl Proxy {
             tick_ends: 0,
             position_this_tick: false,
             end: None,
+            limits: Arc::default(),
+            limits_gen: u64::MAX,
+            limited: false,
+            home: None,
+            correction_slot: None,
+            limit_notice_at: None,
+            obf_counted: 0,
         }
     }
 
@@ -2080,6 +2116,21 @@ impl Attach {
 /// until it acknowledges it, after a `FinishConfiguration` play until it
 /// sends its own; a frame the proxy makes itself goes out only in between,
 /// in the client's settled state.
+/// Keep a chat line for clients that attach later, as plain system chat (a
+/// signed line can't be replayed as it came: the client's signature state
+/// would not match).
+fn remember_chat(port: &AttachPort, now: Instant, content: azalea::FormattedText) {
+    if port.chat_history_enabled() {
+        port.record_chat(
+            now,
+            game(ClientboundSystemChat {
+                content,
+                overlay: false,
+            }),
+        );
+    }
+}
+
 fn settled(a: &Attach) -> bool {
     a.ledger.e_client >= a.ledger.e_sent && !a.finish_pending
 }

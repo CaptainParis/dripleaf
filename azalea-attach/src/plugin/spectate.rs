@@ -332,7 +332,9 @@ impl Proxy {
         info!(account = %self.plugin.port.account, client = %link.name, "spectator taken");
         self.plugin.port.count(ctr::SPECTATORS, 1);
         let (uuid, name) = (link.uuid, link.name.clone());
-        let mut w = Watcher::new(Link::new(link), uuid, name, now);
+        let mut link = Link::new(link);
+        link.set_obf(self.plugin.port.obf_for(uuid));
+        let mut w = Watcher::new(link, uuid, name, now);
         w.full_rate = world
             .get_resource::<azalea::FrameWake>()
             .map(|f| f.full_rate());
@@ -1105,6 +1107,9 @@ impl Proxy {
                 content: text.as_str().into(),
                 overlay: false,
             }));
+            for f in port.chat_history_frames(now, true) {
+                w.link.send_raw(f);
+            }
         }
         if w.spec.next_update.is_some_and(|t| now < t) {
             return;

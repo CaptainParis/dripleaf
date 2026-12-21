@@ -631,9 +631,9 @@ fn replay_handover_passthrough_and_detach() {
 }
 
 /// Configuration, T0 and the handover, to `Human` (as the test above, with
-/// its checks left to it).
-fn to_human(r: &mut Harness) {
-    let _ = r.recv(|g| {
+/// its checks left to it). The frames the client got on the way.
+fn to_human(r: &mut Harness) -> Vec<Box<[u8]>> {
+    let mut all = r.recv(|g| {
         g.last().is_some_and(|f| {
             matches!(
                 decode::<ClientboundConfigPacket>(f),
@@ -644,21 +644,22 @@ fn to_human(r: &mut Harness) {
     r.send_client(&ServerboundConfigPacket::FinishConfiguration(
         ServerboundFinishConfiguration,
     ));
-    let _ = r.recv(|g| {
+    all.extend(r.recv(|g| {
         names_game(g)
             .iter()
             .filter(|n| **n == "player_position")
             .count()
             == 2
-    });
+    }));
     for _ in 0..2 {
         r.send_client(&ServerboundGamePacket::AcceptTeleportation(
             ServerboundAcceptTeleportation { id: 1 },
         ));
         r.tick();
     }
-    let _ = r.recv(|g| names_game(g).contains(&"system_chat"));
+    all.extend(r.recv(|g| names_game(g).contains(&"system_chat")));
     assert_eq!(r.controller(), Controller::Human);
+    all
 }
 
 /// What the server believes of the player's input, sprint and shift, from
@@ -5019,5 +5020,674 @@ fn the_spectators_camera_follows_the_bot_or_flies_free() {
         cams(&view).iter().all(|c| *c == SPECTATOR_ID),
         "{:?}",
         cams(&view)
+    );
+}
+
+// --- action limiter, chat history, coordinate obfuscation ---
+
+use azalea_attach::{CoordObf, Limits};
+
+fn refusals(r: &Harness) -> u64 {
+    r.port
+        .counters()
+        .iter()
+        .filter(|(k, _)| k.starts_with("proxy_limit_refused_total"))
+        .map(|(_, v)| *v)
+        .sum()
+}
+
+fn limiter_chat(m: &str) -> ServerboundGamePacket {
+    ServerboundGamePacket::Chat(azalea_protocol::packets::game::ServerboundChat {
+        message: m.to_owned(),
+        timestamp: 0,
+        salt: 0,
+        signature: None,
+        last_seen_messages: Default::default(),
+    })
+}
+
+fn limiter_command(c: &str) -> ServerboundGamePacket {
+    ServerboundGamePacket::ChatCommand(azalea_protocol::packets::game::ServerboundChatCommand {
+        command: c.to_owned(),
+    })
+}
+
+fn refused_notices(frames: &[Box<[u8]>]) -> usize {
+    frames
+        .iter()
+        .filter(|f| is_chat_frame(f, "[attach] refused"))
+        .count()
+}
+
+/// A move past the distance is not forwarded, the client is teleported back
+/// (with its rotation left alone), its accept stays with the proxy, and
+/// moves inside the distance go on.
+#[test]
+fn the_limiter_holds_the_pilot_to_its_distance() {
+    use azalea_core::position::Vec3;
+    let _lock = init();
+    let mut r = Harness::new();
+    to_human(&mut r);
+    r.port.set_limits(
+        Some(PILOT),
+        Limits {
+            movement_distance: Some(5.),
+            ..Limits::default()
+        },
+    );
+    let _ = r.server_recv(Duration::from_millis(100));
+    let mv = |x: f64| {
+        ServerboundGamePacket::MovePlayerPos(ServerboundMovePlayerPos {
+            pos: Vec3::new(x, 70., 8.5),
+            flags: MoveFlags::default(),
+        })
+    };
+    r.send_client(&mv(10.5));
+    r.tick();
+    let seen = r.server_recv(Duration::from_millis(200));
+    assert!(
+        seen.iter()
+            .any(|p| matches!(p, ServerboundGamePacket::MovePlayerPos(m) if m.pos.x == 10.5))
+    );
+
+    r.send_client(&mv(20.5));
+    r.send_client(&mv(21.5));
+    let frames = r.recv(|g| names_game(g).contains(&"player_position"));
+    let seen = r.server_recv(Duration::from_millis(200));
+    assert!(
+        !seen
+            .iter()
+            .any(|p| matches!(p, ServerboundGamePacket::MovePlayerPos(m) if m.pos.x > 11.)),
+        "{seen:?}"
+    );
+    let fixes: Vec<_> = decoded(&frames)
+        .into_iter()
+        .filter_map(|p| match p {
+            ClientboundGamePacket::PlayerPosition(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fixes.len(), 1, "one correction while it is open");
+    assert_eq!(fixes[0].change.pos.x, 10.5, "back to what the server has");
+    assert!(fixes[0].relative.y_rot && fixes[0].relative.x_rot);
+    assert_eq!(refused_notices(&frames), 1);
+    // the accept and the echo behind it stay with the proxy
+    r.send_client(&ServerboundGamePacket::AcceptTeleportation(
+        ServerboundAcceptTeleportation { id: fixes[0].id },
+    ));
+    r.tick();
+    r.send_client(&mv(11.5));
+    let seen = r.server_recv(Duration::from_millis(300));
+    assert!(
+        !seen
+            .iter()
+            .any(|p| matches!(p, ServerboundGamePacket::AcceptTeleportation(_))),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|p| matches!(p, ServerboundGamePacket::MovePlayerPos(m) if m.pos.x == 11.5))
+    );
+    assert!(refusals(&r) >= 2);
+}
+
+/// `allow_movement: false` refuses any position change; looking around and
+/// a position repeated as it is go on.
+#[test]
+fn the_limiter_can_forbid_movement_and_height() {
+    use azalea_core::position::Vec3;
+    let _lock = init();
+    let mut r = Harness::new();
+    to_human(&mut r);
+    r.port.set_limits(
+        None,
+        Limits {
+            allow_movement: false,
+            ..Limits::default()
+        },
+    );
+    let _ = r.server_recv(Duration::from_millis(100));
+    r.send_client(&ServerboundGamePacket::MovePlayerPos(
+        ServerboundMovePlayerPos {
+            pos: Vec3::new(9.5, 70., 8.5),
+            flags: MoveFlags::default(),
+        },
+    ));
+    let frames = r.recv(|g| names_game(g).contains(&"player_position"));
+    let home = decoded(&frames)
+        .into_iter()
+        .find_map(|p| match p {
+            ClientboundGamePacket::PlayerPosition(p) => Some(p.change.pos),
+            _ => None,
+        })
+        .expect("a correction");
+    r.send_client(&ServerboundGamePacket::AcceptTeleportation(
+        ServerboundAcceptTeleportation { id: 1 },
+    ));
+    r.tick();
+    r.send_client(&ServerboundGamePacket::MovePlayerPos(
+        ServerboundMovePlayerPos {
+            pos: home,
+            flags: MoveFlags::default(),
+        },
+    ));
+    let seen = r.server_recv(Duration::from_millis(300));
+    let at: Vec<f64> = seen
+        .iter()
+        .filter_map(|p| match p {
+            ServerboundGamePacket::MovePlayerPos(m) => Some(m.pos.x),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(at, [home.x], "only the position it already had");
+    // the lowest y
+    r.port.set_limits(
+        None,
+        Limits {
+            movement_min_y: Some(69.),
+            ..Limits::default()
+        },
+    );
+    r.send_client(&ServerboundGamePacket::MovePlayerPos(
+        ServerboundMovePlayerPos {
+            pos: Vec3::new(8.5, 60., 8.5),
+            flags: MoveFlags::default(),
+        },
+    ));
+    let frames = r.recv(|g| names_game(g).contains(&"player_position"));
+    assert!(names_game(&frames).contains(&"player_position"));
+}
+
+/// Chat, server commands, book signing and respawn are refused and never
+/// reach the server; the app's commands and chat prefix still work with
+/// every limit on, and the notice comes at most once a second.
+#[test]
+fn the_limiter_refuses_chat_and_commands_but_not_the_apps() {
+    use azalea_protocol::packets::game::{
+        ServerboundClientCommand, ServerboundEditBook, s_client_command::Action,
+    };
+    let _lock = init();
+    let mut r = Harness::new();
+    r.port.set_command_prefix(Some("pp".into()));
+    r.port.set_app_commands(["status".to_owned()]);
+    r.port.set_chat_prefix(Some("!".into()));
+    to_human(&mut r);
+    r.port.set_limits(
+        None,
+        Limits {
+            allow_movement: false,
+            allow_inventory: false,
+            allow_block_breaking: false,
+            allow_interact: false,
+            allow_ender_chest: false,
+            allow_use_item: false,
+            allow_book_signing: false,
+            allow_chat: false,
+            allow_server_commands: false,
+            allow_respawn: false,
+            ..Limits::default()
+        },
+    );
+    let _ = r.server_recv(Duration::from_millis(100));
+    for p in [
+        limiter_chat("hello"),
+        limiter_command("home"),
+        limiter_command("pp help"),
+        limiter_command("STATUS on"),
+        limiter_chat("!tool x"),
+        ServerboundGamePacket::EditBook(ServerboundEditBook {
+            slot: 36,
+            pages: vec!["a".into()],
+            title: Some("t".into()),
+        }),
+        ServerboundGamePacket::ClientCommand(ServerboundClientCommand {
+            action: Action::PerformRespawn,
+        }),
+    ] {
+        r.send_client(&p);
+        r.tick();
+    }
+    let seen = r.server_recv(Duration::from_millis(400));
+    assert!(
+        !seen.iter().any(|p| matches!(
+            p,
+            ServerboundGamePacket::Chat(_)
+                | ServerboundGamePacket::ChatCommand(_)
+                | ServerboundGamePacket::ChatCommandSigned(_)
+                | ServerboundGamePacket::EditBook(_)
+                | ServerboundGamePacket::ClientCommand(_)
+        )),
+        "{seen:?}"
+    );
+    assert_eq!(r.port.take_commands(), ["pp help", "STATUS on", "tool x"]);
+    assert_eq!(refusals(&r), 4);
+    let frames = r.recv(|g| refused_notices(g) >= 1);
+    assert_eq!(refused_notices(&frames), 1, "one notice for the burst");
+    // writing without signing is not limited
+    r.send_client(&ServerboundGamePacket::EditBook(ServerboundEditBook {
+        slot: 36,
+        pages: vec!["a".into()],
+        title: None,
+    }));
+    let seen = r.server_recv(Duration::from_millis(300));
+    assert!(
+        seen.iter()
+            .any(|p| matches!(p, ServerboundGamePacket::EditBook(_)))
+    );
+}
+
+/// Breaking a block is refused: no packet to the server, the block and the
+/// sequence come back to the client.
+#[test]
+fn the_limiter_refuses_block_breaking_and_resends_the_block() {
+    use azalea_protocol::packets::game::s_player_action::Action;
+    let _lock = init();
+    let mut r = Harness::new();
+    to_human(&mut r);
+    r.port.set_limits(
+        None,
+        Limits {
+            allow_block_breaking: false,
+            ..Limits::default()
+        },
+    );
+    let _ = r.server_recv(Duration::from_millis(100));
+    r.send_client(&player_action(Action::StartDestroyBlock, 7));
+    let frames = r.recv(|g| names_game(g).contains(&"block_changed_ack"));
+    let got = decoded(&frames);
+    assert!(got.iter().any(|p| matches!(
+        p,
+        ClientboundGamePacket::BlockUpdate(u) if u.pos == azalea_core::position::BlockPos::new(8, 69, 8)
+    )));
+    assert!(got.iter().any(|p| matches!(
+        p,
+        ClientboundGamePacket::BlockChangedAck(a) if a.seq == 7
+    )));
+    let seen = r.server_recv(Duration::from_millis(200));
+    assert!(
+        !seen
+            .iter()
+            .any(|p| matches!(p, ServerboundGamePacket::PlayerAction(_))),
+        "{seen:?}"
+    );
+    // allowed again: it goes on
+    r.port.set_limits(None, Limits::default());
+    r.send_client(&player_action(Action::StartDestroyBlock, 8));
+    let seen = r.server_recv(Duration::from_millis(300));
+    assert!(
+        seen.iter()
+            .any(|p| matches!(p, ServerboundGamePacket::PlayerAction(_)))
+    );
+}
+
+fn use_item_on(pos: azalea_core::position::BlockPos, seq: u32) -> ServerboundGamePacket {
+    use azalea_protocol::packets::game::{ServerboundUseItemOn, s_use_item_on::BlockHit};
+    ServerboundGamePacket::UseItemOn(ServerboundUseItemOn {
+        hand: Default::default(),
+        block_hit: BlockHit {
+            block_pos: pos,
+            direction: azalea_core::direction::Direction::Up,
+            location: azalea_core::position::Vec3::new(
+                f64::from(pos.x) + 0.5,
+                f64::from(pos.y) + 1.,
+                f64::from(pos.z) + 0.5,
+            ),
+            inside: false,
+            world_border: false,
+        },
+        seq,
+    })
+}
+
+/// An ender chest is not opened with `allow_ender_chest` off; another block
+/// is used as usual.
+#[test]
+fn the_limiter_refuses_an_ender_chest_only() {
+    use azalea_core::position::BlockPos;
+    use azalea_protocol::packets::game::ClientboundBlockUpdate;
+    use azalea_registry::builtin::BlockKind;
+    let _lock = init();
+    let chest = BlockPos::new(8, 69, 8);
+    let mut r = Harness::new_with(vec![
+        ClientboundBlockUpdate {
+            pos: chest,
+            block_state: azalea::block::BlockState::from(BlockKind::EnderChest),
+        }
+        .into_variant(),
+    ]);
+    to_human(&mut r);
+    r.port.set_limits(
+        None,
+        Limits {
+            allow_ender_chest: false,
+            ..Limits::default()
+        },
+    );
+    let _ = r.server_recv(Duration::from_millis(100));
+    r.send_client(&use_item_on(chest, 3));
+    let frames = r.recv(|g| names_game(g).contains(&"block_changed_ack"));
+    assert!(decoded(&frames).iter().any(|p| matches!(
+        p,
+        ClientboundGamePacket::BlockUpdate(u)
+            if u.pos == chest && u.block_state == azalea::block::BlockState::from(BlockKind::EnderChest)
+    )));
+    let seen = r.server_recv(Duration::from_millis(200));
+    assert!(
+        !seen
+            .iter()
+            .any(|p| matches!(p, ServerboundGamePacket::UseItemOn(_))),
+        "{seen:?}"
+    );
+    r.send_client(&use_item_on(BlockPos::new(9, 69, 8), 4));
+    let seen = r.server_recv(Duration::from_millis(300));
+    assert!(
+        seen.iter()
+            .any(|p| matches!(p, ServerboundGamePacket::UseItemOn(_)))
+    );
+}
+
+/// A blacklisted item can't be used or placed; with another item in hand
+/// the same packets go on. Using items and interacting can also be turned
+/// off whole.
+#[test]
+fn the_limiter_refuses_a_blacklisted_item_and_interaction() {
+    use azalea::inventory::ItemStack;
+    use azalea_core::position::BlockPos;
+    use azalea_protocol::packets::game::{ClientboundContainerSetSlot, ServerboundUseItem};
+    use azalea_registry::builtin::ItemKind;
+    let _lock = init();
+    let held = |kind| {
+        ClientboundContainerSetSlot {
+            container_id: 0,
+            state_id: 0,
+            slot: 36,
+            item_stack: ItemStack::new(kind, 1),
+        }
+        .into_variant()
+    };
+    let mut r = Harness::new_with(vec![held(ItemKind::EnderPearl)]);
+    to_human(&mut r);
+    r.port.set_limits(
+        None,
+        Limits {
+            items_blacklist: vec![ItemKind::EnderPearl],
+            ..Limits::default()
+        },
+    );
+    let _ = r.server_recv(Duration::from_millis(100));
+    let use_item = |seq| {
+        ServerboundGamePacket::UseItem(ServerboundUseItem {
+            hand: Default::default(),
+            seq,
+            y_rot: 0.,
+            x_rot: 0.,
+        })
+    };
+    r.send_client(&use_item(5));
+    r.send_client(&use_item_on(BlockPos::new(9, 69, 8), 6));
+    let frames = r.recv(|g| {
+        decoded(g)
+            .iter()
+            .filter(|p| matches!(p, ClientboundGamePacket::BlockChangedAck(_)))
+            .count()
+            >= 2
+    });
+    assert!(decoded(&frames).iter().any(|p| matches!(
+        p,
+        ClientboundGamePacket::ContainerSetContent(c) if c.container_id == 0
+    )));
+    let seen = r.server_recv(Duration::from_millis(200));
+    assert!(
+        !seen.iter().any(|p| matches!(
+            p,
+            ServerboundGamePacket::UseItem(_) | ServerboundGamePacket::UseItemOn(_)
+        )),
+        "{seen:?}"
+    );
+    // another blacklist: the pearl goes on
+    r.port.set_limits(
+        None,
+        Limits {
+            items_blacklist: vec![ItemKind::Dirt],
+            ..Limits::default()
+        },
+    );
+    r.send_client(&use_item(7));
+    let seen = r.server_recv(Duration::from_millis(300));
+    assert!(
+        seen.iter()
+            .any(|p| matches!(p, ServerboundGamePacket::UseItem(_)))
+    );
+    // use item and interact off
+    r.port.set_limits(
+        None,
+        Limits {
+            allow_use_item: false,
+            allow_interact: false,
+            ..Limits::default()
+        },
+    );
+    r.send_client(&use_item(8));
+    r.send_client(&use_item_on(BlockPos::new(9, 69, 8), 9));
+    let seen = r.server_recv(Duration::from_millis(300));
+    assert!(
+        !seen.iter().any(|p| matches!(
+            p,
+            ServerboundGamePacket::UseItem(_) | ServerboundGamePacket::UseItemOn(_)
+        )),
+        "{seen:?}"
+    );
+}
+
+/// Container clicks are refused; the menu is sent again.
+#[test]
+fn the_limiter_refuses_inventory_clicks_and_resends_the_menu() {
+    use azalea::inventory::{ItemStack, operations::ClickType};
+    use azalea_protocol::packets::game::ServerboundContainerClick;
+    let _lock = init();
+    let mut r = Harness::new();
+    to_human(&mut r);
+    r.port.set_limits(
+        None,
+        Limits {
+            allow_inventory: false,
+            ..Limits::default()
+        },
+    );
+    let _ = r.server_recv(Duration::from_millis(100));
+    r.send_client(&ServerboundGamePacket::ContainerClick(Box::new(
+        ServerboundContainerClick {
+            container_id: 0,
+            state_id: 0,
+            slot_num: 9,
+            button_num: 0,
+            click_type: ClickType::Pickup,
+            changed_slots: Default::default(),
+            carried_item: ItemStack::Empty,
+        },
+    )));
+    let frames = r.recv(|g| names_game(g).contains(&"container_set_content"));
+    assert!(names_game(&frames).contains(&"container_set_content"));
+    let seen = r.server_recv(Duration::from_millis(200));
+    assert!(
+        !seen
+            .iter()
+            .any(|p| matches!(p, ServerboundGamePacket::ContainerClick(_))),
+        "{seen:?}"
+    );
+}
+
+fn server_chat(text: &str) -> ClientboundGamePacket {
+    azalea_protocol::packets::game::ClientboundSystemChat {
+        content: text.into(),
+        overlay: false,
+    }
+    .into_variant()
+}
+
+/// The last messages (by count) go to a client that attaches later, before
+/// the control notice, oldest first; off by default.
+#[test]
+fn chat_history_reaches_a_client_after_it_attaches() {
+    let _lock = init();
+    let mut r = Harness::build(Vec::new(), |c| c.refresh = RefreshMode::Off, None, false);
+    r.port.set_chat_history(60, 3, false);
+    r.server_send(
+        &(0..5)
+            .map(|i| server_chat(&format!("line {i}")))
+            .collect::<Vec<_>>(),
+    );
+    for _ in 0..10 {
+        r.tick();
+    }
+    r.reattach();
+    let frames = to_human(&mut r);
+    let lines: Vec<String> = decoded(&frames)
+        .iter()
+        .filter_map(|p| match p {
+            ClientboundGamePacket::SystemChat(c) => Some(c.content.to_string()),
+            _ => None,
+        })
+        .collect();
+    let at = lines
+        .iter()
+        .position(|l| l.contains("you control"))
+        .unwrap();
+    assert_eq!(&lines[..at], ["line 2", "line 3", "line 4"], "{lines:?}");
+}
+
+#[test]
+fn chat_history_is_off_unless_set() {
+    let _lock = init();
+    let mut r = Harness::build(Vec::new(), |c| c.refresh = RefreshMode::Off, None, false);
+    r.server_send(&[server_chat("old line")]);
+    for _ in 0..10 {
+        r.tick();
+    }
+    r.reattach();
+    let frames = to_human(&mut r);
+    assert!(!frames.iter().any(|f| is_chat_frame(f, "old line")));
+}
+
+/// Spectators get the history only when asked for.
+#[test]
+fn chat_history_reaches_spectators_when_asked() {
+    let _lock = init();
+    for with in [false, true] {
+        let mut r = Harness::with_spectators(Vec::new(), false, |_| {});
+        r.port.set_chat_history(60, 10, with);
+        r.server_send(&[server_chat("seen before"), server_chat("seen too")]);
+        for _ in 0..10 {
+            r.tick();
+        }
+        let mut s = r.join(SPEC, "watcher", None);
+        let mut view = r.spectator_in(&mut s);
+        view.extend(r.recv_extra(&mut s, |_| false).into_iter().take(0));
+        for _ in 0..20 {
+            r.tick();
+            view.extend(s.read());
+        }
+        let got = view.iter().filter(|f| is_chat_frame(f, "seen ")).count();
+        assert_eq!(got, if with { 2 } else { 0 }, "spectators: {with}");
+    }
+}
+
+/// With a constant offset the client sees chunks and positions shifted, the
+/// server gets the real coordinates back, and live frames are shifted too.
+#[test]
+fn coordinate_obfuscation_shifts_what_the_client_sees_and_sends() {
+    use azalea_core::position::{BlockPos, Vec3};
+    use azalea_protocol::packets::game::ClientboundBlockUpdate;
+    let _lock = init();
+    let mut r = Harness::new();
+    r.port
+        .set_obf(None, CoordObf::constant(1600, -320).unwrap());
+    let frames = to_human(&mut r);
+    let got = decoded(&frames);
+    let chunks: Vec<(i32, i32)> = got
+        .iter()
+        .filter_map(|p| match p {
+            ClientboundGamePacket::LevelChunkWithLight(c) => Some((c.x, c.z)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        chunks.contains(&(100, -20)) && chunks.contains(&(101, -20)),
+        "{chunks:?}"
+    );
+    assert!(!chunks.contains(&(0, 0)), "{chunks:?}");
+    assert!(got.iter().any(|p| matches!(
+        p,
+        ClientboundGamePacket::PlayerPosition(t) if t.change.pos.x == 1608.5 && t.change.pos.z == -311.5
+    )));
+    assert!(got.iter().any(|p| matches!(
+        p,
+        ClientboundGamePacket::SetChunkCacheCenter(c) if (c.x, c.z) == (100, -20)
+    )));
+    // a live frame
+    let _ = r.server_recv(Duration::from_millis(100));
+    r.server_send(&[ClientboundBlockUpdate {
+        pos: BlockPos::new(9, 70, 9),
+        block_state: azalea::block::BlockState::AIR,
+    }
+    .into_variant()]);
+    let frames = r.recv(|g| names_game(g).contains(&"block_update"));
+    assert!(decoded(&frames).iter().any(|p| matches!(
+        p,
+        ClientboundGamePacket::BlockUpdate(u) if u.pos == BlockPos::new(1609, 70, -311)
+    )));
+    // the client's coordinates go back
+    r.send_client(&ServerboundGamePacket::MovePlayerPos(
+        ServerboundMovePlayerPos {
+            pos: Vec3::new(1610.5, 70., -311.5),
+            flags: MoveFlags::default(),
+        },
+    ));
+    r.send_client(&player_action_at(BlockPos::new(1608, 69, -312)));
+    let seen = r.server_recv(Duration::from_millis(400));
+    assert!(
+        seen.iter().any(|p| matches!(
+            p,
+            ServerboundGamePacket::MovePlayerPos(m) if m.pos == Vec3::new(10.5, 70., 8.5)
+        )),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter().any(|p| matches!(
+            p,
+            ServerboundGamePacket::PlayerAction(a) if a.pos == BlockPos::new(8, 69, 8)
+        )),
+        "{seen:?}"
+    );
+}
+
+fn player_action_at(pos: azalea_core::position::BlockPos) -> ServerboundGamePacket {
+    ServerboundGamePacket::PlayerAction(azalea_protocol::packets::game::ServerboundPlayerAction {
+        action: azalea_protocol::packets::game::s_player_action::Action::StartDestroyBlock,
+        pos,
+        direction: azalea_core::direction::Direction::Up,
+        seq: 1,
+    })
+}
+
+/// A spectator's view is shifted too.
+#[test]
+fn coordinate_obfuscation_covers_spectators() {
+    let _lock = init();
+    let mut r = Harness::with_spectators(Vec::new(), false, |_| {});
+    r.port
+        .set_obf(Some(SPEC), CoordObf::constant(-1600, 160).unwrap());
+    let mut s = r.join(SPEC, "watcher", None);
+    let view = r.spectator_in(&mut s);
+    let chunks: Vec<(i32, i32)> = decoded(&view)
+        .iter()
+        .filter_map(|p| match p {
+            ClientboundGamePacket::LevelChunkWithLight(c) => Some((c.x, c.z)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        chunks.contains(&(-100, 10)) && chunks.contains(&(-99, 10)),
+        "{chunks:?}"
     );
 }

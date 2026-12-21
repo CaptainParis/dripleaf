@@ -13,21 +13,27 @@
 
 mod api;
 
+pub use action_limits::Limits;
 pub use allow::AllowList;
 pub use api::{
     AttachEvent, AttachHandle, AttachLimits, AttachPlugin, BotAttach, MOJANG_HAS_JOINED,
     ProcessLimits, RefreshSettings, WAITING_TTL, process_limits,
 };
 pub use config::{AttachConfigError, ClientAuth, RefreshMode};
+pub use obf::{CoordObf, ObfError};
 pub use plugin::Controller;
 pub use port::{AppCommand, AttachInfo, AttachPhase, DetachReason, SpectatorInfo};
 
 #[doc(hidden)]
 pub mod acceptor;
 #[doc(hidden)]
+pub mod action_limits;
+#[doc(hidden)]
 pub mod allow;
 #[doc(hidden)]
 pub mod auth;
+#[doc(hidden)]
+pub mod chat_history;
 #[doc(hidden)]
 pub mod codec;
 #[doc(hidden)]
@@ -44,6 +50,8 @@ pub mod ledger;
 pub mod limits;
 #[doc(hidden)]
 pub mod link;
+#[doc(hidden)]
+pub mod obf;
 #[doc(hidden)]
 pub mod plugin;
 #[doc(hidden)]

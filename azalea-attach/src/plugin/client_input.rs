@@ -22,6 +22,13 @@ impl Proxy {
         if !polled.frames.is_empty() {
             a.last_client = now;
         }
+        let dropped = a.link.obf_dropped();
+        if dropped > a.obf_counted {
+            self.plugin
+                .port
+                .count(ctr::OBF_DROPPED, dropped - a.obf_counted);
+            a.obf_counted = dropped;
+        }
         // flood caps
         if now.duration_since(a.window) >= Duration::from_secs(1) {
             a.window = now;
@@ -110,6 +117,17 @@ impl Proxy {
                 return;
             }
         };
+        // what the pilot sends is in the coordinates it was shown: back to
+        // the real ones before anything else looks at it
+        let mut p = p;
+        let unshifted: Box<[u8]>;
+        let mut raw = raw;
+        if let Some(back) = a.link.obf_inverse()
+            && back.apply_serverbound(&mut p)
+        {
+            unshifted = serialize_packet(&p).unwrap_or_default();
+            raw = &unshifted;
+        }
         let human = a.controller == Controller::Human;
         // only the frame right behind a swallowed teleport accept
         let teleport_move = std::mem::take(&mut a.swallow_teleport_move);
@@ -151,6 +169,10 @@ impl Proxy {
             }
             return;
         }
+        if human && self.limits_refuse(world, bot, &p, now) {
+            return;
+        }
+        let Some(a) = &mut self.attach else { return };
         match p {
             S::KeepAlive(k) => {
                 if a.ka_sent == Some(k.id) {

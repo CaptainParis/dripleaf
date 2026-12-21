@@ -153,6 +153,10 @@ impl Proxy {
         let Some(a) = &mut self.attach else { return };
         a.handover_at = None;
         let text = format!("[attach] you control {}", self.plugin.port.status_name());
+        a.home = world.get::<Position>(bot).map(|p| (p.x, p.z));
+        for f in self.plugin.port.chat_history_frames(Instant::now(), false) {
+            a.link.send_raw(f);
+        }
         a.link.send_raw(game(ClientboundSystemChat {
             content: text.as_str().into(),
             overlay: false,

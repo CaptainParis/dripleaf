@@ -712,6 +712,49 @@ impl AttachHandle {
         self.port().notice(text.into());
     }
 
+    /// What the controlling client may do (the action limiter). `uuid`:
+    /// that client's policy; `None`: the default for every client without
+    /// one of its own. The app decides who is an owner and who is a friend.
+    /// Takes effect on the pilot's next packet. Refused packets never reach
+    /// the server; the client is put back in step and told, at most once a
+    /// second. App commands and the app chat prefix are never limited.
+    /// Everything is allowed until set.
+    pub fn set_limits(&self, uuid: Option<Uuid>, limits: crate::Limits) {
+        self.0.port.set_limits(uuid, limits);
+    }
+
+    /// Drop a client's own policy: it falls back to the default.
+    pub fn clear_limits(&self, uuid: Uuid) {
+        self.0.port.clear_limits(uuid);
+    }
+
+    /// The policy in force for `uuid`.
+    pub fn limits(&self, uuid: Uuid) -> crate::Limits {
+        (*self.0.port.limits_for(uuid)).clone()
+    }
+
+    /// Keep the last `seconds` of chat the bot sees, at most `max_count`
+    /// messages (caps: 3600 s, 1000, 1 MiB), and send it to a client after
+    /// it attaches (before the control notice) and, with `spectators`, to
+    /// spectators when they are placed. Messages are replayed as plain
+    /// system chat, so signed chat can't upset the client's signature
+    /// state. `seconds` or `max_count` of 0 turns it off and forgets what
+    /// was kept. Off by default.
+    pub fn set_chat_history(&self, seconds: u32, max_count: usize, spectators: bool) {
+        self.0.port.set_chat_history(seconds, max_count, spectators);
+    }
+
+    /// Experimental coordinate obfuscation: what the client sees is shifted
+    /// by a constant x/z offset (a multiple of 16, see
+    /// [`CoordObf::constant`](crate::CoordObf::constant)) and what the pilot
+    /// sends is shifted back. `uuid`: that client; `None`: the default.
+    /// Applies to clients that connect afterwards. Covers the packets listed
+    /// in the README and leaves the others as they are; read the list
+    /// before relying on it.
+    pub fn set_coord_obfuscation_experimental(&self, uuid: Option<Uuid>, mode: crate::CoordObf) {
+        self.0.port.set_obf(uuid, mode);
+    }
+
     #[doc(hidden)]
     pub fn port(&self) -> &Arc<AttachPort> {
         &self.0.port

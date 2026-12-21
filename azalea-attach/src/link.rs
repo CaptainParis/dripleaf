@@ -37,6 +37,15 @@ pub struct Link {
     read_buf: Box<[u8]>,
     /// The last time a write made progress (or nothing was pending).
     pub last_progress: Instant,
+    /// Coordinate obfuscation toward this client, and the state it reads the
+    /// frames in (the shift applies to play frames only).
+    obf: Option<Obfuscation>,
+}
+
+struct Obfuscation {
+    shift: crate::obf::Shift,
+    play: bool,
+    dropped: u64,
 }
 
 /// Bytes read from the socket per poll at most (flood bound per Update).
@@ -63,10 +72,57 @@ impl Link {
             wire_pos: 0,
             read_buf: vec![0u8; 16 * 1024].into_boxed_slice(),
             last_progress: Instant::now(),
+            obf: None,
         }
     }
 
+    /// Obfuscate the coordinates of everything sent from now on (the link
+    /// is in configuration until its first `FinishConfiguration`, so set it
+    /// when the link is made). `Off` clears it.
+    pub fn set_obf(&mut self, mode: crate::obf::CoordObf) {
+        self.obf = mode.shift().map(|shift| Obfuscation {
+            shift,
+            play: false,
+            dropped: 0,
+        });
+    }
+
+    /// The shift that takes the client's coordinates back to real ones.
+    pub fn obf_inverse(&self) -> Option<crate::obf::Shift> {
+        self.obf.as_ref().map(|o| o.shift.inverse())
+    }
+
+    /// Frames dropped because they couldn't be rewritten.
+    pub fn obf_dropped(&self) -> u64 {
+        self.obf.as_ref().map_or(0, |o| o.dropped)
+    }
+
     pub fn send_raw(&mut self, raw: Arc<[u8]>) {
+        let raw = match &mut self.obf {
+            None => raw,
+            Some(o) => {
+                let id = crate::ids::frame_id(&raw).map(|(id, _)| id);
+                let was_play = o.play;
+                // the state the client reads the frames after this one in
+                match (was_play, id) {
+                    (false, Some(crate::ids::config_cb::FINISH_CONFIGURATION)) => o.play = true,
+                    (true, Some(crate::ids::game_cb::START_CONFIGURATION)) => o.play = false,
+                    _ => {}
+                }
+                if was_play {
+                    match o.shift.clientbound(&raw) {
+                        Ok(None) => raw,
+                        Ok(Some(r)) => r,
+                        Err(_) => {
+                            o.dropped += 1;
+                            return;
+                        }
+                    }
+                } else {
+                    raw
+                }
+            }
+        };
         self.out_bytes += raw.len();
         self.out.push_back(raw);
     }

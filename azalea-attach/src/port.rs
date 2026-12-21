@@ -359,6 +359,20 @@ pub struct AttachPort {
     /// The server list icon the bot app set: a `data:image/png;base64,`
     /// URL of a 64x64 PNG.
     favicon: Mutex<Option<String>>,
+    /// What the pilot may do, per client.
+    limits: Mutex<crate::action_limits::LimitTable>,
+    /// Bumped when the limits change (the proxy reloads its copy).
+    limits_gen: AtomicU64,
+    /// The chat the bot saw lately, for clients that attach later.
+    chat_history: Mutex<crate::chat_history::ChatHistory>,
+    /// Coordinate obfuscation per client, and the default.
+    obf: Mutex<ObfTable>,
+}
+
+#[derive(Default)]
+struct ObfTable {
+    default: crate::obf::CoordObf,
+    per_client: std::collections::HashMap<Uuid, crate::obf::CoordObf>,
 }
 
 /// Alerts a port keeps until the owner takes them (older ones go first).
@@ -475,6 +489,10 @@ impl Registry {
                     generation: AtomicU64::new(0),
                     motd: Mutex::new(None),
                     favicon: Mutex::new(None),
+                    limits: Mutex::default(),
+                    limits_gen: AtomicU64::new(0),
+                    chat_history: Mutex::default(),
+                    obf: Mutex::default(),
                 })
             })
             .clone()
@@ -655,6 +673,77 @@ impl AttachPort {
 
     pub fn favicon(&self) -> Option<String> {
         self.favicon.lock().clone()
+    }
+
+    /// The policy for the pilot `uuid` (`None`: the default for everyone
+    /// without one of their own). Takes effect on the next packet.
+    pub fn set_limits(&self, uuid: Option<Uuid>, limits: crate::action_limits::Limits) {
+        self.limits.lock().set(uuid, limits);
+        self.limits_gen.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn clear_limits(&self, uuid: Uuid) {
+        self.limits.lock().clear(uuid);
+        self.limits_gen.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn limits_for(&self, uuid: Uuid) -> std::sync::Arc<crate::action_limits::Limits> {
+        self.limits.lock().get(uuid)
+    }
+
+    pub fn limits_gen(&self) -> u64 {
+        self.limits_gen.load(Ordering::Acquire)
+    }
+
+    /// Keep the last `seconds` of chat, at most `max_count` messages
+    /// (either 0: off and forgotten). `spectators`: spectators get it too.
+    pub fn set_chat_history(&self, seconds: u32, max_count: usize, spectators: bool) {
+        self.chat_history
+            .lock()
+            .configure(seconds, max_count, spectators);
+    }
+
+    pub fn chat_history_enabled(&self) -> bool {
+        self.chat_history.lock().enabled()
+    }
+
+    /// Remember one chat message (its frame, as a client is sent it).
+    pub fn record_chat(&self, now: std::time::Instant, frame: std::sync::Arc<[u8]>) {
+        let mut h = self.chat_history.lock();
+        if h.enabled() {
+            h.record(now, frame);
+        }
+    }
+
+    /// The kept chat, oldest first; empty when off (or for spectators when
+    /// they aren't to get it).
+    pub fn chat_history_frames(
+        &self,
+        now: std::time::Instant,
+        spectator: bool,
+    ) -> Vec<std::sync::Arc<[u8]>> {
+        let mut h = self.chat_history.lock();
+        if !h.enabled() || (spectator && !h.for_spectators()) {
+            return Vec::new();
+        }
+        h.frames(now)
+    }
+
+    /// Coordinate obfuscation for `uuid` (`None`: the default). Applies to
+    /// clients that connect afterwards.
+    pub fn set_obf(&self, uuid: Option<Uuid>, mode: crate::obf::CoordObf) {
+        let mut t = self.obf.lock();
+        match uuid {
+            Some(u) => {
+                t.per_client.insert(u, mode);
+            }
+            None => t.default = mode,
+        }
+    }
+
+    pub fn obf_for(&self, uuid: Uuid) -> crate::obf::CoordObf {
+        let t = self.obf.lock();
+        t.per_client.get(&uuid).copied().unwrap_or(t.default)
     }
 
     /// The status ping's description: the bot app's text, if it set one.
