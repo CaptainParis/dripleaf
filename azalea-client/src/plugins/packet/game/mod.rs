@@ -36,7 +36,7 @@ use crate::{
     ClientInformation,
     attach_hooks::{
         AutoReplies, KeepOwnState, PASSENGERS_CAP, ReplayEntityState, ReplayStorage,
-        ReplayTabExtras, count_replay_capped, reply_allowed_for, store_entity,
+        ReplayTabExtras, SpawnData, count_replay_capped, reply_allowed_for, store_entity,
     },
     bad_packet,
     block_update::QueuedServerBlockUpdates,
@@ -1014,6 +1014,7 @@ impl GamePacketHandler<'_> {
                 // the bundle doesn't include the default entity metadata so we
                 // add that separately
                 p.apply_metadata(&mut spawned);
+                spawned.insert(SpawnData(p.data));
                 if stores {
                     spawned.insert(ReplayEntityState {
                         spawn: Some(p.clone()),

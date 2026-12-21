@@ -252,6 +252,14 @@ pub struct AttachPort {
     interventions: Mutex<Vec<Intervention>>,
     /// System messages for the attached client (notices from the owner).
     notices: Mutex<Vec<String>>,
+    /// Extra packets for the attached client from the owner (markers drawn
+    /// only for the pilot).
+    client_packets: Mutex<Vec<azalea::protocol::packets::game::ClientboundGamePacket>>,
+    /// The pilot's commands that start with `/<prefix>` go to the bot app
+    /// instead of the server.
+    command_prefix: Mutex<Option<String>>,
+    /// Those commands (without the slash), oldest first.
+    commands: Mutex<Vec<String>>,
     /// Proxy counters by name, exported by the bot app.
     counters: Mutex<std::collections::BTreeMap<String, u64>>,
     /// Proxy alerts for the owner, the latest [`ALERTS_KEPT`].
@@ -289,6 +297,14 @@ pub const ALERTS_KEPT: usize = 64;
 /// System notices a port keeps for the attached client (older ones go
 /// first).
 pub const NOTICES_KEPT: usize = 64;
+
+/// Extra client packets a port keeps until they go out (older ones go
+/// first).
+pub const CLIENT_PACKETS_KEPT: usize = 4096;
+
+/// App commands a port keeps until the owner takes them (older ones go
+/// first).
+pub const COMMANDS_KEPT: usize = 256;
 
 /// Interventions a port keeps until the owner takes them (older ones go
 /// first).
@@ -370,6 +386,9 @@ impl Registry {
                     registry: self.counts.clone(),
                     interventions: Mutex::new(Vec::new()),
                     notices: Mutex::new(Vec::new()),
+                    client_packets: Mutex::new(Vec::new()),
+                    command_prefix: Mutex::new(None),
+                    commands: Mutex::new(Vec::new()),
                     counters: Mutex::new(Default::default()),
                     alerts: Mutex::new(Default::default()),
                     store: self.store.clone(),
@@ -698,6 +717,10 @@ impl AttachPort {
         if slot.attached.take().is_none() {
             return false;
         }
+        // what was meant for this client is not the next one's
+        self.notices.lock().clear();
+        self.client_packets.lock().clear();
+        self.commands.lock().clear();
         self.registry.attached.fetch_sub(1, Ordering::SeqCst);
         self.registry.freed.fetch_add(1, Ordering::SeqCst);
         true
@@ -829,7 +852,8 @@ impl AttachPort {
 
     /// A system message for the attached client, if one is attached.
     pub fn notice(&self, text: String) {
-        if self.attached().is_some() {
+        let slot = self.slot.lock();
+        if slot.attached.is_some() {
             let mut n = self.notices.lock();
             if n.len() >= NOTICES_KEPT {
                 n.remove(0);
@@ -842,7 +866,62 @@ impl AttachPort {
         std::mem::take(&mut *self.notices.lock())
     }
 
-    /// Add `n` to counter `name`.
+    /// Packets for the attached client only (the server never sees them),
+    /// sent in order once the client is settled in play. Dropped if nobody
+    /// is attached. One call is one batch: if it doesn't fit behind what is
+    /// waiting, what is waiting goes, so a batch is never cut (a batch that
+    /// alone is over the cap is dropped).
+    pub fn send_to_client(
+        &self,
+        packets: impl IntoIterator<Item = azalea::protocol::packets::game::ClientboundGamePacket>,
+    ) {
+        let slot = self.slot.lock();
+        if slot.attached.is_none() {
+            return;
+        }
+        let batch: Vec<_> = packets.into_iter().collect();
+        if batch.len() > CLIENT_PACKETS_KEPT {
+            return;
+        }
+        let mut q = self.client_packets.lock();
+        if q.len() + batch.len() > CLIENT_PACKETS_KEPT {
+            q.clear();
+        }
+        q.extend(batch);
+    }
+
+    pub fn take_client_packets(
+        &self,
+    ) -> Vec<azalea::protocol::packets::game::ClientboundGamePacket> {
+        std::mem::take(&mut *self.client_packets.lock())
+    }
+
+    pub fn set_command_prefix(&self, prefix: Option<String>) {
+        *self.command_prefix.lock() = prefix;
+    }
+
+    /// The command (without its slash) belongs to the bot app: it is
+    /// `prefix` or starts with `prefix `.
+    pub fn is_app_command(&self, command: &str) -> bool {
+        let head = command.split(' ').next().unwrap_or("");
+        self.command_prefix
+            .lock()
+            .as_deref()
+            .is_some_and(|p| !p.is_empty() && head.eq_ignore_ascii_case(p))
+    }
+
+    pub fn push_command(&self, command: String) {
+        let mut c = self.commands.lock();
+        if c.len() >= COMMANDS_KEPT {
+            c.remove(0);
+        }
+        c.push(command);
+    }
+
+    pub fn take_commands(&self) -> Vec<String> {
+        std::mem::take(&mut *self.commands.lock())
+    }
+
     /// The process's login-data store.
     pub fn store(&self) -> &Arc<crate::store::SharedStore> {
         &self.store
@@ -1130,6 +1209,63 @@ mod tests {
         let got = p.take_notices();
         assert_eq!(got.len(), NOTICES_KEPT);
         assert_eq!(got[0], "n5");
+    }
+
+    #[test]
+    fn client_packets_need_an_attach_and_are_bounded() {
+        use azalea::protocol::packets::game::{ClientboundGamePacket, ClientboundRemoveEntities};
+        let remove = |i: i32| {
+            ClientboundGamePacket::RemoveEntities(ClientboundRemoveEntities {
+                entity_ids: vec![azalea::core::entity_id::MinecraftEntityId(i)],
+            })
+        };
+        let r = Registry::new(1, || true);
+        let p = r.port("A");
+        joinable(&p);
+        p.send_to_client([remove(0)]);
+        assert!(p.take_client_packets().is_empty(), "nobody attached");
+        let (l, _k) = link(1);
+        p.admit(Uuid::from_u128(1), "p").unwrap().deliver(l);
+        p.send_to_client((0..CLIENT_PACKETS_KEPT as i32 + 5).map(remove));
+        assert!(
+            p.take_client_packets().is_empty(),
+            "a batch over the cap goes"
+        );
+        p.send_to_client((0..10).map(remove));
+        p.send_to_client((10..CLIENT_PACKETS_KEPT as i32 + 5).map(remove));
+        let got = p.take_client_packets();
+        assert_eq!(got.len(), CLIENT_PACKETS_KEPT - 5, "the new batch, whole");
+        assert_eq!(got[0], remove(10));
+        p.send_to_client([remove(1)]);
+        p.notice("hi".into());
+        p.push_command("pp".into());
+        p.release();
+        assert!(p.take_client_packets().is_empty(), "gone with the attach");
+        assert!(p.take_notices().is_empty());
+        assert!(p.take_commands().is_empty());
+    }
+
+    #[test]
+    fn app_commands_match_the_prefix_and_are_bounded() {
+        let r = Registry::new(1, || true);
+        let p = r.port("A");
+        assert!(
+            !p.is_app_command("pp status"),
+            "no prefix: all to the server"
+        );
+        p.set_command_prefix(Some("pp".into()));
+        assert!(p.is_app_command("pp"));
+        assert!(p.is_app_command("pp status"));
+        assert!(!p.is_app_command("ppx status"));
+        assert!(!p.is_app_command("msg pp hi"));
+        assert!(p.is_app_command("PP Status"), "case doesn't matter");
+        for i in 0..COMMANDS_KEPT + 3 {
+            p.push_command(format!("pp {i}"));
+        }
+        let got = p.take_commands();
+        assert_eq!(got.len(), COMMANDS_KEPT);
+        assert_eq!(got[0], "pp 3");
+        assert!(p.take_commands().is_empty());
     }
 
     #[test]

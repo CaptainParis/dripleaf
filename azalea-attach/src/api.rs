@@ -568,6 +568,38 @@ impl AttachHandle {
         self.0.port.counters()
     }
 
+    /// Packets for the attached client only (the server never sees them),
+    /// e.g. client-side entities for an overlay. Dropped if nobody is
+    /// attached; sent in order once the client controls the bot. The
+    /// client forgets them at the detach. Entity ids must not collide with
+    /// the server's.
+    pub fn send_to_client(
+        &self,
+        packets: impl IntoIterator<Item = azalea::protocol::packets::game::ClientboundGamePacket>,
+    ) {
+        self.port().send_to_client(packets);
+    }
+
+    /// Take the attached player's commands that start with `/<prefix>`
+    /// (`/<prefix>` alone or `/<prefix> ...`): they never reach the server
+    /// and wait in [`AttachHandle::take_commands`]. `None` (the default)
+    /// sends every command to the server.
+    pub fn set_command_prefix(&self, prefix: Option<String>) {
+        self.port().set_command_prefix(prefix);
+    }
+
+    /// The pilot's commands for the bot app since the last call, without
+    /// the slash (`pp status`), oldest first.
+    pub fn take_commands(&self) -> Vec<String> {
+        self.port().take_commands()
+    }
+
+    /// A system message for the attached player (`§` colour codes work).
+    /// Dropped if nobody is attached; sent once the client is in play.
+    pub fn notice(&self, text: impl Into<String>) {
+        self.port().notice(text.into());
+    }
+
     #[doc(hidden)]
     pub fn port(&self) -> &Arc<AttachPort> {
         &self.0.port

@@ -197,6 +197,8 @@ impl Proxy {
             Some(reason),
         );
         let _ = self.plugin.port.take_notices();
+        let _ = self.plugin.port.take_client_packets();
+        let _ = self.plugin.port.take_commands();
         self.plugin.port.release_for(self.generation);
         self.plugin.port.disarm_for(self.generation);
     }

@@ -287,6 +287,15 @@ pub(crate) fn reply_allowed_for(
 #[derive(Clone, Component, Copy, Debug, Default)]
 pub struct ReplayStorage;
 
+/// The object data of an entity's spawn (a projectile's owner, a falling
+/// block's state). Always kept, with or without [`ReplayStorage`]: an
+/// attach that starts after the spawn can't get it back from the server
+/// for an entity that stays tracked (a pearl in a stasis chamber next to
+/// the bot), and without it such entities can't be replayed at all. Four
+/// bytes per entity.
+#[derive(Clone, Component, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpawnData(pub i32);
+
 /// Marker: while it is on a client entity, the handlers keep the client's
 /// own [`ReplayEntityState`] (its metadata, attributes, passengers and
 /// leash), with or without [`ReplayStorage`].

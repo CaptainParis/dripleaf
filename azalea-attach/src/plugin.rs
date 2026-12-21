@@ -390,6 +390,9 @@ struct Attach {
     /// (the guard for terminal frames, with the ledger's unacked
     /// `StartConfiguration` the other way).
     finish_pending: bool,
+    /// The server reconfigured: the client has no world until the live
+    /// `Login` reaches it, so the app's packets wait.
+    awaiting_login: bool,
     /// The proxy's keep-alive toward the client.
     ka_next: Instant,
     ka_sent: Option<u64>,
@@ -455,6 +458,8 @@ mod ctr {
     pub const CHAT_DROPPED: &str = "proxy_chat_dropped_total";
     pub const TAP_OVERFLOW: &str = "proxy_tap_overflowed_total";
     pub const SWALLOWED: &str = "proxy_swallowed_total";
+    /// Pilot commands taken by the bot app (never sent to the server).
+    pub const APP_COMMANDS: &str = "proxy_app_commands_total";
     pub const DETACHES: &str = "proxy_detaches_total";
     pub const ATTACHES: &str = "proxy_attaches_total";
     pub const STORE_FULL: &str = "proxy_shared_store_full_total";
@@ -1569,6 +1574,7 @@ impl Proxy {
                         port.count(ctr::REPLAYS_STOPPED, 1);
                         a.phase = AttachPhase::Config;
                     }
+                    a.awaiting_login = true;
                     live.start_configuration = true;
                 }
                 game_cb::LOGIN => {
@@ -1708,6 +1714,7 @@ impl Proxy {
             seq_k: 0,
             seq_max: 0,
             finish_pending: false,
+            awaiting_login: false,
             ka_next: now + self.times.keepalive_every,
             ka_sent: None,
             last_client: now,
@@ -1772,20 +1779,6 @@ impl Proxy {
     fn step(&mut self, world: &mut World, bot: Entity, now: Instant) {
         // client input
         self.client_input(world, bot, now);
-        // notices wait in the port while the client is not settled in play
-        // (taken and dropped, a notice raised during a configuration phase
-        // the pilot now outlives would be lost)
-        if let Some(a) = &mut self.attach
-            && a.link_state == LinkState::Play
-            && settled(a)
-        {
-            for text in self.plugin.port.take_notices() {
-                a.link.send_raw(game(ClientboundSystemChat {
-                    content: text.as_str().into(),
-                    overlay: false,
-                }));
-            }
-        }
 
         let Some(a) = &mut self.attach else { return };
         // timers
@@ -1847,6 +1840,7 @@ impl Proxy {
             return;
         }
         self.flush_live();
+        self.flush_app();
         self.write_out(now);
         // all of `Rest` is on the wire: Done and the handover in this same
         // run, not the next one
@@ -1899,6 +1893,33 @@ impl Proxy {
 
     /// Live frames to the client, in order, while their state matches the
     /// client link's and the replay is past its parts.
+    /// The app's notices and packets, after the live packets: a client
+    /// packet must land in the world the client is in. They wait in the
+    /// port while the client is not settled in play (a notice raised during
+    /// a configuration phase the pilot outlives would be lost otherwise).
+    fn flush_app(&mut self) {
+        let Some(a) = &mut self.attach else { return };
+        if a.link_state != LinkState::Play || !settled(a) || a.end.is_some() {
+            return;
+        }
+        for text in self.plugin.port.take_notices() {
+            a.link.send_raw(game(ClientboundSystemChat {
+                content: text.as_str().into(),
+                overlay: false,
+            }));
+        }
+        // a chat line needs no world; entities do
+        if a.handover_at.is_none()
+            && a.controller == Controller::Human
+            && !a.awaiting_login
+            && a.live.front().is_none()
+        {
+            for p in self.plugin.port.take_client_packets() {
+                a.link.send_raw(raw_of(&p));
+            }
+        }
+    }
+
     fn flush_live(&mut self) {
         let Some(a) = &mut self.attach else { return };
         if !matches!(a.replay.stage, Stage::Done | Stage::Replaced | Stage::Rest)
@@ -1926,6 +1947,7 @@ impl Proxy {
                 }
             }
             if l.login {
+                a.awaiting_login = false;
                 a.replay.login_delivered = true;
                 a.moves.clear();
             }

@@ -11,10 +11,11 @@
 //! others come out without their data (counted).
 //!
 //! Entities: `AddEntity` from Azalea's model (kind, UUID, position,
-//! rotation, head yaw = body yaw, velocity, object data 0), with the base
-//! metadata the model has as components and the equipment the shadow store
-//! kept. Kinds whose spawn data matters are left out rather than sent wrong,
-//! but for hanging entities the shadow store kept as they were spawned.
+//! rotation, head yaw = body yaw, velocity), with the base metadata the
+//! model has as components and the equipment the shadow store kept. Object
+//! data is 0 but for kinds whose spawn data matters, which get the data the
+//! model kept and are left out without it. Hanging entities come as the
+//! shadow store kept their spawn; leash knots and fishing hooks never.
 
 use azalea::{
     block::BlockState,
@@ -220,7 +221,8 @@ pub fn synthesized_block_entities(
 }
 
 /// Entity kinds whose spawn data matters (object data, owner, block state,
-/// direction): left out of the degraded replay rather than sent wrong.
+/// direction): sent with the data the model kept, or left out of the
+/// degraded replay rather than sent wrong.
 /// Every projectile carries its owner in the object data in 1.21.4.
 pub fn spawn_data_matters(kind: EntityKind) -> bool {
     use EntityKind as E;
@@ -266,6 +268,8 @@ pub struct ModelEntity<'a> {
     pub y_rot: f32,
     pub x_rot: f32,
     pub velocity: azalea::Vec3,
+    /// The spawn's object data, when the model kept it.
+    pub data: Option<i32>,
     /// The entity's base state as the model has it.
     pub base: BaseState<'a>,
     /// What it wears and holds, as the shadow store kept it.
@@ -379,7 +383,9 @@ pub fn entity_packets(
 
 /// The degraded `AddEntity`, or `None` for a kind left out. A hanging
 /// entity is sent as it was spawned (it doesn't move, and its spawn data is
-/// its facing); without that it is left out.
+/// its facing); without that it is left out. A kind whose spawn data
+/// matters (a projectile, a falling block) is sent with the kept data and
+/// left out without it.
 pub fn add_entity(e: &ModelEntity) -> Option<ClientboundAddEntity> {
     if crate::shadow::is_hanging(e.kind) {
         return e
@@ -387,9 +393,18 @@ pub fn add_entity(e: &ModelEntity) -> Option<ClientboundAddEntity> {
             .filter(|h| h.spawn.entity_type == e.kind)
             .map(|h| h.spawn.clone());
     }
-    if spawn_data_matters(e.kind) {
+    // spawned at its block position, which the model doesn't keep
+    // a fishing hook without its owner spawned first is dropped by the
+    // client, and replay order isn't spawn order
+    if matches!(e.kind, EntityKind::LeashKnot | EntityKind::FishingBobber) {
         return None;
     }
+    // other kinds' spawn data is a one-off (a warden emerging): never kept
+    let data = if spawn_data_matters(e.kind) {
+        e.data?
+    } else {
+        0
+    };
     let y = crate::encode::pack_degrees(e.y_rot);
     Some(ClientboundAddEntity {
         id: e.id,
@@ -399,7 +414,7 @@ pub fn add_entity(e: &ModelEntity) -> Option<ClientboundAddEntity> {
         x_rot: crate::encode::pack_degrees(e.x_rot),
         y_rot: y,
         y_head_rot: y,
-        data: 0,
+        data,
         movement: azalea::core::delta::QuantizedVelocity::from_vec3(e.velocity),
     })
 }
@@ -561,6 +576,7 @@ mod tests {
             y_rot: 90.,
             x_rot: 0.,
             velocity: azalea::Vec3::ZERO,
+            data: None,
             base: BaseState::default(),
             equipment: &[],
             hanging: None,
@@ -690,6 +706,34 @@ mod tests {
         assert!(entity_packets(&painting).is_empty());
     }
 
+    /// With the spawn data kept, projectiles (a pearl in a stasis chamber)
+    /// and falling blocks replay with it; without it they are left out.
+    #[test]
+    fn kept_spawn_data_brings_projectiles_back() {
+        let e = |kind, data| ModelEntity {
+            data,
+            ..model(kind)
+        };
+        let pearl = add_entity(&e(EntityKind::EnderPearl, Some(42))).unwrap();
+        assert_eq!(
+            (pearl.entity_type, pearl.data),
+            (EntityKind::EnderPearl, 42)
+        );
+        assert_eq!(
+            add_entity(&e(EntityKind::FallingBlock, Some(1)))
+                .unwrap()
+                .data,
+            1
+        );
+        assert!(add_entity(&e(EntityKind::EnderPearl, None)).is_none());
+        assert!(add_entity(&e(EntityKind::LeashKnot, Some(0))).is_none());
+        assert_eq!(add_entity(&e(EntityKind::Cow, Some(0))).unwrap().data, 0);
+        assert_eq!(add_entity(&e(EntityKind::Warden, Some(1))).unwrap().data, 0);
+        assert!(add_entity(&e(EntityKind::FishingBobber, Some(7))).is_none());
+        let packets = entity_packets(&e(EntityKind::EnderPearl, Some(42)));
+        assert_eq!(packets.len(), 3, "bundle: delimiter, add, delimiter");
+    }
+
     #[test]
     fn excluded_entity_kinds_are_left_out() {
         let e = model;
@@ -700,6 +744,7 @@ mod tests {
             EntityKind::Arrow,
             EntityKind::FishingBobber,
             EntityKind::LeashKnot,
+            EntityKind::EnderPearl,
         ] {
             assert!(add_entity(&e(k)).is_none(), "{k}");
             assert!(entity_packets(&e(k)).is_empty(), "{k}");

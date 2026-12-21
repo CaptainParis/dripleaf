@@ -444,6 +444,7 @@ impl Proxy {
                 &Physics,
                 Option<&ReplayEntityState>,
                 &LoadedBy,
+                Option<&azalea::attach_hooks::SpawnData>,
                 // the base metadata, for an entity without replay state
                 (
                     Option<&m::OnFire>,
@@ -460,7 +461,7 @@ impl Proxy {
                     Option<&azalea::entity::Pose>,
                 ),
             ), Without<LocalEntity>>();
-            for (kind, uuid, id, p, l, ph, s, by, base) in q.iter(world) {
+            for (kind, uuid, id, p, l, ph, s, by, spawn_data, base) in q.iter(world) {
                 if !by.contains(&bot) {
                     continue;
                 }
@@ -510,6 +511,7 @@ impl Proxy {
                                 y_rot: l.y_rot(),
                                 x_rot: l.x_rot(),
                                 velocity: ph.velocity,
+                                data: spawn_data.map(|d| d.0),
                                 base: crate::degraded::BaseState {
                                     on_fire: on_fire.is_some_and(|c| c.0),
                                     shift_key_down: shift.is_some_and(|c| c.0),

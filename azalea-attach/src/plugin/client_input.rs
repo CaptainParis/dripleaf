@@ -208,6 +208,14 @@ impl Proxy {
                 azalea::client_chat::ChatKind::Message,
                 now,
             ),
+            S::ChatCommand(c) if human && self.plugin.port.is_app_command(&c.command) => {
+                self.plugin.port.count(ctr::APP_COMMANDS, 1);
+                self.plugin.port.push_command(c.command);
+            }
+            S::ChatCommandSigned(c) if human && self.plugin.port.is_app_command(&c.command) => {
+                self.plugin.port.count(ctr::APP_COMMANDS, 1);
+                self.plugin.port.push_command(c.command);
+            }
             S::ChatCommand(c) if human => self.chat(
                 world,
                 bot,
@@ -256,6 +264,12 @@ impl Proxy {
                 }
                 self.forward_packet(world, bot, &S::PlayerAction(u));
             }
+            S::CommandSuggestion(c)
+                if human
+                    && self
+                        .plugin
+                        .port
+                        .is_app_command(c.command.strip_prefix('/').unwrap_or(&c.command)) => {}
             other if human => {
                 if !self.mirror(world, bot, &other) {
                     return;
