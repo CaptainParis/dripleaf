@@ -20,8 +20,10 @@ pub const MAX_ENTRY: usize = 16 << 10;
 pub struct ChatHistory {
     keep: Option<(Duration, usize)>,
     spectators: bool,
-    entries: VecDeque<(Instant, Arc<[u8]>)>,
+    entries: VecDeque<(u64, Instant, Arc<[u8]>)>,
     bytes: usize,
+    /// Messages recorded so far (survives a trim).
+    seq: u64,
 }
 
 impl ChatHistory {
@@ -53,14 +55,31 @@ impl ChatHistory {
             return;
         }
         self.bytes += frame.len();
-        self.entries.push_back((now, frame));
+        self.entries.push_back((self.seq, now, frame));
+        self.seq += 1;
         self.trim(now);
     }
 
     /// The kept frames, oldest first.
     pub fn frames(&mut self, now: Instant) -> Vec<Arc<[u8]>> {
+        self.frames_before(now, u64::MAX)
+    }
+
+    /// The number of messages recorded so far: what a client's view of the
+    /// stream starts at.
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// The kept frames recorded before `seq` (what a client attached at
+    /// that point has not seen live), oldest first.
+    pub fn frames_before(&mut self, now: Instant, seq: u64) -> Vec<Arc<[u8]>> {
         self.trim(now);
-        self.entries.iter().map(|(_, f)| f.clone()).collect()
+        self.entries
+            .iter()
+            .filter(|(n, _, _)| *n < seq)
+            .map(|(_, _, f)| f.clone())
+            .collect()
     }
 
     pub fn len(&self) -> usize {
@@ -75,7 +94,7 @@ impl ChatHistory {
         let Some((age, count)) = self.keep else {
             return;
         };
-        while let Some((at, f)) = self.entries.front() {
+        while let Some((_, at, f)) = self.entries.front() {
             if now.duration_since(*at) > age || self.entries.len() > count || self.bytes > MAX_BYTES
             {
                 self.bytes -= f.len();
@@ -85,6 +104,43 @@ impl ChatHistory {
             }
         }
     }
+}
+
+/// Chat types that every player sees: anything else (whispers, team
+/// messages, a server's own private types) is never kept.
+const PUBLIC_TYPES: &[&str] = &[
+    "chat.type.text",
+    "chat.type.announcement",
+    "chat.type.emote",
+];
+
+/// A player chat line that is public chat, by its type.
+pub fn public_chat_type(
+    bound: &azalea::protocol::packets::game::c_player_chat::ChatTypeBound,
+) -> bool {
+    let registries =
+        &*azalea::protocol::packets::game::c_player_chat::GUESSED_DEFAULT_REGISTRIES_FOR_CHAT;
+    PUBLIC_TYPES.contains(&bound.translation_key(registries))
+}
+
+/// System chat that is a private message: by its translation key, or the
+/// usual whisper wording of servers that send them as plain text.
+pub fn private_system_chat(text: &azalea::FormattedText) -> bool {
+    if let azalea::FormattedText::Translatable(t) = text
+        && (t.key.starts_with("commands.message.")
+            || t.key.starts_with("chat.type.team")
+            || t.key.starts_with("commands.teammsg."))
+    {
+        return true;
+    }
+    let plain = text.to_string().to_lowercase();
+    plain.contains(" whispers: ")
+        || plain.contains(" whispers to you")
+        || plain.contains("whisper to ")
+        || plain.contains("-> me]")
+        || plain.contains("[me ->")
+        || (plain.starts_with("to ") && plain.contains(": "))
+        || plain.starts_with("from ") && plain.contains(": ")
 }
 
 #[cfg(test)]
@@ -132,5 +188,40 @@ mod tests {
         let before = h.len();
         h.record(t0, Arc::from(vec![0u8; MAX_ENTRY + 1]));
         assert_eq!(h.len(), before);
+    }
+
+    #[test]
+    fn frames_before_a_point_only() {
+        let mut h = ChatHistory::default();
+        h.configure(60, 10, false);
+        let t = Instant::now();
+        h.record(t, f(1));
+        h.record(t, f(2));
+        let cut = h.seq();
+        h.record(t, f(3));
+        let before: Vec<u8> = h.frames_before(t, cut).iter().map(|f| f[0]).collect();
+        assert_eq!(before, [1, 2]);
+        assert_eq!(h.frames(t).len(), 3);
+    }
+
+    #[test]
+    fn private_lines_are_found() {
+        use azalea::FormattedText;
+        let text = |s: &str| FormattedText::from(s.to_owned());
+        assert!(private_system_chat(&text(
+            "Steve whispers: the base is at 100 64 100"
+        )));
+        assert!(private_system_chat(&text("to Steve: hello")));
+        assert!(private_system_chat(&text("Steve whispers to you: hi")));
+        assert!(!private_system_chat(&text(
+            "Server restarting in 5 minutes"
+        )));
+        let tr = FormattedText::Translatable(
+            azalea::chat::translatable_component::TranslatableComponent::new(
+                "commands.message.display.incoming".into(),
+                vec![],
+            ),
+        );
+        assert!(private_system_chat(&tr));
     }
 }

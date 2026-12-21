@@ -845,7 +845,7 @@ fn the_spectator_list_admits_spectators_beside_a_pilot() {
         client_auth: ClientAuth::Offline,
         allow: s.allow.clone(),
         spectator_allow: AllowList::new([spec1, spec2, spec3]),
-        max_spectators: 1,
+        max_spectators: 2,
         ..Default::default()
     };
     let port = s.registry.port("A");
@@ -883,7 +883,8 @@ fn the_spectator_list_admits_spectators_beside_a_pilot() {
         cp.hello("pilot", pilot).await;
         let t = disconnect_text(cp.login_packet().await);
         assert!(t.contains("already has a pilot"), "{t}");
-        // another spectator is a spectator, up to the cap
+        // another spectator is a spectator, up to the cap (the spectator in the
+        // slot counts)
         pace().await;
         let mut c2 = Client::connect(g.addr).await;
         c2.hello("spec2", spec2).await;
@@ -898,11 +899,11 @@ fn the_spectator_list_admits_spectators_beside_a_pilot() {
             spec1,
             "the slot is as it was"
         );
-        // the cap: one spectator
+        // the cap: two spectators
         pace().await;
         let mut c3 = Client::connect(g.addr).await;
         c3.hello("spec3", spec3).await;
         let t = disconnect_text(c3.login_packet().await);
-        assert!(t.contains("1 spectators already"), "{t}");
+        assert!(t.contains("2 spectators already"), "{t}");
     });
 }

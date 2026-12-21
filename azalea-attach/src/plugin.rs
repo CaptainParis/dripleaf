@@ -451,12 +451,18 @@ struct Attach {
     limited: bool,
     /// Where the bot stood when the client got control (x, z).
     home: Option<(f64, f64)>,
+    /// Where the bot stands while movement is not allowed, and the
+    /// teleports delivered when that was taken.
+    anchor: Option<(azalea::Vec3, u64)>,
     /// A position correction toward the client is open until this many
     /// teleports are consumed.
     correction_slot: Option<u64>,
     limit_notice_at: Option<Instant>,
     /// Frames the link dropped for obfuscation, already counted.
     obf_counted: u64,
+    /// The chat history's length at T0: what the client sees live from then
+    /// on is not replayed from it.
+    chat_cutoff: u64,
 }
 
 /// Counter names.
@@ -672,6 +678,7 @@ impl Proxy {
     fn new(plugin: ProxyPlugin) -> Self {
         let store = plugin.port.store().clone();
         let generation = plugin.port.generation();
+        plugin.port.set_spectator_cap(plugin.cfg.max_spectators);
         Self {
             generation,
             plugin,
@@ -1196,13 +1203,19 @@ impl Proxy {
                     knockback = true;
                 }
                 ClientboundGamePacket::Commands(_) => self.commands_since_login = true,
-                ClientboundGamePacket::SystemChat(p) if !p.overlay => {
+                ClientboundGamePacket::SystemChat(p)
+                    if !p.overlay && !crate::chat_history::private_system_chat(&p.content) =>
+                {
                     remember_chat(&self.plugin.port, now, p.content.clone());
                 }
-                ClientboundGamePacket::PlayerChat(p) => {
+                ClientboundGamePacket::PlayerChat(p)
+                    if crate::chat_history::public_chat_type(&p.chat_type) =>
+                {
                     remember_chat(&self.plugin.port, now, p.message())
                 }
-                ClientboundGamePacket::DisguisedChat(p) => {
+                ClientboundGamePacket::DisguisedChat(p)
+                    if crate::chat_history::public_chat_type(&p.chat_type) =>
+                {
                     remember_chat(&self.plugin.port, now, p.message())
                 }
                 ClientboundGamePacket::SetTime(t) => self.tps.set_time(now, t.game_time),
@@ -1486,11 +1499,12 @@ impl Proxy {
             self.plugin
                 .port
                 .count(ctr::TAP_OVERFLOW, overflow - self.exported_overflow);
-            if self.attach.is_some() {
-                // the stream has a gap: the client can't be kept consistent
-                if let Some(a) = &mut self.attach {
-                    a.end.get_or_insert_with(|| "proxy tap overflowed".into());
-                }
+            // the stream has a gap: no client can be kept consistent
+            if let Some(a) = &mut self.attach {
+                a.end.get_or_insert_with(|| "proxy tap overflowed".into());
+            }
+            for w in &mut self.watchers {
+                w.end.get_or_insert_with(|| "proxy tap overflowed".into());
             }
         }
         self.exported_overflow = overflow;
@@ -1833,9 +1847,11 @@ impl Proxy {
             limits_gen: u64::MAX,
             limited: false,
             home: None,
+            anchor: None,
             correction_slot: None,
             limit_notice_at: None,
             obf_counted: 0,
+            chat_cutoff: 0,
         }
     }
 
@@ -1961,6 +1977,11 @@ impl Proxy {
     /// end the attach.
     fn write_out(&mut self, now: Instant) {
         let Some(a) = &mut self.attach else { return };
+        if a.link.obf_broken() {
+            a.end
+                .get_or_insert_with(|| "obfuscation dropped a frame the client needs".into());
+            return;
+        }
         if let Err(e) = a.link.poll_write() {
             a.end = Some(DetachReason::from(e));
         } else if a.link.unsent() + a.live.bytes() > QUEUE_CAP {

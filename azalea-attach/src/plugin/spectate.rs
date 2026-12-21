@@ -63,6 +63,8 @@ pub(super) struct SpecView {
     pub need_tab: bool,
     /// The spectator was told it spectates.
     pub announced: bool,
+    /// The chat history's length at the view's T0.
+    pub chat_cutoff: u64,
     pub next_update: Option<Instant>,
     /// What the spectator last got of the bot's player: position, yaw,
     /// pitch, on ground; and its equipment.
@@ -106,6 +108,7 @@ pub(super) struct Watcher {
     ka_sent: Option<u64>,
     last_client: Instant,
     allow_checked: Instant,
+    obf_counted: u64,
     hold_ka: Instant,
     window: Instant,
     window_packets: u32,
@@ -113,7 +116,7 @@ pub(super) struct Watcher {
     chat_tokens: u32,
     chat_refill: Instant,
     spec: SpecView,
-    end: Option<DetachReason>,
+    pub(super) end: Option<DetachReason>,
 }
 
 impl Watcher {
@@ -136,6 +139,7 @@ impl Watcher {
             ka_sent: None,
             last_client: now,
             allow_checked: now,
+            obf_counted: 0,
             hold_ka: now + HOLD_KEEPALIVE,
             window: now,
             window_packets: 0,
@@ -386,6 +390,7 @@ impl Proxy {
             return;
         };
         let ready = in_play
+            && a.end.is_none()
             && a.link_state == LinkState::Play
             && settled(a)
             && a.controller == Controller::Human
@@ -408,9 +413,13 @@ impl Proxy {
         self.plugin.port.disarm_for(self.generation);
         self.plugin.port.count(ctr::SPECTATES, 1);
         if !moved {
-            // the slot was taken from under it (an abandon): it goes
+            // the slot was taken from under it (an abandon) or the places
+            // are full: it goes
             let mut w = self.watcher_of(a, now);
             disconnect_watcher(&mut w, "[attach] detached");
+            if self.watchers.is_empty() {
+                self.storage_off_now(world, bot);
+            }
             return;
         }
         let mut w = self.watcher_of(a, now);
@@ -434,6 +443,8 @@ impl Proxy {
         let mut w = Watcher::new(a.link, a.uuid, a.name, now);
         w.full_rate = a.full_rate;
         w.last_client = a.last_client;
+        w.link_state = a.link_state;
+        w.obf_counted = a.obf_counted;
         w
     }
 
@@ -456,6 +467,9 @@ impl Proxy {
         let mut w = self.watcher_of(a, now);
         if !moved {
             disconnect_watcher(&mut w, "[attach] detached");
+            if self.watchers.is_empty() {
+                self.storage_off_now(world, bot);
+            }
             return;
         }
         self.plugin.port.count(ctr::SPECTATORS, 1);
@@ -504,6 +518,8 @@ impl Proxy {
             .port
             .promote_spectator_for(self.generation, uuid)
         {
+            self.control_wanted = None;
+            self.notice_to(i, "[attach] control is not available");
             return;
         }
         self.control_wanted = None;
@@ -516,6 +532,12 @@ impl Proxy {
         a.last_client = w.last_client;
         a.link_state = LinkState::Play;
         a.replay.stage = Stage::RestartAck;
+        a.obf_counted = w.obf_counted;
+        a.link.drop_unsent();
+        a.link.send_raw(game(ClientboundStartConfiguration));
+        a.ledger.commit_start_configuration();
+        a.teleports_consumed = a.teleports_delivered;
+        a.replay.config_sent = true;
         a.refresh.skipped();
         a.phase = AttachPhase::Config;
         self.attach = Some(a);
@@ -692,6 +714,11 @@ impl Proxy {
 
     fn watcher_write(&mut self, w: &mut Watcher, now: Instant) {
         let cap = self.plugin.cfg.spectator_queue_cap;
+        if w.link.obf_broken() {
+            w.end
+                .get_or_insert_with(|| "obfuscation dropped a frame the client needs".into());
+            return;
+        }
         if let Err(e) = w.link.poll_write() {
             w.end = Some(DetachReason::from(e));
         } else if w.link.unsent() + w.live.bytes() > cap {
@@ -839,6 +866,13 @@ impl Proxy {
         };
         if !polled.frames.is_empty() {
             w.last_client = now;
+        }
+        let dropped = w.link.obf_dropped();
+        if dropped > w.obf_counted {
+            self.plugin
+                .port
+                .count(ctr::OBF_DROPPED, dropped - w.obf_counted);
+            w.obf_counted = dropped;
         }
         if now.duration_since(w.window) >= Duration::from_secs(1) {
             w.window = now;
@@ -1017,6 +1051,7 @@ impl Proxy {
         w.spec = SpecView {
             announced: w.spec.announced,
             teleport_id: w.spec.teleport_id,
+            chat_cutoff: self.plugin.port.chat_seq(),
             ..SpecView::default()
         };
         let one = |k: One| self.shadow.one(k).map(|p| raw_of(&**p));
@@ -1107,7 +1142,7 @@ impl Proxy {
                 content: text.as_str().into(),
                 overlay: false,
             }));
-            for f in port.chat_history_frames(now, true) {
+            for f in port.chat_history_frames_before(now, true, w.spec.chat_cutoff) {
                 w.link.send_raw(f);
             }
         }

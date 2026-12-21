@@ -6,6 +6,10 @@ use super::*;
 
 impl Proxy {
     pub(super) fn handover(&mut self, world: &mut World, bot: Entity, now: Instant) {
+        if let Some(a) = self.attach.as_mut().filter(|a| a.spectator_only) {
+            a.end = Some(DetachReason::from("spectator only"));
+            return;
+        }
         // tick H-1: the bot still owns input; neutral input and stop
         // sprinting, so the server's input state is neutral
         // The bot's own senders compare with what they last sent, so that
@@ -154,7 +158,11 @@ impl Proxy {
         a.handover_at = None;
         let text = format!("[attach] you control {}", self.plugin.port.status_name());
         a.home = world.get::<Position>(bot).map(|p| (p.x, p.z));
-        for f in self.plugin.port.chat_history_frames(Instant::now(), false) {
+        for f in self
+            .plugin
+            .port
+            .chat_history_frames_before(Instant::now(), false, a.chat_cutoff)
+        {
             a.link.send_raw(f);
         }
         a.link.send_raw(game(ClientboundSystemChat {

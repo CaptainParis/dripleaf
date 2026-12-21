@@ -288,7 +288,9 @@ impl Proxy {
             self.anchor_to_watcher(world, bot, now);
             return;
         }
+        let cutoff = self.plugin.port.chat_seq();
         let Some(a) = &mut self.attach else { return };
+        a.chat_cutoff = cutoff;
         a.link.drop_unsent();
         a.live.clear();
         let mut early: Vec<Arc<[u8]>> = Vec::new();

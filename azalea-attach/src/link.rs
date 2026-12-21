@@ -46,6 +46,7 @@ struct Obfuscation {
     shift: crate::obf::Shift,
     play: bool,
     dropped: u64,
+    broken: bool,
 }
 
 /// Bytes read from the socket per poll at most (flood bound per Update).
@@ -84,6 +85,7 @@ impl Link {
             shift,
             play: false,
             dropped: 0,
+            broken: false,
         });
     }
 
@@ -95,6 +97,12 @@ impl Link {
     /// Frames dropped because they couldn't be rewritten.
     pub fn obf_dropped(&self) -> u64 {
         self.obf.as_ref().map_or(0, |o| o.dropped)
+    }
+
+    /// A position, login or respawn frame was dropped: the client's view
+    /// no longer matches the stream, so it must be detached.
+    pub fn obf_broken(&self) -> bool {
+        self.obf.as_ref().is_some_and(|o| o.broken)
     }
 
     pub fn send_raw(&mut self, raw: Arc<[u8]>) {
@@ -115,6 +123,15 @@ impl Link {
                         Ok(Some(r)) => r,
                         Err(_) => {
                             o.dropped += 1;
+                            // a frame the client's view can't do without
+                            o.broken |= matches!(
+                                id,
+                                Some(
+                                    crate::ids::game_cb::PLAYER_POSITION
+                                        | crate::ids::game_cb::LOGIN
+                                        | crate::ids::game_cb::RESPAWN
+                                )
+                            );
                             return;
                         }
                     }
@@ -539,5 +556,32 @@ mod tests {
             poll_all(&mut link, 5000 - FRAMES_PER_POLL).unwrap().len(),
             5000 - FRAMES_PER_POLL
         );
+    }
+
+    /// A frame the obfuscation can't rewrite is dropped; one the client's
+    /// view can't do without breaks the link.
+    #[test]
+    fn a_dropped_position_login_or_respawn_breaks_the_link() {
+        use crate::ids::game_cb;
+        let finish = crate::plugin::raw_of(
+            &azalea::protocol::packets::config::ClientboundConfigPacket::FinishConfiguration(
+                azalea::protocol::packets::config::ClientboundFinishConfiguration,
+            ),
+        );
+        for (id, essential) in [
+            (game_cb::PLAYER_POSITION, true),
+            (game_cb::LOGIN, true),
+            (game_cb::RESPAWN, true),
+            (game_cb::BLOCK_UPDATE, false),
+        ] {
+            let (mut link, _client, _tx) = pair();
+            link.set_obf(crate::obf::CoordObf::constant(1600, 0).unwrap());
+            link.send_raw(finish.clone());
+            assert!(!link.obf_broken());
+            // too short to decode
+            link.send_raw(Arc::from(vec![id as u8, 0xff]));
+            assert_eq!(link.obf_dropped(), 1, "{id:#x}");
+            assert_eq!(link.obf_broken(), essential, "{id:#x}");
+        }
     }
 }

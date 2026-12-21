@@ -20,6 +20,8 @@ const NOTICE_EVERY: Duration = Duration::from_secs(1);
 /// Position changes under this are not movement (a stationary client sends
 /// its position again).
 const STILL: f64 = 1e-3;
+/// Float noise of a position that went through an offset and back.
+const NOISE: f64 = 1e-6;
 
 /// What puts the client back in step after a refusal.
 enum Resync {
@@ -40,11 +42,13 @@ enum Resync {
 fn move_violation(
     l: &Limits,
     home: Option<(f64, f64)>,
+    anchor: Option<Vec3>,
     model: Option<Vec3>,
     pos: Vec3,
 ) -> Option<&'static str> {
     if !l.allow_movement {
-        let moved = model.is_some_and(|m| {
+        // pinned to where the bot stood, not to the last accepted move
+        let moved = anchor.or(model).is_some_and(|m| {
             (m.x - pos.x).abs() > STILL
                 || (m.y - pos.y).abs() > STILL
                 || (m.z - pos.z).abs() > STILL
@@ -55,7 +59,7 @@ fn move_violation(
         let from_home = |x: f64, z: f64| (x - hx).hypot(z - hz);
         let d = from_home(pos.x, pos.z);
         // a move back toward home is always allowed
-        if d > max && model.is_none_or(|m| d >= from_home(m.x, m.z)) {
+        if d > max && model.is_none_or(|m| d > from_home(m.x, m.z) + NOISE) {
             return Some("you are too far from home");
         }
     }
@@ -79,6 +83,165 @@ fn held_item(world: &World, bot: Entity, hand: InteractionHand) -> ItemKind {
             .slot(45)
             .map_or(ItemKind::Air, |s| s.kind()),
     }
+}
+
+/// What a serverbound play packet needs from the policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Class {
+    /// Nothing that acts on the world or the inventory.
+    Free,
+    /// A position (the movement limits judge it).
+    Position,
+    /// Steering, flight, riding jumps, teleporting to an entity.
+    Motion,
+    Inventory,
+    Interact,
+    Break,
+    UseItem,
+    Book,
+    Chat,
+    Command,
+    Respawn,
+    /// Command blocks and structure edits.
+    Admin,
+}
+
+/// Every serverbound play packet is placed here: no catch-all, so a new
+/// packet in the protocol does not compile until it is classified.
+pub(super) fn class(p: &ServerboundGamePacket) -> Class {
+    use ServerboundGamePacket as S;
+    use s_player_action::Action as A;
+    use s_player_command::Action as C;
+    match p {
+        S::AcceptTeleportation(_)
+        | S::ChatAck(_)
+        | S::ChatSessionUpdate(_)
+        | S::ChunkBatchReceived(_)
+        | S::ClientTickEnd(_)
+        | S::ClientInformation(_)
+        | S::CommandSuggestion(_)
+        | S::ConfigurationAcknowledged(_)
+        | S::ContainerClose(_)
+        | S::CookieResponse(_)
+        | S::CustomPayload(_)
+        | S::DebugSampleSubscription(_)
+        | S::KeepAlive(_)
+        | S::MovePlayerRot(_)
+        | S::MovePlayerStatusOnly(_)
+        | S::PingRequest(_)
+        | S::PlayerLoaded(_)
+        | S::Pong(_)
+        | S::RecipeBookChangeSettings(_)
+        | S::RecipeBookSeenRecipe(_)
+        | S::ResourcePack(_)
+        | S::SeenAdvancements(_)
+        | S::SetCarriedItem(_)
+        | S::Swing(_) => Class::Free,
+        S::MovePlayerPos(_) | S::MovePlayerPosRot(_) | S::MoveVehicle(_) => Class::Position,
+        S::PaddleBoat(_) | S::PlayerAbilities(_) | S::PlayerInput(_) | S::TeleportToEntity(_) => {
+            Class::Motion
+        }
+        S::PlayerCommand(c) => match c.action {
+            C::OpenInventory => Class::Inventory,
+            C::StartRidingJump | C::StopRidingJump | C::StartFallFlying | C::StopSleeping => {
+                Class::Motion
+            }
+            C::PressShiftKey | C::ReleaseShiftKey | C::StartSprinting | C::StopSprinting => {
+                Class::Free
+            }
+        },
+        S::BundleItemSelected(_)
+        | S::ContainerButtonClick(_)
+        | S::ContainerClick(_)
+        | S::ContainerSlotStateChanged(_)
+        | S::PickItemFromBlock(_)
+        | S::PickItemFromEntity(_)
+        | S::PlaceRecipe(_)
+        | S::RenameItem(_)
+        | S::SelectTrade(_)
+        | S::SetBeacon(_)
+        | S::SetCreativeModeSlot(_) => Class::Inventory,
+        S::PlayerAction(a) => match a.action {
+            A::StartDestroyBlock | A::AbortDestroyBlock | A::StopDestroyBlock => Class::Break,
+            A::DropAllItems | A::DropItem | A::SwapItemWithOffhand => Class::Inventory,
+            A::ReleaseUseItem => Class::Free,
+        },
+        S::Interact(_) | S::SignUpdate(_) | S::UseItemOn(_) => Class::Interact,
+        S::UseItem(_) => Class::UseItem,
+        S::EditBook(b) if b.title.is_some() => Class::Book,
+        S::EditBook(_) => Class::Free,
+        S::Chat(_) => Class::Chat,
+        S::BlockEntityTagQuery(_)
+        | S::ChangeDifficulty(_)
+        | S::ChatCommand(_)
+        | S::ChatCommandSigned(_)
+        | S::EntityTagQuery(_)
+        | S::LockDifficulty(_) => Class::Command,
+        S::ClientCommand(c) => match c.action {
+            ClientAction::PerformRespawn => Class::Respawn,
+            _ => Class::Free,
+        },
+        S::JigsawGenerate(_)
+        | S::SetCommandBlock(_)
+        | S::SetCommandMinecart(_)
+        | S::SetJigsawBlock(_)
+        | S::SetStructureBlock(_) => Class::Admin,
+    }
+}
+
+/// Why the policy refuses a packet of this class, if it does.
+pub(super) fn denied(l: &Limits, c: Class) -> Option<&'static str> {
+    match c {
+        Class::Free | Class::Position => None,
+        Class::Motion => (!l.allow_movement).then_some("movement"),
+        Class::Inventory => (!l.allow_inventory).then_some("inventory"),
+        Class::Interact => (!l.allow_interact).then_some("interaction"),
+        Class::Break => (!l.allow_block_breaking).then_some("block breaking"),
+        Class::UseItem => (!l.allow_use_item).then_some("item use"),
+        Class::Book => (!l.allow_book_signing).then_some("book signing"),
+        Class::Chat => (!l.allow_chat).then_some("chat"),
+        Class::Command => (!l.allow_server_commands).then_some("server command"),
+        Class::Respawn => (!l.allow_respawn).then_some("respawn"),
+        Class::Admin => (!l.allow_interact || !l.allow_server_commands).then_some("server command"),
+    }
+}
+
+/// Whether an inventory packet touches a blacklisted item, in the model's
+/// own slots or in what the client claims (the model is not changed by a
+/// click that touches one, so a claim can't hide an item from the checks).
+fn click_blocked(
+    inv: &Inventory,
+    l: &Limits,
+    c: &azalea::protocol::packets::game::ServerboundContainerClick,
+) -> bool {
+    use azalea::inventory::operations::ClickType;
+    if l.items_blacklist.is_empty() || c.container_id != inv.id {
+        return false;
+    }
+    let menu = inv.menu();
+    let at = |n: usize| menu.slot(n).is_some_and(|s| l.blocks_item(s.kind()));
+    if l.blocks_item(inv.carried.kind()) || l.blocks_item(c.carried_item.kind()) {
+        return true;
+    }
+    if usize::try_from(c.slot_num).is_ok_and(at) {
+        return true;
+    }
+    if c.click_type == ClickType::Swap {
+        let slot = match c.button_num {
+            n @ 0..=8 => 36 + usize::from(n),
+            _ => 45,
+        };
+        if inv
+            .inventory_menu
+            .slot(slot)
+            .is_some_and(|s| l.blocks_item(s.kind()))
+        {
+            return true;
+        }
+    }
+    c.changed_slots
+        .iter()
+        .any(|(n, item)| at(usize::from(*n)) || l.blocks_item(item.kind()))
 }
 
 impl Proxy {
@@ -138,6 +301,12 @@ impl Proxy {
                     {
                         ("blacklisted item", Resync::Inventory)
                     }
+                    A::SwapItemWithOffhand
+                        if blocked(held_item(world, bot, InteractionHand::MainHand))
+                            || blocked(held_item(world, bot, InteractionHand::OffHand)) =>
+                    {
+                        ("blacklisted item", Resync::Inventory)
+                    }
                     _ => return false,
                 }
             }
@@ -170,7 +339,7 @@ impl Proxy {
                 use azalea::protocol::packets::game::s_interact::ActionType as T;
                 let hand = match i.action {
                     T::Interact { hand } | T::InteractAt { hand, .. } => Some(hand),
-                    T::Attack => None,
+                    T::Attack => Some(InteractionHand::MainHand),
                 };
                 if !l.allow_interact {
                     ("interaction", Resync::Nothing)
@@ -180,37 +349,31 @@ impl Proxy {
                     return false;
                 }
             }
-            S::ContainerClick(_)
-            | S::ContainerButtonClick(_)
-            | S::SetCreativeModeSlot(_)
-            | S::PlaceRecipe(_)
-            | S::SelectTrade(_)
-            | S::RenameItem(_)
-            | S::ContainerSlotStateChanged(_)
-                if !l.allow_inventory =>
+            S::ContainerClick(c)
+                if world
+                    .get::<Inventory>(bot)
+                    .is_some_and(|inv| click_blocked(inv, &l, c)) =>
             {
-                ("inventory", Resync::Inventory)
+                ("blacklisted item", Resync::Inventory)
             }
-            S::EditBook(b) if b.title.is_some() && !l.allow_book_signing => {
-                ("book signing", Resync::Nothing)
-            }
-            S::Chat(c) if !l.allow_chat && port.app_chat(&c.message).is_none() => {
-                ("chat", Resync::Nothing)
-            }
-            S::ChatCommand(c) if !l.allow_server_commands && !port.is_app_command(&c.command) => {
-                ("server command", Resync::Nothing)
-            }
-            S::ChatCommandSigned(c)
-                if !l.allow_server_commands && !port.is_app_command(&c.command) =>
+            S::SetCreativeModeSlot(c)
+                if blocked(c.item_stack.kind())
+                    || world.get::<Inventory>(bot).is_some_and(|inv| {
+                        inv.inventory_menu
+                            .slot(usize::from(c.slot_num))
+                            .is_some_and(|s| blocked(s.kind()))
+                    }) =>
             {
-                ("server command", Resync::Nothing)
+                ("blacklisted item", Resync::Inventory)
             }
-            S::ClientCommand(c)
-                if !l.allow_respawn && matches!(c.action, ClientAction::PerformRespawn) =>
-            {
-                ("respawn", Resync::Nothing)
-            }
-            _ => return false,
+            S::Chat(c) if port.app_chat(&c.message).is_some() => return false,
+            S::ChatCommand(c) if port.is_app_command(&c.command) => return false,
+            S::ChatCommandSigned(c) if port.is_app_command(&c.command) => return false,
+            _ => match denied(&l, class(p)) {
+                Some(what) if class(p) == Class::Inventory => (what, Resync::Inventory),
+                Some(what) => (what, Resync::Nothing),
+                None => return false,
+            },
         };
         self.refuse(world, bot, what, resync, now);
         true
@@ -242,7 +405,19 @@ impl Proxy {
                 .count_labeled(ctr::LIMIT_REFUSED, "movement", 1);
             return true;
         }
-        let Some(why) = move_violation(l, a.home, model, pos) else {
+        let anchor = if l.allow_movement || vehicle {
+            None
+        } else {
+            // a teleport since (the server's or the proxy's own) moves it
+            match a.anchor {
+                Some((p, seen)) if seen == a.teleports_delivered => Some(p),
+                _ => {
+                    a.anchor = model.map(|m| (m, a.teleports_delivered));
+                    model
+                }
+            }
+        };
+        let Some(why) = move_violation(l, a.home, anchor, model, pos) else {
             return false;
         };
         let resync = match (model, vehicle) {
@@ -384,9 +559,9 @@ mod tests {
             ..Limits::default()
         };
         let m = Some(at(0.5, 64., 0.5));
-        assert_eq!(move_violation(&l, None, m, at(0.5, 64., 0.5)), None);
-        assert!(move_violation(&l, None, m, at(0.9, 64., 0.5)).is_some());
-        assert!(move_violation(&l, None, m, at(0.5, 63., 0.5)).is_some());
+        assert_eq!(move_violation(&l, None, None, m, at(0.5, 64., 0.5)), None);
+        assert!(move_violation(&l, None, None, m, at(0.9, 64., 0.5)).is_some());
+        assert!(move_violation(&l, None, None, m, at(0.5, 63., 0.5)).is_some());
     }
 
     #[test]
@@ -397,20 +572,20 @@ mod tests {
         };
         let home = Some((0., 0.));
         let m = Some(at(9.5, 64., 0.));
-        assert_eq!(move_violation(&l, home, m, at(10., 64., 0.)), None);
-        assert!(move_violation(&l, home, m, at(10.5, 64., 0.)).is_some());
+        assert_eq!(move_violation(&l, home, None, m, at(10., 64., 0.)), None);
+        assert!(move_violation(&l, home, None, m, at(10.5, 64., 0.)).is_some());
         // outside already: coming closer is fine, going farther is not
         let out = Some(at(20., 64., 0.));
-        assert_eq!(move_violation(&l, home, out, at(19., 64., 0.)), None);
-        assert!(move_violation(&l, home, out, at(21., 64., 0.)).is_some());
+        assert_eq!(move_violation(&l, home, None, out, at(19., 64., 0.)), None);
+        assert!(move_violation(&l, home, None, out, at(21., 64., 0.)).is_some());
         // y does not count toward the distance
-        assert_eq!(move_violation(&l, home, m, at(9.5, 200., 0.)), None);
+        assert_eq!(move_violation(&l, home, None, m, at(9.5, 200., 0.)), None);
         // an own home point wins over the attach point
         let own = Limits {
             movement_home: Some((100., 100.)),
             ..l
         };
-        assert!(move_violation(&own, home, m, at(9.5, 64., 0.)).is_some());
+        assert!(move_violation(&own, home, None, m, at(9., 64., -1.)).is_some());
     }
 
     #[test]
@@ -419,10 +594,193 @@ mod tests {
             movement_min_y: Some(60.),
             ..Limits::default()
         };
-        assert!(move_violation(&l, None, Some(at(0., 62., 0.)), at(0., 59., 0.)).is_some());
+        assert!(move_violation(&l, None, None, Some(at(0., 62., 0.)), at(0., 59., 0.)).is_some());
         assert_eq!(
-            move_violation(&l, None, Some(at(0., 50., 0.)), at(0., 51., 0.)),
+            move_violation(&l, None, None, Some(at(0., 50., 0.)), at(0., 51., 0.)),
             None
         );
+    }
+
+    #[test]
+    fn no_movement_is_pinned_to_the_anchor() {
+        let l = Limits {
+            allow_movement: false,
+            ..Limits::default()
+        };
+        let anchor = Some(at(0.5, 64., 0.5));
+        // each step is small, but the model creeps: the anchor does not
+        let creeping = Some(at(0.5 + 0.0009, 64., 0.5));
+        assert!(move_violation(&l, None, anchor, creeping, at(0.5 + 0.0018, 64., 0.5)).is_some());
+        assert_eq!(
+            move_violation(&l, None, anchor, creeping, at(0.5005, 64., 0.5)),
+            None
+        );
+    }
+
+    #[test]
+    fn standing_outside_the_distance_does_not_loop() {
+        let l = Limits {
+            movement_distance: Some(10.),
+            ..Limits::default()
+        };
+        let home = Some((0., 0.));
+        let out = Some(at(20., 64., 0.));
+        // a resend, a jump and the echo of a correction are all at the
+        // model's distance
+        assert_eq!(move_violation(&l, home, None, out, at(20., 64., 0.)), None);
+        assert_eq!(move_violation(&l, home, None, out, at(20., 70., 0.)), None);
+        assert_eq!(
+            move_violation(&l, home, None, out, at(20.0000001, 64., 0.)),
+            None
+        );
+        assert!(move_violation(&l, home, None, out, at(20.01, 64., 0.)).is_some());
+    }
+
+    /// The packet with this id from an all-zero body, if one decodes.
+    fn zeros(id: u32) -> Option<ServerboundGamePacket> {
+        (0..64).find_map(|n| {
+            let mut f = vec![id as u8];
+            f.extend(vec![0u8; n]);
+            codec::decode::<ServerboundGamePacket>(&f).ok()
+        })
+    }
+
+    /// Every serverbound play packet is classified, and what is not free is
+    /// refused when its limit is off.
+    #[test]
+    fn every_serverbound_packet_is_classified_and_gated() {
+        let none = Limits {
+            allow_movement: false,
+            allow_inventory: false,
+            allow_block_breaking: false,
+            allow_interact: false,
+            allow_ender_chest: false,
+            allow_use_item: false,
+            allow_book_signing: false,
+            allow_chat: false,
+            allow_server_commands: false,
+            allow_respawn: false,
+            ..Limits::default()
+        };
+        let mut free = Vec::new();
+        for id in 0..=crate::ids::game_sb::USE_ITEM {
+            let p =
+                zeros(id).unwrap_or_else(|| panic!("packet {id:#x} does not decode from zeros"));
+            let c = class(&p);
+            assert_eq!(
+                denied(&none, c).is_none(),
+                matches!(c, Class::Free | Class::Position),
+                "{} is {c:?}",
+                p.name()
+            );
+            assert_eq!(denied(&Limits::default(), c), None, "{}", p.name());
+            if c == Class::Free {
+                free.push(p.name());
+            }
+        }
+        // a new protocol packet must be placed in `class`
+        assert!(zeros(crate::ids::game_sb::USE_ITEM + 1).is_none());
+        // what is left free is a deliberate list
+        free.sort_unstable();
+        assert_eq!(
+            free,
+            [
+                "accept_teleportation",
+                "chat_ack",
+                "chat_session_update",
+                "chunk_batch_received",
+                "client_information",
+                "client_tick_end",
+                "command_suggestion",
+                "configuration_acknowledged",
+                "container_close",
+                "cookie_response",
+                "custom_payload",
+                "debug_sample_subscription",
+                "edit_book",
+                "keep_alive",
+                "move_player_rot",
+                "move_player_status_only",
+                "ping_request",
+                "player_command",
+                "player_loaded",
+                "pong",
+                "recipe_book_change_settings",
+                "recipe_book_seen_recipe",
+                "resource_pack",
+                "seen_advancements",
+                "set_carried_item",
+                "swing",
+            ]
+        );
+    }
+
+    #[test]
+    fn dangerous_actions_of_multi_action_packets_are_classified() {
+        use s_player_command::Action as C;
+        let cmd = |action| {
+            class(&ServerboundGamePacket::PlayerCommand(
+                ServerboundPlayerCommand {
+                    id: azalea::core::entity_id::MinecraftEntityId(1),
+                    action,
+                    data: 0,
+                },
+            ))
+        };
+        assert_eq!(cmd(C::OpenInventory), Class::Inventory);
+        assert_eq!(cmd(C::StartFallFlying), Class::Motion);
+        assert_eq!(cmd(C::StartRidingJump), Class::Motion);
+        assert_eq!(cmd(C::StopSleeping), Class::Motion);
+        assert_eq!(cmd(C::StartSprinting), Class::Free);
+    }
+
+    #[test]
+    fn blacklisted_items_are_found_in_clicks() {
+        use azalea::{
+            inventory::{ItemStack, operations::ClickType},
+            registry::builtin::ItemKind,
+        };
+        let l = Limits {
+            items_blacklist: vec![ItemKind::EnderPearl],
+            ..Limits::default()
+        };
+        let pearl = ItemStack::new(ItemKind::EnderPearl, 16);
+        let mut inv = Inventory::default();
+        inv.set_inventory_menu_slot(36, pearl.clone());
+        let click = |slot_num, click_type, button_num, changed: &[(u16, ItemStack)]| {
+            azalea::protocol::packets::game::ServerboundContainerClick {
+                container_id: 0,
+                state_id: 0,
+                slot_num,
+                button_num,
+                click_type,
+                changed_slots: changed.iter().cloned().collect(),
+                carried_item: ItemStack::Empty,
+            }
+        };
+        // a throw from the pearl's slot
+        assert!(click_blocked(
+            &inv,
+            &l,
+            &click(36, ClickType::Throw, 0, &[])
+        ));
+        // a no-op click that claims the pearl's slot is empty
+        assert!(click_blocked(
+            &inv,
+            &l,
+            &click(10, ClickType::Pickup, 0, &[(36, ItemStack::Empty)])
+        ));
+        // a swap with the hotbar slot that holds it
+        assert!(click_blocked(&inv, &l, &click(10, ClickType::Swap, 0, &[])));
+        // an unrelated click
+        assert!(!click_blocked(
+            &inv,
+            &l,
+            &click(10, ClickType::Pickup, 0, &[])
+        ));
+        // a click for another menu does nothing on the server
+        let mut other = click(36, ClickType::Throw, 0, &[]);
+        other.container_id = 5;
+        assert!(!click_blocked(&inv, &l, &other));
     }
 }

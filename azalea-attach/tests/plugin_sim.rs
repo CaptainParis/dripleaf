@@ -284,6 +284,25 @@ impl Harness {
         got
     }
 
+    /// One tick, and what reached the client meanwhile.
+    fn recv_raw(&mut self) -> Vec<Box<[u8]>> {
+        self.tick();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 65536];
+        loop {
+            match self.client.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => self.ccodec.feed(&buf[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        while let Some(f) = self.ccodec.next_frame().unwrap() {
+            got.push(f);
+        }
+        got
+    }
+
     fn send_client<P: ProtocolPacket + std::fmt::Debug>(&mut self, p: &P) {
         let raw = serialize_packet(p).unwrap();
         let wire = self.ccodec.encode(&raw);
@@ -4526,11 +4545,18 @@ fn spectate_and_take_control_again() {
         respawn.is_some() && respawn < placed && placed < spawned,
         "{got:?}"
     );
+    // (a follow update of the camera may come before the respawn, by time)
     assert_eq!(
         got.iter()
-            .filter(|p| matches!(p, ClientboundGamePacket::PlayerPosition(_)))
+            .filter(|p| matches!(p, ClientboundGamePacket::PlayerPosition(t)
+                if t.change.pos == azalea_core::position::Vec3::new(30.5, 72., 8.5)))
             .count(),
         1,
+        "the bot's own teleport is not the spectator's"
+    );
+    assert!(
+        !got.iter()
+            .any(|p| matches!(p, ClientboundGamePacket::PlayerPosition(t) if t.id == 9)),
         "the bot's own teleport is not the spectator's"
     );
     r.send_client(&ServerboundGamePacket::AcceptTeleportation(
@@ -5690,4 +5716,471 @@ fn coordinate_obfuscation_covers_spectators() {
         chunks.contains(&(-100, 10)) && chunks.contains(&(-99, 10)),
         "{chunks:?}"
     );
+}
+
+/// The packet with this id from an all-zero body.
+fn zero_packet(id: u8) -> ServerboundGamePacket {
+    (0..64)
+        .find_map(|n| {
+            let mut f = vec![id];
+            f.extend(vec![0u8; n]);
+            decode::<ServerboundGamePacket>(&f).ok()
+        })
+        .unwrap_or_else(|| panic!("serverbound {id:#x} does not decode from zeros"))
+}
+
+/// A client that may only spectate and sends `FinishConfiguration` before
+/// the proxy asked for it gets neither control nor a place.
+#[test]
+fn a_spectator_only_client_that_finishes_early_is_dropped() {
+    let _lock = init();
+    let mut r = Harness::with_spectators(Vec::new(), false, |_| {});
+    let mut s = r.join(SPEC, "watcher", None);
+    s.send(&ServerboundConfigPacket::FinishConfiguration(
+        ServerboundFinishConfiguration,
+    ));
+    for _ in 0..60 {
+        r.tick();
+    }
+    assert!(r.port.attached().is_none());
+    assert!(r.port.spectators().is_empty());
+    assert_eq!(r.controller(), Controller::Bot);
+    assert!(!r.sim.has_component::<GameplayGate>());
+}
+
+/// With every limit off, none of the packets that act on the world, the
+/// inventory or the ride reaches the server.
+#[test]
+fn the_limiter_refuses_every_packet_that_acts_on_the_world() {
+    let _lock = init();
+    let mut r = Harness::new();
+    to_human(&mut r);
+    r.port.set_limits(
+        None,
+        Limits {
+            allow_movement: false,
+            allow_inventory: false,
+            allow_block_breaking: false,
+            allow_interact: false,
+            allow_ender_chest: false,
+            allow_use_item: false,
+            allow_book_signing: false,
+            allow_chat: false,
+            allow_server_commands: false,
+            allow_respawn: false,
+            ..Limits::default()
+        },
+    );
+    let _ = r.server_recv(Duration::from_millis(100));
+    // PlayerInput, PaddleBoat, PlayerAbilities, TeleportToEntity,
+    // PickItemFromBlock, PickItemFromEntity, BundleItemSelected, SetBeacon,
+    // SetCommandBlock, SetCommandMinecart, SetJigsawBlock,
+    // SetStructureBlock, JigsawGenerate, SignUpdate, SelectTrade,
+    // RenameItem, PlaceRecipe, SetCreativeModeSlot, ContainerButtonClick
+    let ids = [
+        0x29, 0x21, 0x26, 0x3b, 0x22, 0x23, 0x02, 0x32, 0x34, 0x35, 0x37, 0x38, 0x19, 0x39, 0x31,
+        0x2e, 0x25, 0x36, 0x0f,
+    ];
+    for id in ids {
+        r.send_client(&zero_packet(id));
+    }
+    for command in [
+        azalea_protocol::packets::game::s_player_command::Action::OpenInventory,
+        azalea_protocol::packets::game::s_player_command::Action::StartFallFlying,
+        azalea_protocol::packets::game::s_player_command::Action::StartRidingJump,
+        azalea_protocol::packets::game::s_player_command::Action::StopSleeping,
+    ] {
+        r.send_client(&ServerboundGamePacket::PlayerCommand(
+            azalea_protocol::packets::game::ServerboundPlayerCommand {
+                id: azalea_core::entity_id::MinecraftEntityId(0),
+                action: command,
+                data: 0,
+            },
+        ));
+    }
+    let seen = r.server_recv(Duration::from_millis(400));
+    let names: Vec<_> = seen.iter().map(|p| p.name()).collect();
+    assert!(
+        !names.iter().any(|n| [
+            "player_input",
+            "paddle_boat",
+            "player_abilities",
+            "teleport_to_entity",
+            "pick_item_from_block",
+            "pick_item_from_entity",
+            "bundle_item_selected",
+            "set_beacon",
+            "set_command_block",
+            "set_command_minecart",
+            "set_jigsaw_block",
+            "set_structure_block",
+            "jigsaw_generate",
+            "sign_update",
+            "select_trade",
+            "rename_item",
+            "place_recipe",
+            "set_creative_mode_slot",
+            "container_button_click",
+            "player_command",
+        ]
+        .contains(n)),
+        "{names:?}"
+    );
+    // the same packets go on with the limits off
+    r.port.set_limits(None, Limits::default());
+    r.send_client(&zero_packet(0x29));
+    let seen = r.server_recv(Duration::from_millis(300));
+    assert!(
+        seen.iter()
+            .any(|p| matches!(p, ServerboundGamePacket::PlayerInput(_))),
+        "{seen:?}"
+    );
+}
+
+/// `allow_movement: false` holds the pilot at one place: steps under the
+/// still threshold don't add up.
+#[test]
+fn forbidden_movement_does_not_creep() {
+    use azalea_core::position::Vec3;
+    let _lock = init();
+    let mut r = Harness::new();
+    to_human(&mut r);
+    r.port.set_limits(
+        None,
+        Limits {
+            allow_movement: false,
+            ..Limits::default()
+        },
+    );
+    let _ = r.server_recv(Duration::from_millis(100));
+    let mv = |pos: Vec3| {
+        ServerboundGamePacket::MovePlayerPos(ServerboundMovePlayerPos {
+            pos,
+            flags: MoveFlags::default(),
+        })
+    };
+    r.send_client(&mv(Vec3::new(30.5, 70., 8.5)));
+    let frames = r.recv(|g| names_game(g).contains(&"player_position"));
+    let (id, home) = decoded(&frames)
+        .into_iter()
+        .find_map(|p| match p {
+            ClientboundGamePacket::PlayerPosition(p) => Some((p.id, p.change.pos)),
+            _ => None,
+        })
+        .expect("a correction");
+    r.send_client(&ServerboundGamePacket::AcceptTeleportation(
+        ServerboundAcceptTeleportation { id },
+    ));
+    r.tick();
+    let _ = r.server_recv(Duration::from_millis(100));
+    for i in 1..=6 {
+        r.send_client(&mv(Vec3::new(
+            home.x + 0.0009 * f64::from(i),
+            home.y,
+            home.z,
+        )));
+    }
+    let seen = r.server_recv(Duration::from_millis(400));
+    let far = seen
+        .iter()
+        .filter(|p| matches!(p, ServerboundGamePacket::MovePlayerPos(m) if (m.pos.x - home.x).abs() > 0.001))
+        .count();
+    assert_eq!(far, 0, "{seen:?}");
+}
+
+/// A pilot already outside the distance is not corrected in a loop: its
+/// resend and a jump go on, a step outward is refused once, and the echo of
+/// the correction is not judged again.
+#[test]
+fn a_pilot_outside_the_distance_is_corrected_once() {
+    use azalea_core::position::Vec3;
+    let _lock = init();
+    let mut r = Harness::new();
+    to_human(&mut r);
+    r.port.set_limits(
+        None,
+        Limits {
+            movement_distance: Some(5.),
+            movement_home: Some((100., 100.)),
+            ..Limits::default()
+        },
+    );
+    let _ = r.server_recv(Duration::from_millis(100));
+    let mv = |x: f64, y: f64| {
+        ServerboundGamePacket::MovePlayerPos(ServerboundMovePlayerPos {
+            pos: Vec3::new(x, y, 8.5),
+            flags: MoveFlags::default(),
+        })
+    };
+    // toward home: fine
+    r.send_client(&mv(20.5, 70.));
+    // a resend and a jump from there
+    r.send_client(&mv(20.5, 70.));
+    r.send_client(&mv(20.5, 71.));
+    let seen = r.server_recv(Duration::from_millis(300));
+    assert_eq!(
+        seen.iter()
+            .filter(|p| matches!(p, ServerboundGamePacket::MovePlayerPos(_)))
+            .count(),
+        3,
+        "{seen:?}"
+    );
+    // away from home: refused, corrected once
+    r.send_client(&mv(12.5, 71.));
+    let frames = r.recv(|g| names_game(g).contains(&"player_position"));
+    let fixes: Vec<_> = decoded(&frames)
+        .into_iter()
+        .filter_map(|p| match p {
+            ClientboundGamePacket::PlayerPosition(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fixes.len(), 1);
+    r.send_client(&ServerboundGamePacket::AcceptTeleportation(
+        ServerboundAcceptTeleportation { id: fixes[0].id },
+    ));
+    r.tick();
+    // the echo of the correction
+    r.send_client(&ServerboundGamePacket::MovePlayerPosRot(
+        azalea_protocol::packets::game::ServerboundMovePlayerPosRot {
+            pos: fixes[0].change.pos,
+            look_direction: Default::default(),
+            flags: MoveFlags::default(),
+        },
+    ));
+    let mut more = Vec::new();
+    for _ in 0..30 {
+        more.extend(r.recv_raw());
+    }
+    assert!(
+        !names_game(&more).contains(&"player_position"),
+        "{:?}",
+        names_game(&more)
+    );
+}
+
+/// A blacklisted item is refused in clicks, throws, creative slots and
+/// attacks, and a click that claims the slot is empty doesn't hide it from
+/// the next use.
+#[test]
+fn the_blacklist_holds_for_clicks_throws_creative_and_attacks() {
+    use azalea::inventory::{ItemStack, operations::ClickType};
+    use azalea_core::entity_id::MinecraftEntityId;
+    use azalea_protocol::packets::game::{
+        ClientboundContainerSetSlot, ServerboundContainerClick, ServerboundInteract,
+        ServerboundSetCreativeModeSlot, ServerboundUseItem, s_interact::ActionType,
+    };
+    use azalea_registry::builtin::ItemKind;
+    let _lock = init();
+    let pearl = ClientboundContainerSetSlot {
+        container_id: 0,
+        state_id: 0,
+        slot: 36,
+        item_stack: ItemStack::new(ItemKind::EnderPearl, 4),
+    }
+    .into_variant();
+    let mut r = Harness::new_with(vec![pearl]);
+    to_human(&mut r);
+    r.port.set_limits(
+        None,
+        Limits {
+            items_blacklist: vec![ItemKind::EnderPearl],
+            ..Limits::default()
+        },
+    );
+    let _ = r.server_recv(Duration::from_millis(100));
+    let click = |slot_num, click_type, changed: Vec<(u16, ItemStack)>| {
+        ServerboundGamePacket::ContainerClick(Box::new(ServerboundContainerClick {
+            container_id: 0,
+            state_id: 0,
+            slot_num,
+            button_num: 0,
+            click_type,
+            changed_slots: changed.into_iter().collect(),
+            carried_item: ItemStack::Empty,
+        }))
+    };
+    r.send_client(&click(36, ClickType::Throw, vec![]));
+    r.send_client(&click(10, ClickType::Pickup, vec![(36, ItemStack::Empty)]));
+    r.send_client(&ServerboundGamePacket::UseItem(ServerboundUseItem {
+        hand: Default::default(),
+        seq: 3,
+        y_rot: 0.,
+        x_rot: 0.,
+    }));
+    r.send_client(&ServerboundGamePacket::SetCreativeModeSlot(
+        ServerboundSetCreativeModeSlot {
+            slot_num: 37,
+            item_stack: ItemStack::new(ItemKind::EnderPearl, 1),
+        },
+    ));
+    r.send_client(&ServerboundGamePacket::Interact(ServerboundInteract {
+        entity_id: MinecraftEntityId(5),
+        action: ActionType::Attack,
+        using_secondary_action: false,
+    }));
+    let seen = r.server_recv(Duration::from_millis(400));
+    assert!(
+        !seen.iter().any(|p| matches!(
+            p,
+            ServerboundGamePacket::ContainerClick(_)
+                | ServerboundGamePacket::UseItem(_)
+                | ServerboundGamePacket::SetCreativeModeSlot(_)
+                | ServerboundGamePacket::Interact(_)
+        )),
+        "{seen:?}"
+    );
+    // an unrelated click still goes on
+    r.send_client(&click(10, ClickType::Pickup, vec![]));
+    let seen = r.server_recv(Duration::from_millis(300));
+    assert!(
+        seen.iter()
+            .any(|p| matches!(p, ServerboundGamePacket::ContainerClick(_)))
+    );
+}
+
+fn player_chat_of(kind: u32, text: &str) -> ClientboundGamePacket {
+    use azalea_protocol::packets::game::{
+        ClientboundPlayerChat,
+        c_player_chat::{
+            ChatTypeBound, FilterMask, PackedLastSeenMessages, PackedSignedMessageBody,
+        },
+    };
+    use azalea_registry::{DataRegistry, Holder, data::ChatKind};
+    ClientboundPlayerChat {
+        sender: Uuid::from_u128(7),
+        index: 0,
+        signature: None,
+        body: PackedSignedMessageBody {
+            content: text.into(),
+            timestamp: 0,
+            salt: 0,
+            last_seen: PackedLastSeenMessages { entries: vec![] },
+        },
+        unsigned_content: None,
+        filter_mask: FilterMask::PassThrough,
+        chat_type: ChatTypeBound {
+            chat_type: Holder::Reference(ChatKind::new_raw(kind)),
+            name: "someone".into(),
+            target_name: None,
+        },
+    }
+    .into_variant()
+}
+
+/// Whispers and team messages are never kept, as player chat or as the
+/// system chat some servers send them as.
+#[test]
+fn chat_history_never_keeps_private_messages() {
+    let _lock = init();
+    let mut r = Harness::with_spectators(Vec::new(), false, |_| {});
+    r.port.set_chat_history(60, 20, true);
+    r.server_send(&[
+        player_chat_of(0, "public line"),
+        // msg_command_incoming, team_msg_command_incoming
+        player_chat_of(2, "whisper secret"),
+        player_chat_of(5, "team secret"),
+        server_chat("Steve whispers: system secret"),
+        server_chat("[Steve -> me] other secret"),
+        server_chat("plain system line"),
+    ]);
+    for _ in 0..10 {
+        r.tick();
+    }
+    let mut s = r.join(SPEC, "watcher", None);
+    let mut view = r.spectator_in(&mut s);
+    for _ in 0..20 {
+        r.tick();
+        view.extend(s.read());
+    }
+    let text: Vec<String> = decoded(&view)
+        .iter()
+        .filter_map(|p| match p {
+            ClientboundGamePacket::SystemChat(c) => Some(c.content.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(text.iter().any(|l| l.contains("public line")), "{text:?}");
+    assert!(
+        text.iter().any(|l| l.contains("plain system line")),
+        "{text:?}"
+    );
+    assert!(!text.iter().any(|l| l.contains("secret")), "{text:?}");
+}
+
+/// A line that arrives while the replay runs is sent once: live, not again
+/// from the history.
+#[test]
+fn chat_during_the_replay_is_not_replayed_from_the_history() {
+    let _lock = init();
+    let mut r = Harness::build(Vec::new(), |c| c.refresh = RefreshMode::Off, None, false);
+    r.port.set_chat_history(60, 10, false);
+    r.server_send(&[server_chat("before attach")]);
+    for _ in 0..10 {
+        r.tick();
+    }
+    r.reattach();
+    let mut all = r.recv(|g| {
+        g.last().is_some_and(|f| {
+            matches!(
+                decode::<ClientboundConfigPacket>(f),
+                Ok(ClientboundConfigPacket::FinishConfiguration(_))
+            )
+        })
+    });
+    r.send_client(&ServerboundConfigPacket::FinishConfiguration(
+        ServerboundFinishConfiguration,
+    ));
+    all.extend(r.recv(|g| names_game(g).contains(&"level_chunk_with_light")));
+    r.server_send(&[server_chat("during replay")]);
+    all.extend(r.recv(|g| {
+        names_game(g)
+            .iter()
+            .filter(|n| **n == "player_position")
+            .count()
+            == 1
+    }));
+    for _ in 0..2 {
+        r.send_client(&ServerboundGamePacket::AcceptTeleportation(
+            ServerboundAcceptTeleportation { id: 1 },
+        ));
+        r.tick();
+    }
+    all.extend(r.recv(|g| g.iter().any(|f| is_chat_frame(f, "you control"))));
+    let count = |t: &str| all.iter().filter(|f| is_chat_frame(f, t)).count();
+    assert_eq!(count("during replay"), 1);
+    assert_eq!(count("before attach"), 1);
+}
+
+/// A spectator that takes control while an `AcceptTeleportation` of its view
+/// is still on the way is not disconnected for it.
+#[test]
+fn taking_control_with_an_accept_in_flight_keeps_the_client() {
+    let _lock = init();
+    let mut r = Harness::new();
+    to_human(&mut r);
+    assert!(r.port.request_spectate());
+    let _ = reconfigure(&mut r, |g| names_game(g).contains(&"add_entity"));
+    assert_eq!(r.port.spectators().len(), 1);
+    assert!(r.port.request_control(PILOT));
+    r.send_client(&ServerboundGamePacket::AcceptTeleportation(
+        ServerboundAcceptTeleportation { id: 3 },
+    ));
+    let pilot = reconfigure(&mut r, |g| {
+        names_game(g)
+            .iter()
+            .filter(|n| **n == "player_position")
+            .count()
+            == 2
+    });
+    assert_eq!(names_game(&pilot)[0], "login");
+    for _ in 0..2 {
+        r.send_client(&ServerboundGamePacket::AcceptTeleportation(
+            ServerboundAcceptTeleportation { id: 1 },
+        ));
+        r.tick();
+    }
+    let _ = r.recv(|g| names_game(g).contains(&"system_chat"));
+    assert_eq!(r.controller(), Controller::Human);
+    assert_eq!(r.port.attached().unwrap().uuid, PILOT);
 }

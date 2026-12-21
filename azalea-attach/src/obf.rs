@@ -52,16 +52,32 @@ impl std::fmt::Display for ObfError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotChunkAligned => f.write_str("offsets must be multiples of 16"),
-            Self::TooLarge => f.write_str("offsets must be within 100 million blocks"),
+            Self::TooLarge => f.write_str("offsets must be within 3554416 blocks"),
         }
     }
 }
 
 impl std::error::Error for ObfError {}
 
-/// Offsets above this would push real coordinates (up to 30 million) out of
-/// a block position's range.
-const MAX_OFFSET: i32 = 100_000_000;
+/// A block position packs x and z into 26 bits (±33554432), a section
+/// position into 22 bits of sections. A world reaches ±30 million, so an
+/// offset above this could push a shifted position out of the packed range.
+pub const MAX_OFFSET: i32 = 33_554_432 - 30_000_000 - 16;
+
+const BLOCK_LIMIT: i64 = 33_554_432;
+const SECTION_LIMIT: i64 = 2_097_152;
+
+thread_local! {
+    static OUT_OF_RANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn shifted(v: i32, d: i32, limit: i64) -> i32 {
+    let r = i64::from(v) + i64::from(d);
+    if !(-limit..limit).contains(&r) {
+        OUT_OF_RANGE.set(true);
+    }
+    r as i32
+}
 
 impl CoordObf {
     /// A constant offset, in blocks. Both must be multiples of 16.
@@ -101,6 +117,7 @@ pub struct Shift {
 /// Clientbound frames that are rewritten, by name.
 pub const COVERED: &[&str] = &[
     "add_entity",
+    "add_experience_orb",
     "block_destruction",
     "block_entity_data",
     "block_event",
@@ -152,6 +169,7 @@ pub const LEAKS: &[&str] = &[
     "set_subtitle_text",
     "boss_event",
     "player_combat_kill",
+    "update_advancements",
 ];
 
 /// Serverbound packets that are mapped back.
@@ -184,8 +202,8 @@ impl Shift {
     }
 
     fn block(self, p: &mut BlockPos) {
-        p.x = p.x.wrapping_add(self.dx);
-        p.z = p.z.wrapping_add(self.dz);
+        p.x = shifted(p.x, self.dx, BLOCK_LIMIT);
+        p.z = shifted(p.z, self.dz, BLOCK_LIMIT);
     }
 
     fn vec(self, v: &mut Vec3) {
@@ -194,11 +212,11 @@ impl Shift {
     }
 
     fn chunk_x(self, x: i32) -> i32 {
-        x.wrapping_add(self.dx / 16)
+        shifted(x, self.dx / 16, SECTION_LIMIT)
     }
 
     fn chunk_z(self, z: i32) -> i32 {
-        z.wrapping_add(self.dz / 16)
+        shifted(z, self.dz / 16, SECTION_LIMIT)
     }
 
     fn chunk(self, p: &mut ChunkPos) {
@@ -229,7 +247,17 @@ impl Shift {
     }
 
     /// Rewrite one clientbound frame. `Ok(None)`: nothing in it to change.
+    /// A position that would leave the packed range is an error too.
     pub fn clientbound(self, raw: &[u8]) -> Result<Option<Arc<[u8]>>, Undecodable> {
+        OUT_OF_RANGE.set(false);
+        let out = self.clientbound_inner(raw)?;
+        if OUT_OF_RANGE.replace(false) {
+            return Err(Undecodable);
+        }
+        Ok(out)
+    }
+
+    fn clientbound_inner(self, raw: &[u8]) -> Result<Option<Arc<[u8]>>, Undecodable> {
         let Some((id, body)) = frame_id(raw) else {
             return Ok(None);
         };
@@ -276,6 +304,7 @@ impl Shift {
         use ClientboundGamePacket as C;
         match p {
             C::AddEntity(p) => self.vec(&mut p.position),
+            C::AddExperienceOrb(p) => self.vec(&mut p.pos),
             C::BlockDestruction(p) => self.block(&mut p.pos),
             C::BlockEntityData(p) => self.block(&mut p.pos),
             C::BlockEvent(p) => self.block(&mut p.pos),
@@ -354,6 +383,12 @@ impl Shift {
                         EntityDataValue::BlockPos(b) => self.block(b),
                         EntityDataValue::OptionalBlockPos(Some(b)) => self.block(b),
                         EntityDataValue::OptionalGlobalPos(Some(g)) => self.block(&mut g.pos),
+                        EntityDataValue::Particle(p) => self.particle(p),
+                        EntityDataValue::Particles(ps) => {
+                            for p in ps.iter_mut() {
+                                self.particle(p);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -379,7 +414,15 @@ impl Shift {
             S::MovePlayerPos(m) => self.vec(&mut m.pos),
             S::MovePlayerPosRot(m) => self.vec(&mut m.pos),
             S::MoveVehicle(m) => self.vec(&mut m.pos),
-            S::PlayerAction(a) => self.block(&mut a.pos),
+            S::PlayerAction(a) => {
+                use azalea::protocol::packets::game::s_player_action::Action;
+                match a.action {
+                    Action::StartDestroyBlock
+                    | Action::AbortDestroyBlock
+                    | Action::StopDestroyBlock => self.block(&mut a.pos),
+                    _ => return false,
+                }
+            }
             S::UseItemOn(u) => {
                 self.block(&mut u.block_hit.block_pos);
                 self.vec(&mut u.block_hit.location);
@@ -459,6 +502,14 @@ mod tests {
             CoordObf::constant(i32::MAX / 16 * 16, 0),
             Err(ObfError::TooLarge)
         );
+        // a shifted world position must fit the packed block range
+        assert_eq!(MAX_OFFSET % 16, 0);
+        assert!(CoordObf::constant(MAX_OFFSET, -MAX_OFFSET).is_ok());
+        assert_eq!(
+            CoordObf::constant(MAX_OFFSET + 16, 0),
+            Err(ObfError::TooLarge)
+        );
+        assert_eq!(CoordObf::constant(0, 40_000_000), Err(ObfError::TooLarge));
         assert_eq!(CoordObf::constant(0, 0).unwrap().shift(), None);
         assert_eq!(CoordObf::Off.shift(), None);
         assert_eq!(CoordObf::constant(1600, -320).unwrap().shift(), Some(SHIFT));
@@ -807,6 +858,113 @@ mod tests {
     }
 
     #[test]
+    fn a_shifted_position_out_of_the_packed_range_is_dropped_not_wrapped() {
+        let edge = Shift {
+            dx: MAX_OFFSET,
+            dz: -MAX_OFFSET,
+        };
+        let at = |x, z| {
+            ClientboundBlockUpdate {
+                pos: BlockPos::new(x, 64, z),
+                block_state: azalea::registry::builtin::BlockKind::Stone.into(),
+            }
+            .into_variant()
+        };
+        // the world's edge fits at the largest offset
+        assert!(edge.clientbound(&raw(&at(29_999_999, -29_999_999))).is_ok());
+        // a position the server wouldn't send, past the packed range
+        assert_eq!(edge.clientbound(&raw(&at(33_000_000, 0))), Err(Undecodable));
+        // and a section the same
+        let section = ClientboundSectionBlocksUpdate {
+            section_pos: ChunkSectionPos::new(2_000_000, 4, 0),
+            states: vec![],
+        }
+        .into_variant();
+        assert_eq!(edge.clientbound(&raw(&section)), Err(Undecodable));
+        // the flag does not leak into the next frame
+        assert!(edge.clientbound(&raw(&at(0, 0))).is_ok());
+    }
+
+    #[test]
+    fn experience_orbs_and_particle_metadata_are_shifted() {
+        use azalea::{
+            core::entity_id::MinecraftEntityId,
+            entity::particle::{TrailParticle, VibrationParticle},
+            protocol::packets::game::ClientboundAddExperienceOrb,
+        };
+        let p = round_trip(
+            ClientboundAddExperienceOrb {
+                id: MinecraftEntityId(3),
+                pos: Vec3::new(10., 64., 20.),
+                value: 5,
+            }
+            .into_variant(),
+        );
+        assert!(
+            matches!(p, ClientboundGamePacket::AddExperienceOrb(o) if o.pos == Vec3::new(1610., 64., -300.))
+        );
+        let item = |value| EntityDataItem { index: 1, value };
+        let p = round_trip(
+            ClientboundSetEntityData {
+                id: MinecraftEntityId(3),
+                packed_items: EntityMetadataItems(vec![
+                    item(EntityDataValue::Particle(Particle::Vibration(Box::new(
+                        VibrationParticle {
+                            position: PositionSource::Block(BlockPos::new(10, 70, -5)),
+                            ..Default::default()
+                        },
+                    )))),
+                    item(EntityDataValue::Particles(
+                        vec![Particle::Trail(Box::new(TrailParticle {
+                            target: Vec3::new(8., 9., 10.),
+                            ..Default::default()
+                        }))]
+                        .into(),
+                    )),
+                ]),
+            }
+            .into_variant(),
+        );
+        let ClientboundGamePacket::SetEntityData(d) = p else {
+            panic!();
+        };
+        assert!(matches!(
+            &d.packed_items.0[0].value,
+            EntityDataValue::Particle(Particle::Vibration(v))
+                if matches!(&v.position, PositionSource::Block(b) if *b == BlockPos::new(1610, 70, -325))
+        ));
+        assert!(matches!(
+            &d.packed_items.0[1].value,
+            EntityDataValue::Particles(ps)
+                if matches!(&ps[0], Particle::Trail(t) if t.target == Vec3::new(1608., 9., -310.))
+        ));
+    }
+
+    /// Only the actions that carry a block position are mapped back; the
+    /// others send the origin as a sentinel.
+    #[test]
+    fn player_action_sentinels_are_left_alone() {
+        use azalea::protocol::packets::game::s_player_action::Action;
+        for action in [
+            Action::DropItem,
+            Action::DropAllItems,
+            Action::SwapItemWithOffhand,
+            Action::ReleaseUseItem,
+        ] {
+            let mut p = ServerboundGamePacket::PlayerAction(ServerboundPlayerAction {
+                action,
+                pos: BlockPos::new(0, 0, 0),
+                direction: azalea::core::direction::Direction::Down,
+                seq: 0,
+            });
+            assert!(!SHIFT.inverse().apply_serverbound(&mut p));
+            assert!(
+                matches!(p, ServerboundGamePacket::PlayerAction(a) if a.pos == BlockPos::new(0, 0, 0))
+            );
+        }
+    }
+
+    #[test]
     fn frames_with_no_coordinates_pass_untouched() {
         let p = ClientboundGamePacket::KeepAlive(
             azalea::protocol::packets::game::ClientboundKeepAlive { id: 5 },
@@ -936,7 +1094,6 @@ mod tests {
         "custom_payload",
         "custom_chat_completions",
         "bundle_delimiter",
-        "add_experience_orb",
         "animate",
         "award_stats",
         "block_changed_ack",
@@ -1007,7 +1164,6 @@ mod tests {
         "ticking_state",
         "ticking_step",
         "transfer",
-        "update_advancements",
         "update_attributes",
         "update_mob_effect",
         "update_recipes",

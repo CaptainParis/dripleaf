@@ -223,7 +223,9 @@ struct Slot {
 #[derive(Default)]
 struct Watchers {
     /// Admitted; the link is not delivered yet.
-    reserved: usize,
+    reserved: Vec<Uuid>,
+    /// The spectator cap of the latest admission.
+    max: usize,
     waiting: VecDeque<(ClientLink, std::time::Instant)>,
     active: Vec<SpectatorInfo>,
     kicks: Vec<Uuid>,
@@ -233,8 +235,20 @@ struct Watchers {
 }
 
 impl Watchers {
+    fn unreserve(&mut self, uuid: Uuid) {
+        if let Some(i) = self.reserved.iter().position(|u| *u == uuid) {
+            self.reserved.remove(i);
+        }
+    }
+
+    fn holds(&self, uuid: Uuid) -> bool {
+        self.reserved.contains(&uuid)
+            || self.waiting.iter().any(|(l, _)| l.uuid == uuid)
+            || self.active.iter().any(|a| a.uuid == uuid)
+    }
+
     fn total(&self) -> usize {
-        self.reserved + self.waiting.len() + self.active.len()
+        self.reserved.len() + self.waiting.len() + self.active.len()
     }
 }
 
@@ -572,6 +586,7 @@ pub struct Reservation {
     generation: u64,
     /// A spectator's place, not the slot.
     watcher: bool,
+    uuid: Uuid,
 }
 
 impl Reservation {
@@ -587,7 +602,7 @@ impl Reservation {
         }
         if self.watcher {
             let mut w = self.port.watchers.lock();
-            w.reserved = w.reserved.saturating_sub(1);
+            w.unreserve(self.uuid);
             w.waiting.push_back((link, std::time::Instant::now()));
             self.port.watchers_waiting.store(true, Ordering::Release);
             drop(w);
@@ -611,7 +626,7 @@ impl Drop for Reservation {
     fn drop(&mut self) {
         if !self.delivered {
             if self.watcher {
-                self.port.release_reserved(self.generation);
+                self.port.release_reserved(self.generation, self.uuid);
             } else {
                 self.port.release_for(self.generation);
             }
@@ -722,11 +737,27 @@ impl AttachPort {
         now: std::time::Instant,
         spectator: bool,
     ) -> Vec<std::sync::Arc<[u8]>> {
+        self.chat_history_frames_before(now, spectator, u64::MAX)
+    }
+
+    /// [`Self::chat_history_frames`] of the messages recorded before `seq`
+    /// ([`Self::chat_seq`] at the client's T0): the rest reaches it live.
+    pub fn chat_history_frames_before(
+        &self,
+        now: std::time::Instant,
+        spectator: bool,
+        seq: u64,
+    ) -> Vec<std::sync::Arc<[u8]>> {
         let mut h = self.chat_history.lock();
         if !h.enabled() || (spectator && !h.for_spectators()) {
             return Vec::new();
         }
-        h.frames(now)
+        h.frames_before(now, seq)
+    }
+
+    /// Messages recorded so far.
+    pub fn chat_seq(&self) -> u64 {
+        self.chat_history.lock().seq()
     }
 
     /// Coordinate obfuscation for `uuid` (`None`: the default). Applies to
@@ -782,7 +813,22 @@ impl AttachPort {
         max_spectators: usize,
     ) -> Result<Reservation, String> {
         let s = self.status();
+        if !control && !spectate {
+            return Err("Not on allow list.".into());
+        }
+        if !control && max_spectators == 0 {
+            return Err(format!("{} takes no spectators.", s.name));
+        }
         let mut slot = self.slot.lock();
+        {
+            let mut w = self.watchers.lock();
+            if max_spectators > 0 {
+                w.max = max_spectators;
+            }
+            if w.holds(uuid) {
+                return Err(format!("You already are connected to {}.", s.name));
+            }
+        }
         if spectate {
             let watching = self.watchers.lock().total() > 0;
             if slot.attached.is_some() || (!control && watching) {
@@ -846,6 +892,7 @@ impl AttachPort {
             delivered: false,
             generation,
             watcher: false,
+            uuid,
         })
     }
 
@@ -867,13 +914,12 @@ impl AttachPort {
             return Err("Proxy memory margin too small; try later.".to_owned());
         }
         let mut w = self.watchers.lock();
-        let same = slot.attached.as_ref().is_some_and(|a| a.uuid == uuid)
-            || w.active.iter().any(|a| a.uuid == uuid)
-            || w.waiting.iter().any(|(l, _)| l.uuid == uuid);
+        let same = slot.attached.as_ref().is_some_and(|a| a.uuid == uuid) || w.holds(uuid);
         if same {
             return Err(format!("You already are connected to {}.", s.name));
         }
-        if w.total() >= max_spectators {
+        let occupant = usize::from(slot.attached.as_ref().is_some_and(|a| a.spectator_only));
+        if w.total() + occupant >= max_spectators {
             return Err(format!(
                 "{} has {max_spectators} spectators already.",
                 s.name
@@ -882,12 +928,13 @@ impl AttachPort {
         // spectators are not counted in the process cap of attached
         // clients: they carry no replay state of their own to keep, and
         // their queues are bounded
-        w.reserved += 1;
+        w.reserved.push(uuid);
         Ok(Reservation {
             port: self.clone(),
             delivered: false,
             generation: self.generation.load(Ordering::Acquire),
             watcher: true,
+            uuid,
         })
     }
 
@@ -997,21 +1044,22 @@ impl AttachPort {
         }
         let mut w = self.watchers.lock();
         // reservations are the acceptor's still
-        let reserved = w.reserved;
+        let reserved = std::mem::take(&mut w.reserved);
+        let max = w.max;
         *w = Watchers::default();
         w.reserved = reserved;
+        w.max = max;
         self.watchers_waiting.store(false, Ordering::Release);
     }
 
     /// A spectator's reservation that never delivered its link.
-    fn release_reserved(&self, generation: u64) {
+    fn release_reserved(&self, generation: u64, uuid: Uuid) {
         let _slot = self.slot.lock();
         if self.generation.load(Ordering::Acquire) != generation {
             self.stale();
             return;
         }
-        let mut w = self.watchers.lock();
-        w.reserved = w.reserved.saturating_sub(1);
+        self.watchers.lock().unreserve(uuid);
     }
 
     /// Spectators waiting for the bot app (no lock).
@@ -1068,7 +1116,7 @@ impl AttachPort {
     /// A spectator left: its place is freed (`false` if it wasn't listed,
     /// or the app was abandoned).
     pub fn watcher_gone_for(&self, generation: u64, uuid: Uuid) -> bool {
-        let _slot = self.slot.lock();
+        let slot = self.slot.lock();
         if self.generation.load(Ordering::Acquire) != generation {
             self.stale();
             return false;
@@ -1078,6 +1126,11 @@ impl AttachPort {
             return false;
         };
         w.active.remove(i);
+        if slot.attached.is_none() && w.active.is_empty() {
+            self.notices.lock().clear();
+            self.client_packets.lock().clear();
+            self.commands.lock().clear();
+        }
         true
     }
 
@@ -1089,6 +1142,12 @@ impl AttachPort {
         if self.generation.load(Ordering::Acquire) != generation {
             self.stale();
             return false;
+        }
+        {
+            let w = self.watchers.lock();
+            if w.total() >= w.max || w.holds(uuid) {
+                return false;
+            }
         }
         let Some(a) = slot
             .attached
@@ -1149,6 +1208,11 @@ impl AttachPort {
             spectator_only: false,
         });
         true
+    }
+
+    /// The most spectators at once (a controller that spectates counts too).
+    pub fn set_spectator_cap(&self, n: usize) {
+        self.watchers.lock().max = n;
     }
 
     /// The spectators now.
@@ -2159,6 +2223,72 @@ mod tests {
         assert_eq!(p.favicon().as_deref(), Some("data:image/png;base64,AA=="));
         p.set_motd(None);
         assert_eq!(p.description(), "Bot: Play");
+    }
+
+    /// What was meant for a spectator is not the next client's.
+    #[test]
+    fn the_last_spectator_leaving_takes_the_notices_with_it() {
+        let r = Registry::new(2, || true);
+        let p = r.port("A");
+        joinable(&p);
+        let gen_ = p.generation();
+        let u = Uuid::from_u128(2);
+        let w = p.admit_client(u, "w", false, true, 2).unwrap();
+        let (l, _k) = link(2);
+        w.deliver(l);
+        let since = p.attached().unwrap().since;
+        assert!(p.convert_to_spectator_for(gen_, u, since));
+        p.notice("for the spectator".into());
+        assert!(p.watcher_gone_for(gen_, u));
+        let (l, _k) = link(1);
+        p.admit(Uuid::from_u128(1), "p").unwrap().deliver(l);
+        assert!(p.take_notices().is_empty());
+    }
+
+    /// A revoked client gets nothing; spectators count against the cap on
+    /// every path; one account holds one place.
+    #[test]
+    fn admission_holds_the_caps_and_one_place_per_account() {
+        let r = Registry::new(4, || true);
+        let p = r.port("A");
+        joinable(&p);
+        let gen_ = p.generation();
+        let (u1, u2, u3) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        // on neither list
+        assert!(p.admit_client(u1, "x", false, false, 2).is_err());
+        assert!(p.attached().is_none());
+        // no spectators at all: a spectator-only client doesn't take the slot
+        assert!(p.admit_client(u1, "x", false, true, 0).is_err());
+        assert!(p.attached().is_none());
+        // a spectator-only client in the slot counts toward the cap of 1
+        let s1 = p.admit_client(u1, "s1", false, true, 1).unwrap();
+        assert!(p.attached().is_some_and(|a| a.spectator_only));
+        assert!(p.admit_client(u2, "s2", false, true, 1).is_err());
+        let (l, _k) = link(1);
+        s1.deliver(l);
+        let since = p.attached().unwrap().since;
+        assert!(p.convert_to_spectator_for(gen_, u1, since));
+        assert!(p.admit_client(u2, "s2", false, true, 1).is_err());
+        assert!(p.watcher_gone_for(gen_, u1));
+        // two reservations of one account
+        let a = p.admit_client(u2, "s2", false, true, 3).unwrap();
+        assert!(p.admit_client(u2, "s2", false, true, 3).is_err());
+        assert!(p.admit_client(u2, "s2", true, true, 3).is_err());
+        drop(a);
+        // a pilot that spectates cannot also take the slot again
+        let c = p.admit_client(u3, "c", true, true, 1).unwrap();
+        let (l, _k) = link(3);
+        c.deliver(l);
+        let since = p.attached().unwrap().since;
+        assert!(p.convert_to_spectator_for(gen_, u3, since));
+        assert!(p.admit_client(u3, "c", true, true, 1).is_err());
+        // the cap is full: another pilot cannot convert past it
+        let c2 = p.admit_client(u2, "c2", true, false, 1).unwrap();
+        let (l, _k) = link(2);
+        c2.deliver(l);
+        let since = p.attached().unwrap().since;
+        assert!(!p.convert_to_spectator_for(gen_, u2, since));
+        assert_eq!(p.spectators().len(), 1);
     }
 
     /// Spectators: beside a pilot, or beside nobody once one watches;

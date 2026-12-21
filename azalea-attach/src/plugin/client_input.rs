@@ -81,6 +81,12 @@ impl Proxy {
         };
         match p {
             ServerboundConfigPacket::FinishConfiguration(_) => {
+                if !a.finish_pending {
+                    a.end = Some(DetachReason::from(
+                        "client protocol error: unrequested finish configuration",
+                    ));
+                    return;
+                }
                 a.link_state = LinkState::Play;
                 a.finish_pending = false;
                 a.replay.last_progress = now;
@@ -169,6 +175,14 @@ impl Proxy {
             }
             return;
         }
+        // the echo of a swallowed teleport is not a move to judge: refusing
+        // it would correct the client again, and again
+        if teleport_move
+            && matches!(&p, S::MovePlayerPosRot(m) if !m.flags.on_ground && !m.flags.horizontal_collision)
+        {
+            self.plugin.port.count(ctr::SWALLOWED, 1);
+            return;
+        }
         if human && self.limits_refuse(world, bot, &p, now) {
             return;
         }
@@ -207,14 +221,6 @@ impl Proxy {
             | S::CustomPayload(_)
             | S::CookieResponse(_)
             | S::ResourcePack(_) => {
-                self.plugin.port.count(ctr::SWALLOWED, 1);
-            }
-            // the echo of a teleport the server didn't ask the client for
-            // (vanilla sends it with both flags off): the server got the
-            // bot's own, or never asked
-            S::MovePlayerPosRot(m)
-                if teleport_move && !m.flags.on_ground && !m.flags.horizontal_collision =>
-            {
                 self.plugin.port.count(ctr::SWALLOWED, 1);
             }
             // the client loaded a level whose `PlayerLoaded` the bot sent
